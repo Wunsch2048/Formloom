@@ -56,7 +56,7 @@
       "asset_name": null,
       "download_url": null,
       "sha256": null,
-      "note": "高频更新本体（Formloom.exe + 后端与引擎代码，约 15~20 MB），待系统性测试完成后发布 v1.2.x"
+      "note": "高频更新本体（Formloom.exe + 后端与引擎代码，约 15~20 MB），待系统性测试完成后发布内测版 v1.2"
     }
   }
 }
