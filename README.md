@@ -2,7 +2,7 @@
 
 面向《极限竞速：地平线 6》的本地全流程痛车立绘与涂装工具。集选车排雷、AI 抠图配色、CUDA 极速立绘生图、车标字标、贴图库管理与离线逐层编辑器于一体；采用模块化分发，基础环境与 AI 模型只需下载一次，后续版本更新仅拉取轻量程序本体。
 
-**[最新发行版](https://github.com/Wunsch2048/Formloom/releases)** | **[模块化组件](#模块化下载与更新)** | **[使用说明](docs/使用说明.md)** | **[提交反馈](https://github.com/Wunsch2048/Formloom/issues/new/choose)**
+**[最新发行版](https://github.com/Wunsch2048/Formloom/releases)** | **[模块化组件](#模块化下载与更新)** | **[使用说明](docs/使用说明.md)** | **[研发失败路线档案](docs/失败路线与不可行性原理档案.md)** | **[提交反馈](https://github.com/Wunsch2048/Formloom/issues/new/choose)**
 
 当前版本为 **内测版 v1.2**（测试筹备中）。基础运行环境与 AI 模型静态模块已就绪，核心程序 `app-core` 将在完成系统性实测后发布首个测试版。
 
@@ -50,7 +50,7 @@
 
 </details>
 
-[完整使用说明](docs/使用说明.md) | [更新清单 `manifest.json`](manifest.json)
+[完整使用说明](docs/使用说明.md) | [全周期研发失败路线与不可行性原理档案](docs/失败路线与不可行性原理档案.md) | [更新清单 `manifest.json`](manifest.json)
 
 ## 模块化下载与更新
 
