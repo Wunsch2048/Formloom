@@ -1,0 +1,383 @@
+Formloom 1.2 — Third-Party Software, Model, and Runtime Notices
+Release Date: 2026-12-03
+==============================================================================
+
+This distribution includes third-party open-source software, pre-trained ONNX
+models, and redistributable runtime components. Each component remains subject
+to its respective license terms and notices listed below.
+
+------------------------------------------------------------------------------
+1. BUNDLED AI / ONNX MODELS
+------------------------------------------------------------------------------
+
+1.1 DeepGHS Anime Person Detection (person_detect_v1.3_s -> person.onnx)
+    Source:   https://huggingface.co/deepghs/anime_person_detection
+    Revision: e39c744c22432ad01f91dd254fe2b02c8d878b8c
+    SHA-256:  6da88929438cd442e31e45ff4f934dd2d7eb9cf7a423c22885d650ee52550f90
+    License:  MIT License (per model-card declaration by DeepGHS)
+
+1.2 DeepGHS Anime Face Detection (face_detect_v1.4_n -> face.onnx)
+    Source:   https://huggingface.co/deepghs/anime_face_detection
+    Revision: 784dc4c0bb692351ddcdbe6131a050b17d3025d5
+    SHA-256:  fd860b650a4377046842c3cd80d01b0b408bdfbdb4acee5759630f82c6ef04a9
+    License:  MIT License (per model-card declaration by DeepGHS)
+
+1.3 IS-Net Anime Segmentation (isnetis.onnx)
+    Source:   https://huggingface.co/skytnt/anime-seg
+    Revision: 976cbb9ba61600e0993d1ee2a8a247ae05d183ee
+    SHA-256:  f15622d853e8260172812b657053460e20806f04b9e05147d49af7bed31a6e99
+    License:  Apache License, Version 2.0 (confirmed for this weight at
+              https://huggingface.co/skytnt/anime-seg/discussions/4)
+
+1.4 Meta FAIR SAM 2.1 Hiera Tiny (ONNX export)
+    Source:   https://huggingface.co/imagingforgood/sam2.1-hiera-tiny-onnx
+              (verified mirror of ONNX Community export of Meta SAM 2.1 Tiny)
+    Revision: ee264b8a5616b3bd043b1a8c87a714442ba72afd
+    License:  Apache License, Version 2.0
+    Files:
+      - vision_encoder.onnx                  (4f30aacd3aaefbca81a0b7fe4c1fc96345570ea0a6f80ced599493d1b3be2e8c)
+      - vision_encoder.onnx_data             (e83df9866a5afe68ea7f0f721f18f65137fc3acbf0da1c74e946d363e09c69cc)
+      - prompt_encoder_mask_decoder.onnx     (874414704c5d686db7d206a35f6e15d26563d50c8c4468fccc6739bd7e491dcf)
+      - prompt_encoder_mask_decoder.onnx_data(e9874d900dd4134ed60eab1e97910327c2419e0b2954485d8fd6e7f1a1470f47)
+
+Note on Excluded Optional Models:
+    birefnet-lite.onnx and informative_drawings.onnx are intentionally NOT
+    bundled in this release, and Formloom never downloads weights at runtime.
+
+------------------------------------------------------------------------------
+2. CPYTHON RUNTIME, CUDA RUNTIME, MSVC REDISTRIBUTABLE & WEBVIEW2
+------------------------------------------------------------------------------
+
+2.1 CPython 3.12.2 (Windows x64)
+    License:  Python Software Foundation License Version 2
+    URL:      https://docs.python.org/release/3.12.2/license.html
+    Shipped license texts:
+      - service/deps/python/LICENSE.txt
+      - service/deps/engine/python/LICENSE.txt
+
+2.2 NVIDIA CUDA Runtime (cudart64_12.dll, CUDA 12.6.85 / PE 6,14,11,12060)
+    Terms:    NVIDIA CUDA Toolkit EULA — Attachment A (Redistributable Files)
+    URL:      https://docs.nvidia.com/cuda/archive/12.6.3/eula/index.html#attachment-a
+
+2.3 Microsoft Visual C++ Redistributable Runtime (14.44.35211.0)
+    Files:    msvcp140.dll, vcruntime140.dll, vcruntime140_1.dll, concrt140.dll
+    Terms:    Microsoft Visual Studio 2022 Redistributable Code License
+    URL:      https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution
+
+2.4 Microsoft Edge WebView2 Runtime Evergreen Bootstrapper/Installer (1.3.319.41)
+    File:     service/prerequisites/MicrosoftEdgeWebView2RuntimeInstallerX64.exe
+    Terms:    Microsoft Edge WebView2 Distribution Terms
+    URL:      https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution
+
+2.5 Verified Native Runtime PE Inventory:
+    - service/deps/cuda/bin/cudart64_12.dll | version=6,14,11,12060 | sha256=d954ca542b3b6bcf03cc2b798a7d00051501cf734ca751050e986af505cf9dad
+    - service/deps/cuda/bin/msvcp140.dll | version=14.44.35211.0 | sha256=0f885b509a685d2bbfa652fed26b5fb31d88fbdab0a978c641d1c7b8aa460aa9
+    - service/deps/cuda/bin/vcruntime140_1.dll | version=14.44.35211.0 | sha256=1f2d41c4aa5db0bc33ebf7b66d72943a817d7ce6cbe880502a9403823633093f
+    - service/deps/cuda/bin/vcruntime140.dll | version=14.44.35211.0 | sha256=d5e4d9a3e835fa679450145d6a7d94e36573a509317111904d9b3712c30d9066
+    - service/deps/engine/python/msvcp140.dll | version=14.44.35211.0 | sha256=0f885b509a685d2bbfa652fed26b5fb31d88fbdab0a978c641d1c7b8aa460aa9
+    - service/deps/engine/python/python312.dll | version=3.12.2 | sha256=789a42ac160cef98f8925cb347473eeeb4e70f5513242e7faba5139ba06edf2d
+    - service/deps/engine/python/vcruntime140_1.dll | version=14.44.35211.0 | sha256=1f2d41c4aa5db0bc33ebf7b66d72943a817d7ce6cbe880502a9403823633093f
+    - service/deps/engine/python/vcruntime140.dll | version=14.44.35211.0 | sha256=d5e4d9a3e835fa679450145d6a7d94e36573a509317111904d9b3712c30d9066
+    - service/deps/python/msvcp140.dll | version=14.44.35211.0 | sha256=0f885b509a685d2bbfa652fed26b5fb31d88fbdab0a978c641d1c7b8aa460aa9
+    - service/deps/python/python312.dll | version=3.12.2 | sha256=789a42ac160cef98f8925cb347473eeeb4e70f5513242e7faba5139ba06edf2d
+    - service/deps/python/vcruntime140_1.dll | version=14.44.35211.0 | sha256=1f2d41c4aa5db0bc33ebf7b66d72943a817d7ce6cbe880502a9403823633093f
+    - service/deps/python/vcruntime140.dll | version=14.44.35211.0 | sha256=d5e4d9a3e835fa679450145d6a7d94e36573a509317111904d9b3712c30d9066
+    - service/prerequisites/MicrosoftEdgeWebView2RuntimeInstallerX64.exe | version=1.3.319.41 | sha256=45769d66809a9652050f8a91ab5329881b65cc4123fe7c733841deefbef91bf6
+    - service/unified/service/editor_resources/cudart64_12.dll | version=6,14,11,12060 | sha256=d954ca542b3b6bcf03cc2b798a7d00051501cf734ca751050e986af505cf9dad
+
+------------------------------------------------------------------------------
+3. BUNDLED PYTHON PACKAGES (WHEELS) & EXTENSIONS
+------------------------------------------------------------------------------
+
+Full package licenses and NOTICE files are preserved inside each package's
+.dist-info directory as listed below:
+
+- annotated-doc 0.0.7 | License: MIT
+  Project: Homepage, https://github.com/fastapi/annotated-doc
+  Metadata: service/deps/engine/service/dependencies/annotated_doc-0.0.7.dist-info/METADATA
+  Metadata: service/unified/service/dependencies/annotated_doc-0.0.7.dist-info/METADATA
+  Notice/License: service/deps/engine/service/dependencies/annotated_doc-0.0.7.dist-info/licenses/LICENSE
+  Notice/License: service/unified/service/dependencies/annotated_doc-0.0.7.dist-info/licenses/LICENSE
+- annotated-types 0.8.0 | License: MIT
+  Project: Homepage, https://github.com/annotated-types/annotated-types
+  Metadata: service/deps/engine/service/dependencies/annotated_types-0.8.0.dist-info/METADATA
+  Metadata: service/unified/service/dependencies/annotated_types-0.8.0.dist-info/METADATA
+  Notice/License: service/deps/engine/service/dependencies/annotated_types-0.8.0.dist-info/licenses/LICENSE
+  Notice/License: service/unified/service/dependencies/annotated_types-0.8.0.dist-info/licenses/LICENSE
+- anyio 4.16.0 | License: MIT
+  Project: Documentation, https://anyio.readthedocs.io/en/latest/
+  Metadata: service/deps/engine/service/dependencies/anyio-4.16.0.dist-info/METADATA
+  Metadata: service/unified/service/dependencies/anyio-4.16.0.dist-info/METADATA
+  Notice/License: service/deps/engine/service/dependencies/anyio-4.16.0.dist-info/licenses/LICENSE
+  Notice/License: service/unified/service/dependencies/anyio-4.16.0.dist-info/licenses/LICENSE
+- click 8.5.1 | License: BSD-3-Clause
+  Project: Changes, https://click.palletsprojects.com/page/changes/
+  Metadata: service/deps/engine/service/dependencies/click-8.5.1.dist-info/METADATA
+  Metadata: service/unified/service/dependencies/click-8.5.1.dist-info/METADATA
+  Notice/License: service/deps/engine/service/dependencies/click-8.5.1.dist-info/licenses/LICENSE.txt
+  Notice/License: service/unified/service/dependencies/click-8.5.1.dist-info/licenses/LICENSE.txt
+- fastapi 0.165.0 | License: MIT
+  Project: Homepage, https://github.com/fastapi/fastapi
+  Metadata: service/deps/engine/service/dependencies/fastapi-0.165.0.dist-info/METADATA
+  Metadata: service/unified/service/dependencies/fastapi-0.165.0.dist-info/METADATA
+  Notice/License: service/deps/engine/service/dependencies/fastapi-0.165.0.dist-info/licenses/LICENSE
+  Notice/License: service/unified/service/dependencies/fastapi-0.165.0.dist-info/licenses/LICENSE
+- flatbuffers 25.12.19 | License: Apache 2.0
+  Project: Documentation, https://google.github.io/flatbuffers/
+  Metadata: service/deps/dsh/_tools/viz/flatbuffers-25.12.19.dist-info/METADATA
+- h11 0.16.0 | License: MIT
+  Metadata: service/deps/engine/service/dependencies/h11-0.16.0.dist-info/METADATA
+  Metadata: service/unified/service/dependencies/h11-0.16.0.dist-info/METADATA
+  Notice/License: service/deps/engine/service/dependencies/h11-0.16.0.dist-info/licenses/LICENSE.txt
+  Notice/License: service/unified/service/dependencies/h11-0.16.0.dist-info/licenses/LICENSE.txt
+- idna 3.20 | License: BSD-3-Clause
+  Project: Changelog, https://github.com/kjd/idna/blob/master/HISTORY.md
+  Metadata: service/deps/engine/service/dependencies/idna-3.20.dist-info/METADATA
+  Metadata: service/unified/service/dependencies/idna-3.20.dist-info/METADATA
+  Notice/License: service/deps/engine/service/dependencies/idna-3.20.dist-info/licenses/LICENSE.md
+  Notice/License: service/unified/service/dependencies/idna-3.20.dist-info/licenses/LICENSE.md
+- ImageIO 2.38.1 | License: BSD-2-Clause
+  Project: homepage, https://github.com/imageio/imageio
+  Metadata: service/deps/dsh/_tools/viz/imageio-2.38.1.dist-info/METADATA
+  Notice/License: service/deps/dsh/_tools/viz/imageio-2.38.1.dist-info/licenses/LICENSE
+- lazy-loader 0.6 | License: BSD-3-Clause
+  Project: Home, https://scientific-python.org/specs/spec-0001/
+  Metadata: service/deps/dsh/_tools/viz/lazy_loader-0.6.dist-info/METADATA
+  Notice/License: service/deps/dsh/_tools/viz/lazy_loader-0.6.dist-info/licenses/LICENSE.md
+- networkx 3.7 | License: BSD-3-Clause
+  Project: Homepage, https://networkx.org/
+  Metadata: service/deps/dsh/_tools/viz/networkx-3.7.dist-info/METADATA
+  Notice/License: service/deps/dsh/_tools/viz/networkx-3.7.dist-info/licenses/LICENSE.txt
+- numpy 2.5.4 | License: BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0
+  Project: homepage, https://numpy.org
+  Metadata: service/deps/dsh/_tools/viz/numpy-2.5.4.dist-info/METADATA
+  Metadata: service/deps/engine/python/Lib/site-packages/numpy-2.5.4.dist-info/METADATA
+  Notice/License: service/deps/dsh/_tools/viz/numpy-2.5.4.dist-info/licenses/LICENSE.txt
+  Notice/License: service/deps/dsh/_tools/viz/numpy-2.5.4.dist-info/licenses/numpy/ma/LICENSE
+  Notice/License: service/deps/dsh/_tools/viz/numpy-2.5.4.dist-info/licenses/numpy/random/LICENSE.md
+  Notice/License: service/deps/dsh/_tools/viz/numpy-2.5.4.dist-info/licenses/numpy/fft/pocketfft/LICENSE.md
+  Notice/License: service/deps/dsh/_tools/viz/numpy-2.5.4.dist-info/licenses/numpy/linalg/lapack_lite/LICENSE.txt
+  Notice/License: service/deps/dsh/_tools/viz/numpy-2.5.4.dist-info/licenses/numpy/random/src/distributions/LICENSE.md
+  Notice/License: service/deps/dsh/_tools/viz/numpy-2.5.4.dist-info/licenses/numpy/random/src/mt19937/LICENSE.md
+  Notice/License: service/deps/dsh/_tools/viz/numpy-2.5.4.dist-info/licenses/numpy/random/src/pcg64/LICENSE.md
+  Notice/License: service/deps/dsh/_tools/viz/numpy-2.5.4.dist-info/licenses/numpy/random/src/philox/LICENSE.md
+  Notice/License: service/deps/dsh/_tools/viz/numpy-2.5.4.dist-info/licenses/numpy/random/src/sfc64/LICENSE.md
+  Notice/License: service/deps/dsh/_tools/viz/numpy-2.5.4.dist-info/licenses/numpy/random/src/splitmix64/LICENSE.md
+  Notice/License: service/deps/dsh/_tools/viz/numpy-2.5.4.dist-info/licenses/numpy/_core/include/numpy/libdivide/LICENSE.txt
+  Notice/License: service/deps/dsh/_tools/viz/numpy-2.5.4.dist-info/licenses/numpy/_core/src/highway/LICENSE
+  Notice/License: service/deps/dsh/_tools/viz/numpy-2.5.4.dist-info/licenses/numpy/_core/src/multiarray/dragon4_LICENSE.txt
+  Notice/License: service/deps/dsh/_tools/viz/numpy-2.5.4.dist-info/licenses/numpy/_core/src/common/pythoncapi-compat/COPYING
+  Notice/License: service/deps/dsh/_tools/viz/numpy-2.5.4.dist-info/licenses/numpy/_core/src/npysort/x86-simd-sort/LICENSE.md
+  Notice/License: service/deps/dsh/_tools/viz/numpy-2.5.4.dist-info/licenses/numpy/_core/src/umath/svml/LICENSE
+  Notice/License: service/deps/engine/python/Lib/site-packages/numpy-2.5.4.dist-info/licenses/LICENSE.txt
+  Notice/License: service/deps/engine/python/Lib/site-packages/numpy-2.5.4.dist-info/licenses/numpy/ma/LICENSE
+  Notice/License: service/deps/engine/python/Lib/site-packages/numpy-2.5.4.dist-info/licenses/numpy/random/LICENSE.md
+  Notice/License: service/deps/engine/python/Lib/site-packages/numpy-2.5.4.dist-info/licenses/numpy/fft/pocketfft/LICENSE.md
+  Notice/License: service/deps/engine/python/Lib/site-packages/numpy-2.5.4.dist-info/licenses/numpy/linalg/lapack_lite/LICENSE.txt
+  Notice/License: service/deps/engine/python/Lib/site-packages/numpy-2.5.4.dist-info/licenses/numpy/random/src/distributions/LICENSE.md
+  Notice/License: service/deps/engine/python/Lib/site-packages/numpy-2.5.4.dist-info/licenses/numpy/random/src/mt19937/LICENSE.md
+  Notice/License: service/deps/engine/python/Lib/site-packages/numpy-2.5.4.dist-info/licenses/numpy/random/src/pcg64/LICENSE.md
+  Notice/License: service/deps/engine/python/Lib/site-packages/numpy-2.5.4.dist-info/licenses/numpy/random/src/philox/LICENSE.md
+  Notice/License: service/deps/engine/python/Lib/site-packages/numpy-2.5.4.dist-info/licenses/numpy/random/src/sfc64/LICENSE.md
+  Notice/License: service/deps/engine/python/Lib/site-packages/numpy-2.5.4.dist-info/licenses/numpy/random/src/splitmix64/LICENSE.md
+  Notice/License: service/deps/engine/python/Lib/site-packages/numpy-2.5.4.dist-info/licenses/numpy/_core/include/numpy/libdivide/LICENSE.txt
+  Notice/License: service/deps/engine/python/Lib/site-packages/numpy-2.5.4.dist-info/licenses/numpy/_core/src/highway/LICENSE
+  Notice/License: service/deps/engine/python/Lib/site-packages/numpy-2.5.4.dist-info/licenses/numpy/_core/src/multiarray/dragon4_LICENSE.txt
+  Notice/License: service/deps/engine/python/Lib/site-packages/numpy-2.5.4.dist-info/licenses/numpy/_core/src/common/pythoncapi-compat/COPYING
+  Notice/License: service/deps/engine/python/Lib/site-packages/numpy-2.5.4.dist-info/licenses/numpy/_core/src/npysort/x86-simd-sort/LICENSE.md
+  Notice/License: service/deps/engine/python/Lib/site-packages/numpy-2.5.4.dist-info/licenses/numpy/_core/src/umath/svml/LICENSE
+- numpy 2.5.5 | License: BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0
+  Project: homepage, https://numpy.org
+  Metadata: service/deps/engine/service/dependencies/numpy-2.5.5.dist-info/METADATA
+  Metadata: service/unified/service/dependencies/numpy-2.5.5.dist-info/METADATA
+  Notice/License: service/deps/engine/service/dependencies/numpy-2.5.5.dist-info/licenses/LICENSE.txt
+  Notice/License: service/deps/engine/service/dependencies/numpy-2.5.5.dist-info/licenses/numpy/ma/LICENSE
+  Notice/License: service/deps/engine/service/dependencies/numpy-2.5.5.dist-info/licenses/numpy/random/LICENSE.md
+  Notice/License: service/deps/engine/service/dependencies/numpy-2.5.5.dist-info/licenses/numpy/fft/pocketfft/LICENSE.md
+  Notice/License: service/deps/engine/service/dependencies/numpy-2.5.5.dist-info/licenses/numpy/linalg/lapack_lite/LICENSE.txt
+  Notice/License: service/deps/engine/service/dependencies/numpy-2.5.5.dist-info/licenses/numpy/random/src/distributions/LICENSE.md
+  Notice/License: service/deps/engine/service/dependencies/numpy-2.5.5.dist-info/licenses/numpy/random/src/mt19937/LICENSE.md
+  Notice/License: service/deps/engine/service/dependencies/numpy-2.5.5.dist-info/licenses/numpy/random/src/pcg64/LICENSE.md
+  Notice/License: service/deps/engine/service/dependencies/numpy-2.5.5.dist-info/licenses/numpy/random/src/philox/LICENSE.md
+  Notice/License: service/deps/engine/service/dependencies/numpy-2.5.5.dist-info/licenses/numpy/random/src/sfc64/LICENSE.md
+  Notice/License: service/deps/engine/service/dependencies/numpy-2.5.5.dist-info/licenses/numpy/random/src/splitmix64/LICENSE.md
+  Notice/License: service/deps/engine/service/dependencies/numpy-2.5.5.dist-info/licenses/numpy/_core/include/numpy/libdivide/LICENSE.txt
+  Notice/License: service/deps/engine/service/dependencies/numpy-2.5.5.dist-info/licenses/numpy/_core/src/highway/LICENSE
+  Notice/License: service/deps/engine/service/dependencies/numpy-2.5.5.dist-info/licenses/numpy/_core/src/multiarray/dragon4_LICENSE.txt
+  Notice/License: service/deps/engine/service/dependencies/numpy-2.5.5.dist-info/licenses/numpy/_core/src/common/pythoncapi-compat/COPYING
+  Notice/License: service/deps/engine/service/dependencies/numpy-2.5.5.dist-info/licenses/numpy/_core/src/npysort/x86-simd-sort/LICENSE.md
+  Notice/License: service/deps/engine/service/dependencies/numpy-2.5.5.dist-info/licenses/numpy/_core/src/umath/svml/LICENSE
+  Notice/License: service/unified/service/dependencies/numpy-2.5.5.dist-info/licenses/LICENSE.txt
+  Notice/License: service/unified/service/dependencies/numpy-2.5.5.dist-info/licenses/numpy/ma/LICENSE
+  Notice/License: service/unified/service/dependencies/numpy-2.5.5.dist-info/licenses/numpy/random/LICENSE.md
+  Notice/License: service/unified/service/dependencies/numpy-2.5.5.dist-info/licenses/numpy/fft/pocketfft/LICENSE.md
+  Notice/License: service/unified/service/dependencies/numpy-2.5.5.dist-info/licenses/numpy/linalg/lapack_lite/LICENSE.txt
+  Notice/License: service/unified/service/dependencies/numpy-2.5.5.dist-info/licenses/numpy/random/src/distributions/LICENSE.md
+  Notice/License: service/unified/service/dependencies/numpy-2.5.5.dist-info/licenses/numpy/random/src/mt19937/LICENSE.md
+  Notice/License: service/unified/service/dependencies/numpy-2.5.5.dist-info/licenses/numpy/random/src/pcg64/LICENSE.md
+  Notice/License: service/unified/service/dependencies/numpy-2.5.5.dist-info/licenses/numpy/random/src/philox/LICENSE.md
+  Notice/License: service/unified/service/dependencies/numpy-2.5.5.dist-info/licenses/numpy/random/src/sfc64/LICENSE.md
+  Notice/License: service/unified/service/dependencies/numpy-2.5.5.dist-info/licenses/numpy/random/src/splitmix64/LICENSE.md
+  Notice/License: service/unified/service/dependencies/numpy-2.5.5.dist-info/licenses/numpy/_core/include/numpy/libdivide/LICENSE.txt
+  Notice/License: service/unified/service/dependencies/numpy-2.5.5.dist-info/licenses/numpy/_core/src/highway/LICENSE
+  Notice/License: service/unified/service/dependencies/numpy-2.5.5.dist-info/licenses/numpy/_core/src/multiarray/dragon4_LICENSE.txt
+  Notice/License: service/unified/service/dependencies/numpy-2.5.5.dist-info/licenses/numpy/_core/src/common/pythoncapi-compat/COPYING
+  Notice/License: service/unified/service/dependencies/numpy-2.5.5.dist-info/licenses/numpy/_core/src/npysort/x86-simd-sort/LICENSE.md
+  Notice/License: service/unified/service/dependencies/numpy-2.5.5.dist-info/licenses/numpy/_core/src/umath/svml/LICENSE
+- onnxruntime 1.31.0 | License: MIT License
+  Metadata: service/deps/dsh/_tools/viz/onnxruntime-1.31.0.dist-info/METADATA
+- opencv-python-headless 5.1.0.95 | License: Apache 2.0
+  Metadata: service/deps/engine/service/dependencies/opencv_python_headless-5.1.0.95.dist-info/METADATA
+  Metadata: service/unified/service/dependencies/opencv_python_headless-5.1.0.95.dist-info/METADATA
+  Notice/License: service/deps/engine/service/dependencies/opencv_python_headless-5.1.0.95.dist-info/LICENSE-3RD-PARTY.txt
+  Notice/License: service/deps/engine/service/dependencies/opencv_python_headless-5.1.0.95.dist-info/LICENSE.txt
+  Notice/License: service/unified/service/dependencies/opencv_python_headless-5.1.0.95.dist-info/LICENSE-3RD-PARTY.txt
+  Notice/License: service/unified/service/dependencies/opencv_python_headless-5.1.0.95.dist-info/LICENSE.txt
+- opentelemetry-api 1.45.2 | License: Apache-2.0
+  Project: Homepage, https://github.com/open-telemetry/opentelemetry-python/tree/main/opentelemetry-api
+  Metadata: service/deps/engine/service/dependencies/opentelemetry_api-1.45.2.dist-info/METADATA
+  Metadata: service/unified/service/dependencies/opentelemetry_api-1.45.2.dist-info/METADATA
+  Notice/License: service/deps/engine/service/dependencies/opentelemetry_api-1.45.2.dist-info/licenses/LICENSE
+  Notice/License: service/unified/service/dependencies/opentelemetry_api-1.45.2.dist-info/licenses/LICENSE
+- packaging 26.3 | License: Apache-2.0 OR BSD-2-Clause
+  Project: Documentation, https://packaging.pypa.io/
+  Metadata: service/deps/dsh/_tools/viz/packaging-26.3.dist-info/METADATA
+  Notice/License: service/deps/dsh/_tools/viz/packaging-26.3.dist-info/licenses/LICENSE
+  Notice/License: service/deps/dsh/_tools/viz/packaging-26.3.dist-info/licenses/LICENSE.APACHE
+  Notice/License: service/deps/dsh/_tools/viz/packaging-26.3.dist-info/licenses/LICENSE.BSD
+- pillow 12.3.0 | License: MIT-CMU
+  Project: Release notes, https://pillow.readthedocs.io/en/stable/releasenotes/index.html
+  Metadata: service/deps/dsh/_tools/viz/pillow-12.3.0.dist-info/METADATA
+  Notice/License: service/deps/dsh/_tools/viz/pillow-12.3.0.dist-info/licenses/LICENSE
+- pillow 13.0.0 | License: MIT-CMU
+  Project: Release notes, https://pillow.readthedocs.io/en/stable/releasenotes/index.html
+  Metadata: service/deps/engine/python/Lib/site-packages/pillow-13.0.0.dist-info/METADATA
+  Metadata: service/deps/engine/service/dependencies/pillow-13.0.0.dist-info/METADATA
+  Metadata: service/unified/service/dependencies/pillow-13.0.0.dist-info/METADATA
+  Notice/License: service/deps/engine/python/Lib/site-packages/pillow-13.0.0.dist-info/licenses/LICENSE
+  Notice/License: service/deps/engine/service/dependencies/pillow-13.0.0.dist-info/licenses/LICENSE
+  Notice/License: service/unified/service/dependencies/pillow-13.0.0.dist-info/licenses/LICENSE
+- protobuf 7.36.2 | License: 3-Clause BSD License
+  Metadata: service/deps/dsh/_tools/viz/protobuf-7.36.2.dist-info/METADATA
+  Notice/License: service/deps/dsh/_tools/viz/protobuf-7.36.2.dist-info/LICENSE
+- pydantic 2.14.4 | License: MIT
+  Project: Homepage, https://github.com/pydantic/pydantic
+  Metadata: service/deps/engine/service/dependencies/pydantic-2.14.4.dist-info/METADATA
+  Metadata: service/unified/service/dependencies/pydantic-2.14.4.dist-info/METADATA
+  Notice/License: service/deps/engine/service/dependencies/pydantic-2.14.4.dist-info/licenses/LICENSE
+  Notice/License: service/unified/service/dependencies/pydantic-2.14.4.dist-info/licenses/LICENSE
+- pydantic_core 2.50.5 | License: MIT
+  Project: Funding, https://github.com/sponsors/samuelcolvin
+  Metadata: service/deps/engine/service/dependencies/pydantic_core-2.50.5.dist-info/METADATA
+  Metadata: service/unified/service/dependencies/pydantic_core-2.50.5.dist-info/METADATA
+  Notice/License: service/deps/engine/service/dependencies/pydantic_core-2.50.5.dist-info/licenses/LICENSE
+  Notice/License: service/unified/service/dependencies/pydantic_core-2.50.5.dist-info/licenses/LICENSE
+- pywin32 312 | License: PSF
+  Project: Homepage, https://github.com/mhammond/pywin32
+  Metadata: service/deps/engine/service/dependencies/pywin32-312.dist-info/METADATA
+  Metadata: service/unified/service/dependencies/pywin32-312.dist-info/METADATA
+  Notice/License: service/deps/engine/service/dependencies/pywin32-312.dist-info/licenses/adodbapi/license.txt
+  Notice/License: service/deps/engine/service/dependencies/pywin32-312.dist-info/licenses/com/License.txt
+  Notice/License: service/deps/engine/service/dependencies/pywin32-312.dist-info/licenses/pythonwin/License.txt
+  Notice/License: service/deps/engine/service/dependencies/pywin32-312.dist-info/licenses/win32/License.txt
+  Notice/License: service/deps/engine/service/dependencies/pywin32-312.dist-info/licenses/com/win32comext/mapi/src/MAPIStubLibrary/LICENSE
+  Notice/License: service/deps/engine/service/dependencies/pywin32-312.dist-info/licenses/pythonwin/Scintilla/License.txt
+  Notice/License: service/deps/engine/service/dependencies/pywin32-312.dist-info/licenses/pythonwin/pywin/idle/LICENSE.txt
+  Notice/License: service/unified/service/dependencies/pywin32-312.dist-info/licenses/adodbapi/license.txt
+  Notice/License: service/unified/service/dependencies/pywin32-312.dist-info/licenses/com/License.txt
+  Notice/License: service/unified/service/dependencies/pywin32-312.dist-info/licenses/pythonwin/License.txt
+  Notice/License: service/unified/service/dependencies/pywin32-312.dist-info/licenses/win32/License.txt
+  Notice/License: service/unified/service/dependencies/pywin32-312.dist-info/licenses/com/win32comext/mapi/src/MAPIStubLibrary/LICENSE
+  Notice/License: service/unified/service/dependencies/pywin32-312.dist-info/licenses/pythonwin/Scintilla/License.txt
+  Notice/License: service/unified/service/dependencies/pywin32-312.dist-info/licenses/pythonwin/pywin/idle/LICENSE.txt
+- scikit-image 0.26.0 | License: Files: *
+  Project: homepage, https://scikit-image.org
+  Metadata: service/deps/dsh/_tools/viz/scikit_image-0.26.0.dist-info/METADATA
+  Notice/License: service/deps/dsh/_tools/viz/scikit_image-0.26.0.dist-info/LICENSE.txt
+- scipy 1.18.1 | License: Copyright (c) 2001-2002 Enthought, Inc. 2003, SciPy Developers.
+  Project: homepage, https://scipy.org/
+  Metadata: service/deps/dsh/_tools/viz/scipy-1.18.1.dist-info/METADATA
+  Notice/License: service/deps/dsh/_tools/viz/scipy-1.18.1.dist-info/LICENSE.txt
+- starlette 1.10.0 | License: BSD-3-Clause
+  Project: Homepage, https://github.com/Kludex/starlette
+  Metadata: service/deps/engine/service/dependencies/starlette-1.10.0.dist-info/METADATA
+  Metadata: service/unified/service/dependencies/starlette-1.10.0.dist-info/METADATA
+  Notice/License: service/deps/engine/service/dependencies/starlette-1.10.0.dist-info/licenses/LICENSE.md
+  Notice/License: service/unified/service/dependencies/starlette-1.10.0.dist-info/licenses/LICENSE.md
+- tifffile 2026.9.20 | License: BSD-3-Clause
+  Project: Bug Tracker, https://github.com/cgohlke/tifffile/issues
+  Metadata: service/deps/dsh/_tools/viz/tifffile-2026.9.20.dist-info/METADATA
+  Notice/License: service/deps/dsh/_tools/viz/tifffile-2026.9.20.dist-info/licenses/LICENSE
+- typing-inspection 0.4.5 | License: MIT
+  Project: Homepage, https://github.com/pydantic/typing-inspection
+  Metadata: service/deps/engine/service/dependencies/typing_inspection-0.4.5.dist-info/METADATA
+  Metadata: service/unified/service/dependencies/typing_inspection-0.4.5.dist-info/METADATA
+  Notice/License: service/deps/engine/service/dependencies/typing_inspection-0.4.5.dist-info/licenses/LICENSE
+  Notice/License: service/unified/service/dependencies/typing_inspection-0.4.5.dist-info/licenses/LICENSE
+- typing_extensions 4.16.0 | License: PSF-2.0
+  Project: Bug Tracker, https://github.com/python/typing_extensions/issues
+  Metadata: service/deps/engine/service/dependencies/typing_extensions-4.16.0.dist-info/METADATA
+  Metadata: service/unified/service/dependencies/typing_extensions-4.16.0.dist-info/METADATA
+  Notice/License: service/deps/engine/service/dependencies/typing_extensions-4.16.0.dist-info/licenses/LICENSE
+  Notice/License: service/unified/service/dependencies/typing_extensions-4.16.0.dist-info/licenses/LICENSE
+- uvicorn 0.54.0 | License: BSD-3-Clause
+  Project: Changelog, https://uvicorn.dev/release-notes
+  Metadata: service/deps/engine/service/dependencies/uvicorn-0.54.0.dist-info/METADATA
+  Metadata: service/unified/service/dependencies/uvicorn-0.54.0.dist-info/METADATA
+  Notice/License: service/deps/engine/service/dependencies/uvicorn-0.54.0.dist-info/licenses/LICENSE.md
+  Notice/License: service/unified/service/dependencies/uvicorn-0.54.0.dist-info/licenses/LICENSE.md
+- websockets 17.4 | License: BSD-3-Clause
+  Project: Homepage, https://github.com/python-websockets/websockets
+  Metadata: service/deps/engine/service/dependencies/websockets-17.4.dist-info/METADATA
+  Metadata: service/unified/service/dependencies/websockets-17.4.dist-info/METADATA
+  Notice/License: service/deps/engine/service/dependencies/websockets-17.4.dist-info/licenses/LICENSE
+  Notice/License: service/unified/service/dependencies/websockets-17.4.dist-info/licenses/LICENSE
+- scikit-image 0.26.0 (_skeletonize_various_cy extension) | License: BSD-3-Clause
+  Notice/License: service/unified/service/lineart_runtime/scikit-image-LICENSE.txt
+
+------------------------------------------------------------------------------
+4. DESKTOP APPLICATION SHELL & FRONTEND OPEN-SOURCE COMPONENTS
+------------------------------------------------------------------------------
+
+- Tauri v2 (Apache-2.0 / MIT) — https://tauri.app
+- React & React DOM (MIT) — https://react.dev
+- Three.js (MIT) — https://threejs.org
+- Vite (MIT) — https://vite.dev
+- Noto Sans SC / Inter / Doto web fonts bundled in desktop UI (SIL OFL 1.1)
+
+------------------------------------------------------------------------------
+5. STANDARD LICENSE TEXTS (MIT & APACHE 2.0 SUMMARY)
+------------------------------------------------------------------------------
+
+=== MIT License ===
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+=== Apache License, Version 2.0 ===
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use these files except in compliance with the License.
+You may obtain a copy of the License at:
+    https://www.apache.org/licenses/LICENSE-2.0
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+- Shapely 2.1.2 (BSD-3-Clause) and its bundled GEOS runtime.
+  Licenses: service/unified/service/compact_mark/vendor/shapely-2.1.2.dist-info/licenses/
