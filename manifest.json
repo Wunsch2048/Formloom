@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "repo": "Wunsch2048/Formloom",
+  "updated_at": "2026-12-03T05:17:56+00:00",
+  "modules": {
+    "runtime-base": {
+      "id": "runtime-base",
+      "version": "v1",
+      "required": true,
+      "archive_type": "zip",
+      "target_path": ".",
+      "asset_name": "formloom-runtime-base-v1.zip",
+      "size_bytes": 297289399,
+      "unpacked_bytes": 808152793,
+      "file_count": 10455,
+      "sha256": "1094d884975f8401c9af91d27492b4dcf30c8aab794b58ef20a8993c75ca99ea",
+      "release_tag": "assets-runtime-v1",
+      "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/assets-runtime-v1/formloom-runtime-base-v1.zip"
+    },
+    "ai-models": {
+      "id": "ai-models",
+      "version": "v1",
+      "required": true,
+      "archive_type": "zip",
+      "target_path": ".",
+      "asset_name": "formloom-ai-models-v1.zip",
+      "size_bytes": 355856424,
+      "unpacked_bytes": 388366146,
+      "file_count": 7,
+      "sha256": "83fb683266265dc8b9ff17ca36dfa5eb74d798150747c696db733264bc798727",
+      "release_tag": "assets-models-v1",
+      "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/assets-models-v1/formloom-ai-models-v1.zip"
+    },
+    "prereq-webview2": {
+      "id": "prereq-webview2",
+      "version": "v1",
+      "required": false,
+      "archive_type": "file",
+      "target_path": "service/prerequisites/MicrosoftEdgeWebView2RuntimeInstallerX64.exe",
+      "asset_name": "MicrosoftEdgeWebView2RuntimeInstallerX64.exe",
+      "size_bytes": 294302984,
+      "unpacked_bytes": 294302984,
+      "file_count": 1,
+      "sha256": "45769d66809a9652050f8a91ab5329881b65cc4123fe7c733841deefbef91bf6",
+      "release_tag": "assets-prereq-v1",
+      "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/assets-prereq-v1/MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
+    },
+    "app-core": {
+      "id": "app-core",
+      "version": "pending",
+      "status": "pending",
+      "required": true,
+      "archive_type": "zip",
+      "target_path": ".",
+      "release_tag": null,
+      "asset_name": null,
+      "download_url": null,
+      "sha256": null,
+      "note": "高频更新本体（Formloom.exe + 后端与引擎代码，约 15~20 MB），待系统性测试完成后发布 v1.2.x"
+    }
+  }
+}
