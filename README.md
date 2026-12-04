@@ -2,9 +2,9 @@
 
 面向《极限竞速：地平线 6》的本地全流程痛车立绘与涂装工具。集选车排雷、AI 抠图配色、CUDA 极速立绘生图、车标字标、贴图库管理与离线逐层编辑器于一体；采用模块化分发，基础环境与 AI 模型只需下载一次，后续版本更新仅拉取轻量程序本体。
 
-**[首次下载](https://github.com/Wunsch2048/Formloom/releases/download/v1.3.0/Formloom-v1.3.0-Windows-x64.zip)** | **[全部发行版](https://github.com/Wunsch2048/Formloom/releases)** | **[模块化组件](#模块化下载与更新)** | **[使用说明](docs/使用说明.md)** | **[研发失败路线档案](docs/失败路线与不可行性原理档案.md)** | **[提交反馈](https://github.com/Wunsch2048/Formloom/issues/new/choose)**
+**[首次下载](https://github.com/Wunsch2048/Formloom/releases/latest/download/Formloom-Windows-x64.zip)** | **[全部发行版](https://github.com/Wunsch2048/Formloom/releases)** | **[模块化组件](#模块化下载与更新)** | **[使用说明](docs/使用说明.md)** | **[研发失败路线档案](docs/失败路线与不可行性原理档案.md)** | **[提交反馈](https://github.com/Wunsch2048/Formloom/issues/new/choose)**
 
-当前最新版本为 **[v1.3.0（公开测试版）](https://github.com/Wunsch2048/Formloom/releases/tag/v1.3.0)**。点击上方 **[首次下载](https://github.com/Wunsch2048/Formloom/releases/download/v1.3.0/Formloom-v1.3.0-Windows-x64.zip)** 获取初始包 `Formloom-v1.3.0-Windows-x64.zip`，解压后双击 `Formloom.exe`，首次启动向导将自动拉取并校验基础运行环境与本地 AI 模型。
+当前最新版本为 **[v1.3.0（公开测试版）](https://github.com/Wunsch2048/Formloom/releases/tag/v1.3.0)**。点击上方 **[首次下载](https://github.com/Wunsch2048/Formloom/releases/latest/download/Formloom-Windows-x64.zip)** 获取最新初始包，解压后双击 `Formloom.exe`，首次启动向导将自动拉取并校验基础运行环境与本地 AI 模型。
 
 ![织形 Formloom 封面](docs/media/cover.png)
 
