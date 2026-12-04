@@ -1,0 +1,90 @@
+name: 🐛 Bug 反馈 / 异常报告
+description: 反馈程序崩溃、界面错位、3D 裁切异常、生图报错或导出/直写问题
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢提交反馈！请尽量按下方条目填写，**单个 Issue 仅反馈一个问题**。
+        > ⚠️ 截图与日志请务必先遮挡个人存档路径中的 **XUID / 用户名**，请勿上传游戏本体资产或违规/擦边图片。
+
+  - type: input
+    id: version
+    attributes:
+      label: 织形版本号
+      description: 可在软件「设置 → 关于」或标题栏查看
+      placeholder: 例如：v1.3.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: module
+    attributes:
+      label: 所属功能模块
+      options:
+        - 启动 / 首次引导 / 自动更新
+        - 01 选车排雷（3D 车壳 / 套件）
+        - 02 抠图配色
+        - 03 立绘生图（含 3D 反向裁切 / 跨车身裁切）
+        - 04 车标字标
+        - 05 打包导出 / 存档直写
+        - 贴图库管理
+        - 06 离线逐层编辑器
+        - 设置 / 主题 / 其他界面问题
+    validations:
+      required: true
+
+  - type: input
+    id: env
+    attributes:
+      label: 系统环境与硬件信息
+      description: 涉及 03 生图、3D 预览或界面排版问题时必填
+      placeholder: 例如：Win11 24H2 / 1920x1080 125% 缩放 / RTX 3060 Laptop 驱动 572.xx
+    validations:
+      required: true
+
+  - type: input
+    id: vehicle
+    attributes:
+      label: 涉及车型与参数（选填）
+      description: 若涉及 3D 摆位、反向裁切、跨车身或导出错位，请注明车型、包围套件及目标层数预算
+      placeholder: 例如：Porsche 918 Spyder / 原厂套件 / 左车身 2500 层 / 开启 3D 反向裁切
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      description: 请按操作顺序写出如何触发该问题
+      placeholder: |
+        1. 打开工程并导入立绘...
+        2. 开启 XXX 选项...
+        3. 点击「开始生成」后出现...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: 实际现象与预期结果
+      placeholder: |
+        - 实际现象：...
+        - 预期结果：...
+    validations:
+      required: true
+
+  - type: textarea
+    id: media
+    attributes:
+      label: 截图或关键报错日志
+      description: 可直接将截图拖入此处；若涉及报错，请粘贴完整错误提示（注意遮挡个人路径）
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: 提交前自查
+      options:
+        - label: 我已确认未在已有 Issues 中重复提交相同问题
+          required: true
+        - label: 我已遮挡截图/日志中的个人账号、XUID 等隐私信息，且未上传违规素材或游戏本体文件
+          required: true

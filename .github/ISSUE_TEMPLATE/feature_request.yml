@@ -1,0 +1,36 @@
+name: 💡 功能建议 / 体验优化
+description: 提出新功能想法、交互顺手度改进或界面视觉建议
+title: "[建议] "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: module
+    attributes:
+      label: 相关功能模块
+      options:
+        - 01 选车排雷
+        - 02 抠图配色
+        - 03 立绘生图与 3D 摆位
+        - 04 车标字标
+        - 05 打包导出与存档直写
+        - 贴图库管理
+        - 06 离线编辑器
+        - 全局界面 / 快捷键 / 工作流
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景与痛点
+      description: 你在什么操作下觉得不顺手，或者缺少什么能力？
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望的解决方案
+      description: 描述你希望的交互方式或效果（可附参考截图）
+    validations:
+      required: true
