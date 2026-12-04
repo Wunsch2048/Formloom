@@ -79,7 +79,9 @@
 - 显卡型号与驱动版本（如涉及 03 生图或 3D 预览）
 - 问题截图与复现步骤（请先遮挡个人存档路径或账号信息）
 
-## 声明与第三方许可
+## 使用约定与第三方许可
 
-- 本项目为独立第三方辅助工具，与 Playground Games、Turn 10 Studios、Xbox 及 Microsoft 无任何隶属或官方合作关系。
-- 随包分发的第三方开源组件与运行库（包括 DeepGHS、IS-Net、SAM 2.1、CPython、CUDA Runtime、MSVC Redistributable、WebView2 等）许可证与版权声明详见 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)。
+- **非商业使用约定**：本软件永久免费，仅供个人非商业创作、学习与社区交流使用。**禁止将本软件打包售卖或收费分发，亦禁止使用本软件生成的涂装/贴图进行有偿代制、倒卖或其他商业盈利行为。**
+- **原创与版权尊重**：请仅导入你本人创作、已获授权或允许非商业使用的素材，尊重画师与原作者权益，切勿将机绘生成结果冒充纯手绘作品。
+- **非官方声明**：本项目为独立第三方辅助工具，与 Playground Games、Turn 10 Studios、Xbox 及 Microsoft 无任何隶属或官方合作关系；本仓库与发布包不内置、不分发任何游戏本体资产、车模或他人涂装。
+- **第三方开源组件**：随包分发的第三方开源组件、字体与运行库（包括 Sarasa Gothic、Doto、DeepGHS、IS-Net、SAM 2.1、CPython、CUDA Runtime、MSVC Redistributable、WebView2 等）许可证与版权声明详见 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)。
