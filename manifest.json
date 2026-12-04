@@ -1,7 +1,12 @@
 {
   "schema_version": 1,
   "repo": "Wunsch2048/Formloom",
-  "updated_at": "2026-12-03T05:17:56+00:00",
+  "updated_at": "2026-12-04T06:32:00+00:00",
+  "version": "1.3.0",
+  "core_overrides": [
+    "service/deps/dsh/_vinyl_gen/out/geometric-v2-20261128/execution-review/review.py",
+    "service/deps/dsh/_vinyl_gen/out/module-c-arbitration-20261128/engine/FROZEN-V2.json"
+  ],
   "modules": {
     "runtime-base": {
       "id": "runtime-base",
@@ -47,16 +52,20 @@
     },
     "app-core": {
       "id": "app-core",
-      "version": "pending",
-      "status": "pending",
+      "version": "1.3.0",
+      "status": "ready",
       "required": true,
       "archive_type": "zip",
       "target_path": ".",
-      "release_tag": null,
-      "asset_name": null,
-      "download_url": null,
-      "sha256": null,
-      "note": "高频更新本体（Formloom.exe + 后端与引擎代码，约 15~25 MB），待系统性测试完成后发布 v1.3.0"
+      "release_tag": "v1.3.0",
+      "asset_name": "formloom-app-core-v1.3.0.zip",
+      "size_bytes": 35809411,
+      "unpacked_bytes": 54107102,
+      "file_count": 308,
+      "url": "https://github.com/Wunsch2048/Formloom/releases/download/v1.3.0/formloom-app-core-v1.3.0.zip",
+      "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v1.3.0/formloom-app-core-v1.3.0.zip",
+      "sha256": "23b9736387fc0c30171f27421e7e53a2044950b67baefb0dbababa826b4fa795",
+      "notes": "Formloom v1.3.0 首个公开测试版（1.2 Clean 引擎、全流程痛车工作台、本地 PGS 存档直写、06 离线编辑器与模块化自动更新）"
     }
   }
 }

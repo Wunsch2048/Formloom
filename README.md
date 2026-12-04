@@ -4,7 +4,7 @@
 
 **[最新发行版](https://github.com/Wunsch2048/Formloom/releases)** | **[模块化组件](#模块化下载与更新)** | **[使用说明](docs/使用说明.md)** | **[研发失败路线档案](docs/失败路线与不可行性原理档案.md)** | **[提交反馈](https://github.com/Wunsch2048/Formloom/issues/new/choose)**
 
-当前版本为 **v1.3.0**（测试筹备中）。基础运行环境与 AI 模型静态模块已就绪，核心程序 `app-core` 将在完成系统性实测后发布首个测试版。
+当前最新版本为 **[v1.3.0（公开测试版）](https://github.com/Wunsch2048/Formloom/releases/tag/v1.3.0)**。下载首包 `Formloom-v1.3.0-Windows-x64.zip` 解压后双击 `Formloom.exe`，首次启动向导将自动拉取并校验基础运行环境与本地 AI 模型。
 
 ![织形 Formloom 封面](docs/media/cover.png)
 
@@ -25,7 +25,7 @@
 
 ## 版本动态
 
-### v1.3.0（发布筹备中）
+### v1.3.0（公开测试版）
 
 - **1.2 Clean 单一极速引擎**　统一立绘生成管线，单图数十秒内完成高拟合度求解与独立原生回读校验（0px 偏差），并支持 0→N 逐层堆叠动画回放。
 - **全流程工作台**　覆盖 01 选车排雷、02 抠图配色、03 立绘生图、04 车标字标、05 打包导出、贴图库与 06 离线编辑器。
@@ -61,7 +61,7 @@
 | **`runtime-base`** | CPython 3.12 + CUDA Runtime + Python 依赖与静态几何库 | 283.5 MB | 极低 | [assets-runtime-v1](https://github.com/Wunsch2048/Formloom/releases/tag/assets-runtime-v1) |
 | **`ai-models`** | IS-Net / SAM 2.1 等白名单本地 AI 权重 | 339.4 MB | 极低 | [assets-models-v1](https://github.com/Wunsch2048/Formloom/releases/tag/assets-models-v1) |
 | **`prereq-webview2`** | WebView2 x64 离线安装包（Win11 系统自带，通常无需下载） | 280.7 MB | 几乎不变 | [assets-prereq-v1](https://github.com/Wunsch2048/Formloom/releases/tag/assets-prereq-v1) |
-| **`app-core`** | `Formloom.exe` 与前后端核心代码（日常更新仅需此包） | 约 15–20 MB | 高频 | *内测筹备中* |
+| **`app-core`** | `Formloom.exe` 与前后端核心代码（日常更新仅需此包） | 34.2 MB | 高频 | [v1.3.0](https://github.com/Wunsch2048/Formloom/releases/tag/v1.3.0) |
 
 ## 安装与运行要求
 
