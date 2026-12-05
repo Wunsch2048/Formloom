@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "repo": "Wunsch2048/Formloom",
-  "updated_at": "2026-12-04T13:54:00+00:00",
-  "version": "1.4.0",
+  "updated_at": "2026-12-05T08:29:14+00:00",
+  "version": "1.5.0",
   "core_overrides": [
     "service/deps/dsh/_vinyl_gen/out/geometric-v2-20261128/execution-review/review.py",
     "service/deps/dsh/_vinyl_gen/out/module-c-arbitration-20261128/engine/FROZEN-V2.json"
@@ -52,28 +52,38 @@
     },
     "app-core": {
       "id": "app-core",
-      "version": "1.4.0",
-      "status": "ready",
+      "version": "1.5.0",
+      "status": "manual",
       "required": true,
       "archive_type": "zip",
       "target_path": ".",
-      "release_tag": "v1.4.0",
-      "asset_name": "formloom-app-core-v1.4.0.zip",
-      "size_bytes": 36323463,
-      "unpacked_bytes": 55632107,
-      "file_count": 314,
-      "url": "https://github.com/Wunsch2048/Formloom/releases/download/v1.4.0/formloom-app-core-v1.4.0.zip",
-      "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v1.4.0/formloom-app-core-v1.4.0.zip",
-      "sha256": "cff52af2615bebb83698acd6febab473db8f67b849b3ee96bf228656d0fc0927",
-      "notes": "Formloom v1.4.0：全画幅局部精修工作台（多形状圈选 + 误差热力图 + 补画前后卷帘对比）、全模块支持 Forza Painter JSON / SVG 导出、离线编辑器防卡顿与高清重绘、彻底修复 Xbox 云存档同步误拦截与任务栏退出提醒。",
+      "release_tag": "v1.5.0",
+      "asset_name": "formloom-app-core-v1.5.0.zip",
+      "size_bytes": 36609864,
+      "unpacked_bytes": 56206988,
+      "file_count": 315,
+      "sha256": "676113ad7cbb6c3a73bfbae9f8ff0a71d73edf953643d61b555db392a45553c5",
+      "notes": "织形 1.5.0。离线编辑器、工程清理、交付和账号归属改进。生成引擎保持 1.2。",
       "changelog": [
-        "新增「局部精修工作台」：支持椭圆/矩形/画笔/橡皮擦多区域圈选、滚轮缩放平移、原图对照与实时误差热力图、补画前后卷帘分屏对比，以及标准/极细五官两档精细度（纯追加新层，框外零改动）。",
-        "全模块支持 Forza Painter (.json) 与矢量图 (.svg) 导出，新增导出格式下拉框并全局记忆选择。",
-        "离线编辑器大升级：2,466 层列表虚拟化防卡顿、高倍放大按原始图元清晰重绘，「打开本地图组」支持 .zip / .json / .vinyl / C_group。",
-        "彻底修复 Xbox 云存档同步误拦截（不再误判 SyncStatus=2），贴图库新增一键「彻底删除（含本地备份）」。",
-        "修复 Windows 任务栏小窗预览关闭绕过未保存退出提醒的问题；新增单实例旧进程一键清理重连与在线更新日志弹窗。",
-        "多项体验打磨：生图底部升级 48 列点阵进度条、外观改件改为扁平直选、修正前挡风玻璃车漆截断区文案、标志贴纸新增极小单色图兜底与低分辨率预警。"
+        "离线编辑器修复生成图组移动后被画框截断、保存列表重开参考图丢失和左侧保存入口。",
+        "新增 Windows 跨窗口吸管、自定义快捷键和落笔旋转斜切，修复无效图元快捷格并区分硬圆与渐变圆。",
+        "工程删除清理专属文件并保护共享内容。导出清单按会话管理，可从标志成品历史主动加入。",
+        "导出卡片的长文件名不会挡住勾选和移除操作。直接写入会核对目标账号与署名。",
+        "未接入车壳时扩大二维预览区。新版更新提示引导至官方完整包，安装到独立目录。",
+        "SVG 保留蒙版，复杂渐变使用带标识的原生位图。JSON 保留可表达的旋转，无法保真的变换会提示。重新连接只处理当前窗口，不关闭其他会话。"
       ]
     }
+  },
+  "installer": {
+    "asset_name": "Formloom-v1.5.0-Windows-x64.zip",
+    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v1.5.0/Formloom-v1.5.0-Windows-x64.zip",
+    "sha256": "378a5b15ab6b29fa152680af97a2c62fad27b3d26c2aeef8217fa129763d2e30",
+    "size_bytes": 55381076,
+    "release_page": "https://github.com/Wunsch2048/Formloom/releases/latest"
+  },
+  "upgrade_data": {
+    "version": "1.5.0",
+    "size_bytes": 37169471,
+    "sha256": "c6b42dcbcd6a1c0a176f73d26fc972cfdde16199f51a9cc0b9b136ca7e363394"
   }
 }

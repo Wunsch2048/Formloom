@@ -1,10 +1,16 @@
 # 织形 Formloom | Forza Horizon 6 痛车立绘与涂装工作台
 
-面向《极限竞速：地平线 6》的本地全流程痛车立绘与涂装工具。集选车排雷、AI 抠图配色、CUDA 极速立绘生图、车标字标、贴图库管理与离线逐层编辑器于一体；采用模块化分发，基础环境与 AI 模型只需下载一次，后续版本更新仅拉取轻量程序本体。
+面向《极限竞速：地平线 6》的本地痛车立绘与涂装工作台，集选车排雷、AI 抠图配色、CUDA 立绘生图、车标字标、贴图库和离线编辑器于一体。
 
 **[首次下载](https://github.com/Wunsch2048/Formloom/releases/latest/download/Formloom-Windows-x64.zip)** | **[全部发行版](https://github.com/Wunsch2048/Formloom/releases)** | **[模块化组件](#模块化下载与更新)** | **[使用说明](docs/使用说明.md)** | **[研发失败路线档案](docs/失败路线与不可行性原理档案.md)** | **[提交反馈](https://github.com/Wunsch2048/Formloom/issues/new/choose)**
 
-当前最新版本为 **[v1.3.0（公开测试版）](https://github.com/Wunsch2048/Formloom/releases/tag/v1.3.0)**。点击上方 **[首次下载](https://github.com/Wunsch2048/Formloom/releases/latest/download/Formloom-Windows-x64.zip)** 获取最新初始包，解压后双击 `Formloom.exe`，首次启动向导将自动拉取并校验基础运行环境与本地 AI 模型。
+当前最新版本为 **[v1.5.0](https://github.com/Wunsch2048/Formloom/releases/tag/v1.5.0)**，生成引擎保持 **Formloom 1.2**。点击上方 **首次下载** 获取 Windows 初始包，解压后双击根目录的 `Formloom.exe`。首次启动会下载并校验所需组件。
+
+已安装 1.4 的用户可从 v1.5 发布页下载 `Formloom-Upgrade-v1.5.0-Windows-x64.exe`，保存并退出旧版，再双击升级。向导会在独立目录校验并复用可用组件，继续使用原数据目录。完成后从开始菜单的「织形」启动新版。原便携目录的入口仍可用来启动旧版。首次安装或升级向导不可用时，可解压完整 Windows 安装包到新目录启动。
+
+从 1.5 起，官方提供对应版本升级数据时，可在织形里点「更新并重启」，再在向导确认新程序位置。请勿让新旧版同时使用同一个数据目录。
+
+启动报错页可点「检查并修复」。如果基础运行环境确有缺件，页面会列出组件及下载量，确认后只补缺少的文件。数据盘离线、同一数据目录已被占用，或上次升级中断时，页面会给对应操作并保留导出诊断。系统缺少 WebView2 时请使用 Windows 完整包的启动向导。
 
 ![织形 Formloom 封面](docs/media/cover.png)
 
@@ -29,7 +35,7 @@
 
 - **1.2 Clean 单一极速引擎**　统一立绘生成管线，单图数十秒内完成高拟合度求解与独立原生回读校验（0px 偏差），并支持 0→N 逐层堆叠动画回放。
 - **全流程工作台**　覆盖 01 选车排雷、02 抠图配色、03 立绘生图、04 车标字标、05 打包导出、贴图库与 06 离线编辑器。
-- **模块化线上更新框架**　将运行环境、AI 权重、离线运行库补丁与程序本体拆分为 4 个互不重叠的模块，日常修 Bug 与功能迭代只更新约 15–20 MB 的 `app-core`。
+- **模块化分发**　运行环境、AI 权重、WebView2 和应用核心分别校验，由 Windows 安装包的向导按需准备。
 - **图文工程管理与视觉打磨**　宽幅图文工程浏览器、贴图库自定义文件夹分类、双主题与点睛色个性化定制、全站滑动条一键重置与两段式加载动效。
 
 [查看全部 Releases 与静态模块](https://github.com/Wunsch2048/Formloom/releases)
@@ -54,20 +60,20 @@
 
 ## 模块化下载与更新
 
-为避免每次小版本修复都重新下载 GB 级运行环境，织形将程序拆分为 4 个独立模块。更新器会校验本地版本与 [`manifest.json`](manifest.json) 的 SHA-256，**仅下载发生变化的模块**：
+Windows 安装包内含当前版本的应用核心。首次安装或解压到新的独立目录时，向导会校验当地组件，并准备缺少的基础环境与模型。新目录可能需要再次下载和占用独立的程序空间。用户工程、编辑草稿及图库仍使用原数据目录。
 
 | 模块 | 说明 | 传输体积 | 更新频率 | 获取方式 |
 | :--- | :--- | :--- | :--- | :--- |
 | **`runtime-base`** | CPython 3.12 + CUDA Runtime + Python 依赖与静态几何库 | 283.5 MB | 极低 | [assets-runtime-v1](https://github.com/Wunsch2048/Formloom/releases/tag/assets-runtime-v1) |
 | **`ai-models`** | IS-Net / SAM 2.1 等白名单本地 AI 权重 | 339.4 MB | 极低 | [assets-models-v1](https://github.com/Wunsch2048/Formloom/releases/tag/assets-models-v1) |
 | **`prereq-webview2`** | WebView2 x64 离线安装包（Win11 系统自带，通常无需下载） | 280.7 MB | 几乎不变 | [assets-prereq-v1](https://github.com/Wunsch2048/Formloom/releases/tag/assets-prereq-v1) |
-| **`app-core`** | `Formloom.exe` 与前后端核心代码（日常更新仅需此包） | 34.2 MB | 高频 | [v1.3.0](https://github.com/Wunsch2048/Formloom/releases/tag/v1.3.0) |
+| **`app-core`** | `Formloom.exe` 与前后端程序 | 约 35 MB | 随软件发布 | 已包含在 Windows 安装包内 |
 
 ## 安装与运行要求
 
 1. **系统要求**：仅支持 **Windows 10 / 11 x64**（Windows 11 已自带 WebView2；老版 Windows 10 若启动提示缺少运行库，再按需安装 `prereq-webview2`）。
 2. **显卡要求**：03 立绘生图与 04 CUDA 加速需要兼容的 **NVIDIA RTX 显卡及最新驱动**；无独显环境下仍可使用选车、抠图、CPU 车标、贴图库与离线编辑器。由于 03 立绘生图依赖 GPU 高频计算，**生图期间建议先关闭《极限竞速：地平线 6》等大型 3D 游戏**，避免 GPU 算力队列争抢导致耗时大幅拉长。
-3. **快速上手**：首次使用将 `runtime-base`、`ai-models` 与 `app-core` 解压至同一 `app/` 目录，双击 `Formloom.exe` 即可运行，无需本机安装 Python。
+3. **快速上手**：完整解压 Windows 安装包并双击根目录的 `Formloom.exe`，由引导准备本地组件。无需另行安装 Python。
 4. **安全操作提示**：对游戏存档执行移出、删除或恢复贴图前，请先完全退出《极限竞速：地平线 6》。
 
 ## 问题反馈与提交规范
@@ -76,7 +82,7 @@
 
 ### 提交前自查
 1. **先搜后提**：请先在 [已有 Issues](https://github.com/Wunsch2048/Formloom/issues) 与 [使用说明](docs/使用说明.md) 中检索，避免重复提交已知问题。
-2. **确认运行条件**：请先更新至最新 `app-core` 版本，并确认已遵守基础运行要求（如生图期间关闭大型 3D 游戏、存档直写前完全退出《极限竞速：地平线 6》）。
+2. **确认运行条件**：请使用当前 Windows 安装包，并确认已遵守基础运行要求（如生图期间关闭大型 3D 游戏、存档直写前完全退出《极限竞速：地平线 6》）。
 3. **一帖一事**：单个 Issue 仅反馈一个明确问题或一条建议，便于复现、追踪与关闭。
 
 ### 请按类型选择模板并提供必要信息
