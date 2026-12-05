@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "repo": "Wunsch2048/Formloom",
-  "updated_at": "2026-12-05T08:29:14+00:00",
-  "version": "1.5.0",
+  "updated_at": "2026-12-05T18:30:49+08:00",
+  "version": "1.5.1",
   "core_overrides": [
     "service/deps/dsh/_vinyl_gen/out/geometric-v2-20261128/execution-review/review.py",
     "service/deps/dsh/_vinyl_gen/out/module-c-arbitration-20261128/engine/FROZEN-V2.json"
@@ -52,38 +52,35 @@
     },
     "app-core": {
       "id": "app-core",
-      "version": "1.5.0",
+      "version": "1.5.1",
       "status": "manual",
       "required": true,
       "archive_type": "zip",
       "target_path": ".",
-      "release_tag": "v1.5.0",
-      "asset_name": "formloom-app-core-v1.5.0.zip",
-      "size_bytes": 36609864,
-      "unpacked_bytes": 56206988,
+      "release_tag": "v1.5.1",
+      "asset_name": "formloom-app-core-v1.5.1.zip",
+      "size_bytes": 36690260,
+      "unpacked_bytes": 56186148,
       "file_count": 315,
-      "sha256": "676113ad7cbb6c3a73bfbae9f8ff0a71d73edf953643d61b555db392a45553c5",
-      "notes": "织形 1.5.0。离线编辑器、工程清理、交付和账号归属改进。生成引擎保持 1.2。",
+      "sha256": "c443b7ca64d80d1cd6203d8a21b90a7117e86cf0fda82ccd9a3ad16b9e6758e8",
+      "notes": "织形 1.5.1 改进安装和升级进度、升级数据目录选择及设置迁移反馈。生成引擎保持 1.2。",
       "changelog": [
-        "离线编辑器修复生成图组移动后被画框截断、保存列表重开参考图丢失和左侧保存入口。",
-        "新增 Windows 跨窗口吸管、自定义快捷键和落笔旋转斜切，修复无效图元快捷格并区分硬圆与渐变圆。",
-        "工程删除清理专属文件并保护共享内容。导出清单按会话管理，可从标志成品历史主动加入。",
-        "导出卡片的长文件名不会挡住勾选和移除操作。直接写入会核对目标账号与署名。",
-        "未接入车壳时扩大二维预览区。新版更新提示引导至官方完整包，安装到独立目录。",
-        "SVG 保留蒙版，复杂渐变使用带标识的原生位图。JSON 保留可表达的旋转，无法保真的变换会提示。重新连接只处理当前窗口，不关闭其他会话。"
+        "安装和升级向导按实际字节显示下载进度；复用旧组件时显示校验和复制进度，修正按钮边框偶尔斜穿的问题。",
+        "用新版独立升级器可先选数据目录；新版启动后会打开迁移确认，确认前继续使用原目录。",
+        "设置中的数据目录迁移会将确认按钮和错误提示带入视野，小窗口也能操作。"
       ]
     }
   },
-  "installer": {
-    "asset_name": "Formloom-v1.5.0-Windows-x64.zip",
-    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v1.5.0/Formloom-v1.5.0-Windows-x64.zip",
-    "sha256": "378a5b15ab6b29fa152680af97a2c62fad27b3d26c2aeef8217fa129763d2e30",
-    "size_bytes": 55381076,
-    "release_page": "https://github.com/Wunsch2048/Formloom/releases/latest"
-  },
   "upgrade_data": {
-    "version": "1.5.0",
-    "size_bytes": 37169471,
-    "sha256": "c6b42dcbcd6a1c0a176f73d26fc972cfdde16199f51a9cc0b9b136ca7e363394"
+    "version": "1.5.1",
+    "sha256": "5955fbe69d5b19b97d5390a457edef6ba7f31358faaefbce3132b294d321d93f",
+    "size_bytes": 37249539
+  },
+  "installer": {
+    "asset_name": "Formloom-v1.5.1-Windows-x64.zip",
+    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v1.5.1/Formloom-v1.5.1-Windows-x64.zip",
+    "sha256": "6f1b38768308de115d89d49ab0eb1bf931c1c2a2d5794806b69b3276898c7c75",
+    "size_bytes": 55472336,
+    "release_page": "https://github.com/Wunsch2048/Formloom/releases/latest"
   }
 }
