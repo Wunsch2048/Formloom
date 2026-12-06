@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "repo": "Wunsch2048/Formloom",
-  "updated_at": "2026-12-05T22:45:20+08:00",
-  "version": "1.5.2",
+  "updated_at": "2026-12-06T21:11:20+08:00",
+  "version": "1.6.1",
   "core_overrides": [
     "service/deps/dsh/_vinyl_gen/out/geometric-v2-20261128/execution-review/review.py",
     "service/deps/dsh/_vinyl_gen/out/module-c-arbitration-20261128/engine/FROZEN-V2.json"
@@ -52,35 +52,36 @@
     },
     "app-core": {
       "id": "app-core",
-      "version": "1.5.2",
-      "status": "manual",
+      "version": "1.6.1",
       "required": true,
       "archive_type": "zip",
       "target_path": ".",
-      "release_tag": "v1.5.2",
-      "asset_name": "formloom-app-core-v1.5.2.zip",
-      "size_bytes": 36706842,
-      "unpacked_bytes": 56289206,
-      "file_count": 317,
-      "sha256": "daf9660f3d1985487ca816d844f46c7f7da5c69107a8b4a8e44d9145492f1d85",
-      "notes": "织形 1.5.2 改进工程保存和切换，修复长路径问题，并补充失败后的处理提示。",
+      "asset_name": "formloom-app-core-v1.6.1.zip",
+      "size_bytes": 36703047,
+      "sha256": "a9bed6c604281318a71b084d5b09ccbaf9dd8c1411756ce0613e70d513a90a64",
+      "unpacked_bytes": 56420003,
+      "file_count": 318,
+      "release_tag": "v1.6.1",
       "changelog": [
-        "工程列表支持批量删除，切换工程时可保存或舍弃修改。正常退出后，离线编辑器下次打开为空白画布。",
-        "修复较深目录下的安装、迁移和导出问题。取消另存 ZIP 后，不会留下新的导出记录。",
-        "图片损坏、更新检查失败和 JSON 导出受限时会提示原因。批量生图失败的字块可以单独重试。"
-      ]
+        "新增极简模式（安装器可选省 339 MiB）与设置页一键补装本地 AI 模型，命中有效缓存 0 B 下载直接校验。",
+        "全新无边框开放画布安装/升级向导、4 步首次启动引导与单实例 WebGL 动态背景，重做日常启动屏并新增协作者 3D 翻转铭牌。",
+        "01 选车排雷新增 7 种排序与一键恢复默认筛选；同工程换车自动回到新车壳 3D 摆位，车壳裁切图可直送 06 编辑器作参考底图。",
+        "全链路性能优化：工程列表 300+ 视口虚拟化、06 优先画布与单飞高清视口缓存、全局队列 Map 合并与空闲降频。"
+      ],
+      "status": "manual",
+      "notes": "织形 1.6.1 带来极简模式、无边框安装与首次引导体验、01 车辆排序、06 离线编辑协同与全链路性能优化。"
     }
   },
   "upgrade_data": {
-    "version": "1.5.2",
-    "sha256": "61c2f957469836d56ff33bd8cd8bbdced5542e4180f53b27bdedb2a7042361ce",
-    "size_bytes": 37266254
+    "version": "1.6.1",
+    "sha256": "afd9286de0ac6e9eb11f8c4321b3ee807e573d1d06acf365979fd098468165ef",
+    "size_bytes": 37173283
   },
   "installer": {
-    "asset_name": "Formloom-v1.5.2-Windows-x64.zip",
-    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v1.5.2/Formloom-v1.5.2-Windows-x64.zip",
+    "asset_name": "Formloom-v1.6.1-Windows-x64.zip",
+    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v1.6.1/Formloom-v1.6.1-Windows-x64.zip",
     "release_page": "https://github.com/Wunsch2048/Formloom/releases/latest",
-    "sha256": "0f4aaa20d568571aa7986956862e248d6999bbc45484b9bee89899a05dfa1883",
-    "size_bytes": 55496626
+    "sha256": "ec991dcefd9f534fcefd14c1b134c5350453cb51c47516936aee8c94b97ec193",
+    "size_bytes": 55462327
   }
 }

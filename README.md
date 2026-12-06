@@ -4,9 +4,9 @@
 
 **[首次下载](https://github.com/Wunsch2048/Formloom/releases/latest/download/Formloom-Windows-x64.zip)** | **[全部发行版](https://github.com/Wunsch2048/Formloom/releases)** | **[模块化组件](#模块化下载与更新)** | **[使用说明](docs/使用说明.md)** | **[研发失败路线档案](docs/失败路线与不可行性原理档案.md)** | **[提交反馈](https://github.com/Wunsch2048/Formloom/issues/new/choose)**
 
-当前最新版本为 **[v1.5.2](https://github.com/Wunsch2048/Formloom/releases/tag/v1.5.2)**，生成引擎保持 **Formloom 1.2**。点击上方 **首次下载** 获取 Windows 初始包，解压后双击根目录的 `Formloom.exe`。首次启动会下载并校验所需组件。
+当前最新版本为 **[v1.6.1](https://github.com/Wunsch2048/Formloom/releases/tag/v1.6.1)**，生成引擎保持 **Formloom 1.2**。点击上方 **首次下载** 获取 Windows 初始包，解压后双击根目录的 `Formloom.exe`。首次启动会下载并校验所需组件。
 
-已安装 1.4 的用户可下载 **[新版独立升级器](https://github.com/Wunsch2048/Formloom/releases/download/v1.5.2/Formloom-Upgrade-v1.5.2-Windows-x64.exe)**，保存并退出旧版后双击运行。向导会校验并复用可用组件，升级后从开始菜单的「织形」打开新版。原便携入口仍启动旧版。
+已安装 1.4 的用户可下载 **[新版独立升级器](https://github.com/Wunsch2048/Formloom/releases/download/v1.6.1/Formloom-Upgrade-v1.6.1-Windows-x64.exe)**，保存并退出旧版后双击运行。向导会校验并复用可用组件，升级后从开始菜单的「织形」打开新版。原便携入口仍启动旧版。
 
 已安装 1.5.0 及以上版本的用户可在「设置」中检查更新，阅读说明后点「更新并重启」。升级默认沿用原数据目录。
 
@@ -30,6 +30,13 @@
   不止是一个“转图器”。织形把过去需要在 PS、外部脚本与游戏内反复切窗返工的步骤全部打通：**选车排雷 → AI 去背配色 → 极速生图 → 车标字标 → 柔底合包导出 → 离线逐层精修 → 贴图库备份归类**，绿色便携、模块化轻量更新，一套工作台直接出成品。
 
 ## 最近更新
+
+### [v1.6.1](https://github.com/Wunsch2048/Formloom/releases/tag/v1.6.1)（2026-12-06）
+
+- **极简模式与按需补装 AI 模型**：安装器可选完整工作站或极简模式（省 339 MiB）；设置页支持随时切换模式与一键补装，命中有效本地缓存时 0 B 下载直接校验安装。
+- **全新启动与安装视觉**：无边框开放画布安装与升级向导、4 步首次启动引导与单实例 WebGL 动态背景（黑红银点阵 / 浅色水墨）；重做日常启动屏（就绪即释放点击）并新增设置页协作者 3D 翻转铭牌。
+- **选车与工作流协同**：01 选车排雷新增 7 种排序方式与一键恢复默认筛选；02/03 完整适配无车壳平面模式；同工程换车自动回到新车壳 3D 摆位，车壳裁切工作图支持直送 06 离线编辑器作参考底图。
+- **全链路性能专项优化**：工程列表 300+ 视口虚拟化与缩略图按需加载，06 编辑器首次进入优先画布与图层、缩放平移单飞高清视口缓存，全局队列 Map 索引合并与空闲降频。
 
 ### [v1.5.2](https://github.com/Wunsch2048/Formloom/releases/tag/v1.5.2)（2026-12-05）
 
