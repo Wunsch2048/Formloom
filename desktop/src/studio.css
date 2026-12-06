@@ -374,6 +374,21 @@
   white-space: nowrap;
   pointer-events: none;
 }
+.studio-refine-heat-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.studio-refine-heat-legend i {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+}
+.studio-refine-heat-legend i.is-low { background: #5a5f68; border: 1px solid color-mix(in srgb, var(--text-1) 24%, transparent); }
+.studio-refine-heat-legend i.is-mid { background: #f5b932; }
+.studio-refine-heat-legend i.is-high { background: #ff3b28; }
 .studio-refine-sidebar {
   display: flex;
   flex-direction: column;
@@ -449,6 +464,27 @@
   display: grid;
   place-items: center;
   overflow: hidden;
+}
+.studio-flat-preview {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  padding: 24px;
+  box-sizing: border-box;
+}
+.studio-flat-preview img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  transform-origin: center center;
+  user-select: none;
+  pointer-events: none;
 }
 .studio-chart-wrap .studio-manual {
   position: relative;
@@ -553,11 +589,10 @@
   inset: 0;
 }
 .studio-wipe {
-  cursor: ew-resize;
-  touch-action: none;
+  pointer-events: none;
   z-index: 6;
 }
-.studio-wipe:focus-visible .studio-divider {
+.studio-divider:focus-visible {
   border-color: var(--nothing-red);
 }
 .studio-divider {
@@ -565,8 +600,19 @@
   border-left: 2px solid var(--accent);
   box-shadow: var(--shadow-float);
   transform: translateX(-1px);
-  pointer-events: none;
-  z-index: 5;
+  pointer-events: auto;
+  cursor: ew-resize;
+  touch-action: none;
+  z-index: 6;
+}
+.studio-divider::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -14px;
+  width: 28px;
+  cursor: ew-resize;
 }
 .studio-section-select {
   position: absolute;
@@ -1113,4 +1159,35 @@
     height: auto;
     overflow: visible;
   }
+}
+
+.studio-refine-frame > img.studio-refine-hd,
+.studio-refine-before > img.studio-refine-hd {
+  position: absolute;
+  inset: auto;
+  pointer-events: none;
+  z-index: 1;
+}
+.studio-refine-before {
+  z-index: 2;
+}
+.studio-refine-mask {
+  z-index: 3;
+}
+
+.studio-result.is-pannable {
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+.studio-result.is-panning {
+  cursor: grabbing;
+}
+.studio-after > img.studio-result-hd,
+.studio-before > img.studio-result-hd {
+  position: absolute;
+  inset: auto;
+  object-fit: fill;
+  pointer-events: none;
+  z-index: 1;
 }

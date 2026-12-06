@@ -120,6 +120,7 @@ export function Preferences({
     const m = raw.match(/(\d+\.\d+)/)
     return m ? `Formloom ${m[1]}` : 'Formloom 1.2'
   })()
+  const markEngineVer = String(caps?.module_c?.engine_version || 'Mark 2.0')
   async function openExternal(url: string) {
     try {
       await api('/system/open-url', { url })
@@ -469,9 +470,15 @@ export function Preferences({
               </div>
             </div>
             <div className="fl-about-ver-tile">
-              <span className="fl-about-ver-label">求解引擎</span>
+              <span className="fl-about-ver-label">立绘引擎</span>
               <div className="fl-about-ver-row">
                 <strong className="dot-num fl-about-ver-val">{engineVer}</strong>
+              </div>
+            </div>
+            <div className="fl-about-ver-tile">
+              <span className="fl-about-ver-label">图标引擎</span>
+              <div className="fl-about-ver-row">
+                <strong className="dot-num fl-about-ver-val">{markEngineVer}</strong>
               </div>
             </div>
           </div>

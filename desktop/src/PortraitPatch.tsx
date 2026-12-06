@@ -95,6 +95,24 @@ export function PortraitPatch({
   const [afterUrl, setAfterUrl] = useState('')
   const [heatmapUrl, setHeatmapUrl] = useState('')
 
+  // High-resolution zoomed viewport tiles (single-flight + bounded LRU cache)
+  type HdTile = { url: string; x0: number; y0: number; x1: number; y1: number; key: string }
+  const [hdMain, setHdMain] = useState<HdTile | null>(null)
+  const [hdBefore, setHdBefore] = useState<HdTile | null>(null)
+  const hdCacheRef = useRef(new Map<string, string>())
+  const hdInFlightRef = useRef(false)
+  const hdPendingRef = useRef<{
+    token: string
+    kinds: ('result' | 'before' | 'reference')[]
+    x0: number
+    y0: number
+    x1: number
+    y1: number
+    pw: number
+    ph: number
+  } | null>(null)
+  const hdLatestTokenRef = useRef('')
+
   const workspaceRef = useRef<HTMLElement>(null)
   const stageRef = useRef<HTMLDivElement>(null)
   const frameRef = useRef<HTMLDivElement>(null)
@@ -243,6 +261,152 @@ export function PortraitPatch({
       if (ownAfter) URL.revokeObjectURL(ownAfter)
     }
   }, [open, activeVersion, path, baseJob, split, section])
+
+  // Clear HD viewport cache when workspace closes or base target changes
+  useEffect(() => {
+    if (!open) {
+      setHdMain(null)
+      setHdBefore(null)
+      hdPendingRef.current = null
+      hdLatestTokenRef.current = ''
+    }
+    const cache = hdCacheRef.current
+    return () => {
+      for (const u of cache.values()) URL.revokeObjectURL(u)
+      cache.clear()
+    }
+  }, [open, path, baseJob, split, section])
+
+  // Request crisp HD zoomed viewport tile whenever zoom > 1.25 settles
+  useEffect(() => {
+    if (!open || zoom <= 1.25 || viewMode === 'heatmap') {
+      setHdMain(null)
+      setHdBefore(null)
+      hdPendingRef.current = null
+      hdLatestTokenRef.current = ''
+      return
+    }
+    const stage = stageRef.current
+    const frame = frameRef.current
+    if (!stage || !frame) return
+    const sr = stage.getBoundingClientRect()
+    const fr = frame.getBoundingClientRect()
+    if (fr.width <= 0 || fr.height <= 0 || sr.width <= 0 || sr.height <= 0) return
+
+    // Compute visible normalized box of frame inside stage, padded by 8%
+    const rawX0 = clamp((sr.left - fr.left) / fr.width, 0, 1)
+    const rawY0 = clamp((sr.top - fr.top) / fr.height, 0, 1)
+    const rawX1 = clamp((sr.right - fr.left) / fr.width, 0, 1)
+    const rawY1 = clamp((sr.bottom - fr.top) / fr.height, 0, 1)
+    if (rawX1 - rawX0 < 0.01 || rawY1 - rawY0 < 0.01) return
+    const padX = (rawX1 - rawX0) * 0.08
+    const padY = (rawY1 - rawY0) * 0.08
+    const q = (v: number) => Math.round(v * 200) / 200
+    const x0 = q(clamp(rawX0 - padX, 0, 0.99))
+    const y0 = q(clamp(rawY0 - padY, 0, 0.99))
+    const x1 = q(clamp(rawX1 + padX, x0 + 0.01, 1))
+    const y1 = q(clamp(rawY1 + padY, y0 + 0.01, 1))
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5)
+    const visW = (x1 - x0) * fr.width * dpr
+    const visH = (y1 - y0) * fr.height * dpr
+    const cap = Math.min(1, 1400 / Math.max(visW, visH, 1))
+    const pw = Math.max(128, Math.min(1400, Math.round((visW * cap) / 16) * 16))
+    const ph = Math.max(128, Math.min(1400, Math.round((visH * cap) / 16) * 16))
+
+    const kinds: ('result' | 'before' | 'reference')[] =
+      viewMode === 'compare' && Boolean(beforeUrl && afterUrl)
+        ? ['result', 'before']
+        : viewMode === 'reference'
+          ? ['reference']
+          : ['result']
+
+    const boxSig = `${x0},${y0},${x1},${y1}@${pw}x${ph}`
+    const token = `${path}|${baseJob}|${activeVersion}|${split || ''}|${section || ''}|${kinds.join('+')}|${boxSig}`
+    hdLatestTokenRef.current = token
+
+    const keyOf = (k: 'result' | 'before' | 'reference') =>
+      `${path}|${baseJob}|${activeVersion}|${split || ''}|${section || ''}|${k}|${boxSig}`
+
+    // Fast path: all needed tiles already cached
+    const cachedMain = hdCacheRef.current.get(keyOf(kinds[0]))
+    const cachedBefore = kinds[1] ? hdCacheRef.current.get(keyOf(kinds[1])) : undefined
+    if (cachedMain && (!kinds[1] || cachedBefore)) {
+      setHdMain({ url: cachedMain, x0, y0, x1, y1, key: keyOf(kinds[0]) })
+      setHdBefore(cachedBefore ? { url: cachedBefore, x0, y0, x1, y1, key: keyOf(kinds[1]) } : null)
+      return
+    }
+
+    const pump = async () => {
+      if (hdInFlightRef.current) return
+      const job = hdPendingRef.current
+      if (!job) return
+      hdPendingRef.current = null
+      hdInFlightRef.current = true
+      try {
+        const fetchOne = async (kind: 'result' | 'before' | 'reference') => {
+          const k = `${path}|${baseJob}|${activeVersion}|${split || ''}|${section || ''}|${kind}|${job.x0},${job.y0},${job.x1},${job.y1}@${job.pw}x${job.ph}`
+          const hit = hdCacheRef.current.get(k)
+          if (hit) return { key: k, url: hit }
+          const params = new URLSearchParams({
+            kind,
+            x0: String(job.x0),
+            y0: String(job.y0),
+            x1: String(job.x1),
+            y1: String(job.y1),
+            width: String(job.pw),
+            height: String(job.ph),
+            base_job: baseJob,
+          })
+          if (activeVersion) params.set('version', activeVersion)
+          if (split && section) {
+            params.set('split', split)
+            params.set('section', section)
+          }
+          const png = await bytes(`${path}/viewport.png?${params}`)
+          const url = blobUrl(png)
+          const img = new Image()
+          img.src = url
+          await img.decode()
+          const cache = hdCacheRef.current
+          cache.delete(k)
+          cache.set(k, url)
+          while (cache.size > 12) {
+            const oldest = cache.keys().next().value
+            if (oldest === undefined) break
+            const evicted = cache.get(oldest)
+            cache.delete(oldest)
+            if (evicted) URL.revokeObjectURL(evicted)
+          }
+          return { key: k, url }
+        }
+        const results = await Promise.all(job.kinds.map(fetchOne))
+        if (hdLatestTokenRef.current === job.token) {
+          setHdMain({ url: results[0].url, x0: job.x0, y0: job.y0, x1: job.x1, y1: job.y1, key: results[0].key })
+          setHdBefore(
+            results[1]
+              ? { url: results[1].url, x0: job.x0, y0: job.y0, x1: job.x1, y1: job.y1, key: results[1].key }
+              : null,
+          )
+        }
+      } catch {
+        // Keep base readback image visible seamlessly on transient failure
+      } finally {
+        hdInFlightRef.current = false
+        if (hdPendingRef.current) void pump()
+      }
+    }
+
+    const timer = window.setTimeout(() => {
+      if (hdLatestTokenRef.current !== token) return
+      hdPendingRef.current = { token, kinds, x0, y0, x1, y1, pw, ph }
+      void pump()
+    }, 140)
+    return () => {
+      window.clearTimeout(timer)
+      if (hdPendingRef.current?.token === token) hdPendingRef.current = null
+    }
+  }, [open, zoom, pan, viewMode, path, baseJob, activeVersion, split, section, beforeUrl, afterUrl])
 
   // Compute client-side 1:1 error heatmap when heatmap mode is active
   const currentResultSrc = afterUrl || image || ''
@@ -859,11 +1023,41 @@ export function PortraitPatch({
                   {viewMode === 'compare' && canCompare ? (
                     <>
                       <img src={afterUrl} alt="补画后" draggable={false} />
+                      {hdMain && (
+                        <img
+                          src={hdMain.url}
+                          alt=""
+                          aria-hidden="true"
+                          draggable={false}
+                          className="studio-refine-hd"
+                          style={{
+                            left: `${hdMain.x0 * 100}%`,
+                            top: `${hdMain.y0 * 100}%`,
+                            width: `${(hdMain.x1 - hdMain.x0) * 100}%`,
+                            height: `${(hdMain.y1 - hdMain.y0) * 100}%`,
+                          }}
+                        />
+                      )}
                       <div
                         className="studio-refine-before"
                         style={{ clipPath: `inset(0 ${100 - wipePct}% 0 0)` }}
                       >
                         <img src={beforeUrl} alt="补画前" draggable={false} />
+                        {hdBefore && (
+                          <img
+                            src={hdBefore.url}
+                            alt=""
+                            aria-hidden="true"
+                            draggable={false}
+                            className="studio-refine-hd"
+                            style={{
+                              left: `${hdBefore.x0 * 100}%`,
+                              top: `${hdBefore.y0 * 100}%`,
+                              width: `${(hdBefore.x1 - hdBefore.x0) * 100}%`,
+                              height: `${(hdBefore.y1 - hdBefore.y0) * 100}%`,
+                            }}
+                          />
+                        )}
                       </div>
                       <span className="studio-refine-badge is-left">补画前</span>
                       <span className="studio-refine-badge is-right">补画后</span>
@@ -888,6 +1082,21 @@ export function PortraitPatch({
                   ) : (
                     <>
                       <img src={stageImageSrc} alt="精修画布" draggable={false} />
+                      {hdMain && viewMode !== 'heatmap' && (
+                        <img
+                          src={hdMain.url}
+                          alt=""
+                          aria-hidden="true"
+                          draggable={false}
+                          className="studio-refine-hd"
+                          style={{
+                            left: `${hdMain.x0 * 100}%`,
+                            top: `${hdMain.y0 * 100}%`,
+                            width: `${(hdMain.x1 - hdMain.x0) * 100}%`,
+                            height: `${(hdMain.y1 - hdMain.y0) * 100}%`,
+                          }}
+                        />
+                      )}
                       <canvas ref={overlayRef} className="studio-refine-mask" />
                     </>
                   )}
@@ -896,7 +1105,16 @@ export function PortraitPatch({
                 <div className="studio-refine-stage-tip">
                   {viewMode === 'compare'
                     ? '左右拖动中线对比补画前后变化 · 滚轮缩放 · 右键/空格拖拽平移'
-                    : '支持多区域叠加圈选（可同时圈住双眼） · 滚轮缩放 · 右键/空格拖拽平移 · Ctrl+Z 撤销笔触'}
+                    : viewMode === 'heatmap'
+                      ? (
+                        <span className="studio-refine-heat-legend">
+                          <span>误差热力图（与原图色差）：</span>
+                          <i className="is-low" /><span>暗灰＝已贴合</span>
+                          <i className="is-mid" /><span>橙黄＝中度偏差</span>
+                          <i className="is-high" /><span>亮红＝偏差大，优先圈选补画</span>
+                        </span>
+                      )
+                      : '支持多区域叠加圈选（可同时圈住双眼） · 滚轮缩放 · 右键/空格拖拽平移 · Ctrl+Z 撤销笔触'}
                 </div>
               </div>
 

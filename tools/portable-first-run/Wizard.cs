@@ -772,6 +772,8 @@ namespace Formloom.Portable
         readonly TextBox dataTarget = new TextBox();
         readonly PillButton chooseData;
         readonly bool canChooseData;
+        bool migrateSetupData;
+        string originalData;
         readonly PillButton browse, secondary, modeFull, modeMinimal;
         readonly bool canChooseMode;
         readonly FuseProgressButton primary;
@@ -911,9 +913,11 @@ namespace Formloom.Portable
             Add(layout, paths, 42);
 
             bool environmentData = !String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("FORMLOOM_DATA_ROOT"));
-            canChooseData = !environmentData && (Program.IsUpgrade || Program.CanChooseInitialData());
+            canChooseData = !environmentData;
+            originalData = Program.DataRoot();
+            migrateSetupData = canChooseData && !Program.IsUpgrade && !Program.CanChooseInitialData();
             string directoryCaption = environmentData ? "数据存放目录（由启动环境指定）" :
-                !canChooseData ? "数据存放目录（请在设置中迁移已有数据）" : "数据存放目录";
+                migrateSetupData ? "数据存放目录（更换位置时可迁移现有数据）" : "数据存放目录";
             var dataLabel = LabelFor(directoryCaption, 9F, true);
             Add(layout, dataLabel, 26);
             var dataPaths = new PageLayout { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
@@ -929,7 +933,7 @@ namespace Formloom.Portable
             dataTarget.ForeColor = ink;
             dataTarget.Font = target.Font;
             dataTarget.Dock = DockStyle.Fill;
-            dataTarget.Text = Program.DataRoot();
+            dataTarget.Text = originalData;
             dataTarget.ReadOnly = true;
             dataCard.Controls.Add(dataTarget);
             dataPaths.Controls.Add(dataCard, 0, 0);
@@ -941,13 +945,15 @@ namespace Formloom.Portable
                 using (var picker = new FolderBrowserDialog())
                 {
                     picker.Description = Program.IsUpgrade ? "选择空文件夹。新版打开后确认迁移，旧目录保留。"
+                        : migrateSetupData ? "选择空文件夹。打开织形前会确认迁移，原目录保留。"
                         : "选择一个空文件夹存放织形工程与素材。";
                     if (Directory.Exists(dataTarget.Text)) picker.SelectedPath = dataTarget.Text;
                     if (picker.ShowDialog(this) == DialogResult.OK)
                     {
                         dataTarget.Text = picker.SelectedPath;
-                        bool migrate = Program.IsUpgrade && !String.Equals(dataTarget.Text, Program.DataRoot(), StringComparison.OrdinalIgnoreCase);
-                        dataLabel.Text = migrate ? "数据存放目录（新版打开后确认迁移，旧目录保留）" : directoryCaption;
+                        bool changed = !String.Equals(dataTarget.Text, originalData, StringComparison.OrdinalIgnoreCase);
+                        dataLabel.Text = changed && Program.IsUpgrade ? "数据存放目录（新版打开后确认迁移，旧目录保留）" :
+                            changed && migrateSetupData ? "数据存放目录（打开前确认迁移，原目录保留）" : directoryCaption;
                     }
                 }
             };
@@ -1215,7 +1221,7 @@ namespace Formloom.Portable
                 components.Text = remote.Length > 0 ? "需要下载  " + SizeText(plan.DownloadBytes) + "   ·   " + remote : "无需联网下载";
                 if (local.Length > 0) components.Text += "\n" + (Program.IsUpgrade ? "本地准备  " : "随包提供  ") + local;
                 status.Text = needWebView ? "本机缺少 Microsoft WebView2。准备完成后会提示安装界面组件。"
-                    : (plan.DownloadBytes > 0 ? "缺少的组件将从织形的 GitHub 发布页下载到这里。" : "可以从本地校验并准备全部组件。");
+                    : (plan.DownloadBytes > 0 ? "从 GitHub 下载的安装包暂存在组件目录。工程和素材存放在数据目录。" : "可以从本地校验并准备全部组件。");
                 if (Program.IsUpgrade)
                     status.Text = "旧版组件：" + Program.UpgradeSource;
                 primary.Text = Program.IsUpgrade ? "升级" : plan.DownloadBytes > 0 ? "下载并准备" : "准备本地组件";
@@ -1256,14 +1262,6 @@ namespace Formloom.Portable
             {
                 try
                 {
-                    string previous = Program.DataRoot();
-                    if (!Program.IsUpgrade) Program.SaveInitialData(dataTarget.Text, install.AppFolder);
-                    if (!String.Equals(previous, Program.DataRoot(), StringComparison.OrdinalIgnoreCase))
-                    {
-                        primary.Enabled = false;
-                        status.Text = "正在确认数据目录…";
-                        await Task.Run(() => installer.Inspect(install.AppFolder, false, CancellationToken.None));
-                    }
                     if (Program.IsUpgrade)
                     {
                         switchingUpgrade = true;
@@ -1277,11 +1275,46 @@ namespace Formloom.Portable
                     }
                     else
                     {
-                        browse.Enabled = chooseData.Enabled = primary.Enabled = secondary.Enabled = false;
+                        string selected = dataTarget.Text;
+                        bool changed = !String.Equals(originalData, selected, StringComparison.OrdinalIgnoreCase);
+                        if (!String.Equals(originalData, Program.DataRoot(), StringComparison.OrdinalIgnoreCase))
+                            throw new IOException("数据目录已在其他窗口更改。请重新打开向导。");
+                        if (changed && migrateSetupData && MessageBox.Show(this,
+                            "将现有数据复制到新目录，验证成功后使用新位置。原目录会保留。\n\n原目录：" + originalData +
+                            "\n新目录：" + selected, "确认迁移数据目录", MessageBoxButtons.OKCancel,
+                            MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
+                        switchingUpgrade = true;
+                        browse.Enabled = target.Enabled = chooseData.Enabled = primary.Enabled = secondary.Enabled = false;
                         if (canChooseMode) modeFull.Enabled = modeMinimal.Enabled = false;
-                        status.Text = "正在启动织形…";
-                        Program.Remember(install.AppFolder);
-                        await Task.Run(() => Program.OpenProduct(install.AppFolder, true));
+                        try
+                        {
+                            if (changed)
+                            {
+                                status.Text = migrateSetupData ? "正在复制并校验数据，请稍候…" : "正在确认数据目录…";
+                                if (migrateSetupData)
+                                    await Task.Run(() => Program.MigrateSetupData(originalData, selected, install.AppFolder));
+                                else
+                                    Program.SaveInitialData(selected, install.AppFolder);
+                                originalData = Program.DataRoot();
+                                migrateSetupData = true;
+                                plan = await Task.Run(() => installer.Inspect(install.AppFolder, false, CancellationToken.None));
+                                if (plan.Missing.Count != 0)
+                                {
+                                    SetPlan(false);
+                                    return;
+                                }
+                            }
+                            status.Text = "正在启动织形…";
+                            Program.Remember(install.AppFolder);
+                            await Task.Run(() => Program.OpenProduct(install.AppFolder, true));
+                        }
+                        finally
+                        {
+                            switchingUpgrade = false;
+                            browse.Enabled = target.Enabled = primary.Enabled = secondary.Enabled = true;
+                            chooseData.Enabled = canChooseData;
+                            if (canChooseMode) modeFull.Enabled = modeMinimal.Enabled = true;
+                        }
                     }
                     Close();
                 }

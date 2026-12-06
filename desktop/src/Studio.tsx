@@ -1,5 +1,5 @@
 import { Choice, Info, Range, SelectMenu, SliderReset } from './controls'
-import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type WheelEvent as ReactWheelEvent } from 'react'
 import { api, blobUrl, bytes } from './api'
 import { prepareArtwork, useImageDrop } from './imageDrop'
 import { activeJob, persist, recall, useApp } from './store'
@@ -67,6 +67,8 @@ function drawPlacement(canvas: HTMLCanvasElement, source: HTMLImageElement, pose
   const scale = width * pose.width / source.naturalWidth
   ctx.clearRect(0, 0, width, height)
   ctx.save()
+  ctx.imageSmoothingEnabled = true
+  ctx.imageSmoothingQuality = 'high'
   ctx.translate(pose.center_x * width, pose.center_y * height)
   ctx.rotate(pose.rotation_deg * Math.PI / 180)
   ctx.scale(pose.flip_x ? -scale : scale, scale)
@@ -487,8 +489,29 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     [tab, setTab] = useState('gen'),
     [bg, setBg] = useState<string>(() => settings.canvasBg || 'neutral'),
     [zoom, setZoom] = useState(1),
+    [resultPan, setResultPan] = useState<[number, number]>([0, 0]),
+    [resultPanning, setResultPanning] = useState(false),
     [split, setSplit] = useState(50),
     [big, setBig] = useState(false)
+  const resultStageRef = useRef<HTMLDivElement>(null)
+  const resultFrameRef = useRef<HTMLDivElement>(null)
+  const resultPanDragRef = useRef<{ pointerId: number; startX: number; startY: number; originX: number; originY: number } | null>(null)
+  type StudioHdTile = { url: string; x0: number; y0: number; x1: number; y1: number; key: string }
+  const [studioHdAfter, setStudioHdAfter] = useState<StudioHdTile | null>(null)
+  const [studioHdBefore, setStudioHdBefore] = useState<StudioHdTile | null>(null)
+  const studioHdCacheRef = useRef(new Map<string, string>())
+  const studioHdInFlightRef = useRef(false)
+  const studioHdPendingRef = useRef<{
+    token: string
+    kinds: ('result' | 'reference')[]
+    x0: number
+    y0: number
+    x1: number
+    y1: number
+    pw: number
+    ph: number
+  } | null>(null)
+  const studioHdLatestRef = useRef('')
   const previousView = useRef(view)
   useLayoutEffect(() => {
     if (previousView.current === '3d' && view !== '3d') setZoom(1)
@@ -496,7 +519,8 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
   }, [view])
   const wipePointer = useRef<number | null>(null)
   function moveWipe(event: ReactPointerEvent<HTMLDivElement>) {
-    const { left, width } = event.currentTarget.getBoundingClientRect()
+    const frame = resultFrameRef.current || event.currentTarget
+    const { left, width } = frame.getBoundingClientRect()
     if (width) setSplit(Math.round(clamp((event.clientX - left) / width, 0, 1) * 100))
   }
   function releaseWipe(event: ReactPointerEvent<HTMLDivElement>) {
@@ -969,8 +993,8 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
   const [decoded, setDecoded] = useState<{ url: string; image: HTMLImageElement }>()
   const [draftCanvas] = useState(() => {
     const canvas = document.createElement('canvas')
-    canvas.width = placementFrame.width * 2
-    canvas.height = placementFrame.height * 2
+    canvas.width = appliedPlacementFrame.width
+    canvas.height = appliedPlacementFrame.height
     return canvas
   })
   const displayDraft = useRef<HTMLCanvasElement>(null)
@@ -997,6 +1021,8 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     const ctx = displayDraft.current?.getContext('2d')
     if (ctx) {
       ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height)
+      ctx.imageSmoothingEnabled = true
+      ctx.imageSmoothingQuality = 'high'
       ctx.drawImage(draftCanvas, 0, 0, ctx.canvas.width, ctx.canvas.height)
     }
   }, [draftReady, decoded, draftCanvas, place, manualMode, view, face.backing, backingImage])
@@ -1061,6 +1087,190 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     }
     e.currentTarget.setPointerCapture(e.pointerId)
   }
+  const onResultWheel = (event: ReactWheelEvent<HTMLDivElement>) => {
+    event.preventDefault()
+    const stage = resultStageRef.current
+    const factor = event.deltaY < 0 ? 1.15 : 1 / 1.15
+    const nextZoom = clamp(Number((zoom * factor).toFixed(3)), 0.5, 6)
+    if (nextZoom === zoom) return
+    if (stage) {
+      const rect = stage.getBoundingClientRect()
+      const cx = event.clientX - (rect.left + rect.width / 2)
+      const cy = event.clientY - (rect.top + rect.height / 2)
+      const ratio = nextZoom / zoom
+      setResultPan(([px, py]) => [
+        cx - (cx - px) * ratio,
+        cy - (cy - py) * ratio,
+      ])
+    }
+    setZoom(nextZoom)
+  }
+  const onResultPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 && event.button !== 1 && event.button !== 2) return
+    if (wipePointer.current !== null) return
+    if ((event.target as HTMLElement)?.closest('.studio-divider')) return
+    event.preventDefault()
+    event.currentTarget.setPointerCapture(event.pointerId)
+    resultPanDragRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      originX: resultPan[0],
+      originY: resultPan[1],
+    }
+    setResultPanning(true)
+  }
+  const onResultPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = resultPanDragRef.current
+    if (!drag || drag.pointerId !== event.pointerId) return
+    setResultPan([
+      drag.originX + (event.clientX - drag.startX),
+      drag.originY + (event.clientY - drag.startY),
+    ])
+  }
+  const onResultPointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = resultPanDragRef.current
+    if (!drag || drag.pointerId !== event.pointerId) return
+    resultPanDragRef.current = null
+    setResultPanning(false)
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId)
+    }
+  }
+  useEffect(() => {
+    setResultPan([0, 0])
+  }, [project?.id, side, view, big])
+  useEffect(() => {
+    const cache = studioHdCacheRef.current
+    return () => {
+      for (const u of cache.values()) URL.revokeObjectURL(u)
+      cache.clear()
+      studioHdPendingRef.current = null
+      studioHdLatestRef.current = ''
+    }
+  }, [project?.id, side, jobId, patchSplit, patchSection])
+  useEffect(() => {
+    const readyForHd =
+      view !== '3d' &&
+      zoom > 1.25 &&
+      completed &&
+      !runningJob &&
+      replay.atEnd &&
+      Boolean(project?.id && jobId)
+    if (!readyForHd) {
+      setStudioHdAfter(null)
+      setStudioHdBefore(null)
+      studioHdPendingRef.current = null
+      studioHdLatestRef.current = ''
+      return
+    }
+    const stage = resultStageRef.current
+    const frame = resultFrameRef.current
+    if (!stage || !frame) return
+    const sr = stage.getBoundingClientRect()
+    const fr = frame.getBoundingClientRect()
+    if (fr.width <= 0 || fr.height <= 0 || sr.width <= 0 || sr.height <= 0) return
+    const rawX0 = clamp((sr.left - fr.left) / fr.width, 0, 1)
+    const rawY0 = clamp((sr.top - fr.top) / fr.height, 0, 1)
+    const rawX1 = clamp((sr.right - fr.left) / fr.width, 0, 1)
+    const rawY1 = clamp((sr.bottom - fr.top) / fr.height, 0, 1)
+    if (rawX1 - rawX0 < 0.01 || rawY1 - rawY0 < 0.01) return
+    const padX = (rawX1 - rawX0) * 0.08
+    const padY = (rawY1 - rawY0) * 0.08
+    const q = (v: number) => Math.round(v * 200) / 200
+    const x0 = q(clamp(rawX0 - padX, 0, 0.99))
+    const y0 = q(clamp(rawY0 - padY, 0, 0.99))
+    const x1 = q(clamp(rawX1 + padX, x0 + 0.01, 1))
+    const y1 = q(clamp(rawY1 + padY, y0 + 0.01, 1))
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5)
+    const visW = (x1 - x0) * fr.width * dpr
+    const visH = (y1 - y0) * fr.height * dpr
+    const cap = Math.min(1, 1400 / Math.max(visW, visH, 1))
+    const pw = Math.max(128, Math.min(1400, Math.round((visW * cap) / 16) * 16))
+    const ph = Math.max(128, Math.min(1400, Math.round((visH * cap) / 16) * 16))
+    const kinds: ('result' | 'reference')[] = compare ? ['result', 'reference'] : ['result']
+    const boxSig = `${x0},${y0},${x1},${y1}@${pw}x${ph}`
+    const prefix = `${patchPath}|${jobId}|${patchVersion || ''}|${patchSplit || ''}|${patchSection || ''}`
+    const token = `${prefix}|${kinds.join('+')}|${boxSig}`
+    studioHdLatestRef.current = token
+    const keyOf = (k: 'result' | 'reference') => `${prefix}|${k}|${boxSig}`
+    const hitAfter = studioHdCacheRef.current.get(keyOf('result'))
+    const hitBefore = compare ? studioHdCacheRef.current.get(keyOf('reference')) : undefined
+    if (hitAfter && (!compare || hitBefore)) {
+      setStudioHdAfter({ url: hitAfter, x0, y0, x1, y1, key: keyOf('result') })
+      setStudioHdBefore(hitBefore ? { url: hitBefore, x0, y0, x1, y1, key: keyOf('reference') } : null)
+      return
+    }
+    const pump = async () => {
+      if (studioHdInFlightRef.current) return
+      const next = studioHdPendingRef.current
+      if (!next) return
+      studioHdPendingRef.current = null
+      studioHdInFlightRef.current = true
+      try {
+        const fetchOne = async (kind: 'result' | 'reference') => {
+          const k = `${prefix}|${kind}|${next.x0},${next.y0},${next.x1},${next.y1}@${next.pw}x${next.ph}`
+          const hit = studioHdCacheRef.current.get(k)
+          if (hit) return { key: k, url: hit }
+          const params = new URLSearchParams({
+            kind,
+            x0: String(next.x0),
+            y0: String(next.y0),
+            x1: String(next.x1),
+            y1: String(next.y1),
+            width: String(next.pw),
+            height: String(next.ph),
+            base_job: jobId,
+          })
+          if (patchVersion) params.set('version', patchVersion)
+          if (patchSplit && patchSection) {
+            params.set('split', patchSplit)
+            params.set('section', patchSection)
+          }
+          const png = await bytes(`${patchPath}/viewport.png?${params}`)
+          const url = blobUrl(png)
+          const img = new Image()
+          img.src = url
+          await img.decode()
+          const cache = studioHdCacheRef.current
+          cache.delete(k)
+          cache.set(k, url)
+          while (cache.size > 12) {
+            const oldest = cache.keys().next().value
+            if (oldest === undefined) break
+            const evicted = cache.get(oldest)
+            cache.delete(oldest)
+            if (evicted) URL.revokeObjectURL(evicted)
+          }
+          return { key: k, url }
+        }
+        const results = await Promise.all(next.kinds.map(fetchOne))
+        if (studioHdLatestRef.current === next.token) {
+          setStudioHdAfter({ url: results[0].url, x0: next.x0, y0: next.y0, x1: next.x1, y1: next.y1, key: results[0].key })
+          setStudioHdBefore(
+            results[1]
+              ? { url: results[1].url, x0: next.x0, y0: next.y0, x1: next.x1, y1: next.y1, key: results[1].key }
+              : null,
+          )
+        }
+      } catch {
+        // Keep base preview seamlessly visible
+      } finally {
+        studioHdInFlightRef.current = false
+        if (studioHdPendingRef.current) void pump()
+      }
+    }
+    const timer = window.setTimeout(() => {
+      if (studioHdLatestRef.current !== token) return
+      studioHdPendingRef.current = { token, kinds, x0, y0, x1, y1, pw, ph }
+      void pump()
+    }, 140)
+    return () => {
+      window.clearTimeout(timer)
+      if (studioHdPendingRef.current?.token === token) studioHdPendingRef.current = null
+    }
+  }, [view, zoom, resultPan, compare, completed, runningJob, replay.atEnd, project?.id, side, jobId, patchPath, patchVersion, patchSplit, patchSection, big])
+
   const drop = useImageDrop(app.page === '03', file => operation(() => importFace(file)))
   const hasShell = Boolean(project?.vehicle?.ordinal)
   return (
@@ -1164,7 +1374,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
             value={view}
             onChange={setView}
             options={opts([
-              ['3d', !project?.vehicle?.ordinal || appearance && manualMode ? '二维摆位' : '3D 摆位'],
+              ['3d', !hasShell ? '原图预览' : appearance && manualMode ? '二维摆位' : '3D 摆位'],
               ['result', '生成预览'],
               ['split', '分屏对比'],
             ])}
@@ -1214,21 +1424,24 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
               <button
                 className="zoom-btn"
                 aria-label="缩小"
-                onClick={() => setZoom((z) => clamp(z - 0.1, 0.35, 3))}
+                onClick={() => setZoom((z) => clamp(Number((z - (view === '3d' ? 0.1 : 0.25)).toFixed(2)), view === '3d' ? 0.35 : 0.5, view === '3d' ? 3 : 6))}
               >
                 −
               </button>
               <button
                 className="zoom-btn dot-num"
-                aria-label="重置缩放"
-                onClick={() => setZoom(1)}
+                aria-label="重置缩放与位置"
+                onClick={() => {
+                  setZoom(1)
+                  setResultPan([0, 0])
+                }}
               >
                 {Math.round(zoom * 100)}%
               </button>
               <button
                 className="zoom-btn"
                 aria-label="放大"
-                onClick={() => setZoom((z) => clamp(z + 0.1, 0.35, 3))}
+                onClick={() => setZoom((z) => clamp(Number((z + (view === '3d' ? 0.1 : 0.25)).toFixed(2)), view === '3d' ? 0.35 : 0.5, view === '3d' ? 3 : 6))}
               >
                 ＋
               </button>
@@ -1268,17 +1481,30 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
             />
             {project?.vehicle?.ordinal ? sideNames[side] : '二维画布'}
             {view !== '3d' && atLiveHead && livePreview.meta && ' · 实时预览 1fps'}
-            {view === '3d' && manualMode && ' · 二维手工摆位'}
+            {view === '3d' && manualMode && (hasShell ? ' · 二维手工摆位' : ' · 原图预览')}
             {view === '3d' && !manualMode && shellAvailable && !exactPlacement && ' · 3D 摆位示意'}
             {view === '3d' && crop && (crossBody ? ' · 跨车身裁切' : ' · 仅车漆')}
-            {view === '3d' && (shellFailure || project?.vehicle?.ordinal && scene.error) && ' · ' + (shellFailure || scene.error)}
+            {view === '3d' && Boolean(shellFailure || (hasShell && scene.error)) && ' · ' + (shellFailure || scene.error)}
           </span>
           <span className="stage-corner tr">
             {view === '3d' ? (!project?.vehicle?.ordinal || manualMode ? '' : '3D 摆位 · ') + `预算 ${budget} 层` : stageLayers}
           </span>
           {view === '3d' ? (
             <>
-              {manualMode ? (
+              {manualMode && !hasShell && !face.backing ? (
+                <div className="studio-flat-preview">
+                  {sourceUrl ? (
+                    <img
+                      src={sourceUrl}
+                      alt="立绘原图预览"
+                      draggable={false}
+                      style={{ transform: 'scale(' + zoom + ')' }}
+                    />
+                  ) : (
+                    <div className="studio-empty">正在读取原图</div>
+                  )}
+                </div>
+              ) : manualMode ? (
                 <div className="studio-chart-wrap">
                   <div
                     className="studio-manual"
@@ -1286,7 +1512,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                     style={{ transform: 'scale(' + zoom + ')' }}
                   >
                     {draftReady ? (
-                      <canvas ref={displayDraft} width={placementFrame.width} height={placementFrame.height}
+                      <canvas ref={displayDraft} width={appliedPlacementFrame.width} height={appliedPlacementFrame.height}
                         aria-label="摆位草稿" />
                     ) : manualPreview ? (
                       <img src={manualPreview} alt="车面归一化摆位" />
@@ -1297,35 +1523,37 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                       <AppearanceOcclusion key={activeSplit.occlusion_url + glass + adjacentTop}
                         path={activeSplit.occlusion_url + (!crossBody ? '&body_only=true'
                           : (!glass ? '&exclude_glass=true' : '') + (!adjacentTop ? '&exclude_top=true' : ''))} />}
-                    <button
-                      className="studio-position-handle"
-                      aria-label="拖动立绘中心"
-                      style={{
-                        left: clamp(place.center_x * 100, 0, 100) + '%',
-                        top: clamp(place.center_y * 100, 0, 100) + '%',
-                      }}
-                      onPointerDown={beginDrag}
-                      onPointerMove={(e) => {
-                        const d = drag.current
-                        if (d)
-                          setPlacement({
-                            ...d.p,
-                            center_x: d.p.center_x + (e.clientX - d.x) / d.w,
-                            center_y: d.p.center_y + (e.clientY - d.y) / d.h,
-                          })
-                      }}
-                      onPointerCancel={() => {
-                        drag.current = null
-                      }}
-                      onPointerUp={() => {
-                        if (drag.current) {
+                    {hasShell && (
+                      <button
+                        className="studio-position-handle"
+                        aria-label="拖动立绘中心"
+                        style={{
+                          left: clamp(place.center_x * 100, 0, 100) + '%',
+                          top: clamp(place.center_y * 100, 0, 100) + '%',
+                        }}
+                        onPointerDown={beginDrag}
+                        onPointerMove={(e) => {
+                          const d = drag.current
+                          if (d)
+                            setPlacement({
+                              ...d.p,
+                              center_x: d.p.center_x + (e.clientX - d.x) / d.w,
+                              center_y: d.p.center_y + (e.clientY - d.y) / d.h,
+                            })
+                        }}
+                        onPointerCancel={() => {
                           drag.current = null
-                          void operation(() => commit().then(() => {}))
-                        }
-                      }}
-                    >
-                      ⌖
-                    </button>
+                        }}
+                        onPointerUp={() => {
+                          if (drag.current) {
+                            drag.current = null
+                            void operation(() => commit().then(() => {}))
+                          }
+                        }}
+                      >
+                        ⌖
+                      </button>
+                    )}
                   </div>
                 </div>
               ) : shellAvailable ? (
@@ -1373,17 +1601,43 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
           ) : (
             <>
               {displayFrameImg ? (
-                <div className="studio-result">
+                <div
+                  ref={resultStageRef}
+                  className={'studio-result is-pannable' + (resultPanning ? ' is-panning' : '')}
+                  onWheel={onResultWheel}
+                  onPointerDown={onResultPointerDown}
+                  onPointerMove={onResultPointerMove}
+                  onPointerUp={onResultPointerUp}
+                  onPointerCancel={onResultPointerUp}
+                  onLostPointerCapture={onResultPointerUp}
+                  onContextMenu={(e) => e.preventDefault()}
+                >
                   <div
+                    ref={resultFrameRef}
                     className="studio-result-frame"
                     style={{
-                      transform: 'scale(' + zoom + ')',
+                      transform: `translate3d(${resultPan[0]}px, ${resultPan[1]}px, 0) scale(${zoom})`,
                       aspectRatio: workingAspect,
                       width: `min(94cqw, ${94 * workingAspect}cqh)`,
                     }}
                   >
                     <div className="studio-after" style={compare ? { clipPath: `inset(0 0 0 ${split}%)` } : undefined}>
-                      <img src={displayFrameImg} alt={atLiveHead && livePreview.url ? '实时生成预览' : '正式任务回放'} />
+                      <img src={displayFrameImg} alt={atLiveHead && livePreview.url ? '实时生成预览' : '正式任务回放'} draggable={false} />
+                      {studioHdAfter && (
+                        <img
+                          src={studioHdAfter.url}
+                          alt=""
+                          aria-hidden="true"
+                          draggable={false}
+                          className="studio-result-hd"
+                          style={{
+                            left: `${studioHdAfter.x0 * 100}%`,
+                            top: `${studioHdAfter.y0 * 100}%`,
+                            width: `${(studioHdAfter.x1 - studioHdAfter.x0) * 100}%`,
+                            height: `${(studioHdAfter.y1 - studioHdAfter.y0) * 100}%`,
+                          }}
+                        />
+                      )}
                       {showRegions && activeRegions.length > 0 && (
                         <div className="studio-region-layer" aria-hidden="true">
                           {activeRegions.map((region) => {
@@ -1409,28 +1663,52 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                     {compare && (
                       <>
                         <div className="studio-before" style={{ clipPath: `inset(0 ${100 - split}% 0 0)` }}>
-                          <img src={sourceImg} alt="工作画布原图" />
+                          <img src={sourceImg} alt="工作画布原图" draggable={false} />
+                          {studioHdBefore && (
+                            <img
+                              src={studioHdBefore.url}
+                              alt=""
+                              aria-hidden="true"
+                              draggable={false}
+                              className="studio-result-hd"
+                              style={{
+                                left: `${studioHdBefore.x0 * 100}%`,
+                                top: `${studioHdBefore.y0 * 100}%`,
+                                width: `${(studioHdBefore.x1 - studioHdBefore.x0) * 100}%`,
+                                height: `${(studioHdBefore.y1 - studioHdBefore.y0) * 100}%`,
+                              }}
+                            />
+                          )}
                         </div>
-                        <div className="studio-wipe" role="slider" tabIndex={0} aria-label="分屏滑杆"
-                          aria-valuemin={0} aria-valuemax={100} aria-valuenow={split}
-                          onPointerDown={(event) => {
-                            if (event.button !== 0 || wipePointer.current !== null) return
-                            event.currentTarget.focus({ preventScroll: true })
-                            event.currentTarget.setPointerCapture(event.pointerId)
-                            wipePointer.current = event.pointerId
-                            moveWipe(event)
-                          }}
-                          onPointerMove={(event) => { if (wipePointer.current === event.pointerId) moveWipe(event) }}
-                          onPointerUp={(event) => { if (wipePointer.current === event.pointerId) moveWipe(event); releaseWipe(event) }}
-                          onPointerCancel={releaseWipe}
-                          onLostPointerCapture={releaseWipe}
-                          onKeyDown={(event) => {
-                            const delta = { ArrowLeft: -1, ArrowRight: 1 }[event.key]
-                            if (delta == null && event.key !== 'Home' && event.key !== 'End') return
-                            event.preventDefault()
-                            setSplit(current => event.key === 'Home' ? 0 : event.key === 'End' ? 100 : clamp(current + (delta ?? 0), 0, 100))
-                          }}>
-                          <div className="studio-divider" style={{ left: split + '%' }} />
+                        <div className="studio-wipe">
+                          <div
+                            className="studio-divider"
+                            style={{ left: split + '%' }}
+                            role="slider"
+                            tabIndex={0}
+                            aria-label="分屏滑杆"
+                            aria-valuemin={0}
+                            aria-valuemax={100}
+                            aria-valuenow={split}
+                            onPointerDown={(event) => {
+                              if (event.button !== 0 || wipePointer.current !== null) return
+                              event.stopPropagation()
+                              event.currentTarget.focus({ preventScroll: true })
+                              event.currentTarget.setPointerCapture(event.pointerId)
+                              wipePointer.current = event.pointerId
+                              moveWipe(event)
+                            }}
+                            onPointerMove={(event) => { if (wipePointer.current === event.pointerId) moveWipe(event) }}
+                            onPointerUp={(event) => { if (wipePointer.current === event.pointerId) moveWipe(event); releaseWipe(event) }}
+                            onPointerCancel={releaseWipe}
+                            onLostPointerCapture={releaseWipe}
+                            onKeyDown={(event) => {
+                              const delta = { ArrowLeft: -1, ArrowRight: 1 }[event.key]
+                              if (delta == null && event.key !== 'Home' && event.key !== 'End') return
+                              event.preventDefault()
+                              setSplit(current => event.key === 'Home' ? 0 : event.key === 'End' ? 100 : clamp(current + (delta ?? 0), 0, 100))
+                            }}
+                          />
                         </div>
                       </>
                     )}

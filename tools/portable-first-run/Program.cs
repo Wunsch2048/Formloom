@@ -203,6 +203,20 @@ namespace Formloom.Portable
                 child.StartsWith(parent + "\\", StringComparison.OrdinalIgnoreCase);
         }
 
+        static void ValidateDataTarget(string selected, string app, string current)
+        {
+            string pointerDir = Path.GetDirectoryName(Locator);
+            string gameRoot = Path.Combine((Environment.GetEnvironmentVariable("SystemDrive") ?? "C:") + "\\", "XboxGames", "GameSave", "pgs");
+            string pgsRoot = Path.Combine(LocalData, "Microsoft", "GameSaves", "pgs");
+            foreach (string protectedPath in new [] { BundleRoot, app, current, pointerDir, gameRoot, pgsRoot })
+                if (ContainsPath(protectedPath, selected) || ContainsPath(selected, protectedPath))
+                    throw new IOException("请选择独立的空数据目录，不能与程序、游戏存档或原数据目录互相包含。");
+            if (String.Equals(selected, Path.GetPathRoot(selected), StringComparison.OrdinalIgnoreCase))
+                throw new IOException("请选磁盘内的空文件夹。");
+            CheckAncestors(selected);
+            CheckAncestors(pointerDir);
+        }
+
         internal static void SaveInitialData(string requested, string app)
         {
             string current = DataRoot();
@@ -210,17 +224,9 @@ namespace Formloom.Portable
             if (String.Equals(selected.TrimEnd('\\', '/'), current.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase))
                 return;
             if (!CanChooseInitialData())
-                throw new IOException("已有织形数据。请打开织形，在设置中迁移数据目录。");
+                throw new IOException("已有织形数据。请重新打开向导并确认迁移。");
+            ValidateDataTarget(selected, app, current);
             string pointerDir = Path.GetDirectoryName(Locator);
-            string gameRoot = Path.Combine((Environment.GetEnvironmentVariable("SystemDrive") ?? "C:") + "\\", "XboxGames", "GameSave", "pgs");
-            string pgsRoot = Path.Combine(LocalData, "Microsoft", "GameSaves", "pgs");
-            foreach (string protectedPath in new [] { BundleRoot, app, DefaultData, pointerDir, gameRoot, pgsRoot })
-                if (ContainsPath(protectedPath, selected) || ContainsPath(selected, protectedPath))
-                    throw new IOException("请选择独立的空数据目录，不能与程序、游戏存档或原数据目录互相包含。");
-            if (String.Equals(selected, Path.GetPathRoot(selected), StringComparison.OrdinalIgnoreCase))
-                throw new IOException("请选磁盘内的空文件夹。");
-            CheckAncestors(selected);
-            CheckAncestors(pointerDir);
             Directory.CreateDirectory(pointerDir);
             string lockPath = Path.Combine(pointerDir, "data-root.lock");
             if (File.Exists(lockPath) && (File.GetAttributes(lockPath) & FileAttributes.ReparsePoint) != 0)
@@ -244,6 +250,34 @@ namespace Formloom.Portable
                     throw new IOException("目标路径太长。请选择离盘符更近的空文件夹。");
                 }
                 finally { if (File.Exists(tmp)) File.Delete(tmp); }
+            }
+        }
+
+        internal static void MigrateSetupData(string original, string requested, string app)
+        {
+            if (!String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("FORMLOOM_DATA_ROOT")))
+                throw new IOException("数据目录由启动环境指定。");
+            if (!String.Equals(original, DataRoot(), StringComparison.OrdinalIgnoreCase))
+                throw new IOException("数据目录已在其他窗口更改。请重新打开向导。");
+            var selected = LocalAbsolute(requested);
+            ValidateDataTarget(selected, app, original);
+            string service = Path.Combine(app, "service");
+            string python = Path.Combine(service, "deps", "python", "python.exe");
+            string helper = Path.Combine(service, "unified", "service", "data_migration.py");
+            if (!File.Exists(python) || !File.Exists(helper))
+                throw new IOException("组件目录缺少数据迁移工具。请重新检查组件。");
+            var start = new ProcessStartInfo(python) {
+                WorkingDirectory = service, UseShellExecute = false, CreateNoWindow = true,
+                RedirectStandardError = true, StandardErrorEncoding = Encoding.UTF8,
+                Arguments = "-I -B -X utf8 \"" + helper + "\" migrate \"" + original.TrimEnd('\\', '/') +
+                    "\" \"" + selected.TrimEnd('\\', '/') + "\" \"" + Locator + "\" \"" + app.TrimEnd('\\', '/') + "\""
+            };
+            using (var process = Process.Start(start))
+            {
+                var error = process.StandardError.ReadToEnd().Trim();
+                process.WaitForExit();
+                if (process.ExitCode != 0)
+                    throw new IOException(String.IsNullOrEmpty(error) ? "数据迁移未完成，请重试。" : error);
             }
         }
 

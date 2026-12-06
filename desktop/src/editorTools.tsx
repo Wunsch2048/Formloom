@@ -164,30 +164,30 @@ function useStaticPictures(rows:DrawRow[]|undefined,changing:Path[]|undefined,sh
   return cache?.plan===plan?cache.images:null
 }
 
-export function VectorLayers({rows,shapes,prefix,scope,area,registered,stationaryBase,stationaryArea=area,changing}:{
+export function VectorLayers({rows,shapes,prefix,scope,area,registered,stationaryBase,stationaryArea=area,changing,uniformGroup=false}:{
   rows:DrawRow[];shapes:Record<number,VectorShape>;prefix:string;scope:string;area:WorldBox;registered:boolean
-  stationaryBase?:DrawRow[];stationaryArea?:WorldBox;changing?:Path[]
+  stationaryBase?:DrawRow[];stationaryArea?:WorldBox;changing?:Path[];uniformGroup?:boolean
 }) {
   const baseSegments=useMemo(()=>registered&&stationaryBase?{
     backing:stationaryBase.filter(row=>row.path[0]===0),
     portrait:stationaryBase.filter(row=>row.path[0]===1),
     over:stationaryBase.filter(row=>row.path[0]>1),
   }:undefined,[registered,stationaryBase])
-  const mainPictures=useStaticPictures(registered?undefined:stationaryBase,changing,shapes,stationaryArea)
-  const backingPictures=useStaticPictures(baseSegments?.backing,changing,shapes,stationaryArea)
-  const portraitPictures=useStaticPictures(baseSegments?.portrait,changing,shapes,stationaryArea)
-  const overlayPictures=useStaticPictures(baseSegments?.over,changing,shapes,stationaryArea)
-  function paint(row:DrawRow,mask=false){
+  const mainPictures=useStaticPictures(registered||uniformGroup?undefined:stationaryBase,changing,shapes,stationaryArea)
+  const backingPictures=useStaticPictures(uniformGroup?undefined:baseSegments?.backing,changing,shapes,stationaryArea)
+  const portraitPictures=useStaticPictures(uniformGroup?undefined:baseSegments?.portrait,changing,shapes,stationaryArea)
+  const overlayPictures=useStaticPictures(uniformGroup?undefined:baseSegments?.over,changing,shapes,stationaryArea)
+  function paint(row:DrawRow,mask=false,opacityOverride?:number){
     const id=Number(row.node.type)
     const feather=id===featherWord&&!!shapes[id]?.coverage&&!mask
     return <LeafUse key={row.path.join('.')} href={'#'+prefix+'-path-'+id} transform={row.pose.toString()}
       fill={mask?'black':feather?'url(#'+prefix+'-feather-'+featherColor(row)+')':colorHex(row.node.color)}
-      opacity={mask?1:(row.node.alpha??255)/255}
+      opacity={mask?1:opacityOverride ?? (row.node.alpha??255)/255}
       soft={!feather&&shapes[id]?.coverage?'url(#'+prefix+'-soft-'+id+')':undefined}/>
   }
   function composite(items:DrawRow[],namespace:string,background?:ReactNode){
     const masks:ReactNode[]=[]
-    const pictures=namespace==='main'?mainPictures:namespace==='backing'?backingPictures:
+    const pictures=uniformGroup?null:namespace==='main'?mainPictures:namespace==='backing'?backingPictures:
       namespace==='portrait'?portraitPictures:overlayPictures
     let rendered=background?[background]:[]
     for(let i=0;i<items.length;i++){
@@ -199,6 +199,24 @@ export function VectorLayers({rows,shapes,prefix,scope,area,registered,stationar
       }
       const row=items[i]
       if(!row.node.is_mask){
+        if(uniformGroup && row.path.length>1){
+          const groupKey=row.path.slice(0,-1).join('.')
+          let j=i
+          while(j+1<items.length && !items[j+1].node.is_mask && items[j+1].path.length>1 && items[j+1].path.slice(0,-1).join('.')===groupKey) j++
+          const run=items.slice(i,j+1).filter(r=>r.node.alpha!==0)
+          if(run.length>1){
+            const maxAlpha=Math.max(...run.map(r=>r.node.alpha??255))
+            if(maxAlpha>0 && maxAlpha<255){
+              rendered.push(
+                <g key={'ug-'+namespace+'-'+i} opacity={maxAlpha/255}>
+                  {run.map(r=>paint(r,false,(r.node.alpha??255)/maxAlpha))}
+                </g>
+              )
+              i=j
+              continue
+            }
+          }
+        }
         if(row.node.alpha!==0)rendered.push(paint(row))
         continue
       }

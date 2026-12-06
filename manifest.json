@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "repo": "Wunsch2048/Formloom",
-  "updated_at": "2026-12-06T21:11:20+08:00",
-  "version": "1.6.1",
+  "updated_at": "2026-12-07T01:09:00+08:00",
+  "version": "1.7.0",
   "core_overrides": [
     "service/deps/dsh/_vinyl_gen/out/geometric-v2-20261128/execution-review/review.py",
     "service/deps/dsh/_vinyl_gen/out/module-c-arbitration-20261128/engine/FROZEN-V2.json"
@@ -52,36 +52,36 @@
     },
     "app-core": {
       "id": "app-core",
-      "version": "1.6.1",
+      "version": "1.7.0",
       "required": true,
       "archive_type": "zip",
       "target_path": ".",
-      "asset_name": "formloom-app-core-v1.6.1.zip",
-      "size_bytes": 36703047,
-      "sha256": "a9bed6c604281318a71b084d5b09ccbaf9dd8c1411756ce0613e70d513a90a64",
-      "unpacked_bytes": 56420003,
+      "asset_name": "formloom-app-core-v1.7.0.zip",
+      "size_bytes": 36709461,
+      "sha256": "1ac5e1873a8a52eb66f87505ade0c2bf2a05e9f33bbcc0e2a473395bddb14bac",
+      "unpacked_bytes": 56441016,
       "file_count": 318,
-      "release_tag": "v1.6.1",
+      "release_tag": "v1.7.0",
+      "download_url": null,
+      "notes": "织形 1.7.0 新增高清放大视口与自由平移、离线编辑器编组透明度升级、通用平面高清原图预览、动态刻度滑杆，并完善安装器路径校验。",
       "changelog": [
-        "新增极简模式（安装器可选省 339 MiB）与设置页一键补装本地 AI 模型，命中有效缓存 0 B 下载直接校验。",
-        "全新无边框开放画布安装/升级向导、4 步首次启动引导与单实例 WebGL 动态背景，重做日常启动屏并新增协作者 3D 翻转铭牌。",
-        "01 选车排雷新增 7 种排序与一键恢复默认筛选；同工程换车自动回到新车壳 3D 摆位，车壳裁切图可直送 06 编辑器作参考底图。",
-        "全链路性能优化：工程列表 300+ 视口虚拟化、06 优先画布与单飞高清视口缓存、全局队列 Map 合并与空闲降频。"
-      ],
-      "status": "manual",
-      "notes": "织形 1.6.1 带来极简模式、无边框安装与首次引导体验、01 车辆排序、06 离线编辑协同与全链路性能优化。"
+        "局部精修工作台与 03 生成预览/分屏对比新增 >125% 高清放大视口重绘与自由缩放平移；精修误差热力图补充三色图例说明。",
+        "06 离线编辑器升级快照式单步撤销透明度拖拽，新增百分比读数、多选/编组「比例 / 统一」切换与「组均匀预览」开关，修复 4 位图层编号截断。",
+        "通用平面模式新增全分辨率大尺寸原图预览，二维摆位画布升级为 1920×1050 高清绘制；全局滑杆改用自适应刻度密度并优化悬停动效。",
+        "完善 Windows 安装/升级向导的数据目录路径校验与迁移逻辑。"
+      ]
     }
   },
   "upgrade_data": {
-    "version": "1.6.1",
-    "sha256": "afd9286de0ac6e9eb11f8c4321b3ee807e573d1d06acf365979fd098468165ef",
-    "size_bytes": 37173283
+    "version": "1.7.0",
+    "sha256": "7ddbd9ba68ba3ce68f1643d03f25f0c4f81f56accb3e2aff70a60a5f7186a8f8",
+    "size_bytes": 37177017
   },
   "installer": {
-    "asset_name": "Formloom-v1.6.1-Windows-x64.zip",
-    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v1.6.1/Formloom-v1.6.1-Windows-x64.zip",
+    "asset_name": "Formloom-v1.7.0-Windows-x64.zip",
+    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v1.7.0/Formloom-v1.7.0-Windows-x64.zip",
     "release_page": "https://github.com/Wunsch2048/Formloom/releases/latest",
-    "sha256": "ec991dcefd9f534fcefd14c1b134c5350453cb51c47516936aee8c94b97ec193",
-    "size_bytes": 55462327
+    "sha256": "5288b2d3b48054d88dd6685304386cc204fa0fd515f3827a135ce6f4c162a739",
+    "size_bytes": 55471717
   }
 }

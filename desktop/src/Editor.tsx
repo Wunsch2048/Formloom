@@ -227,6 +227,9 @@ export function Editor() {
   const [stickyPeek,setStickyPeek]=useState(false)
   const [liveGeometry, setLiveGeometry] = useState(false)
   const [previewHold, setPreviewHold] = useState(false)
+  const [opacityMode, setOpacityMode] = useState<'scale' | 'uniform'>('scale')
+  const [uniformGroupPreview, setUniformGroupPreview] = useState(false)
+  const opacityScrub = useRef<{ start: Frame; max: number; changed: boolean } | null>(null)
   const [context,setContext]=useState<EditorMenu|null>(null)
   const [expandedHitList,setExpandedHitList]=useState(false)
   const [flyout,setFlyout]=useState<'help'|'zoom'|null>(null)
@@ -465,16 +468,25 @@ export function Editor() {
   const selectionPalette=useMemo(()=>!chosenPaths.length || leaf && chosenPaths.length===1 ? [] :
     paletteOf(model.layers,chosenPaths),[model.layers,chosenPaths,leaf])
   const documentPalette=useMemo(()=>paletteOf(model.layers).slice(0,24),[liveGeometry ? null : model.layers])
-  const activeAlpha=useMemo(()=>{
-    if (!n) return 255
-    if(leaf && chosenPaths.length===1) return n.alpha ?? 255
-    let highest=0
-    visitLayers(model.layers,(layer,path)=>{
-      if(layer.type!=='group'&&!layer.is_mask&&chosenPaths.some(s=>covers(s,path)))
-        highest=Math.max(highest,layer.alpha ?? 255)
+  const { activeAlpha, opacityLeafCount, hasAnyGroup } = useMemo(() => {
+    let groups = false
+    visitLayers(model.layers, layer => {
+      if (layer.type === 'group') groups = true
     })
-    return highest
-  },[model.layers,chosenPaths,n,leaf])
+    if (!n) return { activeAlpha: 255, opacityLeafCount: 0, hasAnyGroup: groups }
+    if (leaf && chosenPaths.length === 1) {
+      return { activeAlpha: n.alpha ?? 255, opacityLeafCount: n.is_mask ? 0 : 1, hasAnyGroup: groups }
+    }
+    let highest = 0
+    let count = 0
+    visitLayers(model.layers, (layer, path) => {
+      if (layer.type !== 'group' && !layer.is_mask && chosenPaths.some(s => covers(s, path))) {
+        highest = Math.max(highest, layer.alpha ?? 255)
+        count++
+      }
+    })
+    return { activeAlpha: highest, opacityLeafCount: count, hasAnyGroup: groups }
+  }, [model.layers, chosenPaths, n, leaf])
   useEffect(()=>{setReplaceColor(null)},[model.selected,model.extra])
   useEffect(()=>{persist('editor.colors',recentColors)},[recentColors])
   useEffect(()=>{persist('editor.shapePins',pins)},[pins])
@@ -1348,17 +1360,60 @@ export function Editor() {
       cancel()
     }
   },[page,doc?.id])
-  function changeOpacity(alpha:number) {
-    const base=frame.current,nodes=structuredClone(base.layers),paths=selections(base)
-    if(!paths.length)return
-    const items:Layer[]=[]
-    visitLayers(nodes,(node,path)=>{
-      if(node.type!=='group'&&!node.is_mask&&!lockedPath(nodes,path)&&paths.some(p=>covers(p,path)))items.push(node)
+  function applyOpacityToFrame(base: Frame, alpha: number, mode: 'scale' | 'uniform', sourceMax?: number) {
+    const nodes = structuredClone(base.layers), paths = selections(base)
+    if (!paths.length) return null
+    const items: Layer[] = []
+    visitLayers(nodes, (node, path) => {
+      if (node.type !== 'group' && !node.is_mask && !lockedPath(nodes, path) && paths.some(p => covers(p, path))) items.push(node)
     })
-    if(!items.length)return
-    const max=Math.max(...items.map(n=>n.alpha??255))
-    for(const item of items)item.alpha=max ? Math.round((item.alpha??255)*alpha/max) : alpha
-    change({...base,layers:nodes})
+    if (!items.length) return null
+    const clamped = Math.max(0, Math.min(255, Math.round(alpha)))
+    if (mode === 'uniform') {
+      for (const item of items) item.alpha = clamped
+    } else {
+      const max = sourceMax ?? Math.max(...items.map(n => n.alpha ?? 255))
+      for (const item of items) item.alpha = max ? Math.round((item.alpha ?? 255) * clamped / max) : clamped
+    }
+    return { ...base, layers: nodes }
+  }
+  function startOpacityScrub() {
+    if (busy || actionLock.current) return
+    endWheelRotation()
+    const base = frame.current, paths = selections(base)
+    if (!paths.length) return
+    let max = 0
+    visitLayers(base.layers, (node, path) => {
+      if (node.type !== 'group' && !node.is_mask && !lockedPath(base.layers, path) && paths.some(p => covers(p, path))) {
+        max = Math.max(max, node.alpha ?? 255)
+      }
+    })
+    opacityScrub.current = { start: base, max, changed: false }
+  }
+  function changeOpacity(alpha: number, mode: 'scale' | 'uniform' = opacityMode) {
+    const entry = opacityScrub.current
+    if (entry) {
+      const next = applyOpacityToFrame(entry.start, alpha, mode, entry.max)
+      if (!next) return
+      entry.changed = true
+      setPreviewHold(true)
+      frame.current = next
+      setModel(next)
+      return
+    }
+    const next = applyOpacityToFrame(frame.current, alpha, mode)
+    if (next) change(next)
+  }
+  function finishOpacityScrub(cancelled = false) {
+    const entry = opacityScrub.current
+    opacityScrub.current = null
+    if (!entry || !entry.changed) return
+    if (cancelled) {
+      frame.current = entry.start
+      setModel(entry.start)
+      return
+    }
+    change(frame.current, entry.start)
   }
   function selectColor() {
     const base=frame.current
@@ -3003,21 +3058,22 @@ export function Editor() {
                   <path d={rectPath(baseRect)+rectPath(detailRect)} clipRule="evenodd"/>
                 </clipPath>}
               </defs>
-              {!seeReferenceOnly&&previewHold&&<g data-editor-live="" pointerEvents="none" transform={worldTransform}>
+              {!seeReferenceOnly&&(previewHold||uniformGroupPreview)&&<g data-editor-live="" pointerEvents="none" transform={worldTransform}>
                 {!isolation&&<g opacity={groupScope?0.23:1}>
                   <VectorLayers rows={rows} shapes={vectors} prefix={vectorPrefix} scope="full" area={worldArea} registered={registered}
-                    stationaryBase={stationaryBase} stationaryArea={worldRect(stationaryCanvas??renderCanvas)} changing={movingPaths}/>
+                    stationaryBase={uniformGroupPreview?undefined:stationaryBase} stationaryArea={worldRect(stationaryCanvas??renderCanvas)} changing={movingPaths}
+                    uniformGroup={uniformGroupPreview}/>
                 </g>}
                 {(groupScope||isolation)&&<VectorLayers rows={scopedRows} shapes={vectors} prefix={vectorPrefix}
-                  scope="selection" area={worldArea} registered={registered}/>}
+                  scope="selection" area={worldArea} registered={registered} uniformGroup={uniformGroupPreview}/>}
               </g>}
-              {!seeReferenceOnly&&!previewHold&&!isolation&&preview&&<image href={preview.url} {...previewRect(preview.view)}
+              {!seeReferenceOnly&&!previewHold&&!uniformGroupPreview&&!isolation&&preview&&<image href={preview.url} {...previewRect(preview.view)}
                 preserveAspectRatio="none" pointerEvents="none" opacity={groupScope?0.23:1}
                 clipPath={detailRect&&!groupScope?'url(#'+vectorPrefix+'-detail-hole)':undefined}/>}
-              {!seeReferenceOnly&&!previewHold&&scopePreview&&(groupScope||isolation)&&<image href={scopePreview.url}
+              {!seeReferenceOnly&&!previewHold&&!uniformGroupPreview&&scopePreview&&(groupScope||isolation)&&<image href={scopePreview.url}
                 {...previewRect(scopePreview.view)} preserveAspectRatio="none" pointerEvents="none"
                 clipPath={detailRect?'url(#'+vectorPrefix+'-detail-hole)':undefined}/>}
-              {!seeReferenceOnly&&!previewHold&&activeDetail&&detailRect&&
+              {!seeReferenceOnly&&!previewHold&&!uniformGroupPreview&&activeDetail&&detailRect&&
                 <image data-editor-detail="" href={activeDetail.url} {...detailRect}
                   preserveAspectRatio="none" pointerEvents="none"/>}
               {!seeReferenceOnly&&(refTop||difference)&&referenceImage}
@@ -3280,15 +3336,48 @@ export function Editor() {
             <ColorPanel value={replaceColor?rgbHex(replaceColor):leaf?n.color:pen} opacity={activeAlpha}
               apply={applyColor} replace={replaceColor} setReplace={setReplaceColor} screen={screenPicker}
               palettes={[{title:'选区色板',colors:selectionPalette,selection:true},...paintPalettes]}/>
-            <div className="ed-appearance-foot">
-              <label className="ed-range-label">透明度
-                <Range aria-label="透明度" min="0" max="255" value={activeAlpha} onChange={event=>changeOpacity(+event.target.value)}/>
-              </label>
-              <SliderReset dirty={activeAlpha !== 255} onReset={() => changeOpacity(255)} />
-              <label className="ed-mask-control">蒙版
-                <button type="button" className={'switch'+(n.is_mask?' on':'')} disabled={!leaf} role="switch"
-                  aria-label="蒙版挖孔" data-tooltip="蒙版挖孔" aria-checked={!!n.is_mask} onClick={()=>modify({is_mask:!n.is_mask})}/>
-              </label>
+            <div className="ed-opacity-block">
+              <div className="ed-appearance-foot">
+                <label className="ed-range-label">透明度
+                  <Range aria-label="透明度" min="0" max="255" value={activeAlpha}
+                    onScrubStart={startOpacityScrub}
+                    onScrubEnd={finishOpacityScrub}
+                    onChange={event=>changeOpacity(+event.target.value)}/>
+                  <output className="ed-opacity-val dot-num">{Math.round((activeAlpha / 255) * 100)}%</output>
+                </label>
+                <SliderReset dirty={activeAlpha !== 255} onReset={() => changeOpacity(255)} />
+                <label className="ed-mask-control">蒙版
+                  <button type="button" className={'switch'+(n.is_mask?' on':'')} disabled={!leaf} role="switch"
+                    aria-label="蒙版挖孔" data-tooltip="蒙版挖孔" aria-checked={!!n.is_mask} onClick={()=>modify({is_mask:!n.is_mask})}/>
+                </label>
+              </div>
+              {opacityLeafCount > 1 && (
+                <div className="ed-opacity-meta">
+                  <span className="ed-opacity-hint">多选/编组调透</span>
+                  <div className="ed-opacity-mode" role="group" aria-label="编组透明度模式">
+                    <button type="button" className={opacityMode === 'scale' ? 'is-active' : ''}
+                      data-tooltip="保持组内原有深浅层次，按比例整体缩放透明度"
+                      onClick={() => setOpacityMode('scale')}>比例</button>
+                    <button type="button" className={opacityMode === 'uniform' ? 'is-active' : ''}
+                      data-tooltip="将选区内所有子图元直接设为同一透明度"
+                      onClick={() => setOpacityMode('uniform')}>统一</button>
+                  </div>
+                </div>
+              )}
+              {hasAnyGroup && (
+                <div className="ed-group-preview-row">
+                  <span className="ed-group-preview-label">
+                    组均匀预览
+                    <Info text="仅预览效果（类似 PS / VE 离屏组透明）：让编组内重叠的半透明图元看起来均匀不加深。注意：FH6 进游戏实际仍按逐层叠加渲染（重叠处会变深），导出前请关掉核对真实游戏效果。" />
+                  </span>
+                  <button type="button" className={'switch' + (uniformGroupPreview ? ' on' : '')} role="switch"
+                    aria-label="组均匀预览" aria-checked={uniformGroupPreview}
+                    onClick={() => setUniformGroupPreview(v => !v)} />
+                </div>
+              )}
+              {uniformGroupPreview && (
+                <div className="ed-group-preview-note">仅作 PS/VE 均匀预览，进游戏实际仍会逐层叠加变深</div>
+              )}
             </div>
           </fieldset>
           {doc && (

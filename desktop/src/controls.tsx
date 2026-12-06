@@ -130,24 +130,52 @@ export function Check({ checked, onChange, ...props }: {
   </button>
 }
 
-const WAKE_TICKS = 28
+const DEFAULT_WAKE_TICKS = 24
 const nativeInputValueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
 
-export function Range({ style, className = '', onInput, onChange, min = 0, max = 100, step, value, defaultValue, disabled, ...props }: InputHTMLAttributes<HTMLInputElement>) {
+export interface RangeProps extends InputHTMLAttributes<HTMLInputElement> {
+  onScrubStart?: () => void
+  onScrubEnd?: (cancelled?: boolean) => void
+}
+
+export function Range({
+  style, className = '', onInput, onChange, onScrubStart, onScrubEnd,
+  min = 0, max = 100, step, value, defaultValue, disabled, ...props
+}: RangeProps) {
   const isWipe = className.includes('studio-wipe')
   const node = useRef<HTMLInputElement>(null)
   const wrapRef = useRef<HTMLDivElement>(null)
   const tickRefs = useRef<(HTMLSpanElement | null)[]>([])
+  const [tickCount, setTickCount] = useState(DEFAULT_WAKE_TICKS)
   const dragState = useRef<{ pointerId: number | null; lastX: number; lastT: number; vel: number }>({
     pointerId: null, lastX: 0, lastT: 0, vel: 0,
   })
 
+  useEffect(() => {
+    if (isWipe) return
+    const el = wrapRef.current
+    if (!el) return
+    const updateCount = (width: number) => {
+      if (!(width > 0)) return
+      const next = Math.max(10, Math.min(48, Math.round(width / 7)))
+      setTickCount(prev => (prev === next ? prev : next))
+    }
+    updateCount(el.getBoundingClientRect().width)
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(entries => {
+      for (const entry of entries) updateCount(entry.contentRect.width)
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [isWipe])
+
   const paintTicks = (r: number) => {
     const clamped = Math.max(0, Math.min(1, Number.isFinite(r) ? r : 0))
-    for (let i = 0; i < WAKE_TICKS; i++) {
+    const denom = Math.max(1, tickCount - 1)
+    for (let i = 0; i < tickCount; i++) {
       const tick = tickRefs.current[i]
       if (!tick) continue
-      const filled = i / (WAKE_TICKS - 1) <= clamped + 1e-4
+      const filled = i / denom <= clamped + 1e-4
       tick.classList.toggle('is-filled', filled)
     }
   }
@@ -160,8 +188,9 @@ export function Range({ style, className = '', onInput, onChange, min = 0, max =
   }
 
   useLayoutEffect(() => {
+    tickRefs.current.length = tickCount
     if (node.current) syncFromInput(node.current)
-  }, [value, min, max, step, isWipe])
+  }, [value, min, max, step, isWipe, tickCount])
 
   if (isWipe) {
     return <input {...props} ref={node} type="range" min={min} max={max} step={step} value={value} defaultValue={defaultValue}
@@ -201,29 +230,36 @@ export function Range({ style, className = '', onInput, onChange, min = 0, max =
     const rect = el.getBoundingClientRect()
     if (!rect.width) return
     const norm = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width))
-    const spread = 0.14
-    const amp = Math.min(1.0, 0.52 + boost * 0.45)
-    for (let i = 0; i < WAKE_TICKS; i++) {
+    const spreadPx = Math.max(20, Math.min(44, rect.width * 0.16))
+    const spread = spreadPx / rect.width
+    const amp = Math.min(1.22, 0.78 + boost * 0.45)
+    const denom = Math.max(1, tickCount - 1)
+    for (let i = 0; i < tickCount; i++) {
       const tick = tickRefs.current[i]
       if (!tick) continue
-      const pos = i / (WAKE_TICKS - 1)
+      const pos = i / denom
       const dist = (pos - norm) / spread
       const wave = Math.exp(-0.5 * dist * dist)
       tick.style.transform = `scaleY(${(1 + wave * amp).toFixed(3)})`
+      tick.style.setProperty('--wake', wave.toFixed(3))
     }
   }
 
   const clearWake = () => {
     dragState.current.vel = 0
-    for (let i = 0; i < WAKE_TICKS; i++) {
+    for (let i = 0; i < tickCount; i++) {
       const tick = tickRefs.current[i]
-      if (tick) tick.style.transform = ''
+      if (tick) {
+        tick.style.transform = ''
+        tick.style.removeProperty('--wake')
+      }
     }
   }
 
   const loInit = Number(min || 0), hiInit = Number(max || 100)
   const vInit = Number(value ?? defaultValue ?? loInit)
   const ratioInit = hiInit > loInit ? Math.max(0, Math.min(1, (vInit - loInit) / (hiInit - loInit))) : 0
+  const denomInit = Math.max(1, tickCount - 1)
 
   return (
     <div
@@ -238,8 +274,9 @@ export function Range({ style, className = '', onInput, onChange, min = 0, max =
         dragState.current.lastT = performance.now()
         try { e.currentTarget.setPointerCapture(e.pointerId) } catch { /* ignore */ }
         node.current?.focus({ preventScroll: true })
+        onScrubStart?.()
         scrubAt(e.clientX)
-        applyWake(e.clientX, 0.55)
+        applyWake(e.clientX, 0.6)
       }}
       onPointerMove={e => {
         if (disabled) return
@@ -251,23 +288,27 @@ export function Range({ style, className = '', onInput, onChange, min = 0, max =
         dragState.current.vel = dragState.current.vel * 0.55 + speed * 0.45
         const dragging = dragState.current.pointerId === e.pointerId
         if (dragging) scrubAt(e.clientX)
-        applyWake(e.clientX, dragging ? 0.35 + dragState.current.vel : dragState.current.vel * 0.65)
+        applyWake(e.clientX, dragging ? 0.42 + dragState.current.vel : 0.18 + dragState.current.vel * 0.72)
       }}
       onPointerUp={e => {
         if (dragState.current.pointerId === e.pointerId) {
           dragState.current.pointerId = null
           try { e.currentTarget.releasePointerCapture(e.pointerId) } catch { /* ignore */ }
+          onScrubEnd?.(false)
         }
       }}
       onPointerLeave={() => { if (dragState.current.pointerId === null) clearWake() }}
       onPointerCancel={e => {
-        if (dragState.current.pointerId === e.pointerId) dragState.current.pointerId = null
+        if (dragState.current.pointerId === e.pointerId) {
+          dragState.current.pointerId = null
+          onScrubEnd?.(true)
+        }
         clearWake()
       }}
     >
       <div className="fl-wake-ticks" aria-hidden="true">
-        {Array.from({ length: WAKE_TICKS }, (_, i) => {
-          const active = i / (WAKE_TICKS - 1) <= ratioInit + 1e-4
+        {Array.from({ length: tickCount }, (_, i) => {
+          const active = i / denomInit <= ratioInit + 1e-4
           return (
             <span
               key={i}
