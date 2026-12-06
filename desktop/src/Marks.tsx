@@ -1,0 +1,907 @@
+import { droppedImage, useImageDrop } from './imageDrop'
+import { Check, Choice, Info, Range, SelectMenu } from './controls'
+import { EXPORT_FORMAT_LABELS, saveFormattedBundle, useExportFormat } from './exportFormat'
+import { useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+import {
+  api,
+  bytes,
+  importPng,
+  pickFile,
+  readPickedFile,
+} from './api'
+import { useApp } from './store'
+import { Icon, Seg } from './ui'
+import type { Data, DeliveryItem } from './types'
+import { PhotoExtract } from './PhotoExtract'
+import { MarkHistory } from './MarkHistory'
+import { choices, useArtImage } from './artTools'
+import {
+  bitmapAsset,
+  mergeMarks,
+  posterTiles,
+  textAsset,
+  type PosterTile,
+} from './markMedia'
+import './artPages.css'
+import { markFailure } from './errorMessages'
+
+const modes = choices([
+  ['image', '图片直转'],
+  ['type', '键盘打字'],
+])
+const routes = choices([
+  ['auto', '自动'],
+  ['cpu', 'CPU'],
+  ['cuda', 'CUDA'],
+])
+const markStates: Record<string, string> = {
+  queued: '排队中', running: '生成中', complete: '生成完成',
+  failed: '未生成成品', cancelled: '已中止',
+}
+function SourceFrame({
+  source,
+  readback,
+  meta,
+  scale,
+}: {
+  source: string
+  readback: string
+  meta: Data
+  scale: number
+}) {
+  const ref = useRef<HTMLCanvasElement>(null)
+  useEffect(() => {
+    let active = true
+    const a = new Image(),
+      b = new Image()
+    a.src = source
+    b.src = readback
+    Promise.all([a.decode(), b.decode()])
+      .then(() => {
+        if (!active || !ref.current) return
+        const [x, y, x1, y1] = meta.source_box || [
+          0,
+          0,
+          a.naturalWidth,
+          a.naturalHeight,
+        ]
+        const factor = scale / Math.max(x1 - x, y1 - y),
+          [cx, cy] = meta.source_anchor || [(x + x1) / 2, (y + y1) / 2]
+        const c = ref.current
+        c.width = b.naturalWidth
+        c.height = b.naturalHeight
+        const ctx = c.getContext('2d')
+        if (!ctx) return
+        ctx.drawImage(
+          a,
+          c.width / 2 - factor * cx,
+          c.height / 2 - factor * cy,
+          factor * a.naturalWidth,
+          factor * a.naturalHeight,
+        )
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [source, readback, meta.source_box, meta.source_anchor, scale])
+  return <canvas ref={ref} role="img" aria-label="同框输入原图" />
+}
+async function looksLikeComplexPortrait(source: Blob | string): Promise<boolean> {
+  try {
+    const blob = typeof source === 'string' ? new Blob([await bytes(source)]) : source
+    const bmp = await createImageBitmap(blob)
+    try {
+      const size = 128
+      const scale = Math.min(1, size / Math.max(bmp.width || 1, bmp.height || 1))
+      const w = Math.max(1, Math.round(bmp.width * scale))
+      const h = Math.max(1, Math.round(bmp.height * scale))
+      const canvas = document.createElement('canvas')
+      canvas.width = w
+      canvas.height = h
+      const ctx = canvas.getContext('2d', { willReadFrequently: true })
+      if (!ctx) return false
+      ctx.drawImage(bmp, 0, 0, w, h)
+      const data = ctx.getImageData(0, 0, w, h).data
+      const buckets = new Map<number, number>()
+      let opaque = 0
+      let skinLike = 0
+      for (let i = 0; i < data.length; i += 4) {
+        const a = data[i + 3]
+        if (a < 32) continue
+        opaque++
+        const r = data[i], g = data[i + 1], b = data[i + 2]
+        const key = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4)
+        buckets.set(key, (buckets.get(key) || 0) + 1)
+        if (r > 135 && g > 80 && b > 50 && r > g && g > b && r - b > 18 && r - g < 95) {
+          skinLike++
+        }
+      }
+      if (opaque < 120) return false
+      const minCount = Math.max(3, Math.floor(opaque * 0.0008))
+      let significantColors = 0
+      for (const c of buckets.values()) {
+        if (c >= minCount) significantColors++
+      }
+      const skinRatio = skinLike / opaque
+      return significantColors >= 52 || (significantColors >= 34 && skinRatio >= 0.045)
+    } finally {
+      bmp.close()
+    }
+  } catch {
+    return false
+  }
+}
+
+export function Marks({ queueSelection }: { queueSelection: { id: string; scope: string } | null }) {
+  const [exportFormat, setExportFormat] = useExportFormat()
+  const app = useApp(),
+    {
+      caps,
+      settings,
+      project,
+      jobs,
+      trackJob,
+      items,
+      addItem,
+      notify,
+      openEditor,
+    } = app
+  const [mode, setMode] = useState('image'),
+    [view, setView] = useState('preview'),
+    [route, setRoute] = useState('auto')
+  const [photoOpen, showPhoto] = useState(false)
+  const [historyOpen, showHistory] = useState(false)
+  const [portraitWarn, setPortraitWarn] = useState<string | null>(null)
+  const [lowResWarn, setLowResWarn] = useState<{ width: number; height: number } | null>(null)
+  const [manualBudget, setBudget] = useState<number | null>(null),
+    [input, setInput] = useState<Data | null>(null),
+    [text, setText] = useState(''),
+    [font, setFont] = useState({ family: 'Arial', name: '默认字库' })
+  const [selectedId, selectJob] = useState(''),
+    [scale, setScale] = useState('320'),
+    [busy, setBusy] = useState(false),
+    [tileBusy, setTileBusy] = useState(false)
+  const [submitting, setSubmitting] = useState(false)
+  const [tiles, setTiles] = useState<PosterTile[]>([]),
+    [checked, check] = useState<number[]>([]),
+    [chosen, choose] = useState<string[]>([]),
+    [pack, setPack] = useState<DeliveryItem | null>(null)
+  const tileUrls = useRef<PosterTile[]>([]),
+    fontRef = useRef<FontFace | null>(null),
+    lock = useRef(false)
+  const scope = project?.id || ''
+  useEffect(() => {
+    if (queueSelection && queueSelection.scope === scope) {
+      selectJob(queueSelection.id)
+      setView('preview')
+      showHistory(false)
+      showPhoto(false)
+    }
+  }, [queueSelection])
+  const relevant = jobs.filter(
+    (j) => j.kind === 'mark' && (j.row.uiProject || '') === scope,
+  )
+  const selected =
+    relevant.find((j) => j.id === selectedId) ||
+    (!input && !text ? relevant[0] : undefined)
+  const row = selected?.row,
+    deliver = row?.package_status === 'exported' && !!selected
+  const { visibleMark } = app
+  useEffect(() => {
+    visibleMark.current = app.page === '04' ? selected?.id ?? '' : ''
+    return () => { visibleMark.current = '' }
+  }, [visibleMark, app.page, selected?.id])
+  useEffect(() => {
+    if (app.page !== '04') {
+      showPhoto(false)
+      showHistory(false)
+    }
+  }, [app.page])
+  const range = caps?.module_c?.budget
+  // The sealed service returns [min, max]. Newer capability documents name the endpoints.
+  const min = Array.isArray(range) ? range[0] : range?.min
+  const max = Array.isArray(range) ? range[1] : range?.max
+  const validRange = Number.isInteger(min) && Number.isInteger(max) && min > 0 && max >= min
+  const available = caps?.module_c?.available === true && validRange
+  const clamp = (n: number) => Math.min(max, Math.max(min, Math.round(n)))
+  const budget = manualBudget === null || !validRange ? null : clamp(manualBudget)
+  const declaredDefault = range?.default ?? caps?.module_c?.budget_default
+  const defaultValue = Number.isInteger(declaredDefault) && validRange ? clamp(declaredDefault) : undefined
+  const budgetLabel = budget ?? defaultValue ?? '自适应'
+  const requestKey = JSON.stringify([
+    mode, mode === 'image' ? input?.asset_id : [text.trim(), font.family], route, budget,
+  ])
+  const hasInput = tiles.length ? checked.length > 0 : mode === 'type' ? !!text.trim() : !!input
+  const activeRequest = !tiles.length && relevant.find(({ row: job }) => {
+    if (job.status !== 'queued' && job.status !== 'running') return false
+    if (job.uiMarkRequest) return job.uiMarkRequest === requestKey
+    return mode === 'image' && !!input && job.asset_id === input.asset_id &&
+      job.routing?.requested === route && (budget === null
+        ? job.budget_selection?.source === 'adaptive'
+        : job.budget_selection?.source === 'requested' && job.budget === budget)
+  })
+  const busyState = activeRequest ? activeRequest.row.status :
+    !hasInput && (row?.status === 'queued' || row?.status === 'running') ? row.status : ''
+  useEffect(() => {
+    if(validRange && manualBudget !== null && manualBudget !== budget)setBudget(budget)
+  }, [validRange, manualBudget, budget])
+  const filtered = items.filter(
+    (i) => i.kind === 'mark' && (i.project || '') === scope,
+  )
+  const packed = filtered.filter((i) => chosen.includes(i.id))
+  const total = packed.reduce((n, i) => n + i.layers, 0)
+  const stageArt = selected ? selected.row.uiRevision : input?.id
+  const orig = useArtImage(
+    stageArt ? '/artwork/' + stageArt + '/image' : undefined,
+  )
+  const result = useArtImage(
+    deliver
+      ? '/module-c/jobs/' + selected.id + '/readback-' + scale + '.png'
+      : undefined,
+    row?.editor_revision || 0,
+  )
+  useEffect(
+    () => () => {
+      for (const t of tileUrls.current) URL.revokeObjectURL(t.url)
+      if (fontRef.current) document.fonts.delete(fontRef.current)
+    },
+    [],
+  )
+  function clearTiles() {
+    tileUrls.current.forEach((t) => URL.revokeObjectURL(t.url))
+    tileUrls.current = []
+    setTiles([])
+    check([])
+  }
+  async function work(fn: () => Promise<void>) {
+    if (lock.current) return
+    lock.current = true
+    setBusy(true)
+    try {
+      await fn()
+    } catch (e) {
+      notify(e instanceof Error ? e.message : String(e))
+    } finally {
+      lock.current = false
+      setBusy(false)
+    }
+  }
+  async function getImage(dropped?: File): Promise<Data | null> {
+    const path = dropped?.name || await pickFile('image')
+    if (!path) return null
+    const a = dropped ? await droppedImage(dropped) : await bitmapAsset(path)
+    const photo = caps?.module_c?.photo_input
+      ? await api('/module-c/input', { asset_id: a.asset_id })
+      : null
+    const fit = photo?.fit_asset_id || a.asset_id
+    const r = await api('/assets/' + fit + '/prepare', {})
+    const next = {
+      ...r,
+      asset_id: fit,
+      photo,
+      originalRevision: r,
+      label: path.split(/[\\/]/).pop() || '新图标',
+    }
+    clearTiles()
+    setInput(next)
+    selectJob('')
+    setLowResWarn(null)
+    let isPortrait = false
+    if (!path.toLowerCase().endsWith('.svg')) {
+      try {
+        const blob = dropped ?? new Blob([new Uint8Array(await readPickedFile(path))])
+        try {
+          const bmp = await createImageBitmap(blob)
+          try {
+            if (Math.min(bmp.width, bmp.height) < 260 || Math.max(bmp.width, bmp.height) < 600) {
+              setLowResWarn({ width: bmp.width, height: bmp.height })
+            }
+          } finally {
+            bmp.close()
+          }
+        } catch {}
+        isPortrait = await looksLikeComplexPortrait(blob)
+      } catch {
+        isPortrait = await looksLikeComplexPortrait('/assets/' + fit + '/image')
+      }
+    }
+    if (isPortrait) {
+      showPhoto(false)
+      setPortraitWarn(next.label)
+    } else {
+      showPhoto(mode === 'image' && photo?.suggested === 'extract' && !path.toLowerCase().endsWith('.svg'))
+    }
+    return next
+  }
+  function useOriginal() {
+    if (input?.asset_id !== input?.photo?.fit_asset_id) {
+      clearTiles()
+      selectJob('')
+    }
+    setInput(value => value?.photo
+      ? { ...value, ...value.originalRevision, asset_id: value.photo.fit_asset_id }
+      : value)
+    showPhoto(false)
+  }
+  async function useDerived(asset: string) {
+    const source = input?.photo?.source_asset_id
+    const revision = await api('/assets/' + asset + '/prepare', {})
+    setInput(value => value && value.photo?.source_asset_id === source
+      ? { ...value, ...revision, asset_id: asset }
+      : value)
+    clearTiles()
+    selectJob('')
+    showPhoto(false)
+  }
+  async function importFont() {
+    const path = await pickFile('font')
+    if (!path) return
+    if (!/\.(ttf|otf)$/i.test(path)) throw Error('请选择 TTF 或 OTF 字体')
+    const raw = await readPickedFile(path),
+      family = 'FormloomUser' + crypto.randomUUID()
+    const picked = await new FontFace(family, new Uint8Array(raw).buffer).load()
+    document.fonts.add(picked)
+    if (fontRef.current) document.fonts.delete(fontRef.current)
+    fontRef.current = picked
+    setFont({ family, name: path.split(/[\\/]/).pop() || '自定义字体' })
+    selectJob('')
+  }
+  async function specimen() {
+    const r = mode === 'image' && input ? input : await getImage()
+    if (!r) return
+    clearTiles()
+    setTileBusy(true)
+    try {
+      const blocks = await posterTiles(r.id, r.asset_id)
+      tileUrls.current = blocks
+      setTiles(blocks)
+      check(blocks.length === 1 ? [0] : [])
+    } finally {
+      setTileBusy(false)
+    }
+  }
+  async function submit(a: string, label: string, revision: string, single = true) {
+    const row = await api('/module-c/jobs', {
+      asset_id: a,
+      label: label.slice(0, 160),
+      route,
+      ...(budget === null ? {} : { budget }),
+    })
+    trackJob('mark', {
+      ...row,
+      uiLabel: label,
+      uiProject: scope,
+      uiRevision: revision,
+      ...(single ? {uiMarkRequest: requestKey} : {}),
+    }, true)
+    selectJob(row.id)
+  }
+  async function generate() {
+    if (!available || photoOpen || activeRequest) return
+    if (tiles.length) {
+      if (!checked.length) throw Error('请选择海报中的字块')
+      const pending = checked.slice()
+      for (const i of pending) {
+        const asset = await importPng(
+            new Uint8Array(await tiles[i].blob.arrayBuffer()),
+          ),
+          r = await api('/assets/' + asset.asset_id + '/prepare', {})
+        await submit(
+          asset.asset_id,
+          (input?.label || '海报') + ' · ' + (i + 1),
+          r.id,
+          false,
+        )
+        check((old) => old.filter((v) => v !== i))
+      }
+      clearTiles()
+    } else if (mode === 'type') {
+      const asset = await textAsset(text, font.family),
+        r = await api('/assets/' + asset.asset_id + '/prepare', {})
+      await submit(asset.asset_id, text.trim(), r.id)
+    } else if (input) await submit(input.asset_id, input.label, input.id)
+  }
+  async function combine() {
+    const r = await mergeMarks(packed, settings.safeLimit)
+    const item: DeliveryItem = {
+      id: 'pack-' + r.document,
+      label: '车标合包',
+      kind: 'pack',
+      layers: r.count,
+      project: scope,
+      download: r.url,
+      meta: { document: r.document, revision: r.revision },
+    }
+    addItem(item)
+    setPack(item)
+    notify('合包已加入导出列表')
+  }
+  async function previewItem(item: DeliveryItem) {
+    const id = item.source?.job
+    if (!id) return
+    if (!relevant.some(j => j.id === id)) {
+      const saved = await api('/module-c/jobs/' + encodeURIComponent(id))
+      trackJob('mark', { ...saved, uiLabel: item.label, uiProject: scope })
+    }
+    setView('preview')
+    selectJob(id)
+  }
+  const statusLabel = row ? markStates[row.status] || '等待任务状态' : ''
+  const noPackage = row?.status === 'failed' || row?.status === 'cancelled'
+  const failedName = row?.uiLabel || row?.label
+  const stageState = noPackage && failedName ? failedName + ' · ' + statusLabel :
+    noPackage ? statusLabel : deliver ? '正在读取成品' : statusLabel
+  const badgeLabel = deliver ? `已成包 · 实际 ${row?.result?.layers} 层`
+    : row ? [statusLabel, Number.isFinite(row.budget) ? `预算 ${row.budget} 层` : ''].filter(Boolean).join(' · ')
+    : budgetLabel === '自适应' ? '自适应预算' : '预算 ' + budgetLabel + ' 层'
+  const drop = useImageDrop(
+    app.page === '04' && !photoOpen,
+    file => work(async () => { await getImage(file) }),
+    name => notify(`不支持的图片格式：${name}（支持 PNG / JPG / WEBP / SVG）`),
+  )
+  return (
+    <div className={'m04-shell fl-file-drop' + drop.className} {...drop.events}>
+      <div className="panel m04-toolbar">
+        <Seg
+          value={mode}
+          options={modes}
+          onChange={(v) => {
+            setMode(v)
+            showPhoto(false)
+            clearTiles()
+            selectJob('')
+          }}
+          label="车标字标输入方式"
+        />
+        {mode === 'image' && (
+          <div className="fl-inline">
+            <button
+              className="btn-secondary"
+              disabled={busy}
+              data-tooltip="支持 PNG / JPG / WEBP / SVG"
+              onClick={() => work(async () => { await getImage() })}
+            >
+              导入图片
+            </button>
+            {input && (
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={busy}
+                onClick={() => {
+                  setInput(null)
+                  clearTiles()
+                  selectJob('')
+                  showPhoto(false)
+                  setPortraitWarn(null)
+                  setLowResWarn(null)
+                  notify('已移除导入图片')
+                }}
+              >
+                移除图片
+              </button>
+            )}
+            {input?.photo && mode === 'image' && (
+              <button className="btn-secondary" disabled={busy} onClick={() => showPhoto(true)}>
+                框选提标
+              </button>
+            )}
+          </div>
+        )}
+        <button className="btn-secondary" type="button" disabled={photoOpen}
+          onClick={() => showHistory(true)}>已生成成品</button>
+      </div>
+        <div className="m04-sub active">
+          <div className="m04-studio-grid">
+            <div className="panel stage-panel">
+              <div className="stage-toolbar">
+                <Seg
+                  value={view}
+                  options={choices([
+                    ['preview', deliver ? '成品预览' : selected ? '生成状态' : '输入预览'],
+                    ['split', '分屏对比'],
+                  ])}
+                  onChange={setView}
+                />
+                <div className="fl-inline">
+                  <span className="badge" role="status">{badgeLabel}</span>
+                  <button
+                    className="btn-secondary"
+                    disabled={!deliver}
+                    onClick={() =>
+                      openEditor({ kind: 'module_c', job: selected!.id })
+                    }
+                  >
+                    进入编辑
+                  </button>
+                  <button
+                    className="btn-primary"
+                    disabled={
+                      busy || photoOpen || !!activeRequest ||
+                      !available || !hasInput
+                    }
+                    onClick={() => work(async () => {
+                      setSubmitting(true)
+                      try { await generate() } finally { setSubmitting(false) }
+                    })}
+                  >
+                    <span className="rec-dot" />
+                    {submitting ? '正在提交' : busyState ? markStates[busyState] :
+                      row?.status === 'failed' && row.uiMarkRequest === requestKey ? '重新生成' : '开始生成'}
+                  </button>
+                </div>
+              </div>
+              {tiles.length ? (
+                <div role="group" aria-label="海报字块" className="fl-tiles">
+                  {tiles.map((t, i) => (
+                    <button
+                      key={i}
+                      className={
+                        'art-slot ' + (checked.includes(i) ? 'active' : '')
+                      }
+                      aria-pressed={checked.includes(i)}
+                      aria-label={'字块 ' + (i + 1)}
+                      onClick={() =>
+                        check((a) =>
+                          a.includes(i) ? a.filter((n) => n !== i) : [...a, i],
+                        )
+                      }
+                    >
+                      <img src={t.url} alt={'字块 ' + (i + 1)} />
+                      <small>{i + 1}</small>
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <div
+                  className={
+                    'logo-stage fl-logo-stage ' +
+                    (view === 'split' ? 'fl-mark-split' : '')
+                  }
+                >
+                  {view === 'split' && (
+                    <div className="fl-stage-half">
+                      {orig && result && row?.result ? (
+                        <SourceFrame
+                          source={orig}
+                          readback={result}
+                          meta={row.result}
+                          scale={+scale}
+                        />
+                      ) : orig ? (
+                        <img src={orig} alt="输入原图" />
+                      ) : (
+                        <span>{selected ? '原图暂不可用' : mode === 'type' ? text : ''}</span>
+                      )}
+                      <small>原图</small>
+                    </div>
+                  )}
+                  <div className="fl-stage-half">
+                    {deliver && result ? (
+                      <img src={result} alt={'实包 ' + scale + 'px 回读'} />
+                    ) : selected ? (
+                      <span className="fl-mark-stage-status">{stageState}</span>
+                    ) : view === 'split' ? (
+                      <span className="fl-mark-stage-status">尚未生成</span>
+                    ) : orig && mode === 'image' ? (
+                      <img src={orig} alt="输入原图" />
+                    ) : mode === 'type' && text ? (
+                      <span
+                        style={{ fontFamily: font.family }}
+                        className="fl-type-preview"
+                      >
+                        {text}
+                      </span>
+                    ) : (
+                      <button
+                        className="btn-secondary"
+                        disabled={busy}
+                        onClick={() =>
+                          mode === 'type'
+                            ? document.getElementById('fl-type')?.focus()
+                            : work(async () => {
+                                await getImage()
+                              })
+                        }
+                      >
+                        {mode === 'image'
+                            ? '导入图片'
+                            : '输入字标'}
+                      </button>
+                    )}
+                    {(deliver || (!selected && (orig || text || view === 'split'))) && (
+                      <small>{deliver ? '成品 · 实包回读' : view === 'split' ? '成品' : mode === 'type' ? '输入文字 · 尚未生成' : '输入原图 · 尚未生成'}</small>
+                    )}
+                  </div>
+                </div>
+              )}
+              {mode === 'type' && (
+                <div className="fl-inline fl-type-field">
+                  <input
+                    id="fl-type"
+                    className="text-input"
+                    aria-label="字标文字"
+                    maxLength={160}
+                    value={text}
+                    placeholder="输入主标题或赛车番号"
+                    onChange={(e) => {
+                      setText(e.target.value)
+                      selectJob('')
+                    }}
+                  />
+                  <span className="section-meta">{font.name}</span>
+                </div>
+              )}
+              {tiles.length > 0 && (
+                <div className="fl-inline">
+                  <button
+                    className="btn-secondary"
+                    onClick={() =>
+                      check(
+                        checked.length === tiles.length
+                          ? []
+                          : tiles.map((_, i) => i),
+                      )
+                    }
+                  >
+                    {checked.length === tiles.length ? '取消全选' : '全选'}
+                  </button>
+                  <span className="section-meta">
+                    {checked.length} / {tiles.length}
+                  </span>
+                  <button className="btn-secondary" onClick={clearTiles}>
+                    返回
+                  </button>
+                </div>
+              )}
+              {deliver && (
+                <div className="fl-inline fl-readback-controls">
+                  <span role="status" className="fl-generated-status"><i aria-hidden="true"/>图标已生成</span>
+                  <Seg
+                    value={scale}
+                    options={choices([
+                      ['96', '96px'],
+                      ['320', '320px'],
+                    ])}
+                    onChange={setScale}
+                  />
+                  <span className="section-meta">
+                    画质
+                    {(
+                      {
+                        passed: '已通过',
+                        rejected: '已退回',
+                        needs_review: '待复核',
+                      } as Record<string, string>
+                    )[row?.quality?.status] || '待复核'}
+                  </span>
+                  <SelectMenu aria-label="导出文件格式" value={exportFormat} disabled={busy} onValueChange={setExportFormat}>
+                    <Choice value="json">{EXPORT_FORMAT_LABELS.json.menu}</Choice>
+                    <Choice value="svg">{EXPORT_FORMAT_LABELS.svg.menu}</Choice>
+                    <Choice value="zip">{EXPORT_FORMAT_LABELS.zip.menu}</Choice>
+                  </SelectMenu>
+                  <button
+                    className="btn-secondary"
+                    onClick={() =>
+                      work(async () => {
+                        const saved = await saveFormattedBundle(
+                          'Formloom-' + selected!.id.slice(0, 6),
+                          await bytes(row!.export_url),
+                          exportFormat,
+                        )
+                        if (saved.path) app.notify('已导出 ' + saved.filename)
+                      })
+                    }
+                  >
+                    {EXPORT_FORMAT_LABELS[exportFormat].button}
+                  </button>
+                </div>
+              )}
+              {row?.status === 'failed' && (
+                <p role="alert">
+                  <strong>{row.uiLabel || row.label || '此项'}</strong> · {markFailure(row.error)}
+                  {row.asset_id && <button type="button" className="btn-secondary btn-compact" disabled={busy}
+                    title="沿用此项上次的层数和执行方式"
+                    onClick={() => work(async () => {
+                      const next = await api('/module-c/jobs', {
+                        asset_id: row.asset_id, label: row.uiLabel || row.label, route: row.routing?.requested || 'auto',
+                        ...(row.budget_selection?.source === 'requested' ? { budget: row.budget } : {}),
+                      })
+                      trackJob('mark', { ...next, uiLabel: row.uiLabel || row.label, uiRevision: row.uiRevision, uiProject: scope }, true)
+                      selectJob(next.id)
+                    })}>仅重试此项</button>}
+                </p>
+              )}
+            </div>
+            <aside className="panel inspector">
+              {mode === 'image' && lowResWarn && (
+                <div className="ctrl-card" role="status">
+                  <strong className="ctrl-label">原图分辨率偏低（{lowResWarn.width} × {lowResWarn.height}）</strong>
+                  <span className="section-meta">
+                    含细小文字时边缘容易锯齿或失真。建议优先使用高清大图 / SVG，或用「文字」模式单独生成小字后合包。
+                  </span>
+                </div>
+              )}
+              <div className="ctrl-card fl-mark-source-actions">
+                {mode === 'type' && <button type="button" className="btn-secondary"
+                  disabled={busy} onClick={() => work(importFont)}>导入字体 (.ttf/.otf)</button>}
+                <div className="fl-mark-poster">
+                  <span className="ctrl-label fl-help-label">海报拆字 <Info text="导入含文字的图片后，按识别到的字块分别预览和生成。" /></span>
+                  <button type="button" className="btn-secondary"
+                    disabled={busy} onClick={() => work(specimen)}>选图拆字</button>
+                </div>
+              </div>
+              <div className="ctrl-card">
+                <span className="ctrl-label fl-help-label">引擎路由 <Info text={caps?.gpu?.available ? "自动按图形选择引擎。CPU 适合规整字形和图标，CUDA 适合较复杂的轮廓。" : "CUDA 需要兼容的 NVIDIA RTX 显卡和驱动。可选 CPU。"} /></span>
+                <Seg
+                  className="full"
+                  value={route}
+                  options={routes.map((o) => ({
+                    ...o,
+                    disabled: !caps?.module_c?.routes?.includes(o.value) || (o.value === 'cuda' && !caps?.gpu?.available),
+                  }))}
+                  onChange={setRoute}
+                />
+              </div>
+              <div className="ctrl-card">
+                <div className="slider-row">
+                  <div className="slider-top">
+                    <span className="fl-help-label">
+                      <label className="ctrl-label" htmlFor="module-c-budget">层数上限</label>
+                      <Info text="限制导出图组的实际游戏层数。恢复推荐后，由引擎按当前图像估计预算。" />
+                    </span>
+                    <div className="fl-budget-value">
+                      <output className="slider-val" htmlFor="module-c-budget">{validRange ? budgetLabel : '—'}</output>
+                      <button className="btn-secondary fl-budget-reset" disabled={budget === null}
+                        onClick={() => setBudget(null)}>恢复推荐</button>
+                    </div>
+                  </div>
+                  <Range id="module-c-budget"  aria-label="图标层数上限"
+                    min={validRange ? min : 0} max={validRange ? max : 0}
+                    disabled={!available} value={validRange ? budget ?? defaultValue ?? max : 0}
+                    onChange={(e) => setBudget(clamp(+e.target.value))} />
+                </div>
+
+              </div>
+              <div className="ctrl-card fl-pack">
+                <div className="ctrl-head">
+                  <span className="ctrl-label">单存档合包</span>
+                  <span
+                    className={
+                      'badge ' + (total > settings.safeLimit ? 'fl-warn' : 'ok')
+                    }
+                  >
+                    {total} / {settings.safeLimit}
+                  </span>
+                </div>
+                <div className="pack-list">
+                  {filtered.length ? (
+                    filtered.map((i) => {
+                      const jobId = String(i.source?.job ?? i.id)
+                      const submitted = relevant.find(j => j.id === jobId)?.row.submitted_at
+                      const time = Number.isFinite(submitted) ? new Date(submitted * 1000).toLocaleTimeString('zh-CN', {hour12:false}) + ' · ' : ''
+                      const version = time + '#' + jobId.slice(0, 8)
+                      return (
+                      <div key={i.id} className="fl-pack-row">
+                        <label className="fl-pack-choice">
+                          <Check aria-label={`选择 ${i.label} ${version}`} checked={chosen.includes(i.id)}
+                            onChange={on => choose(a => on ? [...a, i.id] : a.filter(v => v !== i.id))} />
+                          <span className="fl-pack-identity">
+                            <span>{i.label}</span>
+                            <small>{version}</small>
+                          </span>
+                        </label>
+                        <span className="dot-num">{i.layers} 层</span>
+                        <button type="button" className="btn-secondary fl-pack-preview" disabled={!i.source?.job || busy}
+                          aria-label={`预览 ${i.label} ${version}`}
+                          onClick={() => work(() => previewItem(i))}>预览</button>
+                      </div>
+                    )})
+                  ) : (
+                    <span className="section-meta">暂无已成包图组</span>
+                  )}
+                </div>
+                <button
+                  className="btn-primary"
+                  disabled={
+                    busy || !packed.length || total > settings.safeLimit
+                  }
+                  onClick={() => work(combine)}
+                >
+                  合并选中图组
+                </button>
+                {pack && (
+                  <div className="fl-exp-file-row">
+                    <SelectMenu aria-label="合包导出格式" value={exportFormat} disabled={busy} onValueChange={setExportFormat}>
+                      <Choice value="json">{EXPORT_FORMAT_LABELS.json.menu}</Choice>
+                      <Choice value="svg">{EXPORT_FORMAT_LABELS.svg.menu}</Choice>
+                      <Choice value="zip">{EXPORT_FORMAT_LABELS.zip.menu}</Choice>
+                    </SelectMenu>
+                    <button
+                      className="btn-secondary"
+                      onClick={() =>
+                        work(async () => {
+                          const saved = await saveFormattedBundle(
+                            'FLmarks',
+                            await bytes(pack.download!),
+                            exportFormat,
+                          )
+                          if (saved.path) app.notify('已导出 ' + saved.filename)
+                        })
+                      }
+                    >
+                      导出合包 ({EXPORT_FORMAT_LABELS[exportFormat].short}) · {pack.layers} 层
+                    </button>
+                  </div>
+                )}
+              </div>
+            </aside>
+          </div>
+        </div>
+      {app.page === '04' && photoOpen && input?.photo && (
+        <PhotoExtract key={input.photo.source_asset_id} input={input}
+          cancel={() => showPhoto(false)} keepOriginal={useOriginal} commit={useDerived} />
+      )}
+      {app.page === '04' && historyOpen && <MarkHistory close={() => showHistory(false)} />}
+      {app.page === '04' && portraitWarn && createPortal(
+        <div
+          className="fl-hard-alert-backdrop"
+          role="alertdialog"
+          aria-modal="true"
+          aria-label="疑似人物立绘警告"
+        >
+          <div className="fl-hard-alert-card" onClick={(e) => e.stopPropagation()}>
+            <div className="fl-hard-alert-head">
+              <span className="fl-hard-alert-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M12 9v4m0 4h.01M10.3 3.8 2.6 17.2A2 2 0 0 0 4.3 20h15.4a2 2 0 0 0 1.7-2.8L13.7 3.8a2 2 0 0 0-3.4 0Z" />
+                </svg>
+              </span>
+              <strong className="fl-hard-alert-title">检测到复杂彩图 / 疑似人物立绘</strong>
+            </div>
+            <p className="fl-hard-alert-body">
+              「{portraitWarn}」包含丰富色彩渐变与人物特征，更适合在<strong>立绘生图</strong>中处理。「车标字标」专为扁平纯色 Logo 与文字标设计，直接生成人物立绘会导致色块碎裂、效果失真。
+            </p>
+            <div className="fl-hard-alert-actions">
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => {
+                  setInput(null)
+                  clearTiles()
+                  selectJob('')
+                  setPortraitWarn(null)
+                }}
+              >
+                移除此图
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => setPortraitWarn(null)}
+              >
+                仍留在当前页
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => {
+                  setInput(null)
+                  clearTiles()
+                  selectJob('')
+                  setPortraitWarn(null)
+                  app.go('03')
+                }}
+              >
+                前往立绘生图
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body,
+      )}
+    </div>
+  )
+}

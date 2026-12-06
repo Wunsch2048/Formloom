@@ -1,0 +1,11 @@
+{
+  "id": "runtime-base",
+  "archive_type": "zip",
+  "target_path": ".",
+  "asset_name": "formloom-runtime-base-v1.zip",
+  "size_bytes": 297289399,
+  "unpacked_bytes": 808152793,
+  "file_count": 10455,
+  "sha256": "1094d884975f8401c9af91d27492b4dcf30c8aab794b58ef20a8993c75ca99ea",
+  "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/assets-runtime-v1/formloom-runtime-base-v1.zip"
+}

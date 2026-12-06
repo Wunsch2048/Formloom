@@ -1,0 +1,859 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Web.Script.Serialization;
+
+namespace Formloom.Portable
+{
+    public sealed class ModuleItem
+    {
+        public string Id { get; internal set; }
+        public string Name { get; internal set; }
+        public long DownloadBytes { get; internal set; }
+        internal bool UseBundled;
+        internal bool ReuseInstalled;
+    }
+
+    public sealed class InstallPlan
+    {
+        public string AppFolder { get; internal set; }
+        public string WebViewInstaller { get; internal set; }
+        public List<ModuleItem> Missing { get; internal set; }
+        public long DownloadBytes { get { return Missing.Sum(m => m.DownloadBytes); } }
+        internal bool NeedWebView;
+        internal string Mode;
+    }
+
+    public sealed class InstallProgress
+    {
+        public string Message { get; internal set; }
+        public long Bytes { get; internal set; }
+        public long TotalBytes { get; internal set; }
+        internal long Completed, Total;
+        internal bool CountFiles;
+
+        internal static string Size(long value)
+        {
+            if (value < 1024) return value + " B";
+            if (value < 1024 * 1024) return (value / 1024d).ToString("0.#") + " KiB";
+            return (value / (1024d * 1024d)).ToString("0.#") + " MiB";
+        }
+
+        internal string Display
+        {
+            get
+            {
+                if (Total <= 0) return Message;
+                return Message + "   " + (CountFiles ? Completed + " / " + Total + " 个文件"
+                    : Size(Completed) + " / " + Size(Total));
+            }
+        }
+
+        // Keep a busy copy loop from flooding the Windows message queue.
+        internal static Action<long> Stage(Action<InstallProgress> report, string message, long total, bool files = false)
+        {
+            if (report == null) return delegate { };
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            long last = -1;
+            Action<long> update = done => {
+                if (last == done || (last >= 0 && done < total && timer.ElapsedMilliseconds < 160)) return;
+                last = done;
+                timer.Restart();
+                report(new InstallProgress { Message = message, Completed = done, Total = total, CountFiles = files });
+            };
+            update(0);
+            return update;
+        }
+    }
+
+    // Serialized names follow tools/modular_release.py and the sealed FILES.json.
+    internal sealed class ReleaseModule
+    {
+        public string id { get; set; }
+        public string version { get; set; }
+        public string asset_name { get; set; }
+        public string archive_type { get; set; }
+        public string target_path { get; set; }
+        public string download_url { get; set; }
+        public string sha256 { get; set; }
+        public long size_bytes { get; set; }
+        public long unpacked_bytes { get; set; }
+        public int file_count { get; set; }
+    }
+    internal sealed class ReleaseManifest
+    {
+        public int schema_version { get; set; }
+        public string repo { get; set; }
+        public Dictionary<string, ReleaseModule> modules { get; set; }
+        public string[] core_overrides { get; set; }
+    }
+    internal sealed class InventoryEntry
+    {
+        internal string StageName;
+        public string path { get; set; }
+        public long bytes { get; set; }
+        public string sha256 { get; set; }
+    }
+    internal sealed class Inventory
+    {
+        public int schema { get; set; }
+        public InventoryEntry[] files { get; set; }
+    }
+
+    public sealed class Installer
+    {
+        const string ScratchPrefix = ".formloom-setup-";
+        internal const string ModelWeights = "service/unified/service/subject_models/weights/";
+        static readonly string[] ModuleOrder = { "runtime-base", "ai-models", "app-core", "prereq-webview2" };
+        static readonly Dictionary<string, string> Names = new Dictionary<string, string> {
+            {"app-core", "织形程序"}, {"runtime-base", "基础运行环境"},
+            {"ai-models", "本地 AI 模型"}, {"prereq-webview2", "WebView2 离线安装程序"}
+        };
+        static readonly Regex Digest = new Regex("^[0-9a-fA-F]{64}$");
+        static readonly Regex Device = new Regex(@"^(CON|NUL|PRN|AUX|COM[1-9]|LPT[1-9])(\.|$)", RegexOptions.IgnoreCase);
+        readonly string starter, inventoryPath;
+        readonly ReleaseManifest manifest;
+        readonly string catalogHash;
+        readonly string reuseRoot;
+        readonly Dictionary<string, List<InventoryEntry>> files =
+            ModuleOrder.ToDictionary(id => id, id => new List<InventoryEntry>());
+        readonly HashSet<string> scratchFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        readonly HashSet<string> scratchDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        public Installer(string bundleRoot) : this(bundleRoot, null) { }
+
+        internal Installer(string bundleRoot, string reuseRoot)
+        {
+            this.reuseRoot = reuseRoot == null ? null : Path.GetFullPath(reuseRoot);
+            starter = Path.Combine(Path.GetFullPath(bundleRoot), "starter");
+            inventoryPath = Path.Combine(starter, "FILES.json");
+            var json = new JavaScriptSerializer { MaxJsonLength = 32 * 1024 * 1024 };
+            manifest = json.Deserialize<ReleaseManifest>(File.ReadAllText(Path.Combine(starter, "manifest.json")));
+            var catalog = json.Deserialize<Inventory>(File.ReadAllText(inventoryPath));
+            if (manifest == null || manifest.schema_version != 1 || manifest.repo != "Wunsch2048/Formloom"
+                || manifest.modules == null || catalog == null || catalog.schema != 1 || catalog.files == null)
+                throw new InvalidDataException("便携版组件清单不完整，请重新解压首包。");
+            var overrides = new HashSet<string>(manifest.core_overrides ?? new string[0], StringComparer.Ordinal);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var entry in catalog.files)
+            {
+                if (entry == null || !SafeRelative(entry.path) || !seen.Add(entry.path)
+                    || entry.path.Equals("FILES.json", StringComparison.OrdinalIgnoreCase)
+                    || entry.bytes < 0 || !ValidHash(entry.sha256))
+                    throw new InvalidDataException("便携版文件清单含无效或重复项目。");
+                entry.StageName = "f" + seen.Count.ToString("x");
+                files[overrides.Contains(entry.path) ? "app-core" : Classify(entry.path)].Add(entry);
+            }
+            if (overrides.Any(p => !seen.Contains(p) || Classify(p) != "runtime-base")
+                || !seen.Contains("Formloom.exe") || !seen.Contains("service/start_service.py")
+                || !seen.Contains("service/deps/python/python.exe"))
+                throw new InvalidDataException("便携版文件清单缺少启动所需的项目。");
+            foreach (string id in ModuleOrder)
+            {
+                ReleaseModule module;
+                if (!manifest.modules.TryGetValue(id, out module) || module == null || module.id != id
+                    || !SafeRelative(module.asset_name) || module.asset_name.Contains("/")
+                    || !ValidHash(module.sha256) || module.size_bytes <= 0 || files[id].Count == 0)
+                    throw new InvalidDataException("便携版组件信息有误：" + Names[id]);
+                if (id == "prereq-webview2")
+                {
+                    if (module.archive_type != "file" || files[id].Count != 1
+                        || module.target_path != files[id][0].path
+                        || !SameHash(module.sha256, files[id][0].sha256) || module.size_bytes != files[id][0].bytes)
+                        throw new InvalidDataException("WebView2 安装程序清单不一致。");
+                }
+                else if (module.archive_type != "zip") throw new InvalidDataException("不支持的组件格式：" + id);
+                scratchFiles.Add("download-" + id);
+                foreach (var entry in files[id])
+                {
+                    scratchFiles.Add(id + "/" + entry.StageName);
+                    // Keep the old nested allowlist to reclaim interrupted installations.
+                    string rel = id + "/" + entry.path;
+                    scratchFiles.Add(rel);
+                    for (int k = rel.LastIndexOf('/'); k > 0; k = rel.LastIndexOf('/', k - 1))
+                        if (!scratchDirs.Add(rel.Substring(0, k))) break;
+                }
+            }
+            scratchFiles.Add("inventory");
+            catalogHash = HashFile(inventoryPath, CancellationToken.None);
+        }
+
+        internal static string Classify(string path)
+        {
+            if (path.StartsWith("service/prerequisites/", StringComparison.Ordinal)) return "prereq-webview2";
+            if (path.StartsWith(ModelWeights, StringComparison.Ordinal)) return "ai-models";
+            if (path.StartsWith("service/deps/", StringComparison.Ordinal)
+                || path.StartsWith("service/unified/service/dependencies/", StringComparison.Ordinal)) return "runtime-base";
+            return "app-core";
+        }
+
+        internal static bool SafeRelative(string value)
+        {
+            if (String.IsNullOrWhiteSpace(value) || value.IndexOf('\\') >= 0 || Path.IsPathRooted(value)) return false;
+            var invalid = Path.GetInvalidFileNameChars();
+            return value.Split('/').All(p => p.Length > 0 && p != "." && p != ".."
+                && !p.EndsWith(".") && !p.EndsWith(" ") && p.IndexOfAny(invalid) < 0 && !Device.IsMatch(p));
+        }
+
+        static bool ValidHash(string value) { return value != null && Digest.IsMatch(value); }
+        static bool SameHash(string a, string b) { return String.Equals(a, b, StringComparison.OrdinalIgnoreCase); }
+        static string Hex(byte[] value) { return BitConverter.ToString(value).Replace("-", "").ToLowerInvariant(); }
+        internal static string HashFile(string path, CancellationToken token, Action<long> advanced = null)
+        {
+            using (var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, FileOptions.SequentialScan))
+            using (var hash = SHA256.Create())
+            {
+                byte[] bytes = new byte[65536];
+                int len;
+                long done = 0;
+                while ((len = input.Read(bytes, 0, bytes.Length)) != 0)
+                {
+                    token.ThrowIfCancellationRequested();
+                    hash.TransformBlock(bytes, 0, len, bytes, 0);
+                    done += len;
+                    if (advanced != null) advanced(done);
+                }
+                hash.TransformFinalBlock(bytes, 0, 0);
+                return Hex(hash.Hash);
+            }
+        }
+
+        internal static void NoLink(string path)
+        {
+            try
+            {
+                if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                    throw new InvalidDataException("该位置是链接，请改选普通目录或使用完整便携版：" + path);
+            }
+            catch (FileNotFoundException) { }
+            catch (DirectoryNotFoundException) { }
+        }
+
+        internal static void CheckAncestors(string path)
+        {
+            for (var p = new DirectoryInfo(path); p != null; p = p.Parent) NoLink(p.FullName);
+        }
+
+        internal static string Destination(string root, string relative)
+        {
+            // Only immutable, already validated catalog paths are passed here.
+            return Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar));
+        }
+
+        static bool Matches(string path, InventoryEntry entry, CancellationToken token, Action<long> advanced = null)
+        {
+            var info = new FileInfo(path);
+            return info.Exists && info.Length == entry.bytes && SameHash(HashFile(path, token, advanced), entry.sha256);
+        }
+
+        bool CanReuse(string id, CancellationToken token, Action<InstallProgress> progress)
+        {
+            if (reuseRoot == null || (id != "runtime-base" && id != "ai-models")) return false;
+            var directories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            long done = 0;
+            var checkedBytes = InstallProgress.Stage(progress, "正在校验旧版" + Names[id], files[id].Sum(e => e.bytes));
+            foreach (var entry in files[id])
+            {
+                token.ThrowIfCancellationRequested();
+                string path = Destination(reuseRoot, entry.path);
+                CheckDirectory(Path.GetDirectoryName(path), directories);
+                NoLink(path);
+                if (!Matches(path, entry, token, n => checkedBytes(done + n))) return false;
+                done += entry.bytes;
+            }
+            return true;
+        }
+
+        void StageInstalled(string id, string scratch, CancellationToken token, Action<long> copied)
+        {
+            var directories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            long done = 0;
+            foreach (var entry in files[id])
+            {
+                token.ThrowIfCancellationRequested();
+                string path = Destination(reuseRoot, entry.path);
+                CheckDirectory(Path.GetDirectoryName(path), directories);
+                NoLink(path);
+                string target = Path.Combine(scratch, entry.StageName);
+                using (var input = File.OpenRead(path))
+                    ExpandTo(input, target, entry.bytes, token, n => copied(done + n));
+                if (!Matches(target, entry, token))
+                    throw new InvalidDataException("旧版组件在准备期间发生变化，请关闭旧版后重试。");
+                done += entry.bytes;
+            }
+        }
+
+        string ReadyReceipt(string root, string mode)
+        {
+            string data = Program.DataRoot();
+            string key;
+            using (var hash = SHA256.Create()) key = Hex(hash.ComputeHash(Encoding.UTF8.GetBytes(root.ToUpperInvariant())));
+            return Path.Combine(data, "portable-first-run", key + (mode == "minimal" ? ".minimal.checked" : ".checked"));
+        }
+
+        static void CheckDirectory(string dir, HashSet<string> seen)
+        {
+            for (var p = new DirectoryInfo(dir); p != null && seen.Add(p.FullName); p = p.Parent) NoLink(p.FullName);
+        }
+
+        static bool Critical(string path)
+        {
+            return path == "Formloom.exe" || path == "service/start_service.py" || path == "service/deps/python/python.exe";
+        }
+
+        internal string Mode { get { return Program.SelectedInstallMode ?? Program.InstallMode(Program.DataRoot()); } }
+
+        static IEnumerable<string> RequiredModules(bool needWebView, string mode)
+        {
+            return ModuleOrder.Where(id => (needWebView || id != "prereq-webview2") &&
+                (mode != "minimal" || id != "ai-models"));
+        }
+
+        internal static IOException LocationTooLong(string root)
+        {
+            string drive = root.Length >= 2 && root[1] == ':' ? root.Substring(0, 2) : "C:";
+            return new IOException("组件路径过长。请在「组件存放目录」改选较短的父文件夹，例如 " + drive + @"\FL。数据目录可保持原位。");
+        }
+
+        void CheckPathBudget(string root, bool needWebView, string mode)
+        {
+            // Probe this framework's path policy without creating files or changing Windows settings.
+            bool legacyLimits;
+            try { Path.GetFullPath(@"C:\" + new string('x', 140) + "\\" + new string('y', 140)); legacyLimits = false; }
+            catch (PathTooLongException) { legacyLimits = true; }
+            if (!legacyLimits) return;
+            int scratch = root.Length + 1 + ScratchPrefix.Length + 32;
+            foreach (string id in RequiredModules(needWebView, mode))
+            {
+                int stage = scratch + 1 + id.Length;
+                if (stage >= 248 || scratch + 1 + "download-".Length + id.Length >= 260)
+                    throw LocationTooLong(root);
+                foreach (var entry in files[id])
+                {
+                    int parent = entry.path.LastIndexOf('/');
+                    if (root.Length + 1 + entry.path.Length >= 260 ||
+                        (parent >= 0 && root.Length + 1 + parent >= 248) ||
+                        stage + 1 + entry.StageName.Length >= 260)
+                        throw LocationTooLong(root);
+                }
+            }
+        }
+
+        // Metadata is a local cache of a previous full check. Shortcuts never install a file.
+        public bool TryReady(string appFolder, bool needWebView, CancellationToken token)
+        {
+            return TryReady(appFolder, needWebView, Mode, token);
+        }
+
+        bool TryReady(string appFolder, bool needWebView, string mode, CancellationToken token)
+        {
+            string root = Path.GetFullPath(appFolder).TrimEnd('\\', '/');
+            try
+            {
+                string receipt = ReadyReceipt(root, mode);
+                var info = new FileInfo(receipt);
+                if (!info.Exists || info.Length > 256 + 8L * files.Values.Sum(list => list.Count)) return false;
+                CheckAncestors(root);
+                string catalog = Path.Combine(root, "FILES.json");
+                NoLink(catalog);
+                if (!File.Exists(catalog) || !SameHash(HashFile(catalog, token), catalogHash)) return false;
+                using (var reader = new BinaryReader(File.OpenRead(receipt)))
+                {
+                    if (reader.ReadInt32() != 1 || reader.ReadString() != catalogHash) return false;
+                    bool includesWebView = reader.ReadBoolean();
+                    if (needWebView && !includesWebView) return false;
+                    var dirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    var byFolder = new Dictionary<string, Dictionary<string, FileInfo>>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var entry in RequiredModules(includesWebView, mode).SelectMany(id => files[id]))
+                    {
+                        token.ThrowIfCancellationRequested();
+                        long modified = reader.ReadInt64();
+                        if (!needWebView && Classify(entry.path) == "prereq-webview2") continue;
+                        string path = Destination(root, entry.path), dir = Path.GetDirectoryName(path);
+                        Dictionary<string, FileInfo> contents;
+                        if (!byFolder.TryGetValue(dir, out contents))
+                        {
+                            CheckDirectory(dir, dirs);
+                            contents = new DirectoryInfo(dir).EnumerateFiles().ToDictionary(f => f.Name, StringComparer.OrdinalIgnoreCase);
+                            byFolder[dir] = contents;
+                        }
+                        FileInfo file;
+                        if (!contents.TryGetValue(Path.GetFileName(path), out file) || file.Length != entry.bytes
+                            || (file.Attributes & FileAttributes.ReparsePoint) != 0 || file.LastWriteTimeUtc.Ticks != modified
+                            || (Critical(entry.path) && !SameHash(HashFile(path, token), entry.sha256))) return false;
+                    }
+                    return reader.BaseStream.Position == reader.BaseStream.Length;
+                }
+            }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+            catch (FormatException) { return false; }
+        }
+
+        void RememberVerified(string root, bool needWebView, string mode, List<long> stamps)
+        {
+            string receipt = ReadyReceipt(root, mode), temp = receipt + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(receipt));
+                using (var stream = new FileStream(temp, FileMode.CreateNew))
+                using (var writer = new BinaryWriter(stream))
+                {
+                    writer.Write(1);
+                    writer.Write(catalogHash);
+                    writer.Write(needWebView);
+                    foreach (long stamp in stamps) writer.Write(stamp);
+                }
+                if (File.Exists(receipt)) File.Replace(temp, receipt, null);
+                else File.Move(temp, receipt);
+            }
+            catch (IOException) { /* The next launch can use full verification. */ }
+            catch (UnauthorizedAccessException) { }
+            finally { try { File.Delete(temp); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+        }
+
+        public InstallPlan Inspect(string appFolder, bool needWebView, CancellationToken token)
+        {
+            return Inspect(appFolder, needWebView, token, null);
+        }
+
+        internal InstallPlan Inspect(string appFolder, bool needWebView, CancellationToken token, Action<InstallProgress> progress)
+        {
+            return Inspect(appFolder, needWebView, Mode, token, progress);
+        }
+
+        internal bool MatchesCatalog(string appFolder, CancellationToken token)
+        {
+            CheckAncestors(appFolder);
+            string catalog = Destination(appFolder, "FILES.json");
+            NoLink(catalog);
+            return File.Exists(catalog) && SameHash(HashFile(catalog, token), catalogHash);
+        }
+
+        internal bool AlreadyVerified(string appFolder, CancellationToken token)
+        {
+            return MatchesCatalog(appFolder, token) &&
+                Inspect(appFolder, false, Mode, token, null, true).Missing.Count == 0;
+        }
+
+        bool ValidArchive(ReleaseModule module, string archive, CancellationToken token, Action<long> progress = null)
+        {
+            NoLink(archive);
+            var info = new FileInfo(archive);
+            return info.Exists && info.Length == module.size_bytes &&
+                SameHash(HashFile(archive, token, progress), module.sha256);
+        }
+
+        InstallPlan Inspect(string appFolder, bool needWebView, string mode, CancellationToken token,
+            Action<InstallProgress> progress, bool verifyAll = false)
+        {
+            if (String.IsNullOrWhiteSpace(appFolder)) throw new ArgumentException("请先选择组件目录。");
+            string root;
+            try { root = Path.GetFullPath(appFolder).TrimEnd('\\', '/'); }
+            catch (PathTooLongException) { throw LocationTooLong(appFolder); }
+            if (root.Length <= Path.GetPathRoot(Path.GetFullPath(appFolder)).Length
+                || root.Equals(starter, StringComparison.OrdinalIgnoreCase)
+                || root.StartsWith(starter + "\\", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("请为织形组件选择独立文件夹。");
+            CheckPathBudget(root, needWebView, mode);
+            CheckAncestors(root);
+            var receipt = Destination(root, "FILES.json");
+            NoLink(receipt);
+            if (File.Exists(receipt) && !SameHash(HashFile(receipt, token), catalogHash))
+                throw new InvalidDataException("这个目录包含另一版织形，请另外选择一个组件目录。");
+            var dirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var result = new InstallPlan { AppFolder = root, NeedWebView = needWebView, Mode = mode, Missing = new List<ModuleItem>(),
+                WebViewInstaller = Destination(root, files["prereq-webview2"][0].path) };
+            if (!verifyAll && TryReady(root, needWebView, mode, token)) return result;
+            var stamps = new List<long>();
+            foreach (string id in RequiredModules(needWebView, mode))
+            {
+                token.ThrowIfCancellationRequested();
+                long done = 0;
+                var verified = InstallProgress.Stage(progress, "正在检查目标目录 · " + Names[id], files[id].Sum(e => e.bytes));
+                foreach (var f in files[id])
+                {
+                    string path = Destination(root, f.path), dir = Path.GetDirectoryName(path);
+                    CheckDirectory(dir, dirs);
+                    NoLink(path);
+                    var info = new FileInfo(path);
+                    if (info.Exists && info.Length == f.bytes)
+                    {
+                        long stamp = info.LastWriteTimeUtc.Ticks;
+                        if (SameHash(HashFile(path, token, n => verified(done + n)), f.sha256) && File.GetLastWriteTimeUtc(path).Ticks == stamp)
+                        {
+                            done += f.bytes;
+                            stamps.Add(stamp);
+                            continue;
+                        }
+                    }
+                    var m = manifest.modules[id];
+                    string archive = Path.Combine(starter, m.asset_name);
+                    bool cached = ValidArchive(m, archive, token);
+                    if (!cached && id == "app-core")
+                        throw new InvalidDataException("自带织形程序包缺失或损坏。请重新获取并解压完整 Windows 安装包。");
+                    bool reused = !cached && CanReuse(id, token, progress);
+                    result.Missing.Add(new ModuleItem { Id = id, Name = Names[id],
+                        DownloadBytes = cached || reused ? 0 : m.size_bytes, UseBundled = cached, ReuseInstalled = reused });
+                    break;
+                }
+            }
+            if (result.Missing.Count == 0 && File.Exists(receipt)) RememberVerified(root, needWebView, mode, stamps);
+            return result;
+        }
+
+        static void Publish(string staged, string dest)
+        {
+            CheckAncestors(Path.GetDirectoryName(dest));
+            Directory.CreateDirectory(Path.GetDirectoryName(dest));
+            NoLink(dest);
+            if (File.Exists(dest)) File.Replace(staged, dest, null);
+            else File.Move(staged, dest);
+        }
+
+        static Uri DownloadUri(ReleaseModule m)
+        {
+            var uri = new Uri(m.download_url, UriKind.Absolute);
+            // A loopback feed permits an isolated offline acceptance test without credentials or external traffic.
+            if (uri.Scheme == "http" && uri.IsLoopback && String.IsNullOrEmpty(uri.UserInfo)) return uri;
+            if (uri.Scheme == "https" && uri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase)
+                && uri.IsDefaultPort && String.IsNullOrEmpty(uri.UserInfo)
+                && uri.AbsolutePath.StartsWith("/Wunsch2048/Formloom/releases/download/", StringComparison.OrdinalIgnoreCase)) return uri;
+            throw new InvalidDataException("组件下载地址不属于织形的发布渠道。");
+        }
+
+        sealed class DownloadProblem : IOException
+        {
+            internal DownloadProblem(string name, Exception cause)
+                : base("下载「" + name + "」中断，请检查网络后点重试。", cause) { }
+        }
+
+        internal static string FailureMessage(Exception error)
+        {
+            for (var cause = error; cause != null; cause = cause.InnerException)
+                if (cause is DownloadProblem) return cause.Message;
+            return error.GetBaseException().Message;
+        }
+
+        static void CopyLimited(Stream input, Stream output, long expected, Action<long> advanced, CancellationToken token, string downloadName = null)
+        {
+            var buffer = new byte[65536];
+            long total = 0;
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                int n;
+                try { n = input.Read(buffer, 0, buffer.Length); }
+                catch (IOException error)
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (downloadName != null) throw new DownloadProblem(downloadName, error);
+                    throw;
+                }
+                if (n == 0) break;
+                total = checked(total + n);
+                if (total > expected) throw new InvalidDataException("组件大小与便携版清单不一致。");
+                output.Write(buffer, 0, n);
+                if (advanced != null) advanced(total);
+            }
+            if (total != expected) throw new EndOfStreamException("组件下载或解压不完整，请重试。");
+        }
+
+        internal static void Download(ReleaseModule m, string output, Action<long> advanced, CancellationToken token)
+        {
+            string name;
+            if (m.id == null || !Names.TryGetValue(m.id, out name)) name = "组件";
+            try { DownloadFile(m, output, advanced, token, name); }
+            catch (HttpRequestException e) { token.ThrowIfCancellationRequested(); throw new DownloadProblem(name, e); }
+            catch (WebException e) { token.ThrowIfCancellationRequested(); throw new DownloadProblem(name, e); }
+            catch (EndOfStreamException e) { throw new DownloadProblem(name, e); }
+            catch (OperationCanceledException e) { token.ThrowIfCancellationRequested(); throw new DownloadProblem(name, e); }
+            catch (TimeoutException e) { throw new DownloadProblem(name, e); }
+        }
+
+        static void DownloadFile(ReleaseModule m, string output, Action<long> advanced, CancellationToken token, string name)
+        {
+            var uri = DownloadUri(m);
+            bool pinModelRedirects = m.id == "ai-models" && !uri.IsLoopback;
+            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            using (var handler = new HttpClientHandler { UseProxy = !uri.IsLoopback, UseDefaultCredentials = false,
+                AllowAutoRedirect = !pinModelRedirects })
+            using (var client = new HttpClient(handler))
+            {
+                client.Timeout = TimeSpan.FromMinutes(30);
+                client.DefaultRequestHeaders.UserAgent.ParseAdd("Formloom-Portable/1.2");
+                using (var response = DownloadResponse(client, uri, token, pinModelRedirects))
+                {
+                    response.EnsureSuccessStatusCode();
+                    var finalUri = response.RequestMessage.RequestUri;
+                    if (!uri.IsLoopback && finalUri.Scheme != "https")
+                        throw new InvalidDataException("组件下载未使用安全连接。");
+                    if (response.Content.Headers.ContentLength.HasValue && response.Content.Headers.ContentLength.Value != m.size_bytes)
+                        throw new InvalidDataException("服务器返回的组件长度与便携版清单不符。");
+                    using (var stream = response.Content.ReadAsStreamAsync().GetAwaiter().GetResult())
+                    using (var active = CancellationTokenSource.CreateLinkedTokenSource(token))
+                    using (var stop = active.Token.Register(stream.Dispose))
+                    using (var outFile = new FileStream(output, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    {
+                        active.CancelAfter(TimeSpan.FromSeconds(90));
+                        try
+                        {
+                            CopyLimited(stream, outFile, m.size_bytes, n => {
+                                active.CancelAfter(TimeSpan.FromSeconds(90));
+                                advanced(n);
+                            }, active.Token, name);
+                        }
+                        catch (Exception)
+                        {
+                            token.ThrowIfCancellationRequested();
+                            if (active.IsCancellationRequested) throw new TimeoutException("组件下载长时间没有响应，请检查网络后重试。");
+                            throw;
+                        }
+                    }
+                }
+            }
+        }
+
+        internal static bool OfficialModelDownload(Uri uri)
+        {
+            return uri != null && uri.IsAbsoluteUri && uri.Scheme == "https" && uri.IsDefaultPort &&
+                String.IsNullOrEmpty(uri.UserInfo) &&
+                (uri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase) ||
+                 uri.Host.Equals("release-assets.githubusercontent.com", StringComparison.OrdinalIgnoreCase) ||
+                 uri.Host.Equals("objects.githubusercontent.com", StringComparison.OrdinalIgnoreCase));
+        }
+
+        static HttpResponseMessage DownloadResponse(HttpClient client, Uri uri, CancellationToken token, bool pinModelRedirects)
+        {
+            for (int hop = 0; hop < 6; hop++)
+            {
+                if (pinModelRedirects && !OfficialModelDownload(uri))
+                    throw new InvalidDataException("模型包下载跳转不属于织形的官方发布渠道。");
+                var response = client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, token).GetAwaiter().GetResult();
+                int status = (int)response.StatusCode;
+                if (!pinModelRedirects || status < 300 || status >= 400 || response.Headers.Location == null)
+                    return response;
+                using (response)
+                    uri = new Uri(uri, response.Headers.Location);
+            }
+            throw new InvalidDataException("模型包下载跳转次数过多。");
+        }
+
+        internal static void ExpandTo(Stream input, string destination, long size, CancellationToken token, Action<long> advanced = null)
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(destination));
+                using (var output = new FileStream(destination, FileMode.CreateNew))
+                    CopyLimited(input, output, size, advanced, token);
+            }
+            catch (PathTooLongException)
+            {
+                throw new IOException("组件展开后的路径太长。请把组件目录选在更接近盘符的位置。");
+            }
+            catch (DirectoryNotFoundException)
+            {
+                if (destination.Length >= 260)
+                    throw new IOException("组件展开后的路径太长。请把组件目录选在更接近盘符的位置。");
+                throw;
+            }
+        }
+
+        void Stage(ReleaseModule module, string archive, string scratch, CancellationToken token, Action<long> extracted)
+        {
+            var list = files[module.id];
+            if (module.archive_type == "file")
+            {
+                string target = Path.Combine(scratch, list[0].StageName);
+                using (var input = File.OpenRead(archive))
+                    ExpandTo(input, target, list[0].bytes, token, extracted);
+                if (!Matches(target, list[0], token)) throw new InvalidDataException("运行库安装程序校验失败。");
+                return;
+            }
+            var required = list.ToDictionary(e => e.path, StringComparer.Ordinal);
+            long done = 0;
+            using (var zip = ZipFile.OpenRead(archive))
+            {
+                foreach (var z in zip.Entries)
+                {
+                    token.ThrowIfCancellationRequested();
+                    string name = z.FullName.TrimEnd('/');
+                    if (!SafeRelative(name)) throw new InvalidDataException("组件内出现无效路径。");
+                    if (z.FullName.EndsWith("/")) continue;
+                    InventoryEntry e;
+                    if (!required.TryGetValue(name, out e)) continue; // Never unpack unlisted caches or overridden upstream files.
+                    if (z.Length != e.bytes) throw new InvalidDataException("文件大小不匹配：" + name);
+                    string dest = Path.Combine(scratch, e.StageName);
+                    using (var input = z.Open())
+                        ExpandTo(input, dest, e.bytes, token, n => extracted(done + n));
+                    if (!Matches(dest, e, token)) throw new InvalidDataException("文件校验失败：" + name);
+                    done += e.bytes;
+                    required.Remove(name);
+                }
+            }
+            if (required.Count > 0) throw new InvalidDataException("组件内缺少文件：" + required.Keys.First());
+        }
+
+        // Reclaim only our own temporary filenames inside a marked installation transaction.
+        void ClearStage(string root, string relative)
+        {
+            string dir = relative.Length == 0 ? root : Destination(root, relative);
+            if (!Directory.Exists(dir)) return;
+            NoLink(dir);
+            foreach (var entry in new DirectoryInfo(dir).EnumerateFileSystemInfos())
+            {
+                if ((entry.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                string rel = relative.Length == 0 ? entry.Name : relative + "/" + entry.Name;
+                if ((entry.Attributes & FileAttributes.Directory) != 0)
+                {
+                    if (scratchDirs.Contains(rel)) ClearStage(root, rel);
+                }
+                else if (scratchFiles.Contains(rel)) File.Delete(entry.FullName);
+            }
+            if (!Directory.EnumerateFileSystemEntries(dir).Any()) Directory.Delete(dir, false);
+        }
+
+        void Reclaim(string root)
+        {
+            const string prefix = ScratchPrefix;
+            foreach (var dir in new DirectoryInfo(root).EnumerateDirectories(prefix + "*"))
+            {
+                Guid id;
+                if (!Guid.TryParseExact(dir.Name.Substring(prefix.Length), "N", out id)
+                    || (dir.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                try
+                {
+                    string marker = Path.Combine(dir.FullName, "owner");
+                    var info = new FileInfo(marker);
+                    if (!info.Exists || (info.Attributes & FileAttributes.ReparsePoint) != 0
+                        || info.Length > 128 || File.ReadAllText(marker) != "Formloom.Setup/1 " + catalogHash) continue;
+                    ClearStage(dir.FullName, "");
+                    if (!dir.EnumerateFileSystemInfos().Any(e => e.Name != "owner"))
+                    {
+                        File.Delete(marker);
+                        Directory.Delete(dir.FullName, false);
+                    }
+                }
+                catch (IOException) { /* An antivirus or another process may still hold a temporary file. */ }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+
+        public void Apply(InstallPlan plan, Action<InstallProgress> progress, CancellationToken token)
+        {
+            string root = plan.AppFolder;
+            string key;
+            using (var hash = SHA256.Create()) key = Hex(hash.ComputeHash(Encoding.UTF8.GetBytes(root.ToUpperInvariant())));
+            using (var mutex = new Mutex(false, @"Global\Formloom.Portable.Install." + key))
+            {
+                bool held;
+                try { held = mutex.WaitOne(0); } catch (AbandonedMutexException) { held = true; }
+                if (!held) throw new IOException("另一个织形窗口正在使用这个组件目录。");
+                try { ApplyLocked(root, plan.NeedWebView, plan.Mode, progress, token); }
+                finally { mutex.ReleaseMutex(); }
+            }
+        }
+
+        void ApplyLocked(string root, bool needWebView, string mode, Action<InstallProgress> progress, CancellationToken token)
+        {
+            // Keep the public byte counters cumulative across network transfers.
+            // The current local operation has its own counter in bytes or files.
+            long downloaded = 0, networkTotal = 0;
+            var observer = progress;
+            if (observer != null) progress = p => {
+                p.Bytes = downloaded;
+                p.TotalBytes = networkTotal;
+                observer(p);
+            };
+            var plan = Inspect(root, needWebView, mode, token, progress);
+            networkTotal = plan.DownloadBytes;
+            string catalog = Destination(root, "FILES.json");
+            if (plan.Missing.Count == 0 && File.Exists(catalog)) { Reclaim(root); return; }
+            bool known = File.Exists(catalog);
+            if (!known && Directory.Exists(root))
+            {
+                foreach (var e in RequiredModules(needWebView, mode).SelectMany(id => files[id]))
+                {
+                    token.ThrowIfCancellationRequested();
+                    string path = Destination(root, e.path);
+                    if (File.Exists(path) && !Matches(path, e, token))
+                        throw new InvalidDataException("目标目录已有其他内容，无法安全修复，请另选一个新文件夹。");
+                }
+            }
+            CheckAncestors(root);
+            Directory.CreateDirectory(root);
+            Reclaim(root);
+            string scratch = Path.Combine(root, ScratchPrefix + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(scratch);
+            File.WriteAllText(Path.Combine(scratch, "owner"), "Formloom.Setup/1 " + catalogHash);
+            try
+            {
+                if (!known)
+                {
+                    string pin = Path.Combine(scratch, "inventory");
+                    File.Copy(inventoryPath, pin);
+                    Publish(pin, catalog);
+                }
+                foreach (ModuleItem item in plan.Missing)
+                {
+                    token.ThrowIfCancellationRequested();
+                    ReleaseModule module = manifest.modules[item.Id];
+                    string local = Path.Combine(starter, module.asset_name);
+                    bool bundled = item.UseBundled;
+                    bool reused = item.ReuseInstalled;
+                    long need = checked(files[item.Id].Sum(e => e.bytes) + (bundled || reused ? 0 : module.size_bytes));
+                    var drive = new DriveInfo(Path.GetPathRoot(root));
+                    if (drive.IsReady && drive.AvailableFreeSpace < need)
+                        throw new IOException("所选磁盘空间不足以下载和展开" + item.Name + "。");
+                    if (!bundled && !reused)
+                    {
+                        local = Path.Combine(scratch, "download-" + item.Id);
+                        long previous = downloaded;
+                        var status = InstallProgress.Stage(progress, "正在下载" + item.Name, module.size_bytes);
+                        Download(module, local, n => { downloaded = previous + n; status(n); }, token);
+                    }
+                    string stage = Path.Combine(scratch, item.Id);
+                    Directory.CreateDirectory(stage);
+                    if (reused)
+                    {
+                        StageInstalled(item.Id, stage, token, InstallProgress.Stage(progress,
+                            "正在从旧版复制并校验" + item.Name, files[item.Id].Sum(e => e.bytes)));
+                    }
+                    else
+                    {
+                        var verified = InstallProgress.Stage(progress, "正在校验组件包 · " + item.Name, module.size_bytes);
+                        if (!ValidArchive(module, local, token, verified))
+                            throw new InvalidDataException(item.Id == "app-core" ?
+                                "自带织形程序包缺失或损坏。请重新获取并解压完整 Windows 安装包。" :
+                                item.Name + "校验失败，请重试。");
+                        Stage(module, local, stage, token, InstallProgress.Stage(progress,
+                            "正在解包并校验" + item.Name, files[item.Id].Sum(e => e.bytes)));
+                    }
+                    long installed = 0;
+                    var written = InstallProgress.Stage(progress, "正在安装" + item.Name, files[item.Id].Count, true);
+                    foreach (var e in files[item.Id])
+                    {
+                        token.ThrowIfCancellationRequested();
+                        string dest = Destination(root, e.path);
+                        CheckAncestors(Path.GetDirectoryName(dest));
+                        NoLink(dest);
+                        if (!Matches(dest, e, token)) Publish(Path.Combine(stage, e.StageName), dest);
+                        written(++installed);
+                    }
+                    ClearStage(scratch, item.Id);
+                    if (!bundled && !reused) File.Delete(local);
+                }
+                InstallProgress.Stage(progress, "组件已就绪", 0);
+            }
+            finally { Reclaim(root); }
+        }
+    }
+}

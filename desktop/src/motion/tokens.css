@@ -1,0 +1,50 @@
+/* ===== Formloom Unified Motion Tokens (React Bits TS-CSS Refined) ===== */
+:root {
+  --dur-instant: 90ms;
+  --dur-fast: 150ms;
+  --dur-base: 220ms;
+  --dur-slow: 360ms;
+
+  --ease-out-expo: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: cubic-bezier(0.34, 1.42, 0.64, 1);
+  --ease-smooth: cubic-bezier(0.4, 0, 0.2, 1);
+
+  /* Dark-theme default subtle precision light tokens */
+  --rb-spotlight: rgba(255, 255, 255, 0.085);
+  --rb-spotlight-border: rgba(255, 255, 255, 0.14);
+  --rb-glare: rgba(255, 255, 255, 0.18);
+  --rb-shiny-base: rgba(255, 255, 255, 0.42);
+  --rb-shiny-peak: #ffffff;
+  --rb-star: var(--nothing-red, #d71921);
+  --rb-spark: var(--nothing-red, #d71921);
+}
+
+:root[data-theme='light'] {
+  --rb-spotlight: rgba(17, 17, 19, 0.048);
+  --rb-spotlight-border: rgba(17, 17, 19, 0.11);
+  --rb-glare: rgba(255, 255, 255, 0.48);
+  --rb-shiny-base: rgba(24, 24, 27, 0.42);
+  --rb-shiny-peak: #000000;
+  --rb-star: var(--nothing-red, #d71921);
+  --rb-spark: var(--nothing-red, #d71921);
+}
+
+/* Pause heavy orbiting border loops when GPU is saturated, but keep lightweight text shimmer alive */
+:root[data-gpu-busy='true'] .rb-star-border::before {
+  animation-play-state: paused !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fl-motion-enter,
+  .fl-motion-pop,
+  .rb-animated-item,
+  .rb-shiny-text,
+  .rb-star-border::before {
+    animation: none !important;
+  }
+  .rb-glare-hover::after,
+  .rb-spotlight-card::before {
+    transition: none !important;
+    display: none !important;
+  }
+}

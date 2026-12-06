@@ -1,0 +1,31 @@
+<svg style="height:14px;width:auto;display:block" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386.8 70" fill="none">
+  <g>
+    <rect x="17.00" y="17.00" width="9.00" height="45.00" fill="currentColor" />
+    <rect x="26.00" y="8.00" width="18.00" height="9.00" fill="currentColor" />
+    <rect x="8.00" y="26.00" width="27.00" height="9.00" fill="currentColor" />
+    <rect x="61.55" y="26.00" width="18.00" height="9.00" fill="currentColor" />
+    <rect x="61.55" y="53.00" width="18.00" height="9.00" fill="currentColor" />
+    <rect x="52.55" y="35.00" width="9.00" height="18.00" fill="currentColor" />
+    <rect x="79.55" y="35.00" width="9.00" height="18.00" fill="currentColor" />
+    <rect x="101.60" y="26.00" width="9.00" height="36.00" fill="currentColor" />
+    <rect x="110.60" y="26.00" width="18.00" height="9.00" fill="currentColor" />
+    <rect x="141.65" y="35.00" width="9.00" height="27.00" fill="currentColor" />
+    <rect x="150.65" y="26.00" width="18.00" height="9.00" fill="currentColor" />
+    <rect x="168.65" y="35.00" width="9.00" height="27.00" fill="currentColor" />
+    <rect x="177.65" y="26.00" width="18.00" height="9.00" fill="currentColor" />
+    <rect x="195.65" y="35.00" width="9.00" height="27.00" fill="currentColor" />
+    <rect x="217.70" y="8.00" width="9.00" height="54.00" fill="currentColor" />
+    <rect x="248.75" y="26.00" width="18.00" height="9.00" fill="currentColor" />
+    <rect x="248.75" y="53.00" width="18.00" height="9.00" fill="currentColor" />
+    <rect x="239.75" y="35.00" width="9.00" height="18.00" fill="currentColor" />
+    <rect x="275.75" y="26.00" width="18.00" height="9.00" fill="currentColor" />
+    <rect x="275.75" y="53.00" width="18.00" height="9.00" fill="currentColor" />
+    <rect x="293.75" y="35.00" width="9.00" height="18.00" fill="currentColor" />
+    <rect x="315.80" y="35.00" width="9.00" height="27.00" fill="currentColor" />
+    <rect x="324.80" y="26.00" width="18.00" height="9.00" fill="currentColor" />
+    <rect x="342.80" y="35.00" width="9.00" height="27.00" fill="currentColor" />
+    <rect x="351.80" y="26.00" width="18.00" height="9.00" fill="currentColor" />
+    <rect x="369.80" y="35.00" width="9.00" height="27.00" fill="currentColor" />
+    <rect x="266.75" y="35.00" width="9.00" height="18.00" fill="var(--nothing-red)" />
+  </g>
+</svg>

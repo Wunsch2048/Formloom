@@ -1,0 +1,33 @@
+{
+  "name": "formloom-desktop",
+  "private": true,
+  "version": "1.6.1",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 1420 --strictPort",
+    "build": "tsc --noEmit && vite build",
+    "tauri": "tauri",
+    "desktop": "tauri dev",
+    "release": "tauri build --no-bundle"
+  },
+  "dependencies": {
+    "@fontsource-variable/doto": "^5.2.0",
+    "@fontsource-variable/inter": "^5.2.0",
+    "@fontsource-variable/noto-sans-sc": "5.3.1",
+    "@tauri-apps/api": "^2.8.0",
+    "fflate": "^0.8.2",
+    "react": "^19.1.1",
+    "react-dom": "^19.1.1",
+    "three": "^0.180.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.8.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@types/three": "^0.180.0",
+    "@vitejs/plugin-react": "^4.6.0",
+    "playwright": "^1.55.0",
+    "typescript": "^5.9.0",
+    "vite": "^6.3.6"
+  }
+}

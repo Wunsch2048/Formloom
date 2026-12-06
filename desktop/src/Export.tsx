@@ -1,0 +1,718 @@
+import { Choice, Info, SelectMenu } from './controls'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { api, bytes, blobUrl, openExportFolder, readExportBundle, saveFile, selectDeliveryDestination } from './api'
+import { persist, recall, useApp } from './store'
+import { Switch } from './ui'
+import { CountUp, onSpotlightMove, triggerClickSpark } from './motion/MotionPrimitives'
+import { asBase64, faceNames, fileName, prepareExport } from './deliveryPack'
+import type { Card } from './deliveryPack'
+import { EXPORT_FORMAT_LABELS, saveFormattedBundle, useExportFormat } from './exportFormat'
+import { openDocument, validName } from './editorModel'
+import { useModalFocus } from './useModalFocus'
+import type { Data, DeliveryItem, Side } from './types'
+import './editorDelivery.css'
+import { deliveryReason } from './errorMessages'
+
+const sideOrder = Object.keys(faceNames) as Side[]
+const msg = (e: unknown) => (e instanceof Error ? e.message : String(e))
+const projectUrl = (p: Data) => '/projects/' + p.id
+function previewSource(c: Card) {
+  if ((c.meta?.splitId || c.meta?.vehicleSurface) && c.preview) return c.preview
+  if (c.meta?.splitId || (c.faceExport && c.source) || c.kind === 'pack')
+    return ''
+  if (c.preview) return c.preview
+  if (c.source?.kind === 'module_c')
+    return '/module-c/jobs/' + c.source.job + '/readback-320.png'
+  return ''
+}
+
+async function fitVisiblePreview(data: Uint8Array) {
+  const bitmap = await createImageBitmap(new Blob([new Uint8Array(data)]))
+  try {
+    const canvas = document.createElement('canvas')
+    canvas.width = bitmap.width
+    canvas.height = bitmap.height
+    const draw = canvas.getContext('2d')
+    if (!draw) return null
+    draw.drawImage(bitmap, 0, 0)
+    const { data: rgba } = draw.getImageData(0, 0, canvas.width, canvas.height)
+    let x0 = bitmap.width, y0 = bitmap.height, x1 = 0, y1 = 0
+    for (let y = 0; y < bitmap.height; y++) for (let x = 0; x < bitmap.width; x++) {
+      if (!rgba[(y * bitmap.width + x) * 4 + 3]) continue
+      x0 = Math.min(x0, x); y0 = Math.min(y0, y)
+      x1 = Math.max(x1, x + 1); y1 = Math.max(y1, y + 1)
+    }
+    if (x1 <= x0 || y1 <= y0 || (x0 === 0 && y0 === 0 && x1 === bitmap.width && y1 === bitmap.height)) return null
+    const w = x1 - x0, h = y1 - y0, pad = Math.ceil(Math.max(w, h) * 0.08)
+    canvas.width = w + pad * 2
+    canvas.height = h + pad * 2
+    draw.drawImage(bitmap, x0, y0, w, h, pad, pad, w, h)
+    return await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/png'))
+  } finally {
+    bitmap.close()
+  }
+}
+
+function Thumbnail({ card, active }: { card: Card; active: boolean }) {
+  const [url, setUrl] = useState(''),
+    [issue, setIssue] = useState(''),
+    [surfaceWarning, setSurfaceWarning] = useState(''),
+    [fitted, setFitted] = useState(''),
+    [fullFrame, setFullFrame] = useState(false),
+    src = previewSource(card)
+  const isCrop = !!card.meta?.splitId
+  useEffect(() => {
+    setUrl('')
+    setIssue('')
+    setSurfaceWarning('')
+    setFitted('')
+    setFullFrame(false)
+    if (!active) return
+    let alive = true,
+      own = '', fitUrl = ''
+    if (!src) {
+      if (card.meta?.document || card.source)
+        (card.meta?.document
+          ? openDocument(card.meta.document).then((d) => {
+            const scale = 320 / Math.max(d.canvas.width, d.canvas.height)
+            return bytes('/editor/documents/' + d.id + '/preview', {
+              revision: d.revision,
+              canvas: {
+                ...d.canvas,
+                width: Math.max(1, Math.round(d.canvas.width * scale)),
+                height: Math.max(1, Math.round(d.canvas.height * scale)),
+              },
+            })
+          })
+          : bytes('/editor/documents/source-preview', { source: card.source })
+        )
+          .then((data) => {
+            if (alive) {
+              own = blobUrl(data)
+              setUrl(own)
+            }
+          })
+          .catch((e) => {
+            if (alive) setIssue(msg(e))
+          })
+      return () => {
+        alive = false
+        if (own) URL.revokeObjectURL(own)
+      }
+    }
+    if (src.startsWith('blob:') || src.startsWith('data:')) {
+      setUrl(src)
+      return
+    }
+    if (!src.startsWith('/')) {
+      setIssue('预览尚未发布')
+      return
+    }
+    const image = card.faceExport && card.meta?.vehicleSurface
+      ? api(src + '&details=true').then(result => {
+          if (alive && result.status === 'manual') setSurfaceWarning(result.note)
+          return Uint8Array.from(atob(result.png_base64), c => c.charCodeAt(0))
+        })
+      : bytes(src)
+    image
+      .then(async (data) => {
+        const fit = isCrop && alive ? await fitVisiblePreview(data).catch(() => null) : null
+        if (alive) {
+          own = blobUrl(data)
+          setUrl(own)
+          if (fit) {
+            fitUrl = URL.createObjectURL(fit)
+            setFitted(fitUrl)
+          }
+        }
+      })
+      .catch((e) => {
+        if (alive) setIssue(msg(e))
+      })
+    return () => {
+      alive = false
+      if (own) URL.revokeObjectURL(own)
+      if (fitUrl) URL.revokeObjectURL(fitUrl)
+    }
+  }, [
+    src,
+    active,
+    isCrop,
+    card.kind,
+    card.meta?.document,
+    card.meta?.revision,
+    card.meta?.version,
+  ])
+  return (
+    <div className="exp-thumb">
+      {url ? (
+        <img
+          src={fitted && !fullFrame ? fitted : url}
+          alt={card.label}
+          onError={() => {
+            setUrl('')
+            setIssue('预览已过期')
+          }}
+        />
+      ) : (
+        <span className="section-meta" data-tooltip={issue}>
+          {issue ? '预览不可用' : src ? '正在载入' : '暂无预览'}
+        </span>
+      )}
+      {fitted && <button type="button" className="btn-secondary fl-exp-frame-toggle" aria-pressed={fullFrame}
+        onClick={() => setFullFrame(value => !value)}>{fullFrame ? '查看成品' : '查看摆位'}</button>}
+      {surfaceWarning && <span className="fl-surface-badge" title={surfaceWarning}>手工摆位 · 遮挡待核</span>}
+    </div>
+  )
+}
+function faceCards(project: Data | null, pre: Data | null): Card[] {
+  if (!project || !pre || pre.project !== project.id || pre.revision !== project.revision) return []
+  const modified = !!project.vehicle?.appearance || !!(project.vehicle?.kit && project.vehicle.kit !== 'stock')
+  return sideOrder.flatMap((side) => {
+    const f = pre.faces[side],
+      face = project.faces[side]
+    if (!f || f.status === 'empty' || f.delivery_removed) return []
+    const markOnly = !f.asset_id && face.marks?.[0],
+      m = markOnly ? face.marks[0] : null
+    return [
+      {
+        id: 'face:' + project.id + ':' + side,
+        kind: 'face',
+        project: project.id,
+        side,
+        label: faceNames[side],
+        layers: (f.editable_group_layers ?? 0) + (f.mark_layers ?? 0),
+        blocked:
+          f.status === 'ready'
+            ? undefined
+            : (f.reasons ?? [])
+                .map(deliveryReason)
+                .join('、') || '等待预检',
+        source:
+          f.status === 'ready' && !m
+            ? { kind: 'project_face', project: project.id, side }
+            : undefined,
+        preview: modified && f.status === 'ready'
+          ? projectUrl(project) + '/faces/' + side + '/delivery-preview?revision=' + project.revision
+          : m
+          ? '/vinyl-library/' +
+            [m.account, m.slot, m.source_revision]
+              .map(encodeURIComponent)
+              .join('/') +
+            '/thumbnail'
+          : '',
+        meta: { revision: project.revision, vehicleSurface: modified, delivery: f.delivery_identity },
+        faceExport: true,
+      } as Card,
+    ]
+  })
+}
+function historyLabel(row: Data) {
+  return Object.entries(row.face_layers ?? {})
+    .map(([s, n]) => (faceNames[s as Side] ?? s) + ' ' + n + ' 层')
+    .join(' · ')
+}
+
+const historyClock = new Intl.DateTimeFormat('zh-CN', {
+  year: 'numeric', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+})
+function manifestTime(row: Data) {
+  if (typeof row.manifest_mtime !== 'number') return null
+  const date = new Date(row.manifest_mtime * 1000)
+  return Number.isFinite(date.getTime()) ? date : null
+}
+
+type WriteOptions = { accounts: { account: string; profile: string; label?: string }[]; message?: string; close_game?: boolean }
+type WrittenGroup = { name: string; layers: number; slot: string; status: 'written' | 'existing' | 'failed'; archived: boolean; error?: string }
+
+export function Delivery() {
+  const { project, settings, items, removedItems, page, setProject, notify, go, mutateProject, removeItem } = useApp()
+  const [pendingRemoval, setPendingRemoval] = useState<Card | null>(null)
+  const removalDialog = useRef<HTMLDivElement>(null)
+  useModalFocus(removalDialog, pendingRemoval !== null, () => setPendingRemoval(null))
+  const [merge, setMerge] = useState(false),
+    [name, setName] = useState('Formloom'),
+    [excluded, setExcluded] = useState<Set<string>>(new Set())
+  const [exportFormat, setExportFormat] = useExportFormat()
+  const [pre, setPre] = useState<Data | null>(null),
+    [recipe, setRecipe] = useState<Data | null>(null),
+    [history, setHistory] = useState<Data[]>([]),
+    [stamp, refresh] = useState(0)
+  const [busy, setBusy] = useState(false),
+    [loading, setLoading] = useState(false),
+    [error, setError] = useState(''),
+    [recent, setRecent] = useState(''),
+    [surfaceNote, setSurfaceNote] = useState('')
+  const showing = useRef<string | undefined>(undefined)
+  const working = useRef(false)
+  const [options, setOptions] = useState<WriteOptions>()
+  const [account, setAccount] = useState(() => recall<string>('deliveryAccount', ''))
+  const accountUnavailable = !!account && !!options && !options.accounts.some(row => row.account === account)
+  const accountMenu = !!options?.accounts.length && (options.accounts.length > 1 || accountUnavailable)
+  function chooseAccount(value: string) {
+    setAccount(value)
+    persist('deliveryAccount', value)
+    setError('')
+  }
+  const [lastWrite, setLastWrite] = useState<{ account: string; groups: WrittenGroup[] }>()
+  const targetAccount = account || (options?.accounts.length === 1 ? options.accounts[0].account : '')
+  const written = !accountUnavailable && lastWrite?.account === targetAccount ? lastWrite.groups : []
+  useEffect(() => {
+    if (page !== '05') return
+    let live = true
+    api<WriteOptions>('/vinyl-library/write-options').then(value => {
+      if (live) setOptions(value)
+    }).catch(error => { if (live) setOptions({ accounts: [], message: msg(error) }) })
+    return () => { live = false }
+  }, [page])
+
+  useEffect(() => {
+    if (page !== '05') return
+    let live = true
+    if (showing.current !== project?.id) {
+      showing.current = project?.id
+      setPre(null)
+      setRecipe(null)
+      setHistory([])
+      setError('')
+    }
+    if (!project) {
+      setLoading(false)
+      return
+    }
+    const root = projectUrl(project)
+    setLoading(true)
+    Promise.all([
+      api(root + '/export-preflight?revision=' + project.revision),
+      api(root + '/paint-recipe'),
+      api(root + '/exports'),
+    ])
+      .then(([p, c, h]) => {
+        if (live) {
+          setPre(p)
+          setRecipe(c)
+          setHistory(h.items ?? [])
+        }
+      })
+      .catch((e) => {
+        if (live) {
+          setError(msg(e))
+          if ((e as Data)?.status === 409)
+            void api(root)
+              .then((fresh) => {
+                if (live) setProject(fresh)
+              })
+              .catch(() => {})
+        }
+      })
+      .finally(() => {
+        if (live) setLoading(false)
+      })
+    return () => {
+      live = false
+    }
+  }, [project?.id, project?.revision, page, stamp])
+  useEffect(() => {
+    setExcluded(new Set())
+    setPendingRemoval(null)
+    setRecent('')
+    setSurfaceNote('')
+    setLastWrite(undefined)
+  }, [project?.id])
+  const cards = useMemo<Card[]>(() => {
+    const others = (items as DeliveryItem[]).filter(
+        (item) =>
+          !removedItems.has(item.id) &&
+          (!item.project || item.project === project?.id) &&
+          (!item.meta?.splitId || project?.removed_split_deliveries?.[item.meta.splitId]?.[item.meta.section] !== item.source?.job) &&
+          (item.kind !== 'face' || !!item.meta?.splitId),
+      ),
+      splitSides = new Set(
+        others.filter((item) => item.meta?.splitId && item.side).map((item) => item.side),
+      ),
+      faces = faceCards(project, pre).filter(
+        (card) => !card.blocked || !splitSides.has(card.side),
+      )
+    return [...faces, ...others].map((item: Card) =>
+      item.layers > settings.safeLimit
+        ? {
+            ...item,
+            blocked:
+              item.layers + ' / ' + settings.safeLimit + ' 层，超过安全上限',
+          }
+        : item,
+    )
+  }, [project, pre, items, removedItems, settings.safeLimit])
+  async function confirmRemoval(card: Card) {
+    if (working.current || busy) return
+    working.current = true
+    setBusy(true)
+    try {
+      if (card.faceExport) {
+        if (!project || !card.meta || project.id !== card.project || project.revision !== card.meta.revision)
+          throw Error('工程已更新，请重新选择')
+        await mutateProject(projectUrl(project) + '/faces/' + card.side + '/remove-delivery', {
+          delivery: card.meta.delivery,
+        })
+      } else if (card.meta?.splitId) {
+        if (!project || project.id !== card.project) throw Error('工程已切换，请重新选择')
+        await mutateProject(projectUrl(project) + '/remove-split-delivery', {
+          split: card.meta.splitId, section: card.meta.section, job: card.source?.job,
+        })
+      } else removeItem(card.id)
+      setPendingRemoval(null)
+      notify('已从导出移除「' + card.label + '」')
+    } catch (error) {
+      notify(msg(error))
+    } finally {
+      working.current = false
+      setBusy(false)
+    }
+  }
+  const selected = cards.filter((c) => !excluded.has(c.id) && !c.blocked),
+    layers = selected.reduce((a, c) => a + c.layers, 0),
+    tooMany = merge && layers > settings.safeLimit
+  const nameOK =
+    !merge
+      ? !!name.trim() && !/[\x00-\x1F]/.test(name)
+      : validName(name)
+  const enabled =
+    !loading &&
+    !busy &&
+    selected.length > 0 &&
+    !tooMany &&
+    nameOK &&
+    (!merge || layers >= 3)
+  const run = async (fn: () => Promise<void>, refreshHistory = false) => {
+    if (working.current) return
+    working.current = true
+    setBusy(true)
+    setError('')
+    try {
+      await fn()
+    } catch (e) {
+      setError(msg(e))
+      if ((e as Data)?.status === 409 && project) {
+        try {
+          setProject(await api(projectUrl(project)))
+        } catch {}
+      }
+    } finally {
+      working.current = false
+      setBusy(false)
+      if (refreshHistory) refresh((x) => x + 1)
+    }
+  }
+  const exportNow = () =>
+    void run(async () => {
+      if (!enabled) return
+      const ticket = await selectDeliveryDestination(fileName(name) + (exportFormat === 'zip' ? '.zip' : ''))
+      if (ticket == null) return
+      const output = await prepareExport(
+        selected,
+        project,
+        merge,
+        name,
+        settings.safeLimit,
+        setProject,
+      )
+      const saved = await saveFormattedBundle(output.name, output.zip, exportFormat, false, ticket)
+      if (saved.path) {
+        setRecent(saved.path)
+        setSurfaceNote(output.notes.join(' '))
+        const extraNote = exportFormat !== 'zip' && saved.count > 1 ? `（${saved.count} 组已打包为 ZIP）` : ''
+        const rasterNote = saved.rasterized > 0 ? ` · ${saved.rasterized} 组 SVG 内嵌原生位图` : ''
+        notify(`已导出 ${selected.length} 项 · ${layers} 层${extraNote}${rasterNote}`)
+      }
+    }, true)
+  const writeNow = () => void run(async () => {
+    if (!enabled) return
+    setLastWrite(undefined)
+    const selectedAccount = targetAccount
+    const targets = await api<WriteOptions>('/vinyl-library/write-options')
+    setOptions(targets)
+    if (targets.message) throw Error(targets.message)
+    if (selectedAccount && !targets.accounts.some(row => row.account === selectedAccount))
+      throw Error('所选游戏账号已不可用，请重新选择')
+    if (!selectedAccount) throw Error('请核对要写入的游戏账号后重试')
+    const output = await prepareExport(selected, project, merge, name, settings.safeLimit, setProject)
+    if (output.zip.byteLength > 64 * 1024 * 1024) throw Error('图组包超过 64 MB，请分批写入')
+    const result = await api<{ groups: WrittenGroup[] }>('/vinyl-library/write-selected', {
+      account: selectedAccount, data_base64: asBase64(output.zip),
+    })
+    setLastWrite({ account: selectedAccount, groups: result.groups })
+    const added = result.groups.filter(group => group.status === 'written').length
+    const failed = result.groups.filter(group => group.status === 'failed').length
+    const existing = result.groups.length - added - failed
+    notify([added ? `已写入 ${added} 组` : '', existing ? `已有 ${existing} 组` : '', failed ? `${failed} 组未写入` : ''].filter(Boolean).join(' · '))
+  }, true)
+  const openHistory = (row: Data, action: 'folder' | 'download') =>
+    void run(async () => {
+      if (!project) return
+      // The detail endpoint verifies original hashes and registers this exact directory with the host.
+      const h = await api(projectUrl(project) + '/exports/' + row.id)
+      if (action === 'folder') {
+        await openExportFolder(h.folder)
+        return
+      }
+      const saved = await saveFile(
+        'Formloom-r' + h.project_revision + '-' + row.id.slice(0, 8) + '.zip',
+        await readExportBundle(h.folder),
+      )
+      if (saved) {
+        setRecent(saved)
+        setSurfaceNote(h.vehicle_surface?.note || (h.appearance ? '请按包内各车面的摆位说明在游戏中核对。' : ''))
+        notify('历史交付已下载')
+      }
+    })
+  function toggle(card: Card) {
+    if (busy || card.blocked) return
+    setExcluded((v) => {
+      const copy = new Set(v)
+      if (copy.has(card.id)) copy.delete(card.id)
+      else copy.add(card.id)
+      return copy
+    })
+  }
+  return (
+    <div className="m05-grid">
+      <section className="panel export-stage">
+        <div className="section-head">
+          <span className="section-title">即将导入内容预览</span>
+          <span className={'badge ' + (tooMany ? 'fl-ed-danger' : 'ok')}>
+            已选 {selected.length} 项 · <CountUp value={layers} /> 层
+          </span>
+        </div>
+        <div className="export-cards">
+          {cards.map((card) => (
+            <div
+              className={
+                'exp-card' +
+                (card.meta?.splitId ? ' is-vehicle-crop' : '') +
+                (!card.blocked ? ' rb-spotlight-card' : '') +
+                (!excluded.has(card.id) && !card.blocked ? ' checked' : '')
+              }
+              key={card.id}
+              onPointerMove={card.blocked ? undefined : onSpotlightMove}
+            >
+              <Thumbnail card={card} active={page === '05' && !card.blocked} />
+              <div className="fl-exp-foot">
+                <div className="fl-exp-label" tabIndex={0} data-tooltip={card.label}>
+                  <strong>{card.label}</strong>
+                  <span className="dot-num section-meta">
+                    {card.blocked || card.layers + ' 层'}
+                  </span>
+                </div>
+                {card.faceExport && card.side && pre?.faces[card.side]?.adoptable_job && (
+                  <button type="button" className="btn-primary" disabled={busy}
+                    onClick={async () => {
+                      setBusy(true)
+                      try {
+                        const job = pre.faces[card.side!].adoptable_job
+                        await mutateProject(projectUrl(project!) + '/faces/' + card.side + '/adopt', {job_id:job})
+                        notify('已采用成品')
+                      } catch (error) { notify(msg(error)) }
+                      finally { setBusy(false) }
+                    }}>立即采用</button>
+                )}
+                <div className="fl-exp-card-actions">
+                  <Switch
+                    label={'选择' + card.label}
+                    checked={!excluded.has(card.id) && !card.blocked}
+                    disabled={!!card.blocked || busy}
+                    onChange={() => toggle(card)}
+                  />
+                  {(!card.blocked || !card.faceExport || !!card.source) && <button
+                    type="button" className="sys-icon-btn" disabled={busy}
+                    aria-label={'移除' + card.label} data-tooltip="从导出移除"
+                    onClick={() => setPendingRemoval(card)}>
+                    <svg aria-hidden="true" viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.5">
+                      <path d="M4 5.5h12M8 5.5V3.7h4v1.8M6 5.5l.6 10h6.8l.6-10M9 8.5v4.5m2-4.5v4.5" />
+                    </svg>
+                  </button>}
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+        {pendingRemoval && <div className="fl-scrim" onClick={() => { if (!busy) setPendingRemoval(null) }}>
+          <div ref={removalDialog} className="panel fl-confirm" role="alertdialog" aria-modal="true"
+            aria-label="从导出移除" onClick={event => event.stopPropagation()}>
+            <strong>移除「{pendingRemoval.label}」？</strong>
+            <span className="section-meta">{pendingRemoval.project ? '会从当前工程的导出清单移除此项。' : '会从本次导出清单移除此项。'}
+              已另存的 ZIP、游戏槽位和图库归档将保留。</span>
+            <div className="fl-exp-card-actions">
+              <button type="button" className="btn-secondary" disabled={busy} onClick={() => setPendingRemoval(null)}>取消</button>
+              <button type="button" className="btn-primary fl-btn-danger" disabled={busy}
+                onClick={() => void confirmRemoval(pendingRemoval)}>移除</button>
+            </div>
+          </div>
+        </div>}
+        {!cards.length && (
+          <div className="fl-exp-empty">
+            {loading ? '正在预检工程' : '暂无可导出的成品'}
+          </div>
+        )}
+        <div className="divider fl-ed-last" />
+        <div className="section-head">
+          <span className="section-title fl-help-label">整车 HSV 喷漆参考 <Info text="依次显示色相、饱和度和明度，值为 0–1。" /></span>
+        </div>
+        <div className="exp-hsv-strip">
+          {(recipe?.colors ?? []).map((c: Data) => (
+            <div
+              key={c.role}
+              className="exp-hsv-item"
+              data-tooltip={c.use + ' · ' + c.hex}
+            >
+              <i className="exp-hsv-dot" style={{ background: c.hex }} />
+              <div>
+                <strong>{c.label}</strong>
+                <span className="dot-num section-meta">
+                  {[c.hsv.h, c.hsv.s, c.hsv.v]
+                    .map((v) => Number(v).toFixed(2))
+                    .join(' / ')}
+                </span>
+              </div>
+            </div>
+          ))}
+        </div>
+        {!recipe?.colors?.length && (
+          <div className="fl-ed-actions">
+            <span className="section-meta">尚未绑定工程五色卡</span>
+            {project && (
+              <button className="btn-secondary" onClick={() => go('02')}>
+                去抠图配色
+              </button>
+            )}
+          </div>
+        )}
+      </section>
+      <aside className="panel inspector">
+        <div className="section-head">
+          <span className="section-title">导出设置</span>
+        </div>
+        <div className="ctrl-card">
+          <span className="ctrl-label fl-help-label">图组打包 <Info text="图组包包含可编辑图组和摆位清单。" /></span>
+              <div className="toggle-row">
+                <span className="ctrl-label">合并为单组导入</span>
+                <Switch
+                  label="合并为单组导入"
+                  checked={merge}
+                  onChange={setMerge}
+                />
+              </div>
+              {merge && (
+                <span
+                  className={'section-meta ' + (tooMany ? 'fl-ed-danger' : '')}
+                >
+                  {layers} / {settings.safeLimit} 层
+                </span>
+              )}
+        </div>
+        <div className="ctrl-card">
+          <label className="ctrl-label" htmlFor="flExportName">
+            {merge ? '容器名称' : '文件名前缀'}
+          </label>
+          <input
+            className="text-input"
+            id="flExportName"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            aria-invalid={!nameOK}
+          />
+          {merge && (
+            <span className={'section-meta ' + (!nameOK ? 'fl-ed-danger' : '')}>
+              {name.length} / 11
+            </span>
+          )}
+        </div>
+        {accountMenu && options && (
+          <div className="ctrl-card">
+            <span className="ctrl-label">游戏账号</span>
+            <SelectMenu aria-label="游戏账号" disabled={busy}
+              value={accountUnavailable ? '' : account} onValueChange={chooseAccount}>
+              <Choice value="" disabled>{accountUnavailable ? '上次账号不可用 · 请选择' : '请选择游戏账号'}</Choice>
+              {options.accounts.map(row => <Choice key={row.account} value={row.account}>{row.label || row.profile}</Choice>)}
+            </SelectMenu>
+          </div>
+        )}
+        {options?.message && (
+          <div className="ctrl-card" role="status">
+            <span className="section-meta">{options.message}</span>
+            {!options.close_game && <button type="button" className="btn-secondary" onClick={() => go('settings')}>打开设置</button>}
+          </div>
+        )}
+        {!!written.length && (
+          <div className="ctrl-card" role="status">
+            <strong className="ctrl-label">上次写入</strong>
+            <ul className="fl-exp-history-list">
+              {written.map((group, index) => <li key={group.slot + '/' + index}>
+                <strong>{group.name} · {group.layers} 层</strong>
+                <span className="fl-exp-history-meta">{group.status === 'written' ? '已写入并备份'
+                  : group.status === 'existing' ? '已在游戏内并备份' : `${group.error}${group.archived ? ' · 已备份' : ''}`}</span>
+              </li>)}
+            </ul>
+          </div>
+        )}
+        <div className="ctrl-card">
+          <span className="ctrl-label">导出归档</span>
+          {recent && <div className="section-meta fl-ed-wrap">{recent}</div>}
+          {recent && surfaceNote && <p className="section-meta" role="status">{surfaceNote}</p>}
+          {history.length > 0 && (
+            <ul className="fl-exp-history-list" aria-label="最近导出记录">
+              {history.slice(0, 5).map((row) => {
+                const date = manifestTime(row)
+                return (
+                  <li key={row.id}>
+                    <strong>{historyLabel(row)}</strong>
+                    <span className="fl-exp-history-meta">
+                      {row.manifest_present ? '已归档' : '清单缺失'} · {row.kind === 'face' ? '单面' : '工程'}
+                      {date && <><span aria-hidden="true"> · </span><time dateTime={date.toISOString()} data-tooltip="交付清单的本机文件时间">{historyClock.format(date)}</time></>}
+                    </span>
+                    <div className="fl-exp-history-actions">
+                      <button type="button" disabled={busy || !row.manifest_present} onClick={() => openHistory(row, 'folder')}>打开目录</button>
+                      <button type="button" disabled={busy || !row.manifest_present} onClick={() => openHistory(row, 'download')}>下载</button>
+                    </div>
+                  </li>
+                )
+              })}
+            </ul>
+          )}
+          {!recent && !history.length && (
+            <span className="section-meta">暂无导出记录</span>
+          )}
+        </div>
+        {error && (
+          <div className="fl-ed-note" role="alert">
+            {error}
+          </div>
+        )}
+        <div className="fl-exp-submit-group">
+          <button
+            type="button"
+            className="btn-primary rb-glare-hover"
+            disabled={!enabled || !options}
+            onClick={(e) => {
+              triggerClickSpark(e)
+              writeNow()
+            }}
+          >
+            <span className="rec-dot" />
+            {busy ? '正在核验交付' : '直接写入游戏'}
+          </button>
+          <div className="fl-exp-file-row">
+            <SelectMenu aria-label="导出文件格式" value={exportFormat} disabled={busy} onValueChange={setExportFormat}>
+              <Choice value="json">{EXPORT_FORMAT_LABELS.json.menu}</Choice>
+              <Choice value="svg">{EXPORT_FORMAT_LABELS.svg.menu}</Choice>
+              <Choice value="zip">{EXPORT_FORMAT_LABELS.zip.menu}</Choice>
+            </SelectMenu>
+            <button type="button" className="btn-secondary" disabled={!enabled} onClick={exportNow}>
+              {EXPORT_FORMAT_LABELS[exportFormat].button}
+            </button>
+          </div>
+        </div>
+      </aside>
+    </div>
+  )
+}

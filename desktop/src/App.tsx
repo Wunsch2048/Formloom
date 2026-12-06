@@ -1,0 +1,2207 @@
+import { version as appVersion } from '../package.json'
+import { TooltipLayer } from './controls'
+import { memo, useEffect, useLayoutEffect, useState, useRef, useCallback, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
+import { getCurrentWindow } from '@tauri-apps/api/window'
+import { listen } from '@tauri-apps/api/event'
+import { invoke } from '@tauri-apps/api/core'
+import { useApp, activeJob, finishedJob, jobState, persist, recall } from './store'
+import { api, saveHostTheme } from './api'
+import { editorProjectsRemovedEvent } from './editorModel'
+import type { Data, Page, ThemeMode, JobRef } from './types'
+import { Seg, Icon } from './ui'
+import { staggerStyle } from './motion/MotionPrimitives'
+import { StatusMark, LoadingIndicator, SwipeRow, type MicroStatus, type SwipeAction } from './motion/MicroPrimitives'
+import { Garage, Generation, StudioTasks } from './Studio'
+import { sideNames } from './Scene'
+import { ResourceImage } from './sceneAssets'
+import { Artwork } from './Artwork'
+import { Marks } from './Marks'
+import { MarkLibrary } from './MarkLibrary'
+import { Delivery } from './Export'
+import { Editor } from './Editor'
+import { Preferences } from './Settings'
+import { markFailure } from './errorMessages'
+import type { UpdateInfo } from './Settings'
+import { DiagnosticButton } from './DiagnosticButton'
+import { useModalFocus } from './useModalFocus'
+import { BootBackdrop } from './BootBackdrop'
+import { Onboarding } from './Onboarding'
+import { nextSplashQuote } from './splashQuotes'
+import { fetchAiModelsStatus } from './aiModels'
+import wordmark from './design/wordmark.svg?raw'
+import splashMark from './design/splash.svg?raw'
+const pages: [Page, string][] = [
+  ['01', '选车排雷'],
+  ['02', '抠图配色'],
+  ['03', '立绘生图'],
+  ['04', '车标字标'],
+  ['05', '打包导出'],
+  ['library', '贴图库'],
+  ['06', '离线编辑器'],
+]
+const pageTitles: Record<Page, string> = {
+  '01': '选车排雷',
+  '02': '抠图配色',
+  '03': '立绘生图',
+  '04': '车标字标',
+  '05': '打包导出',
+  library: '贴图库',
+  '06': '离线编辑器',
+  projects: '工程列表',
+  settings: '设置',
+}
+function RailGlyph({ id }: { id: Page }) {
+  const paths: Record<string, string> = {
+    // 01 选车排雷: 清晰车身轮廓 + 双轮
+    '01': 'M3.2 14.2 5.3 8.8A2.2 2.2 0 0 1 7.3 7.5h9.4a2.2 2.2 0 0 1 2 1.3l2.1 5.4M3 14.2h18v3.1a1.2 1.2 0 0 1-1.2 1.2h-1.2a1.9 1.9 0 0 1-3.8 0H9.2a1.9 1.9 0 0 1-3.8 0H4.2A1.2 1.2 0 0 1 3 17.3v-3.1Zm3.3 1.4h1.4m8.6 0h1.4',
+    // 02 抠图配色: 经典裁剪剪刀
+    '02': 'M6.2 7.5a2.3 2.3 0 1 0 0 .01Zm0 9a2.3 2.3 0 1 0 0 .01ZM8.3 8.9 19.2 16.5M8.3 15.1 19.2 7.5',
+    // 03 立绘生图: AI 星芒生成
+    '03': 'M11.2 3.2 13 8.4l5.2 1.8L13 12l-1.8 5.2L9.4 12 4.2 10.2 9.4 8.4 11.2 3.2Zm6.6 11.6.9 2.5 2.5.9-2.5.9-.9 2.5-.9-2.5-2.5-.9 2.5-.9.9-2.5Z',
+    // 04 车标字标: 盾牌车标徽章 + 中心折徽
+    '04': 'M12 3.2 19 6.2v5.3c0 4.5-3 7.8-7 9.3-4-1.5-7-4.8-7-9.3V6.2l7-3Zm-2.5 9.6 2.5-4.3 2.5 4.3m-4-1.3h3',
+    // 05 打包导出: 托盘向上导出箭头
+    '05': 'M12 15.2V4.2m0 0-3.8 3.8M12 4.2l3.8 3.8M4.5 14.8v3.4a1.8 1.8 0 0 0 1.8 1.8h11.4a1.8 1.8 0 0 0 1.8-1.8v-3.4',
+    // 贴图库: 相册/图片卡片（山峰 + 太阳圆点）
+    library: 'M4.5 5.2h15a1.5 1.5 0 0 1 1.5 1.5v10.6a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.3V6.7a1.5 1.5 0 0 1 1.5-1.5Zm.8 12.1 4.6-4.7 3.1 3.1 2.4-2.4 3.3 4M8.8 9.7a1 1 0 1 0 0 .01Z',
+    // 06 离线编辑器: 铅笔 + 画布底线
+    '06': 'm4.2 16.5 9.8-9.8 3.3 3.3-9.8 9.8H4.2v-3.3Zm11.3-11.3 1.4-1.4a1.7 1.7 0 0 1 2.4 0l.9.9a1.7 1.7 0 0 1 0 2.4l-1.4 1.4M13.5 19.8h6.5',
+  }
+  return (
+    <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d={paths[id] || paths['01']} />
+    </svg>
+  )
+}
+const isTauriEnv = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+const resolved = (mode: ThemeMode) =>
+  mode === 'system'
+    ? document.documentElement.dataset.hostTheme === 'dark' ||
+      (!document.documentElement.dataset.hostTheme && matchMedia('(prefers-color-scheme: dark)').matches)
+      ? 'dark'
+      : 'light'
+    : mode
+function useTheme() {
+  const { settings, setSettings } = useApp()
+  const pos = useRef({ x: window.innerWidth / 2, y: 30 }),
+    active = useRef<ViewTransition | null>(null)
+  const [tone, setTone] = useState(() => resolved(settings.theme))
+  useEffect(() => {
+    function pointer(e: PointerEvent) {
+      pos.current = { x: e.clientX, y: e.clientY }
+    }
+    document.addEventListener('pointerdown', pointer, true)
+    return () => document.removeEventListener('pointerdown', pointer, true)
+  }, [])
+  const apply = useCallback((mode: ThemeMode, animate: boolean) => {
+    const next = resolved(mode),
+      root = document.documentElement
+    root.dataset.themeMode = mode
+    if (root.dataset.theme === next) {
+      setTone(next)
+      return
+    }
+    const update = () => {
+      root.dataset.theme = next
+      root.style.colorScheme = next
+      setTone(next)
+    }
+    if (
+      !animate ||
+      !document.startViewTransition ||
+      matchMedia('(prefers-reduced-motion: reduce)').matches
+    ) {
+      update()
+      return
+    }
+    active.current?.skipTransition()
+    const t = document.startViewTransition(update)
+    active.current = t
+    const { x, y } = pos.current,
+      r = Math.ceil(
+        Math.hypot(Math.max(x, innerWidth - x), Math.max(y, innerHeight - y)),
+      )
+    void t.ready
+      .then(() =>
+        root.animate(
+          {
+            clipPath: [
+              'circle(0px at ' + x + 'px ' + y + 'px)',
+              'circle(' + r + 'px at ' + x + 'px ' + y + 'px)',
+            ],
+          },
+          {
+            duration: 400,
+            easing: 'ease-out',
+            pseudoElement: '::view-transition-new(root)',
+          },
+        ),
+      )
+      .catch(() => {})
+    void t.finished
+      .finally(() => {
+        if (active.current === t) active.current = null
+      })
+      .catch(() => {})
+  }, [])
+  const mounted = useRef(false)
+  useEffect(() => {
+    apply(settings.theme, mounted.current)
+    mounted.current = true
+    const media = matchMedia('(prefers-color-scheme: dark)')
+    const sync = () => {
+      delete document.documentElement.dataset.hostTheme
+      if (settings.theme === 'system') apply('system', true)
+    }
+    media.addEventListener('change', sync)
+    return () => media.removeEventListener('change', sync)
+  }, [settings.theme, apply])
+  return { tone, changeTheme: (theme: ThemeMode) => setSettings({ theme }) }
+}
+const SPLASH_MS = 2800
+const SPLASH_FADE_MS = 520
+const splashSvg = { __html: splashMark }
+const SplashMark = memo(function SplashMark() {
+  return <div className="splash-stage" dangerouslySetInnerHTML={splashSvg} />
+})
+
+function Splash({ tone, motion, manual, ready, done, error, retry, close, skip, passthrough }: {
+  tone: 'dark' | 'light'
+  motion: boolean
+  manual?: boolean
+  ready?: boolean
+  done?: boolean
+  error?: string
+  retry?: () => void
+  close?: () => void
+  skip?: () => void
+  passthrough?: boolean
+}) {
+  type StartupCheck = {
+    kind: 'missing' | 'data' | 'occupied' | 'interrupted' | 'diagnostic'
+    detail: string
+    missing: string[]
+    component_bytes: number
+    cached: boolean
+  }
+  const [quote] = useState(() => nextSplashQuote())
+  const [startupCheck, setStartupCheck] = useState<StartupCheck>()
+  const [repairMessage, setRepairMessage] = useState('')
+  const [repairBusy, setRepairBusy] = useState(false)
+  useEffect(() => {
+    setStartupCheck(undefined)
+    setRepairMessage('')
+  }, [error])
+  const inspectStartup = async () => {
+    setRepairBusy(true)
+    setRepairMessage('')
+    try {
+      setStartupCheck(await invoke<StartupCheck>('check_startup_repair'))
+    } catch {
+      setRepairMessage('未能完成检查。请导出诊断。')
+    } finally {
+      setRepairBusy(false)
+    }
+  }
+  const repairRuntime = async () => {
+    setRepairBusy(true)
+    setRepairMessage('正在准备基础运行环境…')
+    let stop: (() => void) | undefined
+    try {
+      stop = await listen<string>('formloom://runtime-repair', event => setRepairMessage(event.payload))
+      await invoke('repair_runtime')
+      retry?.()
+    } catch (failure) {
+      setRepairMessage(String(failure))
+    } finally {
+      stop?.()
+      setRepairBusy(false)
+    }
+  }
+  useEffect(() => {
+    if (!manual || !close) return
+    const timeout = window.setTimeout(close, SPLASH_MS)
+    const key = (e: KeyboardEvent) => { if (e.key === 'Escape' || e.key === ' ') { e.preventDefault(); close() } }
+    window.addEventListener('keydown', key)
+    return () => {
+      window.clearTimeout(timeout)
+      window.removeEventListener('keydown', key)
+    }
+  }, [manual, close])
+  useEffect(() => {
+    if (manual || !skip || done) return
+    const key = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' || e.key === ' ') {
+        e.preventDefault()
+        skip()
+      }
+    }
+    const interact = () => {
+      if (passthrough) skip()
+    }
+    window.addEventListener('keydown', key)
+    if (passthrough) window.addEventListener('pointerdown', interact, { passive: true, capture: true })
+    return () => {
+      window.removeEventListener('keydown', key)
+      if (passthrough) window.removeEventListener('pointerdown', interact, { capture: true })
+    }
+  }, [manual, skip, done, passthrough])
+  const handleDismiss = manual ? close : skip
+  return (
+    <div className={'splash-overlay fl-splash-webgl is-' + tone + ' ' + (motion ? 'anim-play' : 'fl-splash-static') + (done ? ' done' : '') + (passthrough && !manual && !error ? ' is-passthrough' : '')}
+      style={{ cursor: handleDismiss ? 'pointer' : 'default' }}
+      role={manual ? 'dialog' : 'status'}
+      aria-label={handleDismiss ? '织形启动动画，点击跳过' : '织形启动'}
+      onClick={handleDismiss}>
+      {!manual && (
+        <div className="fl-splash-bar" data-tauri-drag-region onClick={(e) => e.stopPropagation()}>
+          <div className="fl-splash-win-controls">
+            <button
+              type="button"
+              className="fl-win-btn"
+              aria-label="最小化"
+              onClick={() => { if (isTauriEnv()) void getCurrentWindow().minimize().catch(() => {}) }}
+            >
+              <svg viewBox="0 0 12 12" width="11" height="11" stroke="currentColor" strokeWidth="1.35" aria-hidden="true">
+                <line x1="2" y1="6" x2="10" y2="6" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              className="fl-win-btn is-close"
+              aria-label="退出织形"
+              onClick={() => { if (isTauriEnv()) void getCurrentWindow().close().catch(() => {}) }}
+            >
+              <svg viewBox="0 0 12 12" width="11" height="11" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" aria-hidden="true">
+                <line x1="2.5" y1="2.5" x2="9.5" y2="9.5" />
+                <line x1="9.5" y1="2.5" x2="2.5" y2="9.5" />
+              </svg>
+            </button>
+          </div>
+        </div>
+      )}
+      <div className="splash-emblem"><img src="/formloom.webp" alt="" /></div>
+      <SplashMark />
+      <div className={'splash-foot' + (ready || manual ? ' is-ready' : error ? ' is-error' : ' is-booting')}>
+        <span className="splash-pulse-dot" />
+        <span>
+          {manual
+            ? 'FORMLOOM STUDIO // 点击返回'
+            : error
+              ? 'FORMLOOM STUDIO // 本机引擎未就绪'
+              : ready
+                ? 'FORMLOOM STUDIO // 引擎已就绪 · 点击跳过'
+                : 'FORMLOOM STUDIO // 正在唤醒本机引擎…'}
+        </span>
+      </div>
+      {!error && quote.text && (
+        <figure className="fl-splash-quote">
+          <blockquote>{quote.text}</blockquote>
+          {quote.author && <figcaption>—— {quote.author}</figcaption>}
+        </figure>
+      )}
+      {error && (
+        <div className="fl-splash-status" role="alert" onClick={(e) => e.stopPropagation()}>
+          <span>{repairMessage || startupCheck?.detail || error}</span>
+          {startupCheck?.kind === 'missing' && <div className="fl-muted">
+            {startupCheck.missing.join('、')} · 官方基础包 {(startupCheck.component_bytes / (1024 * 1024)).toFixed(1)} MiB
+            {startupCheck.cached ? ' · 先校验现有缓存' : ' · 确认后下载'}
+          </div>}
+          <div className="fl-diagnostic-actions">
+            {startupCheck?.kind === 'missing' ? <button type="button" className="btn-primary"
+              disabled={repairBusy} onClick={() => void repairRuntime()}>确认补装</button>
+              : startupCheck?.kind === 'interrupted' ? <button type="button" className="btn-primary"
+                onClick={() => void invoke('open_recovery_release').catch(failure => setRepairMessage(String(failure)))}>打开官方修复入口</button>
+              : isTauriEnv() && <button type="button" className="btn-primary"
+                disabled={repairBusy} onClick={() => void inspectStartup()}>检查并修复</button>}
+            <button type="button" className="btn-secondary" disabled={repairBusy} onClick={retry}>重新连接</button>
+            <DiagnosticButton page="startup" />
+            <button
+              type="button"
+              className="btn-secondary fl-menu-danger"
+              onClick={() => { if (isTauriEnv()) void getCurrentWindow().close().catch(() => {}) }}
+            >
+              退出织形
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+const projSides: [string, string][] = [
+  ['left', '左'],
+  ['right', '右'],
+  ['top_rear', '顶'],
+  ['front', '前'],
+  ['rear', '后'],
+]
+
+function formatRelTime(ts?: number): string {
+  if (!ts) return ''
+  const diff = Math.max(0, Math.floor(Date.now() / 1000 - ts))
+  if (diff < 60) return '刚刚'
+  if (diff < 3600) return Math.floor(diff / 60) + ' 分钟前'
+  if (diff < 86400) return Math.floor(diff / 3600) + ' 小时前'
+  if (diff < 172800) return '昨天'
+  const d = new Date(ts * 1000)
+  return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+
+function ProjectNameField({ value, disabled, change, label = '工程名称' }: {
+  value: string; disabled: boolean; change: (value: string) => void; label?: string
+}) {
+  return (
+    <label style={{ display: 'grid', gap: 6, width: '100%' }}>
+      <span className="section-meta">{label}</span>
+      <input className="text-input" value={value} disabled={disabled} maxLength={100}
+        onChange={(event) => change(event.target.value)} />
+    </label>
+  )
+}
+
+function Projects({ resume }: { resume: () => void }) {
+  const { page, project, openProject, setProject, notify, go, projectSwitchStatus, discardCurrentWorkspace,
+    saveWorkspace, createProject, editorWorkspace, saveEditor, discardStandaloneEditor } = useApp(),
+    [rows, setRows] = useState<Data[] | null>(null),
+    [err, error] = useState(''),
+    [opening, setOpening] = useState(false),
+    [query, setQuery] = useState(''),
+    [filter, setFilter] = useState<'all' | 'vehicle' | 'standalone'>('all'),
+    [menu, setMenu] = useState<{ x: number; y: number; row: Data; anchor?: HTMLButtonElement } | null>(null),
+    [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null),
+    [confirmDel, setConfirmDel] = useState<Data[] | null>(null),
+    [batch, setBatch] = useState(false),
+    [selected, setSelected] = useState<Set<string>>(new Set()),
+    [deleting, setDeleting] = useState(false),
+    [change, setChange] = useState<{ target: Data | null; source: Data | null; revision: number;
+      editor?: NonNullable<typeof editorWorkspace>; name: string; editorName?: string; projectDirty: boolean } | null>(null),
+    [busyId, setBusyId] = useState('')
+
+  useEffect(() => {
+    if (page !== 'projects') return
+    let live = true
+    void api<Data[]>('/projects' + (project?.id ? '?current=' + encodeURIComponent(project.id) : ''))
+      .then((p) => {
+        if (live) setRows(p)
+      })
+      .catch((e) => {
+        if (live) error(String(e))
+      })
+    return () => {
+      live = false
+    }
+  }, [page, project?.id])
+
+  const dialog = useRef<HTMLElement>(null)
+  const deleteDialog = useRef<HTMLDivElement>(null)
+  const switchDialog = useRef<HTMLDivElement>(null)
+  const menuBox = useRef<HTMLDivElement>(null)
+  useModalFocus(deleteDialog, !!confirmDel, () => { if (!deleting) setConfirmDel(null) })
+  useModalFocus(switchDialog, !!change, () => { if (!opening) setChange(null) })
+  useEffect(() => {
+    if (page !== 'projects') {
+      setMenu(null)
+      setChange(null)
+      setBatch(false)
+      setSelected(new Set())
+    }
+  }, [page])
+
+  useLayoutEffect(() => {
+    const container = dialog.current
+    const popup = menuBox.current
+    if (!menu || !container || !popup) return
+    const place = () => {
+      const frame = container.getBoundingClientRect()
+      const anchor = menu.anchor?.getBoundingClientRect()
+      const left = frame.left + container.clientLeft
+      const top = frame.top + container.clientTop
+      const gap = 8
+      const right = container.clientWidth - popup.offsetWidth - gap
+      const bottom = container.clientHeight - popup.offsetHeight - gap
+      const x = anchor ? anchor.right - left - popup.offsetWidth : menu.x - left
+      const below = anchor ? anchor.bottom - top + gap : menu.y - top
+      const y = anchor && below > bottom ? anchor.top - top - popup.offsetHeight - gap : below
+      popup.style.left = Math.max(gap, Math.min(x, right)) + 'px'
+      popup.style.top = Math.max(gap, Math.min(y, bottom)) + 'px'
+    }
+    place()
+    window.addEventListener('resize', place)
+    return () => window.removeEventListener('resize', place)
+  }, [menu])
+
+  useEffect(() => {
+    if (!menu) return
+    const dismiss = (e: PointerEvent) => {
+      if (e.target instanceof Node && !menuBox.current?.contains(e.target) && !menu.anchor?.contains(e.target)) setMenu(null)
+    }
+    window.addEventListener('pointerdown', dismiss)
+    return () => window.removeEventListener('pointerdown', dismiss)
+  }, [menu])
+
+  const needle = query.trim().toLowerCase()
+  const filtered = (rows || []).map((row) =>
+    project && project.id === row.id && project.revision >= row.revision
+      ? { ...row, name: project.name, revision: project.revision, updated: project.updated }
+      : row,
+  ).filter((p) => {
+    const isVeh = Boolean(p.vehicle?.ordinal)
+    if (filter === 'vehicle' && !isVeh) return false
+    if (filter === 'standalone' && isVeh) return false
+    if (!needle) return true
+    const text = `${p.name || ''} ${p.vehicle?.model || ''} ${p.vehicle?.short_en || ''}`.toLowerCase()
+    return text.includes(needle)
+  })
+
+  const openMenu = (e: React.MouseEvent, row: Data) => {
+    e.preventDefault()
+    e.stopPropagation()
+    const anchor = e.currentTarget instanceof HTMLButtonElement ? e.currentTarget : undefined
+    const position = { row, x: e.clientX, y: e.clientY, anchor }
+    setMenu((previous) => anchor && previous?.anchor === anchor ? null : position)
+  }
+
+  const loadTarget = async (target: Data | null) => {
+    if (target) await openProject(target.id)
+    else await createProject({ name: '二维立绘', ordinal: 0, source: 'standalone' })
+    setChange(null)
+    go('02')
+  }
+  const confirmTargetExists = async (target: Data | null) => {
+    if (target) await api('/projects/' + encodeURIComponent(target.id))
+  }
+  const requestTarget = async (target: Data | null) => {
+    if (opening) return
+    if (target && target.id === project?.id) {
+      resume()
+      return
+    }
+    setOpening(true)
+    try {
+      await confirmTargetExists(target)
+      const editor = editorWorkspace?.dirty && (!editorWorkspace.project || editorWorkspace.project === project?.id)
+        ? editorWorkspace : undefined
+      const status = project ? await projectSwitchStatus(project.id) : null
+      const projectDirty = !!project && (!!status?.dirty || (!!editor?.project && editor.project === project.id))
+      if (projectDirty || editor) {
+        setChange({ target, source: project, revision: status?.revision ?? 0, editor,
+          name: project?.name || '', editorName: editor && !editor.project ? editor.name || '未命名贴图' : undefined,
+          projectDirty })
+        return
+      }
+      await loadTarget(target)
+    } catch (error) {
+      notify(String(error))
+    } finally {
+      setOpening(false)
+    }
+  }
+  const finishSwitch = async (save: boolean) => {
+    if (!change || opening) return
+    setOpening(true)
+    try {
+      await confirmTargetExists(change.target)
+      if (change.projectDirty && (!project || project.id !== change.source?.id || project.revision !== change.revision))
+        throw Error('当前工程已更新，请取消并重新核对')
+      if (change.editor && (editorWorkspace?.id !== change.editor.id || editorWorkspace.revision !== change.editor.revision))
+        throw Error('编辑文档已更新，请取消并重新核对')
+      if (change.projectDirty && change.source) {
+        if (save) await saveWorkspace({ id: change.source.id, revision: change.revision, name: change.name },
+          !!change.editor, change.editorName)
+        else await discardCurrentWorkspace(change.source.id, change.revision, change.editor)
+      } else if (change.editor) {
+        if (save && !await saveEditor({ name: change.editorName })) throw Error('编辑文档尚未打开')
+        if (!save) await discardStandaloneEditor(change.editor)
+      }
+      await loadTarget(change.target)
+    } catch (error) {
+      notify(String(error))
+    } finally {
+      setOpening(false)
+    }
+  }
+
+  const submitRename = async () => {
+    if (!renaming) return
+    const clean = renaming.name.trim()
+    if (!clean) {
+      setRenaming(null)
+      return
+    }
+    setBusyId(renaming.id)
+    try {
+      const updated = await api<Data>('/projects/' + renaming.id + '/rename', { name: clean })
+      setRows((prev) =>
+        prev?.map((r) => (r.id === renaming.id ? { ...r, name: updated.name, revision: updated.revision, updated: updated.updated } : r)) || null,
+      )
+      if (project?.id === renaming.id) setProject(updated)
+      notify('已重命名为「' + updated.name + '」')
+      setRenaming(null)
+    } catch (e) {
+      notify('重命名失败 · ' + String(e))
+    } finally {
+      setBusyId('')
+    }
+  }
+
+  const titleOf = (row: Data) => row.name || row.vehicle?.model || row.id.slice(0, 6)
+  const toggleSelected = (id: string) => {
+    if (id === project?.id || deleting) return
+    setSelected((before) => {
+      const after = new Set(before)
+      if (after.has(id)) after.delete(id)
+      else after.add(id)
+      return after
+    })
+  }
+  const executeDelete = async () => {
+    if (!confirmDel || deleting) return
+    setDeleting(true)
+    const deleted = new Set<string>()
+    const failed: string[] = []
+    let cleanup = false
+    for (const target of confirmDel) {
+      try {
+        if (target.id === project?.id) throw Error('当前工程受保护')
+        const result = await api('/projects/' + target.id + '/delete', {})
+        deleted.add(target.id)
+        cleanup ||= !!result.cleanup_pending
+      } catch (error) {
+        failed.push(titleOf(target) + '：' + String(error))
+      }
+    }
+    if (deleted.size) window.dispatchEvent(new CustomEvent(editorProjectsRemovedEvent, { detail: deleted }))
+    setRows((previous) => previous?.filter((row) => !deleted.has(row.id)) ?? null)
+    setSelected((previous) => new Set([...previous].filter((id) => !deleted.has(id))))
+    setConfirmDel(null)
+    setDeleting(false)
+    notify('已删除 ' + deleted.size + ' 份工程'
+      + (cleanup ? '，占用中的文件将在下次启动时继续清理' : '')
+      + (failed.length ? '，' + failed.length + ' 份未删除 · ' + failed.join('；') : ''))
+  }
+
+  const projScrollRef = useRef<HTMLDivElement>(null)
+  const projRowHeightRef = useRef(214)
+  const [projViewport, setProjViewport] = useState({ width: 960, height: 640, scrollTop: 0 })
+  useEffect(() => {
+    const el = projScrollRef.current
+    if (!el || page !== 'projects') return
+    const sync = () => {
+      setProjViewport((prev) => {
+        const w = el.clientWidth || prev.width
+        const h = el.clientHeight || prev.height
+        const st = el.scrollTop
+        return prev.width === w && prev.height === h && prev.scrollTop === st
+          ? prev
+          : { width: w, height: h, scrollTop: st }
+      })
+    }
+    sync()
+    const ro = new ResizeObserver(sync)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [page, rows !== null])
+  useEffect(() => {
+    if (projScrollRef.current) projScrollRef.current.scrollTop = 0
+    setProjViewport((prev) => (prev.scrollTop === 0 ? prev : { ...prev, scrollTop: 0 }))
+  }, [query, filter])
+  const projGap = 10
+  const projCols = Math.max(1, Math.floor((projViewport.width + projGap) / (188 + projGap)))
+  const projRowStride = projRowHeightRef.current + projGap
+  const projTotalRows = Math.ceil(filtered.length / projCols)
+  const projStartRow = Math.max(0, Math.floor(projViewport.scrollTop / projRowStride) - 2)
+  const projEndRow = Math.min(
+    projTotalRows,
+    Math.ceil((projViewport.scrollTop + projViewport.height) / projRowStride) + 2,
+  )
+  const visibleProjects = filtered.slice(projStartRow * projCols, projEndRow * projCols)
+  const projTopPad = projStartRow * projRowStride
+  const projBottomPad = Math.max(0, (projTotalRows - projEndRow) * projRowStride)
+
+  return (
+    <section
+      ref={dialog}
+      className="panel fl-project-browser fl-project-workspace"
+      aria-label="工程列表"
+    >
+      <div className="fl-proj-head">
+        <div className="section-head">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span className="section-title">工程列表</span>
+            {rows && <span className="section-meta dot-num">{filtered.length} / {rows.length} 份</span>}
+          </div>
+        </div>
+        <div className="fl-proj-toolbar">
+          <input
+            className="text-input"
+            placeholder="搜索工程名或车型…"
+            aria-label="搜索工程"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+          <Seg
+            value={filter}
+            onChange={setFilter}
+            options={[
+              { value: 'all', label: '全部' },
+              { value: 'vehicle', label: '3D 车壳' },
+              { value: 'standalone', label: '二维立绘' },
+            ]}
+          />
+          <button
+            type="button"
+            className="btn-secondary"
+            disabled={!rows || opening || batch}
+            onClick={() => void requestTarget(null)}
+          >
+            + 新建二维工程
+          </button>
+          <button type="button" className="btn-secondary" disabled={!rows || deleting}
+            onClick={() => { setMenu(null); setSelected(new Set()); setBatch(!batch) }}>
+            {batch ? '退出选择' : '批量删除'}
+          </button>
+          {batch && (
+            <button type="button" className="btn-secondary fl-menu-danger" disabled={!selected.size || deleting}
+              onClick={() => setConfirmDel(rows?.filter((row) => selected.has(row.id) && row.id !== project?.id) ?? [])}>
+              删除所选（{selected.size}）
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div
+        ref={projScrollRef}
+        className="fl-proj-scroll"
+        onScroll={(e) => {
+          setMenu(null)
+          const st = e.currentTarget.scrollTop
+          setProjViewport((prev) => (prev.scrollTop === st ? prev : { ...prev, scrollTop: st }))
+        }}
+      >
+        {err ? (
+          <div className="fl-empty">{err}</div>
+        ) : !rows ? (
+          <div className="fl-empty"><LoadingIndicator label="读取工程列表中…" size={16} showBar /></div>
+        ) : filtered.length === 0 ? (
+          <div className="fl-empty">{rows.length === 0 ? '暂无已保存工程，可点击右上角新建二维工程或在 01 选车排雷绑定车型' : '没有匹配的工程'}</div>
+        ) : (
+          <div
+            className="fl-proj-grid"
+            style={{
+              paddingTop: projTopPad,
+              paddingBottom: projBottomPad,
+              gridTemplateColumns: `repeat(${projCols}, minmax(0, 1fr))`,
+            }}
+          >
+            {visibleProjects.map((p, visibleIdx) => {
+              const isCurrent = p.id === project?.id
+              const isVeh = Boolean(p.vehicle?.ordinal)
+              const title = p.name || p.vehicle?.model || '未命名工程'
+              const summary: Record<string, string> = p.faces_summary || {}
+              return (
+                <div
+                  key={p.id}
+                  ref={visibleIdx === 0 ? (node) => {
+                    if (node && node.offsetHeight >= 140) {
+                      projRowHeightRef.current = node.offsetHeight
+                    }
+                  } : undefined}
+                  className={'fl-proj-card' + (isCurrent ? ' is-current' : '') + (selected.has(p.id) ? ' is-picked' : '')}
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => {
+                    if (renaming?.id === p.id || busyId === p.id) return
+                    if (batch) toggleSelected(p.id)
+                    else void requestTarget(p)
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.target === e.currentTarget && e.key === 'Enter' && renaming?.id !== p.id) {
+                      if (batch) toggleSelected(p.id)
+                      else void requestTarget(p)
+                    }
+                  }}
+                  onContextMenu={(e) => openMenu(e, p)}
+                >
+                  <div className="fl-proj-cover">
+                    {p.cover_url ? (
+                      <ResourceImage path={p.cover_url} />
+                    ) : (
+                      <span className="fl-proj-placeholder" aria-hidden="true">
+                        <Icon name="image" size={24} />
+                      </span>
+                    )}
+                    {isCurrent && (
+                      <span className="fl-proj-current-pill">
+                        <i aria-hidden="true" />
+                        当前
+                      </span>
+                    )}
+                    {batch ? <input type="checkbox" className="fl-proj-select" aria-label={'选择 ' + title}
+                      disabled={isCurrent || deleting} checked={selected.has(p.id)} onClick={(e) => e.stopPropagation()}
+                      onChange={() => toggleSelected(p.id)} /> : <button
+                      type="button"
+                      className="fl-proj-more"
+                      aria-label="工程操作"
+                      aria-expanded={menu?.row.id === p.id}
+                      onClick={(e) => openMenu(e, p)}
+                      onKeyDown={(e) => { if (e.key === 'Enter') e.stopPropagation() }}
+                    >
+                      ⋯
+                    </button>}
+                  </div>
+
+                  <div className="fl-proj-body">
+                    {renaming && renaming.id === p.id ? (
+                      <form
+                        className="fl-proj-rename"
+                        onClick={(e) => e.stopPropagation()}
+                        onSubmit={(e) => {
+                          e.preventDefault()
+                          void submitRename()
+                        }}
+                      >
+                        <input
+                          className="text-input"
+                          autoFocus
+                          maxLength={80}
+                          value={renaming.name}
+                          onChange={(e) => setRenaming({ id: p.id, name: e.target.value })}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                              e.stopPropagation()
+                              setRenaming(null)
+                            }
+                          }}
+                        />
+                        <button type="submit" className="btn-primary btn-compact" disabled={!renaming.name.trim() || busyId === p.id}>
+                          保存
+                        </button>
+                      </form>
+                    ) : (
+                      <strong className="fl-proj-title" title={title}>{title}</strong>
+                    )}
+                    <span className="fl-proj-sub" title={isVeh ? p.vehicle?.model : '通用二维立绘'}>
+                      {isVeh ? (p.vehicle?.model || '3D 车壳') : '二维立绘'}
+                    </span>
+                    <div className="fl-proj-foot">
+                      <span className="fl-proj-faces" aria-label="各车面进度">
+                        {projSides.map(([k, lbl]) => {
+                          const st = summary[k] || 'empty'
+                          const tip = `${lbl}面：${st === 'adopted' ? '已采纳成品' : st === 'asset' ? '已导入原图' : '未开始'}`
+                          return (
+                            <i
+                              key={k}
+                              className={'fl-face-dot is-' + st}
+                              data-tooltip={tip}
+                            />
+                          )
+                        })}
+                      </span>
+                      <span className="section-meta dot-num">
+                        {[formatRelTime(p.updated), `r${p.revision}`].filter(Boolean).join(' · ')}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </div>
+
+      {menu && (
+        <div ref={menuBox} className="fl-vinyl-menu fl-proj-menu" role="group" aria-label="工程操作">
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => {
+              const target = menu.row
+              setMenu(null)
+              void requestTarget(target)
+            }}
+          >
+            打开工程
+          </button>
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => {
+              setRenaming({ id: menu.row.id, name: menu.row.name || menu.row.vehicle?.model || '' })
+              setMenu(null)
+            }}
+          >
+            重命名
+          </button>
+          <div className="fl-vinyl-menu-sep" role="separator" />
+          <button
+            type="button"
+            className={'btn-secondary fl-menu-danger' + (menu.row.id === project?.id ? ' is-disabled-hint' : '')}
+            onClick={() => {
+              const target = menu.row
+              setMenu(null)
+              if (target.id === project?.id) {
+                notify('不能删除当前正在编辑的工程，请先切换或新建其他工程')
+                return
+              }
+              setConfirmDel([target])
+            }}
+          >
+            删除工程
+          </button>
+        </div>
+      )}
+
+      {confirmDel && createPortal(
+        <div className="fl-scrim" onClick={() => { if (!deleting) setConfirmDel(null) }}>
+          <div ref={deleteDialog} className="panel fl-confirm" role="alertdialog" aria-modal="true" aria-label="删除工程" onClick={(e) => e.stopPropagation()}>
+            <strong>删除 {confirmDel.length} 份工程？</strong>
+            <span className="section-meta">
+              将永久删除以下工程及其专属生成文件。
+              共享素材、外置原图、另存的 ZIP 和图库归档会保留。
+            </span>
+            <ul className="fl-proj-delete-list">
+              {confirmDel.map((row) => <li key={row.id}>{titleOf(row)}</li>)}
+            </ul>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button type="button" className="btn-secondary" disabled={deleting} onClick={() => setConfirmDel(null)}>取消</button>
+              <button
+                type="button"
+                className="btn-primary fl-btn-danger"
+                disabled={deleting || confirmDel.length === 0}
+                onClick={() => void executeDelete()}
+              >
+                确认删除
+              </button>
+            </div>
+          </div>
+        </div>, document.body,
+      )}
+      {change && createPortal(
+        <div className="fl-scrim" onClick={() => { if (!opening) setChange(null) }}>
+          <div ref={switchDialog} className="panel fl-confirm" role="alertdialog" aria-modal="true"
+            aria-label="切换工程" onClick={(e) => e.stopPropagation()}>
+            <strong>{change.projectDirty ? '当前工程有未保存的修改' : '当前贴图有未保存的修改'}</strong>
+            <span className="section-meta">
+              {change.projectDirty && change.source ? '当前「' + titleOf(change.source) + '」，' : ''}
+              目标「{change.target ? titleOf(change.target) : '新建二维工程'}」。
+              {change.editor?.project ? '工程车面的编辑稿也会按所选操作处理。' : ''}
+            </span>
+            {change.projectDirty && <ProjectNameField value={change.name} disabled={opening}
+              change={(name) => setChange({ ...change, name })} />}
+            {change.editorName !== undefined && <ProjectNameField label="贴图名称" value={change.editorName} disabled={opening}
+              change={(editorName) => setChange({ ...change, editorName })} />}
+            <div className="fl-proj-confirm-actions">
+              <button type="button" className="btn-secondary" disabled={opening} onClick={() => setChange(null)}>取消</button>
+              <button type="button" className="btn-secondary" disabled={opening} onClick={() => void finishSwitch(false)}>舍弃并加载</button>
+              <button type="button" className="btn-primary" disabled={opening} onClick={() => void finishSwitch(true)}>保存并切换</button>
+            </div>
+          </div>
+        </div>, document.body,
+      )}
+    </section>
+  )
+}
+const stateLabels: Record<string, string> = {
+  queued: '排队中',
+  running: '生成中',
+  stopping: '中止中',
+  cancelling: '中止中',
+  cancelled: '已中止',
+  completed: '已完成',
+  complete: '已完成',
+  succeeded: '已完成',
+  failed: '失败',
+  paused: '已暂停',
+  interrupted: '已中断',
+}
+function Queue({
+  close,
+  act,
+  onMark,
+}: {
+  close: () => void
+  act: (j: JobRef, a: 'first' | 'cancel') => void
+  onMark: (id: string, scope: string) => void
+}) {
+  const { queueJobs: jobs, project, setSide, go, notify, clearQueue, removeJob } = useApp(),
+    live = jobs
+      .filter((j) => activeJob(jobState(j.row)))
+      .sort((a, b) =>
+        Number(jobState(a.row) === 'queued') - Number(jobState(b.row) === 'queued') ||
+        (a.row.rank ?? 0) - (b.row.rank ?? 0)),
+    held = jobs.filter((j) => !activeJob(jobState(j.row)) && !finishedJob(j.row)),
+    recent = jobs
+      .filter((j) => finishedJob(j.row))
+      .sort(
+        (a, b) =>
+          (b.row.updated ?? b.row.created ?? 0) -
+          (a.row.updated ?? a.row.created ?? 0),
+      )
+      .slice(0, 8)
+  const card = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const outside = (e: PointerEvent) => {
+      if (
+        e.target instanceof Element &&
+        !card.current?.contains(e.target) &&
+        !e.target.closest('.top-queue-pill')
+      )
+        close()
+    }
+    document.addEventListener('pointerdown', outside)
+    return () => document.removeEventListener('pointerdown', outside)
+  }, [close])
+  const queueLabel = (j: JobRef) => {
+    if (j.row.uiLabel) return j.row.uiLabel
+    if (j.kind === 'mark') return j.row.label || '车标 · ' + (j.row.name || j.id.slice(0, 6))
+    const s = j.row.studio?.side as keyof typeof sideNames | undefined
+    const sLabel = s ? sideNames[s] || s : '立绘'
+    const car =
+      j.row.studio?.project === project?.id
+        ? project?.vehicle?.model || project?.name
+        : undefined
+    return (car ? car + ' · ' : '') + sLabel
+  }
+  const queueThumb = (j: JobRef) => {
+    if (j.kind !== 'portrait') return undefined
+    const s = j.row.studio?.side as string | undefined
+    if (s && j.row.studio?.project === project?.id) {
+      const rev = project?.faces?.[s]?.artwork_revision
+      if (rev) return '/artwork/' + rev + '/image'
+    }
+    return '/jobs/' + j.id + '/replay/frames/source.png'
+  }
+  return (
+    <div
+      ref={card}
+      className="panel queue-drawer open"
+      role="region"
+      aria-label="生图任务队列"
+    >
+      <div className="section-head">
+        <span className="section-title">生图队列</span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <span className="section-meta">{live.length} 项进行中{jobs.length > 0 ? ' · 左滑操作' : ''}</span>
+          <button type="button" className="btn-secondary btn-compact"
+            disabled={!jobs.some((job) => finishedJob(job.row))} onClick={clearQueue}>
+            一键清除已结束记录
+          </button>
+        </div>
+      </div>
+      <div className="q-list">
+        {!jobs.length && <span className="section-meta">队列为空</span>}
+        {[...live, ...held, ...recent].map((j, idx) => {
+          const thumb = queueThumb(j)
+          const st = jobState(j.row)
+          const markStatus: MicroStatus =
+            st === 'running' ? 'running'
+              : st === 'queued' ? 'queued'
+              : st === 'complete' ? 'complete'
+              : ['failed', 'cancelled', 'interrupted'].includes(st) ? 'error'
+              : 'idle'
+          const cap = j.row.capacity ? j.row.capacity + ' 层' : ''
+          const openSide = () => {
+            if (j.kind === 'portrait' && j.row.studio?.side) {
+              setSide(j.row.studio.side)
+              go('03')
+              close()
+            } else if (j.kind === 'mark') {
+              const scope = j.row.uiProject || ''
+              if (scope !== (project?.id || '')) {
+                notify('此项属于其他工作区，请打开原工程后查看')
+                return
+              }
+              onMark(j.id, scope)
+              go('04')
+              close()
+            }
+          }
+          const swipeActions: SwipeAction[] =
+            j.kind === 'portrait' && st === 'queued'
+              ? [
+                  { label: '置顶', tone: 'neutral', onClick: () => act(j, 'first') },
+                  { label: '取消', tone: 'danger', dismiss: true, onClick: () => act(j, 'cancel') },
+                ]
+              : j.kind === 'portrait' && st === 'running'
+                ? [
+                    { label: '查看', tone: 'neutral', onClick: openSide },
+                    { label: '中止', tone: 'danger', onClick: () => act(j, 'cancel') },
+                  ]
+                : [
+                    ...(j.kind === 'portrait' && j.row.studio?.side
+                      ? [{ label: '查看', tone: 'neutral' as const, onClick: openSide }]
+                      : j.kind === 'mark'
+                        ? [{ label: '查看', tone: 'neutral' as const, onClick: openSide }]
+                        : []),
+                    { label: '移除', tone: 'danger', dismiss: true, onClick: () => removeJob(j.kind, j.id) },
+                  ]
+          return (
+            <SwipeRow
+              key={j.kind + j.id}
+              actions={swipeActions}
+            >
+              <div
+                className={`fl-job rb-animated-item${st === 'running' ? ' rb-star-border' : ''}`}
+                style={{ ...staggerStyle(idx), gap: 10, cursor: j.kind === 'portrait' && j.row.studio?.side ? 'pointer' : undefined }}
+                onClick={openSide}
+              >
+                {thumb && (
+                  <span
+                    style={{
+                      width: 38,
+                      height: 38,
+                      borderRadius: 6,
+                      overflow: 'hidden',
+                      flex: 'none',
+                      background: 'var(--surface-2)',
+                      display: 'grid',
+                      placeItems: 'center',
+                    }}
+                  >
+                    <ResourceImage path={thumb} />
+                  </span>
+                )}
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <strong style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {queueLabel(j)}
+                  </strong>
+                  <span>
+                    {[stateLabels[st] || st, cap].filter(Boolean).join(' · ')}
+                  </span>
+                  {j.kind === 'mark' && st === 'failed' && <span className="section-meta" style={{display:'block'}}>
+                    {markFailure(j.row.error)}
+                  </span>}
+                </div>
+                <StatusMark status={markStatus} size={15} />
+              </div>
+            </SwipeRow>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
+export default function App() {
+  const app = useApp(),
+    { page, go, settings, project, caps, notify, jobs, getExitWork, finishExitWork } = app,
+    { tone, changeTheme } = useTheme()
+  const [splash, setSplash] = useState(false),
+    [splashKey, replay] = useState(0),
+    [queue, setQueue] = useState(false),
+    [quickStart, setQuickStart] = useState(false),
+    [cancel, confirmCancel] = useState<JobRef | null>(null)
+  const [railOpen, setRailOpen] = useState<boolean>(() => recall<boolean>('railOpen', true))
+  const [maximized, setMaximized] = useState(false)
+  const [saveConfirm, setSaveConfirm] = useState<
+    { editor: true; id: string; title: string; name: string }
+    | { editor: false; id: string; revision: number; title: string; name: string; withEditor: boolean } | null
+  >(null)
+  const [saving, setSaving] = useState(false)
+  const manualSaveDialog = useRef<HTMLDivElement>(null)
+  useModalFocus(manualSaveDialog, !!saveConfirm, () => { if (!saving) setSaveConfirm(null) })
+  const [exitRisks, setExitRisks] = useState<{
+    risks: string[]; editable: boolean; documents: number; offline?: boolean
+    project?: { id: string; revision: number; name: string }
+    editor?: { id: string; name?: string; attached: boolean }
+  } | null>(null)
+  const recoveryDialog = useRef<HTMLDivElement>(null)
+  const [recoveryBusy, setRecoveryBusy] = useState(false)
+  useModalFocus(recoveryDialog, !!app.workspaceRecovery, () => {})
+  const resolveRecovery = async (action: 'recover' | 'discard') => {
+    if (recoveryBusy) return
+    setRecoveryBusy(true)
+    try { await app.resolveWorkspaceRecovery(action) }
+    catch (error) { notify(String(error)) }
+    finally { setRecoveryBusy(false) }
+  }
+  const [exitBusy, setExitBusy] = useState(false)
+  const exitDialog = useRef<HTMLDivElement>(null)
+  const exitChecking = useRef(false)
+  const exitAction = useRef(false)
+  const readyToInspect = useRef(app.capabilityReady)
+  readyToInspect.current = app.capabilityReady
+  const forceExitRef = useRef(false)
+  useModalFocus(exitDialog, !!exitRisks, () => { if (!exitAction.current) setExitRisks(null) })
+  const jobsRef = useRef(jobs)
+  jobsRef.current = jobs
+  const collectExitRisks = useCallback(() => {
+    const risks: string[] = []
+    const running = jobsRef.current.filter((j) => activeJob(jobState(j.row)))
+    if (running.length > 0) {
+      risks.push(`当前有 ${running.length} 个生成任务正在运行，直接退出将中断生成进度`)
+    }
+    if ((window as Data).__FORMLOOM_PATCH_RUNNING__) {
+      risks.push('当前有局部补画任务正在运行，直接退出将中断补画进度')
+    }
+    if ((window as Data).__FORMLOOM_PATCH_DIRTY__) {
+      risks.push('局部精修工作台尚有未提交的圈选区域，直接退出将丢失本次选区')
+    }
+    if ((window as Data).__FORMLOOM_EDITOR_DIRTY__) {
+      risks.push('离线编辑器尚有未保存的图层修改，直接退出将丢失未保存内容')
+    }
+    return risks
+  }, [])
+  const closeNow = useCallback(() => {
+    if (!isTauriEnv() || forceExitRef.current) return
+    forceExitRef.current = true
+    void invoke('arm_close_guard', { armed: false }).catch(() => {})
+    const win = getCurrentWindow()
+    void win.destroy().catch(() => win.close().catch(() => {}))
+  }, [])
+  const requestCloseWindow = useCallback(async () => {
+    if (!isTauriEnv() || forceExitRef.current || exitChecking.current || exitAction.current) return
+    if (app.workspaceRecovery) { closeNow(); return }
+    exitChecking.current = true
+    try {
+      const risks = collectExitRisks()
+      const editorDirty = Boolean((window as Data).__FORMLOOM_EDITOR_DIRTY__)
+      const work = readyToInspect.current ? await getExitWork()
+        : { projects: 0, documents: 0, controls: false, cleanup: false, project: undefined }
+      if (work.projects || work.controls) risks.push('有工程修改尚未保存')
+      if (work.documents && !editorDirty) risks.push('离线编辑器有尚未保存为草稿的内容')
+      if ((window as Data).__FORMLOOM_EDITOR_RECOVERY_PENDING__) {
+        if (risks.length) notify('请先处理待恢复的贴图，再退出织形')
+        else closeNow()
+        return
+      }
+      if (risks.length > 0) {
+        const win = getCurrentWindow()
+        void win.unminimize().catch(() => {})
+        void win.show().catch(() => {})
+        void win.setFocus().catch(() => {})
+        const doc = app.editorWorkspace
+        const editor = doc?.dirty ? { id: doc.id, name: doc.name || '未命名贴图', attached: !!doc.project } : undefined
+        const boundProject = editor?.attached && project && doc?.project === project.id
+          ? { id: project.id, revision: project.revision, name: project.name } : undefined
+        setExitRisks({ risks, editable: Boolean(editorDirty || work.projects || work.documents || work.controls),
+          documents: work.documents, project: work.project ?? boundProject, editor })
+      } else {
+        if (work.cleanup) await finishExitWork(false)
+        closeNow()
+      }
+    } catch (error) {
+      setExitRisks({
+        risks: [...collectExitRisks(), '无法检查待保存内容 · ' + String(error)],
+        editable: false, documents: 0, offline: true,
+      })
+    } finally {
+      exitChecking.current = false
+    }
+  }, [closeNow, collectExitRisks, finishExitWork, getExitWork, notify, app.editorWorkspace, app.workspaceRecovery, project])
+  const acceptExit = async (save: boolean) => {
+    if (!exitRisks || exitAction.current) return
+    if (exitRisks.offline) {
+      setExitRisks(null)
+      closeNow()
+      return
+    }
+    exitAction.current = true
+    setExitBusy(true)
+    try {
+      const editor = exitRisks.editor
+      if (save && editor && editor.id !== app.editorWorkspace?.id) throw Error('编辑内容已切换，请重新打开退出确认')
+      if (readyToInspect.current) await finishExitWork(save, save ? exitRisks.project : undefined,
+        save && editor ? { name: editor.attached ? undefined : editor.name } : undefined)
+      setExitRisks(null)
+      closeNow()
+    } catch (error) {
+      notify((save ? '保存未完成 · ' : '放弃未完成 · ') + String(error))
+    } finally {
+      exitAction.current = false
+      setExitBusy(false)
+    }
+  }
+  useEffect(() => {
+    if (!isTauriEnv()) return
+    const win = getCurrentWindow()
+    let active = true
+    let unlistenNative: (() => void) | undefined
+    let unlistenTauri: (() => void) | undefined
+    const handleNativeClose = () => { void requestCloseWindow() }
+    void listen('formloom://close-requested', handleNativeClose)
+      .then((fn) => {
+        if (!active) {
+          fn()
+          return
+        }
+        unlistenNative = fn
+        void invoke('arm_close_guard', { armed: true }).catch(() => {})
+      })
+      .catch(() => {})
+    void win.onCloseRequested((event) => {
+      if (forceExitRef.current) return
+      event.preventDefault()
+      void requestCloseWindow()
+    }).then((fn) => {
+      if (!active) {
+        fn()
+        return
+      }
+      unlistenTauri = fn
+    }).catch(() => {})
+    return () => {
+      active = false
+      unlistenNative?.()
+      unlistenTauri?.()
+      void invoke('arm_close_guard', { armed: false }).catch(() => {})
+    }
+  }, [requestCloseWindow])
+  const railRef = useRef<HTMLElement>(null),
+    railThumbRef = useRef<HTMLSpanElement>(null),
+    railHoverRef = useRef<HTMLSpanElement>(null),
+    railPlaced = useRef(false),
+    railLastPage = useRef<string>('')
+  const moveRailHover = useCallback((btn: HTMLButtonElement | null) => {
+    const pill = railHoverRef.current,
+      rail = railRef.current
+    if (!pill || !rail) return
+    if (!btn || btn.disabled) {
+      pill.style.opacity = '0'
+      return
+    }
+    const rb = rail.getBoundingClientRect(),
+      bb = btn.getBoundingClientRect()
+    pill.style.transform = `translate3d(${bb.left - rb.left}px, ${bb.top - rb.top}px, 0)`
+    pill.style.opacity = btn.classList.contains('active') && btn.dataset.railPage === 'true' ? '0' : '1'
+  }, [])
+  useLayoutEffect(() => {
+    const rail = railRef.current,
+      thumb = railThumbRef.current
+    if (!rail || !thumb) return
+    let stretchTimer: ReturnType<typeof setTimeout>,
+      alive = true
+    const measure = (animate: boolean) => {
+      const btn = rail.querySelector<HTMLButtonElement>('button[data-rail-page="true"].active')
+      if (!btn || !railOpen || !rail.offsetWidth) {
+        thumb.style.opacity = '0'
+        railPlaced.current = false
+        return
+      }
+      const rb = rail.getBoundingClientRect(),
+        bb = btn.getBoundingClientRect()
+      const x = Math.round(bb.left - rb.left),
+        y = Math.round(bb.top - rb.top)
+      const shouldAnimate = animate && railPlaced.current
+      if (!shouldAnimate) thumb.style.transition = 'none'
+      thumb.style.opacity = '1'
+      if (shouldAnimate) {
+        thumb.style.transform = `translate3d(${x}px, ${y}px, 0) scaleY(1.12) scaleX(0.92)`
+        clearTimeout(stretchTimer)
+        stretchTimer = setTimeout(() => {
+          if (alive && thumb) thumb.style.transform = `translate3d(${x}px, ${y}px, 0)`
+        }, 125)
+      } else {
+        thumb.style.transform = `translate3d(${x}px, ${y}px, 0)`
+      }
+      if (!shouldAnimate) {
+        void thumb.offsetHeight
+        thumb.style.transition = ''
+      }
+      railPlaced.current = true
+    }
+    const changed = railLastPage.current !== '' && railLastPage.current !== page
+    railLastPage.current = page
+    measure(changed)
+    const ro = new ResizeObserver(() => measure(false))
+    ro.observe(rail)
+    return () => {
+      alive = false
+      ro.disconnect()
+      clearTimeout(stretchTimer)
+    }
+  }, [page, railOpen])
+
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo>({ state: 'idle' })
+  const [markSelection, setMarkSelection] = useState<{ id: string; scope: string } | null>(null)
+  const pendingCheck = useRef<Promise<UpdateInfo> | null>(null)
+  const checkUpdate = useCallback(() => {
+    if (pendingCheck.current) return pendingCheck.current
+    const request = api<UpdateInfo>('/update/check', {})
+      .catch((): UpdateInfo => ({ state: 'idle', error: '无法获取更新状态' }))
+      .then(result => { setUpdateInfo(result); return result })
+      .finally(() => { pendingCheck.current = null })
+    pendingCheck.current = request
+    return request
+  }, [])
+  const [updateModalOpen, setUpdateModalOpen] = useState(false)
+  const [localUpgradeAvailable, setLocalUpgradeAvailable] = useState(false)
+  const [launchingUpgrade, setLaunchingUpgrade] = useState(false)
+  useEffect(() => {
+    if (isTauriEnv()) void invoke<boolean>('available').then(setLocalUpgradeAvailable).catch(() => {})
+  }, [])
+  const startNativeUpgrade = async () => {
+    if (!updateInfo.latest_version || launchingUpgrade) return
+    setLaunchingUpgrade(true)
+    try {
+      const work = await getExitWork()
+      if (collectExitRisks().length || work.projects || work.documents || work.controls)
+        throw Error('请先保存未完成的编辑并结束生成任务，再更新织形。')
+      await invoke('launch_versioned_upgrade', { version: updateInfo.latest_version })
+      void requestCloseWindow()
+    } catch (error) {
+      notify(String(error))
+      setLaunchingUpgrade(false)
+    }
+  }
+  useEffect(() => {
+    const openModal = () => setUpdateModalOpen(true)
+    window.addEventListener('formloom:open-update-modal', openModal)
+    return () => window.removeEventListener('formloom:open-update-modal', openModal)
+  }, [])
+  const openReleasePage = async () => {
+    try {
+      await api('/system/open-url', { url: updateInfo.release_page })
+    } catch (error) {
+      notify('无法打开官方发布页：' + String(error))
+    }
+  }
+  useEffect(() => {
+    if (app.capabilityReady) void checkUpdate()
+  }, [app.capabilityReady, checkUpdate])
+  const toggleRail = useCallback(() => {
+    setRailOpen((prev) => {
+      const next = !prev
+      persist('railOpen', next)
+      return next
+    })
+  }, [])
+  useEffect(() => {
+    if (!isTauriEnv()) return
+    const win = getCurrentWindow()
+    let alive = true
+    void win.isMaximized().then((m) => { if (alive) setMaximized(m) }).catch(() => {})
+    let unlisten: (() => void) | undefined
+    void win.onResized(() => {
+      void win.isMaximized().then((m) => { if (alive) setMaximized(m) }).catch(() => {})
+    }).then((fn) => { unlisten = fn }).catch(() => {})
+    return () => {
+      alive = false
+      unlisten?.()
+    }
+  }, [])
+  const cancelDialog = useRef<HTMLDivElement>(null)
+  useModalFocus(cancelDialog, !!cancel, () => confirmCancel(null))
+  const quickStartTimer = useRef<number | null>(null)
+  const openQuickStart = useCallback(() => {
+    if (quickStartTimer.current != null) {
+      window.clearTimeout(quickStartTimer.current)
+      quickStartTimer.current = null
+    }
+    setQuickStart(true)
+  }, [])
+  const closeQuickStartSoon = useCallback(() => {
+    if (quickStartTimer.current != null) window.clearTimeout(quickStartTimer.current)
+    quickStartTimer.current = window.setTimeout(() => {
+      quickStartTimer.current = null
+      setQuickStart(false)
+    }, 160)
+  }, [])
+  useEffect(() => () => {
+    if (quickStartTimer.current != null) window.clearTimeout(quickStartTimer.current)
+  }, [])
+  const carLabel = app.projectRestoring
+    ? '正在恢复工程'
+    : project?.vehicle?.ordinal ? project.vehicle.model || '已绑定车型' : '通用平面模式'
+  const carMeasureRef = useRef<HTMLSpanElement>(null)
+  const [carLabelWidth, setCarLabelWidth] = useState<number | undefined>(undefined)
+  useLayoutEffect(() => {
+    const el = carMeasureRef.current
+    if (!el) return
+    const cap = window.innerWidth <= 1340 ? 105 : 140
+    setCarLabelWidth(Math.min(Math.ceil(el.scrollWidth), cap))
+  }, [carLabel])
+  useEffect(() => {
+    const onResize = () => {
+      const el = carMeasureRef.current
+      if (!el) return
+      const cap = window.innerWidth <= 1340 ? 105 : 140
+      setCarLabelWidth(Math.min(Math.ceil(el.scrollWidth), cap))
+    }
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [carLabel])
+  const [elapsedAttempt, setElapsedAttempt] = useState(-1)
+  const [bootDismissed, setBootDismissed] = useState(false)
+  const [reduceMotion, setReduceMotion] = useState(
+    () => matchMedia('(prefers-reduced-motion: reduce)').matches,
+  )
+  useEffect(() => {
+    const query = matchMedia('(prefers-reduced-motion: reduce)')
+    const change = () => setReduceMotion(query.matches)
+    query.addEventListener('change', change)
+    return () => query.removeEventListener('change', change)
+  }, [])
+  useEffect(() => {
+    if (!settings.splash || reduceMotion || bootDismissed) return
+    const timer = window.setTimeout(() => setElapsedAttempt(app.bootAttempt), SPLASH_MS)
+    return () => window.clearTimeout(timer)
+  }, [app.bootAttempt, settings.splash, reduceMotion, bootDismissed])
+  const [onboardingOpen, setOnboardingOpen] = useState(false)
+  const [termsChecked, setTermsChecked] = useState(() => recall<boolean>('termsAcceptedV2', false))
+  const [termsOpen, setTermsOpen] = useState(false)
+  const motion = settings.splash && !reduceMotion
+  const elapsed = !motion || elapsedAttempt === app.bootAttempt
+  const bootDone = elapsed && app.capabilityReady && !!caps && !app.bootError && termsChecked
+  useEffect(() => {
+    if (!bootDone || bootDismissed) return
+    if (!motion) {
+      setBootDismissed(true)
+      return
+    }
+    const timer = window.setTimeout(() => setBootDismissed(true), SPLASH_FADE_MS)
+    return () => window.clearTimeout(timer)
+  }, [bootDone, bootDismissed, motion])
+  useEffect(() => {
+    const openManual = () => setTermsOpen(true)
+    window.addEventListener('formloom:open-terms', openManual)
+    return () => window.removeEventListener('formloom:open-terms', openManual)
+  }, [])
+  useEffect(() => {
+    if (!app.capabilityReady) return
+    if (recall<boolean>('termsAcceptedV2', false)) {
+      setTermsChecked(true)
+      return
+    }
+    let alive = true
+    void api('/legal/terms')
+      .then((res) => {
+        if (!alive) return
+        if (res?.accepted) {
+          persist('termsAcceptedV2', true)
+          setOnboardingOpen(false)
+        } else {
+          setOnboardingOpen(true)
+        }
+        setTermsChecked(true)
+      })
+      .catch(() => {
+        if (alive) setTermsChecked(true)
+      })
+    return () => { alive = false }
+  }, [app.capabilityReady])
+  const acceptTerms = useCallback(async () => {
+    try {
+      await api('/legal/terms/accept', {})
+      persist('termsAcceptedV2', true)
+      return true
+    } catch (err) {
+      notify('保存确认状态失败：' + String(err))
+      return false
+    }
+  }, [notify])
+  useEffect(() => {
+    const saved = recall<Record<string, unknown>>('settings', {})
+    if (typeof saved.simpleMode === 'boolean') return
+    let alive = true
+    void fetchAiModelsStatus().then((st) => {
+      if (alive && st?.mode === 'minimal') {
+        app.setSettings({ simpleMode: true, startPage: '03' })
+        go('03')
+      }
+    })
+    return () => { alive = false }
+  }, [])
+  useEffect(() => {
+    if (!settings.simpleMode) return
+    if (page !== '03' && page !== '05' && page !== 'projects' && page !== 'settings') {
+      go('03')
+    }
+  }, [settings.simpleMode, page, go])
+  useEffect(() => {
+    void saveHostTheme(settings.theme).catch(() => {})
+    try { sessionStorage.setItem('formloom.window-theme', settings.theme) } catch {}
+  }, [settings.theme])
+  useEffect(() => {
+    document.documentElement.dataset.accent = settings.accentColor || 'red'
+    document.documentElement.dataset.glow = settings.ambientGlow || 'soft'
+  }, [settings.accentColor, settings.ambientGlow])
+  const [gpuNoticeDismissed, setGpuNoticeDismissed] = useState(false)
+  const [showToast, toggleToast] = useState(false)
+  const [visited, setVisited] = useState<Page[]>(() => [page])
+  const previous = useRef<Page>(page === 'settings' ? '01' : page)
+  const previousWorkspace = useRef<Page>(page === 'projects' || page === 'settings' ? '02' : page)
+  const hideSplash = useCallback(() => setSplash(false), []),
+    hideQueue = useCallback(() => setQueue(false), [])
+  useEffect(() => {
+    setVisited((p) => (p.includes(page) ? p : [...p, page]))
+    if (page !== 'settings') previous.current = page
+    if (page !== 'settings' && page !== 'projects') previousWorkspace.current = page
+    setQueue(false)
+  }, [page])
+  useEffect(() => {
+    if (!app.toast.text) return
+    toggleToast(true)
+    const t = setTimeout(() => toggleToast(false), 4000)
+    return () => clearTimeout(t)
+  }, [app.toast])
+  useEffect(() => {
+    const f = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setQueue(false)
+        setQuickStart(false)
+        confirmCancel(null)
+      }
+    }
+    const blockNativeMenu = (e: MouseEvent) => {
+      const el = e.target as HTMLElement | null
+      if (el && el.closest('input:not([type="range"]):not([type="checkbox"]):not([type="radio"]), textarea, [contenteditable="true"]')) {
+        return
+      }
+      e.preventDefault()
+    }
+    window.addEventListener('keydown', f)
+    window.addEventListener('contextmenu', blockNativeMenu)
+    return () => {
+      window.removeEventListener('keydown', f)
+      window.removeEventListener('contextmenu', blockNativeMenu)
+    }
+  }, [])
+  const applyQueue = async (j: JobRef, a: 'first' | 'cancel') => {
+    try {
+      const row = await api('/jobs/' + j.id + '/' + a, {})
+      app.trackJob('portrait', row)
+      notify(a === 'first' ? '任务已移至队首' : '中止请求已提交')
+    } catch (e) {
+      notify(String(e))
+    }
+  }
+  const action = (j: JobRef, a: 'first' | 'cancel') => {
+    if (a === 'cancel' && jobState(j.row) !== 'queued') confirmCancel(j)
+    else void applyQueue(j, a)
+  }
+  const live = jobs.filter((j) => activeJob(jobState(j.row))),
+    current = live.find(
+      (j) => j.kind === 'portrait' && jobState(j.row) === 'running',
+    )
+  useEffect(() => {
+    document.documentElement.dataset.gpuBusy = current ? 'true' : 'false'
+  }, [current])
+  const body: Record<Page, ReactNode> = {
+    '01': <Garage />,
+    '02': <Artwork />,
+    '03': <Generation />,
+    '04': <Marks queueSelection={markSelection} />,
+    '05': <Delivery />,
+    library: <MarkLibrary />,
+    '06': <Editor />,
+    projects: <Projects resume={() => go(previousWorkspace.current)} />,
+    settings: <Preferences changeTheme={changeTheme} update={updateInfo} checkUpdate={checkUpdate} />,
+  }
+  const requestSave = useCallback(() => {
+    const workspaceDoc = app.editorWorkspace
+    const doc = page === '06' || (workspaceDoc?.dirty && workspaceDoc.project === project?.id && !!project)
+      ? workspaceDoc : null
+    if (page === '06' && !doc) { notify('编辑文档尚未打开'); return }
+    if (doc && !doc.project) {
+      setSaveConfirm({ editor: true, id: doc.id, title: doc.name || '未命名贴图', name: doc.name || '未命名贴图' })
+    } else if (project && (!doc || doc.project === project.id)) {
+      setSaveConfirm({ editor: false, id: project.id, revision: project.revision, withEditor: !!doc,
+        title: project.name || '当前工程', name: project.name || '' })
+    } else notify(doc ? '请先打开这份编辑稿所属的工程' : '请先导入素材或打开工程')
+  }, [app.editorWorkspace, page, project, notify])
+  useEffect(() => {
+    const key = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== 's') return
+      event.preventDefault()
+      if (!event.repeat && !document.querySelector('[aria-modal=true]')) requestSave()
+    }
+    window.addEventListener('keydown', key, true)
+    return () => window.removeEventListener('keydown', key, true)
+  }, [requestSave])
+  const save = async () => {
+    if (!saveConfirm || saving) return
+    setSaving(true)
+    try {
+      if (saveConfirm.editor) {
+        if (app.editorWorkspace?.id !== saveConfirm.id) throw Error('编辑文档已切换，请重新保存')
+        const draft = await app.saveEditor({ name: saveConfirm.name.trim() })
+        if (!draft) throw Error('编辑文档尚未打开')
+        notify('贴图已保存 · r' + draft.document.revision)
+      } else {
+        if (project?.id !== saveConfirm.id) throw Error('当前工程已切换，请重新打开保存确认')
+        const data = await app.saveWorkspace(saveConfirm, saveConfirm.withEditor)
+        notify('工程已保存 · r' + data.revision)
+      }
+      setSaveConfirm(null)
+    } catch (e) {
+      notify(String(e))
+    } finally {
+      setSaving(false)
+    }
+  }
+  return (
+    <>
+      <TooltipLayer />
+      <div className="ambient-bg" />
+      <div className="app-shell fl-frameless-shell">
+        <header className="topbar fl-titlebar" data-tauri-drag-region>
+          <div className="fl-titlebar-left">
+            <button
+              type="button"
+              className={'sys-icon-btn fl-rail-toggle' + (railOpen ? ' active' : '')}
+              aria-label={railOpen ? '收起侧边栏' : '展开侧边栏'}
+              aria-expanded={railOpen}
+              data-tooltip={railOpen ? '收起侧边栏' : '展开侧边栏'}
+              onClick={toggleRail}
+            >
+              <svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <rect x="2.2" y="3" width="13.6" height="12" rx="2.5" />
+                <line x1="6.4" y1="3" x2="6.4" y2="15" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              className="brand-btn"
+              data-tooltip="重播启动动画"
+              onClick={() => {
+                replay((k) => k + 1)
+                setSplash(true)
+              }}
+            >
+              <span className="brand-icon-wrap">
+                <img src="/formloom.webp" alt="" />
+              </span>
+              <span className="brand-name">
+                <span>织形</span>
+                <span
+                  className="brand-wm"
+                  dangerouslySetInnerHTML={{ __html: wordmark }}
+                />
+              </span>
+            </button>
+            <span className="fl-page-crumb" data-tauri-drag-region>
+              {pageTitles[page]}
+            </span>
+          </div>
+
+          <div
+            className="fl-titlebar-drag"
+            data-tauri-drag-region
+            onDoubleClick={() => {
+              if (isTauriEnv()) void getCurrentWindow().toggleMaximize().catch(() => {})
+            }}
+          />
+
+          <div className="top-actions">
+            {!settings.simpleMode && (
+              <button
+                className={'car-badge' + (project?.vehicle?.ordinal ? '' : ' planar')}
+                data-tooltip={project?.vehicle?.ordinal ? '切换车型' : '点击绑定 3D 车壳'}
+                onClick={() => go('01')}
+              >
+                <span className="live-dot" aria-hidden="true" />
+                <span
+                  className="car-badge-text-wrap"
+                  style={carLabelWidth != null ? { width: carLabelWidth } : undefined}
+                >
+                  <span className="car-badge-text">{carLabel}</span>
+                </span>
+                <span ref={carMeasureRef} className="car-badge-measure" aria-hidden="true">{carLabel}</span>
+              </button>
+            )}
+            <div className="top-queue-pill">
+              <button
+                className="queue-toggle-btn"
+                aria-expanded={queue}
+                onClick={() => setQueue((s) => !s)}
+                data-tooltip="生图队列"
+              >
+                <StatusMark status={live.length ? 'running' : app.queueJobs.some((j) => jobState(j.row) === 'complete') ? 'complete' : 'idle'} size={14} />
+                <span>队列 · {live.length}</span>
+              </button>
+              <button
+                className={'queue-stop' + (current ? ' running' : ' is-disabled-hint')}
+                aria-label="中止当前任务"
+                data-tooltip={current ? '中止当前任务' : '当前无运行中任务'}
+                aria-disabled={!current}
+                onClick={() => {
+                  if (!current) {
+                    notify('当前没有正在运行中的生图任务')
+                    return
+                  }
+                  action(current, 'cancel')
+                }}
+              >
+                <span />
+              </button>
+            </div>
+            <button
+              className="theme-switch"
+              aria-label={tone === 'dark' ? '切换到日间主题' : '切换到夜间主题'}
+              aria-pressed={tone === 'dark'}
+              onClick={() => changeTheme(tone === 'dark' ? 'light' : 'dark')}
+            >
+              <span className="theme-switch-thumb" />
+              <span className="theme-switch-icon sun">
+                <Icon name="sun" size={14} />
+              </span>
+              <span className="theme-switch-icon moon">
+                <Icon name="moon" size={13} />
+              </span>
+            </button>
+            <span className="fl-win-sep" aria-hidden="true" />
+            <div className="fl-win-controls" aria-label="窗口控制">
+              <button
+                type="button"
+                className="fl-win-btn"
+                aria-label="最小化"
+                onClick={() => { if (isTauriEnv()) void getCurrentWindow().minimize().catch(() => {}) }}
+              >
+                <svg viewBox="0 0 12 12" width="11" height="11" stroke="currentColor" strokeWidth="1.35" aria-hidden="true">
+                  <line x1="2" y1="6" x2="10" y2="6" />
+                </svg>
+              </button>
+              <button
+                type="button"
+                className="fl-win-btn"
+                aria-label={maximized ? '还原窗口' : '最大化'}
+                onClick={() => { if (isTauriEnv()) void getCurrentWindow().toggleMaximize().catch(() => {}) }}
+              >
+                {maximized ? (
+                  <svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.25" aria-hidden="true">
+                    <rect x="2" y="3.6" width="6.4" height="6.4" rx="1" />
+                    <path d="M4 3.6V2.4a1 1 0 0 1 1-1h4.6a1 1 0 0 1 1 1V7a1 1 0 0 1-1 1H8.4" />
+                  </svg>
+                ) : (
+                  <svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.25" aria-hidden="true">
+                    <rect x="2" y="2" width="8" height="8" rx="1.2" />
+                  </svg>
+                )}
+              </button>
+              <button
+                type="button"
+                className="fl-win-btn is-close"
+                aria-label="关闭"
+                onClick={requestCloseWindow}
+              >
+                <svg viewBox="0 0 12 12" width="11" height="11" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" aria-hidden="true">
+                  <line x1="2.5" y1="2.5" x2="9.5" y2="9.5" />
+                  <line x1="9.5" y1="2.5" x2="2.5" y2="9.5" />
+                </svg>
+              </button>
+            </div>
+          </div>
+        </header>
+
+        <div className="fl-workspace-body">
+          <nav
+            ref={railRef}
+            className={'fl-rail' + (railOpen ? '' : ' is-collapsed')}
+            aria-label="主导航"
+            onPointerLeave={() => moveRailHover(null)}
+          >
+            <span ref={railHoverRef} className="fl-rail-hover-pill" aria-hidden="true" />
+            <span ref={railThumbRef} className="fl-rail-thumb" aria-hidden="true" />
+            <div className="fl-rail-group">
+              {(settings.simpleMode
+                ? pages.filter(([id]) => id === '03' || id === '05')
+                : pages.slice(0, 5)
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  data-rail-page="true"
+                  className={
+                    'fl-rail-btn' +
+                    (page === id ? ' active' : '') +
+                    (id === '02' && app.artworkCue ? ' nav-artwork-cue' : '')
+                  }
+                  aria-label={label}
+                  aria-current={page === id ? 'page' : undefined}
+                  data-tooltip={label}
+                  onPointerEnter={(e) => moveRailHover(e.currentTarget)}
+                  onClick={() => go(id)}
+                >
+                  <RailGlyph id={id} />
+                </button>
+              ))}
+            </div>
+            {!settings.simpleMode && (
+              <>
+                <div className="fl-rail-sep" role="separator" />
+                <div className="fl-rail-group">
+                  {pages.slice(5).map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      data-rail-page="true"
+                      className={'fl-rail-btn is-tool' + (page === id ? ' active' : '')}
+                      aria-label={label}
+                      aria-current={page === id ? 'page' : undefined}
+                      data-tooltip={label}
+                      onPointerEnter={(e) => moveRailHover(e.currentTarget)}
+                      onClick={() => go(id)}
+                    >
+                      <RailGlyph id={id} />
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+            <div className="fl-rail-bottom">
+              {updateInfo.state === 'manual' && !updateInfo.error && (
+                <button
+                  type="button"
+                  className="fl-rail-update-btn is-available"
+                  aria-label={`查看新版本 v${updateInfo.latest_version}`}
+                  data-tooltip={`新版本 v${updateInfo.latest_version}`}
+                  onClick={() => setUpdateModalOpen(true)}
+                >
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M12 4.8v10.2m0 0-3.8-3.8m3.8 3.8 3.8-3.8M5 17.8v.9A1.5 1.5 0 0 0 6.5 20.2h11a1.5 1.5 0 0 0 1.5-1.5v-.9" />
+                  </svg>
+                </button>
+              )}
+              <button
+                type="button"
+                className="fl-rail-btn"
+                aria-label={page === '06' && !app.editorWorkspace?.project ? '保存贴图' : '保存工程'}
+                data-tooltip={page === '06' && !app.editorWorkspace?.project ? '保存贴图 · Ctrl+S' : '保存工程 · Ctrl+S'}
+                onPointerEnter={(e) => moveRailHover(e.currentTarget)}
+                onClick={requestSave}
+              >
+                <Icon name="save" size={17} />
+              </button>
+              <button
+                type="button"
+                data-rail-page="true"
+                className={'fl-rail-btn' + (page === 'projects' ? ' active' : '')}
+                aria-label="工程列表"
+                data-tooltip="工程列表"
+                aria-current={page === 'projects' ? 'page' : undefined}
+                onPointerEnter={(e) => moveRailHover(e.currentTarget)}
+                onClick={() => go('projects')}
+              >
+                <Icon name="folder" size={17} />
+              </button>
+              <div
+                className="fl-quick-start-anchor is-rail"
+                onMouseEnter={openQuickStart}
+                onMouseLeave={closeQuickStartSoon}
+              >
+                <button
+                  type="button"
+                  className="fl-rail-btn"
+                  aria-label="快速上手"
+                  aria-expanded={quickStart}
+                  aria-controls="quick-start"
+                  onPointerEnter={(e) => moveRailHover(e.currentTarget)}
+                  onFocus={openQuickStart}
+                  onBlur={closeQuickStartSoon}
+                  onClick={() => setQuickStart((open) => !open)}
+                >
+                  <Icon name="help" size={17} />
+                </button>
+                {quickStart && (
+                  <aside
+                    className="fl-quick-start is-rail-pop"
+                    id="quick-start"
+                    aria-label="快速上手"
+                    onMouseEnter={openQuickStart}
+                    onMouseLeave={closeQuickStartSoon}
+                  >
+                    <div className="fl-quick-start-grid">
+                      <div><strong>做通用贴纸</strong><p>在「抠图配色」去背取色，或直接进入「立绘生图」导入图片生成贴纸。</p></div>
+                      <div><strong>做指定车壳</strong><p>先在「选车排雷」绑定车型并排查 3D 畸变，生成后到「打包导出」交付进游戏。</p></div>
+                      <div><strong>整理和精修</strong><p>在「贴图库」备份和归类本地贴纸，在「离线编辑器」逐层精修细节。</p></div>
+                    </div>
+                  </aside>
+                )}
+              </div>
+              <button
+                type="button"
+                data-rail-page="true"
+                className={'fl-rail-btn' + (page === 'settings' ? ' active' : '')}
+                aria-label="设置"
+                data-tooltip="设置"
+                onPointerEnter={(e) => moveRailHover(e.currentTarget)}
+                onClick={() => go(page === 'settings' ? previous.current : 'settings')}
+              >
+                <Icon name="settings" size={17} />
+              </button>
+            </div>
+          </nav>
+
+          <main className="fl-main-viewport">
+            {bootDismissed && (app.connectionLost || app.bootError || !app.capabilityReady) && (
+              <aside className="fl-gpu-notice fl-connection-notice" role={app.connectionLost || app.bootError ? 'alert' : 'status'}>
+                <span>{app.bootError || (app.connectionLost ? '本机引擎已断开' : '正在连接本机引擎…')}</span>
+                {(app.connectionLost || app.bootError) && <div className="fl-diagnostic-actions">
+                  <button type="button" className="btn-primary" onClick={() => void app.boot(true)}>重新连接</button>
+                  <DiagnosticButton page={page} />
+                </div>}
+              </aside>
+            )}
+            {caps && !caps.gpu?.available && !gpuNoticeDismissed && (
+              <aside className="fl-gpu-notice" role="status">
+                <span><strong>显卡兼容提示</strong>　{caps.gpu?.message || '需要兼容的 NVIDIA RTX 显卡及驱动。'}
+                  {' '}03 车壳生图与 04 CUDA 不可用。01、02、04 CPU、05、06 仍可使用。</span>
+                <button type="button" className="btn-secondary" onClick={() => setGpuNoticeDismissed(true)}>收起</button>
+              </aside>
+            )}
+            {!onboardingOpen && termsChecked && visited.concat(visited.includes(page) ? [] : [page]).map((id) => (
+              <section
+                key={id}
+                id={id === 'settings' ? 'page-settings' : 'page-m' + id}
+                aria-hidden={id !== page}
+                className={'page ' + (id === page ? 'active' : '')}
+              >
+                {(caps || id === 'settings') && body[id]}
+              </section>
+            ))}
+          </main>
+        </div>
+        {!onboardingOpen && termsChecked && caps && <StudioTasks />}
+        {queue && <Queue close={hideQueue} act={action} onMark={(id, scope) => setMarkSelection({id, scope})} />}
+      </div>
+      {saveConfirm && createPortal(
+        <div className="fl-scrim" onClick={() => { if (!saving) setSaveConfirm(null) }}>
+          <div ref={manualSaveDialog} className="panel fl-confirm" role="alertdialog" aria-modal="true" aria-label="确认保存"
+            onClick={(e) => e.stopPropagation()}>
+            <strong>保存「{saveConfirm.title}」？</strong>
+            {(!saveConfirm.editor && saveConfirm.withEditor) && <span className="section-meta">同时保存本车面可继续编辑的图层。</span>}
+            <ProjectNameField value={saveConfirm.name} disabled={saving} label={saveConfirm.editor ? '贴图名称' : '工程名称'}
+              change={(name) => setSaveConfirm({ ...saveConfirm, name })} />
+            <div className="fl-proj-confirm-actions">
+              <button type="button" className="btn-secondary" disabled={saving} onClick={() => setSaveConfirm(null)}>取消</button>
+              <button type="button" className="btn-primary" disabled={saving} onClick={() => void save()}>确认保存</button>
+            </div>
+          </div>
+        </div>, document.body,
+      )}
+      {cancel && (
+        <div className="fl-scrim">
+          <div
+            ref={cancelDialog}
+            className="panel fl-confirm"
+            role="alertdialog"
+            aria-modal="true"
+            aria-label="中止生成"
+          >
+            <strong>中止当前生成？</strong>
+            <span className="section-meta">
+              {cancel.row.uiLabel || cancel.id}
+            </span>
+            <div>
+              <button
+                className="btn-secondary"
+                onClick={() => confirmCancel(null)}
+              >
+                继续生成
+              </button>{' '}
+              <button
+                className="btn-primary"
+                onClick={() => {
+                  void applyQueue(cancel, 'cancel')
+                  confirmCancel(null)
+                }}
+              >
+                中止任务
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {updateModalOpen && updateInfo.state === 'manual' && createPortal(
+        <div
+          className="fl-hard-alert-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="软件更新详情"
+          onClick={() => setUpdateModalOpen(false)}
+        >
+          <div className="fl-hard-alert-card" style={{ width: 'min(480px, 92vw)' }} onClick={(e) => e.stopPropagation()}>
+            <div className="fl-hard-alert-head">
+              <span className="fl-hard-alert-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M12 4.5v10m0 0-3.8-3.8m3.8 3.8 3.8-3.8M5 17.5v1a1.5 1.5 0 0 0 1.5 1.5h11a1.5 1.5 0 0 0 1.5-1.5v-1" />
+                </svg>
+              </span>
+              <strong className="fl-hard-alert-title">
+                发现新版本 v{updateInfo.latest_version}
+              </strong>
+            </div>
+            <div className="fl-update-meta">
+              <span className="dot-num">v{updateInfo.current_version || appVersion} → v{updateInfo.latest_version}</span>
+            </div>
+            <ul className="fl-hard-alert-list fl-update-changelog">
+              {(updateInfo.changelog && updateInfo.changelog.length > 0
+                ? updateInfo.changelog
+                : updateInfo.notes
+                  ? updateInfo.notes.split(/\r?\n/).filter((s) => s.trim())
+                  : ['包含体验优化与稳定性修复。']
+              ).map((line, i) => (
+                <li key={i}>{line}</li>
+              ))}
+            </ul>
+            <p className="fl-hard-alert-body">{updateInfo.native_upgrade && localUpgradeAvailable
+              ? '织形将关闭当前窗口并打开升级向导。新版校验并能打开原工程后，才切换开始菜单入口。'
+              : '请保存并关闭旧版，再将 Windows 安装包解压到新目录。原数据目录可以继续使用。'}</p>
+            <div className="fl-hard-alert-actions">
+              <button type="button" className="btn-secondary" onClick={() => setUpdateModalOpen(false)}>稍后再说</button>
+              {updateInfo.native_upgrade && localUpgradeAvailable ? <>
+                <button type="button" className="btn-secondary" onClick={() => void openReleasePage()}>官方下载页</button>
+                <button type="button" className="btn-primary" disabled={launchingUpgrade}
+                  onClick={() => void startNativeUpgrade()}>更新并重启</button>
+              </> : <button type="button" className="btn-primary" onClick={() => void openReleasePage()}>打开官方下载页</button>}
+            </div>
+          </div>
+        </div>,
+        document.body,
+      )}
+      {(!bootDismissed || onboardingOpen || (bootDismissed && splash)) && createPortal(
+        <div
+          className={
+            'fl-boot-stage is-' +
+            tone +
+            (bootDone && !onboardingOpen && !(bootDismissed && splash) ? ' is-exiting' : '')
+          }
+          aria-hidden="true"
+        >
+          <BootBackdrop
+            tone={tone}
+            reducedMotion={!motion}
+            centerDim={onboardingOpen && bootDone ? 0.22 : 0.28}
+          />
+        </div>,
+        document.body,
+      )}
+      {onboardingOpen && createPortal(
+        <Onboarding
+          active={bootDone}
+          tone={tone}
+          reducedMotion={reduceMotion}
+          changeTheme={changeTheme}
+          onAcceptTerms={acceptTerms}
+          onExit={closeNow}
+          onFinish={() => setOnboardingOpen(false)}
+        />,
+        document.body,
+      )}
+      {termsOpen && createPortal(
+        <div
+          className="fl-hard-alert-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="使用约定与免责声明"
+          onClick={() => setTermsOpen(false)}
+        >
+          <div className="fl-hard-alert-card" style={{ width: 'min(540px, 92vw)' }} onClick={(e) => e.stopPropagation()}>
+            <div className="fl-hard-alert-head">
+              <span className="fl-hard-alert-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M12 3 4 7v5c0 4.8 3.4 8.7 8 10 4.6-1.3 8-5.2 8-10V7l-8-4Zm0 6v4m0 3.5h.01" />
+                </svg>
+              </span>
+              <strong className="fl-hard-alert-title">欢迎使用织形 Formloom · 使用约定与风险提示</strong>
+            </div>
+            <p className="fl-hard-alert-body">使用织形前，请知悉以下约定与风险提示：</p>
+            <ul className="fl-hard-alert-list">
+              <li><strong>非商业使用与手绘例外</strong>：本软件永久免费，禁止打包售卖本体。使用<strong>自动生图/拟合功能</strong>生成的结果（含在其基础上二次修图、微调的产物）仅供个人学习、交流与非商业用途，禁止有偿代制、倒卖或商业盈利；若创作者<strong>完全独立使用内置离线编辑器进行人工手绘创作</strong>（不依赖自动生图），其原创作品权益归创作者本人所有，不受本非商用限制。</li>
+              <li><strong>运行方式与账号风险</strong>：织形不挂载、不注入游戏进程，不修改运行内存，也不占用或模拟键鼠（支持后台运行），导出环节仅对本地存档文件进行读写，在机制上区别于传统内存注入或按键脚本类工具。但直接修改本地存档仍属第三方非官方操作，无法完全排除存档损坏、云同步冲突（尤其在游戏运行期间写入时）或官方风控/封禁风险，请务必提前备份并自行承担使用风险。</li>
+              <li><strong>版权尊重与非官方声明</strong>：请仅导入拥有合法使用权的素材，切勿将机绘生成结果冒充纯手绘作品；本软件与 Playground Games / Turn 10 / Microsoft 无任何关联。</li>
+            </ul>
+            <div className="fl-hard-alert-actions">
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => setTermsOpen(false)}
+              >
+                我知道了
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body,
+      )}
+      {app.workspaceRecovery && createPortal(
+        <div ref={recoveryDialog} className="fl-hard-alert-backdrop" role="alertdialog" aria-modal="true"
+          aria-label="恢复未保存的工程">
+          <div className="fl-hard-alert-card">
+            <strong className="fl-hard-alert-title">上次退出时有未保存的工程</strong>
+            <p className="fl-hard-alert-body">「{app.workspaceRecovery.name}」有可恢复的编辑记录。
+              恢复后，仍可继续编辑或另行保存。</p>
+            <div className="fl-hard-alert-actions">
+              <button type="button" className="btn-secondary" disabled={recoveryBusy}
+                onClick={() => void resolveRecovery('discard')}>舍弃恢复内容</button>
+              <button type="button" className="btn-primary" disabled={recoveryBusy}
+                onClick={() => void resolveRecovery('recover')}>恢复工程</button>
+            </div>
+          </div>
+        </div>, document.body,
+      )}
+      {exitRisks && createPortal(
+        <div
+          ref={exitDialog}
+          className="fl-hard-alert-backdrop"
+          role="alertdialog"
+          aria-modal="true"
+          aria-label="退出高危提醒"
+        >
+          <div className="fl-hard-alert-card" onClick={(e) => e.stopPropagation()}>
+            <div className="fl-hard-alert-head">
+              <span className="fl-hard-alert-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M12 9v4m0 4h.01M10.3 3.8 2.6 17.2A2 2 0 0 0 4.3 20h15.4a2 2 0 0 0 1.7-2.8L13.7 3.8a2 2 0 0 0-3.4 0Z" />
+                </svg>
+              </span>
+              <strong className="fl-hard-alert-title">确认现在退出织形？</strong>
+            </div>
+            <p className="fl-hard-alert-body">{exitRisks.offline
+              ? '本机服务无法确认保存状态。仅关闭将保留可恢复的内容。'
+              : '退出可能中断以下操作或丢失尚未保存的修改：'}</p>
+            <ul className="fl-hard-alert-list">
+              {exitRisks.risks.map((item) => <li key={item}>{item}</li>)}
+            </ul>
+            {exitRisks.project && <ProjectNameField value={exitRisks.project.name} disabled={exitBusy}
+              change={(name) => {
+                const project = exitRisks.project
+                if (project) setExitRisks({ ...exitRisks, project: { ...project, name } })
+              }} />}
+            {exitRisks.editor && !exitRisks.editor.attached && <ProjectNameField label="贴图名称"
+              value={exitRisks.editor.name || ''} disabled={exitBusy}
+              change={(name) => {
+                const editor = exitRisks.editor
+                if (editor) setExitRisks({ ...exitRisks, editor: { ...editor, name } })
+              }} />}
+            <div className="fl-hard-alert-actions">
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={exitBusy}
+                onClick={() => setExitRisks(null)}
+              >
+                {exitRisks.offline ? '返回重试' : '取消'}
+              </button>
+              {exitRisks.editable && (
+                <button type="button" className="btn-primary" disabled={exitBusy} onClick={() => void acceptExit(true)}>
+                  {exitRisks.editor && !exitRisks.editor.attached && !exitRisks.project ? '保存贴图并退出' : '保存工程并退出'}
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn-primary fl-btn-danger"
+                disabled={exitBusy}
+                onClick={() => void acceptExit(false)}
+              >
+                {exitRisks.offline ? '确认仅关闭' : exitRisks.editable ? '放弃更改并退出' : '仍要退出'}
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body,
+      )}
+      <div className={'toast ' + (showToast ? 'show' : '')} role="status">
+        {app.toast.text}
+      </div>
+      {!bootDismissed && <Splash tone={tone} motion={motion} ready={app.capabilityReady && !!caps && !app.bootError} done={bootDone}
+        passthrough={app.capabilityReady && !!caps && !app.bootError && termsChecked && !onboardingOpen}
+        error={app.bootError || undefined} retry={() => void app.boot(true)}
+        skip={app.capabilityReady && !!caps && !app.bootError && !bootDone ? () => setElapsedAttempt(app.bootAttempt) : undefined} />}
+      {bootDismissed && splash && <Splash key={'replay-' + splashKey}
+        tone={tone} motion={motion} manual close={hideSplash} />}
+    </>
+  )
+}

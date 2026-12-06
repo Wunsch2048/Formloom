@@ -1,0 +1,1138 @@
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type PointerEvent,
+  type WheelEvent,
+} from 'react'
+import { createPortal } from 'react-dom'
+import { api, blobUrl, bytes } from './api'
+import { Range } from './controls'
+import { Seg } from './ui'
+import { useModalFocus } from './useModalFocus'
+import { useApp } from './store'
+import type { Data } from './types'
+
+type Limits = {
+  available: boolean
+  minimum: number
+  maximum: number
+  layers?: number
+  ceiling?: number
+  version: string | null
+  active: string | null
+}
+type Job = { id: string; status: string; error?: string }
+type Progress = { stage_progress?: { completed: number; total: number }; eta_sec?: number }
+type Tool = 'rect' | 'ellipse' | 'brush' | 'eraser'
+type ViewMode = 'result' | 'reference' | 'heatmap' | 'compare'
+type DetailMode = 'standard' | 'fine'
+type Pt = [number, number]
+
+const clamp = (n: number, min = 0, max = 1) => Math.min(max, Math.max(min, n))
+const activeJob = (j?: Job) => Boolean(j && ['queued', 'running', 'stopping'].includes(j.status))
+
+function loadImg(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image()
+    img.onload = () => resolve(img)
+    img.onerror = () => reject(new Error('图像加载失败'))
+    img.src = src
+  })
+}
+
+export function PortraitPatch({
+  path,
+  image,
+  aspect,
+  revision,
+  safeLimit,
+  visible,
+  baseJob,
+  split,
+  section,
+  onVersion,
+  onChanged,
+}: {
+  path: string
+  image?: string
+  aspect: number
+  revision: number
+  safeLimit: number
+  visible: boolean
+  baseJob: string
+  split?: string
+  section?: string
+  onVersion: (version: string | null, layers?: number) => void
+  onChanged: () => Promise<unknown>
+}) {
+  const { mutateProject, setProject, notify } = useApp()
+  const [limits, setLimits] = useState<Limits>()
+  const [job, setJob] = useState<Job>()
+  const [progress, setProgress] = useState<Progress>()
+  const [count, setCount] = useState(300)
+  const [detailMode, setDetailMode] = useState<DetailMode>('standard')
+  const [open, setOpen] = useState(false)
+  const [requesting, setRequesting] = useState(false)
+
+  // Workspace state
+  const [tool, setTool] = useState<Tool>('ellipse')
+  const [brushSize, setBrushSize] = useState(34)
+  const [viewMode, setViewMode] = useState<ViewMode>('result')
+  const [wipePct, setWipePct] = useState(50)
+  const [zoom, setZoom] = useState(1)
+  const [pan, setPan] = useState<Pt>([0, 0])
+  const [spaceHeld, setSpaceHeld] = useState(false)
+  const [maskPct, setMaskPct] = useState(0)
+  const [canUndoStroke, setCanUndoStroke] = useState(false)
+  const [leaveConfirm, setLeaveConfirm] = useState<'unsaved' | 'running' | null>(null)
+
+  // Aligned comparison images (1:1 pixel matched by backend)
+  const [refUrl, setRefUrl] = useState('')
+  const [beforeUrl, setBeforeUrl] = useState('')
+  const [afterUrl, setAfterUrl] = useState('')
+  const [heatmapUrl, setHeatmapUrl] = useState('')
+
+  const workspaceRef = useRef<HTMLElement>(null)
+  const stageRef = useRef<HTMLDivElement>(null)
+  const frameRef = useRef<HTMLDivElement>(null)
+  const overlayRef = useRef<HTMLCanvasElement>(null)
+  const maskCanvasRef = useRef<HTMLCanvasElement | null>(null)
+  const undoStackRef = useRef<ImageData[]>([])
+  const drawStateRef = useRef<{
+    pointerId: number
+    mode: 'draw' | 'pan' | 'wipe'
+    start: Pt
+    last: Pt
+    panOrigin: Pt
+  } | null>(null)
+  const completedRef = useRef<string | undefined>(undefined)
+  const callbacks = useRef({ onVersion, onChanged })
+  callbacks.current = { onVersion, onChanged }
+
+  const running = activeJob(job)
+  const safeAspect = Number.isFinite(aspect) && aspect > 0.1 ? aspect : 1.45
+  const maskW = 1000
+  const maskH = Math.max(64, Math.round(maskW / safeAspect))
+
+  const requestExit = useCallback(() => {
+    if (requesting) return
+    if (running) {
+      setLeaveConfirm('running')
+      return
+    }
+    if (maskPct > 0) {
+      setLeaveConfirm('unsaved')
+      return
+    }
+    setOpen(false)
+  }, [requesting, running, maskPct])
+
+  useModalFocus(workspaceRef, open, () => {
+    if (leaveConfirm) {
+      setLeaveConfirm(null)
+      return
+    }
+    requestExit()
+  })
+
+  useEffect(() => {
+    ;(window as Data).__FORMLOOM_PATCH_DIRTY__ = open && maskPct > 0 && !running
+    ;(window as Data).__FORMLOOM_PATCH_RUNNING__ = running
+    return () => {
+      ;(window as Data).__FORMLOOM_PATCH_DIRTY__ = false
+      ;(window as Data).__FORMLOOM_PATCH_RUNNING__ = false
+    }
+  }, [open, maskPct, running])
+
+  // Fetch patch limits & active version
+  const refreshLimits = useCallback(() => {
+    const query = new URLSearchParams({ safe_limit: String(safeLimit), base_job: baseJob })
+    if (split && section) {
+      query.set('split', split)
+      query.set('section', section)
+    }
+    return api<Limits>(path + '?' + query)
+  }, [path, safeLimit, baseJob, split, section])
+
+  useEffect(() => {
+    if (!visible && !open) return
+    let live = true
+    refreshLimits()
+      .then((next) => {
+        if (!live) return
+        setLimits(next)
+        callbacks.current.onVersion(next.version, next.layers)
+        if (next.active) {
+          setJob((current) =>
+            current?.id === next.active ? current : { id: next.active!, status: 'queued' },
+          )
+        }
+      })
+      .catch(() => {
+        if (live) setLimits(undefined)
+      })
+    return () => {
+      live = false
+    }
+  }, [refreshLimits, revision, visible, open])
+
+  // Load 1:1 aligned reference.png when workspace opens
+  useEffect(() => {
+    if (!open) return
+    let live = true
+    let owned = ''
+    const q = new URLSearchParams({ base_job: baseJob })
+    if (split && section) {
+      q.set('split', split)
+      q.set('section', section)
+    }
+    bytes(`${path}/reference.png?${q}`)
+      .then((data) => {
+        if (!live) return
+        owned = blobUrl(data)
+        setRefUrl(owned)
+      })
+      .catch(() => {
+        if (live) setRefUrl('')
+      })
+    return () => {
+      live = false
+      if (owned) URL.revokeObjectURL(owned)
+    }
+  }, [open, path, baseJob, split, section])
+
+  // Load 1:1 aligned before.png and preview.png whenever limits.version changes
+  const activeVersion = limits?.version || ''
+  useEffect(() => {
+    if (!open || !activeVersion) {
+      setBeforeUrl('')
+      setAfterUrl('')
+      return
+    }
+    let live = true
+    let ownBefore = ''
+    let ownAfter = ''
+    const q = new URLSearchParams({ base_job: baseJob })
+    if (split && section) {
+      q.set('split', split)
+      q.set('section', section)
+    }
+    Promise.all([
+      bytes(`${path}/${activeVersion}/before.png?${q}`),
+      bytes(`${path}/${activeVersion}/preview.png?${q}`),
+    ])
+      .then(([b, a]) => {
+        if (!live) return
+        ownBefore = blobUrl(b)
+        ownAfter = blobUrl(a)
+        setBeforeUrl(ownBefore)
+        setAfterUrl(ownAfter)
+      })
+      .catch(() => {
+        if (live) {
+          setBeforeUrl('')
+          setAfterUrl('')
+        }
+      })
+    return () => {
+      live = false
+      if (ownBefore) URL.revokeObjectURL(ownBefore)
+      if (ownAfter) URL.revokeObjectURL(ownAfter)
+    }
+  }, [open, activeVersion, path, baseJob, split, section])
+
+  // Compute client-side 1:1 error heatmap when heatmap mode is active
+  const currentResultSrc = afterUrl || image || ''
+  useEffect(() => {
+    if (!open || viewMode !== 'heatmap' || !refUrl || !currentResultSrc) return
+    let live = true
+    let owned = ''
+    Promise.all([loadImg(refUrl), loadImg(currentResultSrc)])
+      .then(([refImg, curImg]) => {
+        if (!live) return
+        const w = Math.min(640, refImg.naturalWidth || 640)
+        const h = Math.max(1, Math.round((w * (refImg.naturalHeight || 440)) / (refImg.naturalWidth || 640)))
+        const c1 = document.createElement('canvas')
+        const c2 = document.createElement('canvas')
+        c1.width = c2.width = w
+        c1.height = c2.height = h
+        const g1 = c1.getContext('2d')
+        const g2 = c2.getContext('2d')
+        if (!g1 || !g2) return
+        g1.drawImage(refImg, 0, 0, w, h)
+        g2.drawImage(curImg, 0, 0, w, h)
+        const d1 = g1.getImageData(0, 0, w, h).data
+        const d2 = g2.getImageData(0, 0, w, h).data
+        const out = g2.createImageData(w, h)
+        const dst = out.data
+        for (let i = 0; i < d1.length; i += 4) {
+          const a = Math.max(d1[i + 3], d2[i + 3])
+          if (a < 16) {
+            dst[i + 3] = 0
+            continue
+          }
+          const dr = Math.abs(d1[i] - d2[i])
+          const dg = Math.abs(d1[i + 1] - d2[i + 1])
+          const db = Math.abs(d1[i + 2] - d2[i + 2])
+          const err = Math.min(1, ((dr + dg + db) / 3) / 72)
+          const luma = (d2[i] * 0.299 + d2[i + 1] * 0.587 + d2[i + 2] * 0.114) * 0.32
+          if (err < 0.14) {
+            dst[i] = luma
+            dst[i + 1] = luma
+            dst[i + 2] = luma
+            dst[i + 3] = a
+          } else {
+            const t = Math.min(1, (err - 0.14) / 0.86)
+            dst[i] = Math.round(luma * (1 - t) + 255 * t)
+            dst[i + 1] = Math.round(luma * (1 - t) + (t < 0.5 ? 205 * (t * 2) : 205 * (1 - (t - 0.5) * 1.7)) * t)
+            dst[i + 2] = Math.round(luma * (1 - t) + 38 * (1 - t))
+            dst[i + 3] = a
+          }
+        }
+        g2.putImageData(out, 0, 0)
+        c2.toBlob((blob) => {
+          if (!live || !blob) return
+          owned = URL.createObjectURL(blob)
+          setHeatmapUrl(owned)
+        }, 'image/png')
+      })
+      .catch(() => {})
+    return () => {
+      live = false
+      if (owned) URL.revokeObjectURL(owned)
+    }
+  }, [open, viewMode, refUrl, currentResultSrc])
+
+  // Ensure offscreen mask canvas exists & syncs dimensions
+  const ensureMaskCanvas = useCallback(() => {
+    let canvas = maskCanvasRef.current
+    if (!canvas) {
+      canvas = document.createElement('canvas')
+      maskCanvasRef.current = canvas
+    }
+    if (canvas.width !== maskW || canvas.height !== maskH) {
+      canvas.width = maskW
+      canvas.height = maskH
+      undoStackRef.current = []
+      setCanUndoStroke(false)
+      setMaskPct(0)
+    }
+    return canvas
+  }, [maskW, maskH])
+
+  const computeMaskPct = useCallback(() => {
+    const canvas = maskCanvasRef.current
+    if (!canvas) {
+      setMaskPct(0)
+      return 0
+    }
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return 0
+    const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data
+    let filled = 0
+    const step = 16 // sample every 4th pixel for instant feedback
+    for (let i = 3; i < data.length; i += step) {
+      if (data[i] >= 128) filled++
+    }
+    const pct = (filled / (data.length / step)) * 100
+    setMaskPct(pct)
+    return pct
+  }, [])
+
+  const renderOverlay = useCallback(
+    (previewShape?: { kind: 'rect' | 'ellipse'; from: Pt; to: Pt }) => {
+      const overlay = overlayRef.current
+      const mask = maskCanvasRef.current
+      if (!overlay) return
+      if (overlay.width !== maskW || overlay.height !== maskH) {
+        overlay.width = maskW
+        overlay.height = maskH
+      }
+      const ctx = overlay.getContext('2d')
+      if (!ctx) return
+      ctx.clearRect(0, 0, maskW, maskH)
+
+      // Draw committed mask tinted coral-red
+      if (mask) {
+        ctx.save()
+        ctx.drawImage(mask, 0, 0)
+        ctx.globalCompositeOperation = 'source-in'
+        ctx.fillStyle = 'rgba(215, 25, 33, 0.42)'
+        ctx.fillRect(0, 0, maskW, maskH)
+        ctx.restore()
+      }
+
+      // Draw live shape preview while dragging rect or ellipse
+      if (previewShape) {
+        const x0 = Math.min(previewShape.from[0], previewShape.to[0]) * maskW
+        const y0 = Math.min(previewShape.from[1], previewShape.to[1]) * maskH
+        const w = Math.abs(previewShape.to[0] - previewShape.from[0]) * maskW
+        const h = Math.abs(previewShape.to[1] - previewShape.from[1]) * maskH
+        ctx.save()
+        ctx.fillStyle = 'rgba(215, 25, 33, 0.32)'
+        ctx.strokeStyle = 'rgba(255, 70, 78, 0.95)'
+        ctx.lineWidth = Math.max(1.5, 2 / zoom)
+        ctx.setLineDash([6 / zoom, 4 / zoom])
+        ctx.beginPath()
+        if (previewShape.kind === 'rect') {
+          ctx.rect(x0, y0, w, h)
+        } else {
+          ctx.ellipse(x0 + w / 2, y0 + h / 2, Math.max(1, w / 2), Math.max(1, h / 2), 0, 0, Math.PI * 2)
+        }
+        ctx.fill()
+        ctx.stroke()
+        ctx.restore()
+      }
+    },
+    [maskW, maskH, zoom],
+  )
+
+  const pushUndoSnapshot = useCallback(() => {
+    const mask = ensureMaskCanvas()
+    const ctx = mask.getContext('2d')
+    if (!ctx) return
+    const snap = ctx.getImageData(0, 0, mask.width, mask.height)
+    undoStackRef.current = [...undoStackRef.current.slice(-14), snap]
+    setCanUndoStroke(true)
+  }, [ensureMaskCanvas])
+
+  const undoMaskStroke = useCallback(() => {
+    const mask = maskCanvasRef.current
+    if (!mask || !undoStackRef.current.length) return
+    const ctx = mask.getContext('2d')
+    if (!ctx) return
+    const prev = undoStackRef.current.pop()!
+    ctx.putImageData(prev, 0, 0)
+    setCanUndoStroke(undoStackRef.current.length > 0)
+    computeMaskPct()
+    renderOverlay()
+  }, [computeMaskPct, renderOverlay])
+
+  const clearMask = useCallback(() => {
+    const mask = maskCanvasRef.current
+    if (!mask) return
+    const ctx = mask.getContext('2d')
+    if (!ctx) return
+    if (maskPct > 0) pushUndoSnapshot()
+    ctx.clearRect(0, 0, mask.width, mask.height)
+    setMaskPct(0)
+    renderOverlay()
+  }, [maskPct, pushUndoSnapshot, renderOverlay])
+
+  useEffect(() => {
+    if (!open) return
+    ensureMaskCanvas()
+    renderOverlay()
+  }, [open, ensureMaskCanvas, renderOverlay, viewMode])
+
+  // Keyboard shortcuts inside workspace: Space to pan, Ctrl+Z to undo stroke
+  useEffect(() => {
+    if (!open) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code === 'Space' && !(e.target instanceof HTMLInputElement)) {
+        e.preventDefault()
+        setSpaceHeld(true)
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !running) {
+        e.preventDefault()
+        undoMaskStroke()
+      }
+    }
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space') setSpaceHeld(false)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('keyup', onKeyUp)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('keyup', onKeyUp)
+    }
+  }, [open, running, undoMaskStroke])
+
+  // Poll running patch job
+  const jobId = job?.id
+  useEffect(() => {
+    if (!jobId || completedRef.current === jobId) return
+    let live = true
+    let timer: number | undefined
+    async function read() {
+      try {
+        const [row, events] = await Promise.all([
+          api<Job>('/jobs/' + jobId),
+          api<Progress[]>('/jobs/' + jobId + '/events'),
+        ])
+        if (!live) return
+        setJob(row)
+        setProgress([...events].reverse().find((e) => e.stage_progress))
+        if (!activeJob(row)) {
+          if (row.status === 'complete') {
+            const [project, freshLimits] = await Promise.all([
+              api(path.split('/faces/')[0]),
+              refreshLimits().catch(() => undefined),
+            ])
+            if (!live) return
+            setProject(project)
+            if (freshLimits) {
+              setLimits(freshLimits)
+              callbacks.current.onVersion(freshLimits.version, freshLimits.layers)
+            }
+            // Clear committed mask and jump straight to Before/After comparison!
+            const mask = maskCanvasRef.current
+            if (mask) {
+              mask.getContext('2d')?.clearRect(0, 0, mask.width, mask.height)
+              undoStackRef.current = []
+              setCanUndoStroke(false)
+              setMaskPct(0)
+              renderOverlay()
+            }
+            setViewMode('compare')
+            setWipePct(50)
+            completedRef.current = jobId
+            await callbacks.current
+              .onChanged()
+              .then(() => notify('局部补画完成，已切至补画前后对比'))
+              .catch(() => notify('补画已保存，导出预览待刷新'))
+          } else if (row.status === 'failed') {
+            notify(row.error || '补画失败')
+          }
+          completedRef.current = jobId
+          return
+        }
+      } catch {
+        if (!live) return
+      }
+      if (live) timer = window.setTimeout(read, 650)
+    }
+    void read()
+    return () => {
+      live = false
+      window.clearTimeout(timer)
+    }
+  }, [jobId, path, notify, setProject, refreshLimits, renderOverlay])
+
+  if ((!visible && !running && !open) || (!limits?.available && !limits?.version && !running && !open)) {
+    return null
+  }
+
+  function normPoint(clientX: number, clientY: number): Pt {
+    const rect = frameRef.current?.getBoundingClientRect()
+    if (!rect || !rect.width || !rect.height) return [0, 0]
+    return [clamp((clientX - rect.left) / rect.width), clamp((clientY - rect.top) / rect.height)]
+  }
+
+  function stampBrush(from: Pt, to: Pt, erase: boolean) {
+    const mask = ensureMaskCanvas()
+    const ctx = mask.getContext('2d')
+    if (!ctx) return
+    ctx.save()
+    ctx.globalCompositeOperation = erase ? 'destination-out' : 'source-over'
+    ctx.strokeStyle = '#ffffff'
+    ctx.fillStyle = '#ffffff'
+    ctx.lineCap = 'round'
+    ctx.lineJoin = 'round'
+    ctx.lineWidth = brushSize
+    ctx.beginPath()
+    ctx.moveTo(from[0] * maskW, from[1] * maskH)
+    ctx.lineTo(to[0] * maskW, to[1] * maskH)
+    ctx.stroke()
+    ctx.beginPath()
+    ctx.arc(to[0] * maskW, to[1] * maskH, brushSize / 2, 0, Math.PI * 2)
+    ctx.fill()
+    ctx.restore()
+    renderOverlay()
+  }
+
+  function onStagePointerDown(e: PointerEvent<HTMLDivElement>) {
+    if (drawStateRef.current) return
+    const isPan = e.button === 1 || e.button === 2 || spaceHeld
+    if (isPan) {
+      e.preventDefault()
+      drawStateRef.current = {
+        pointerId: e.pointerId,
+        mode: 'pan',
+        start: [e.clientX, e.clientY],
+        last: [e.clientX, e.clientY],
+        panOrigin: pan,
+      }
+      e.currentTarget.setPointerCapture(e.pointerId)
+      return
+    }
+    if (e.button !== 0 || running || requesting || viewMode === 'compare') return
+    const pt = normPoint(e.clientX, e.clientY)
+    pushUndoSnapshot()
+    drawStateRef.current = {
+      pointerId: e.pointerId,
+      mode: 'draw',
+      start: pt,
+      last: pt,
+      panOrigin: pan,
+    }
+    e.currentTarget.setPointerCapture(e.pointerId)
+    if (tool === 'brush' || tool === 'eraser') {
+      stampBrush(pt, pt, tool === 'eraser')
+    } else {
+      renderOverlay({ kind: tool, from: pt, to: pt })
+    }
+  }
+
+  function onStagePointerMove(e: PointerEvent<HTMLDivElement>) {
+    const st = drawStateRef.current
+    if (!st || st.pointerId !== e.pointerId) return
+    if (st.mode === 'pan') {
+      const dx = e.clientX - st.start[0]
+      const dy = e.clientY - st.start[1]
+      setPan([st.panOrigin[0] + dx, st.panOrigin[1] + dy])
+      return
+    }
+    const pt = normPoint(e.clientX, e.clientY)
+    if (tool === 'brush' || tool === 'eraser') {
+      stampBrush(st.last, pt, tool === 'eraser')
+      st.last = pt
+    } else {
+      st.last = pt
+      renderOverlay({ kind: tool, from: st.start, to: pt })
+    }
+  }
+
+  function onStagePointerUp(e: PointerEvent<HTMLDivElement>, cancelled = false) {
+    const st = drawStateRef.current
+    if (!st || st.pointerId !== e.pointerId) return
+    drawStateRef.current = null
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId)
+    }
+    if (st.mode === 'pan') return
+    if (cancelled) {
+      undoMaskStroke()
+      return
+    }
+    if (tool === 'rect' || tool === 'ellipse') {
+      const x0 = Math.min(st.start[0], st.last[0]) * maskW
+      const y0 = Math.min(st.start[1], st.last[1]) * maskH
+      const w = Math.abs(st.last[0] - st.start[0]) * maskW
+      const h = Math.abs(st.last[1] - st.start[1]) * maskH
+      if (w >= 4 && h >= 4) {
+        const mask = ensureMaskCanvas()
+        const ctx = mask.getContext('2d')
+        if (ctx) {
+          ctx.save()
+          ctx.fillStyle = '#ffffff'
+          ctx.beginPath()
+          if (tool === 'rect') {
+            ctx.rect(x0, y0, w, h)
+          } else {
+            ctx.ellipse(x0 + w / 2, y0 + h / 2, w / 2, h / 2, 0, 0, Math.PI * 2)
+          }
+          ctx.fill()
+          ctx.restore()
+        }
+      }
+      renderOverlay()
+    }
+    computeMaskPct()
+  }
+
+  function onStageWheel(e: WheelEvent<HTMLDivElement>) {
+    e.preventDefault()
+    const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18
+    setZoom((z) => clamp(Number((z * factor).toFixed(3)), 1, 6))
+  }
+
+  function onWipePointerDown(e: PointerEvent<HTMLDivElement>) {
+    if (e.button !== 0) return
+    e.stopPropagation()
+    e.currentTarget.setPointerCapture(e.pointerId)
+    const update = (cx: number) => {
+      const rect = frameRef.current?.getBoundingClientRect()
+      if (!rect || !rect.width) return
+      setWipePct(Math.round(clamp((cx - rect.left) / rect.width) * 100))
+    }
+    update(e.clientX)
+    const onMove = (ev: globalThis.PointerEvent) => update(ev.clientX)
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointercancel', onUp)
+    }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onUp)
+  }
+
+  async function act(action: () => Promise<unknown>) {
+    if (requesting) return
+    setRequesting(true)
+    try {
+      await action()
+    } catch (error) {
+      notify(error instanceof Error ? error.message : '补画操作失败')
+    } finally {
+      setRequesting(false)
+    }
+  }
+
+  async function submitPatch() {
+    const mask = maskCanvasRef.current
+    if (!mask || maskPct <= 0) {
+      notify('请先在画布上圈选或涂抹需要补画的区域')
+      return
+    }
+    const encoded = mask.toDataURL('image/png').split(',')[1]
+    setProgress(undefined)
+    const next = await mutateProject(path, {
+      safe_limit: safeLimit,
+      layers: count,
+      mask_png_base64: encoded,
+      detail_mode: detailMode,
+      request_id: crypto.randomUUID(),
+      base_job: baseJob,
+      split,
+      section,
+    })
+    setJob(next as Job)
+  }
+
+  async function undoLastPatch() {
+    if (!limits?.version) return
+    await mutateProject(path + '/undo', {
+      version: limits.version,
+      base_job: baseJob,
+      split,
+      section,
+    })
+    const fresh = await refreshLimits().catch(() => undefined)
+    if (fresh) {
+      setLimits(fresh)
+      callbacks.current.onVersion(fresh.version, fresh.layers)
+      if (!fresh.version && viewMode === 'compare') setViewMode('result')
+    }
+    await callbacks.current.onChanged()
+    notify('已撤销上次局部补画')
+  }
+
+  const canCompare = Boolean(limits?.version && beforeUrl && afterUrl)
+  const ready = Boolean(
+    maskPct > 0 &&
+      limits &&
+      Number.isInteger(count) &&
+      count >= limits.minimum &&
+      count <= limits.maximum,
+  )
+  const pct = progress?.stage_progress
+    ? Math.round((100 * progress.stage_progress.completed) / Math.max(1, progress.stage_progress.total))
+    : 0
+
+  const stageImageSrc =
+    viewMode === 'reference'
+      ? refUrl || currentResultSrc
+      : viewMode === 'heatmap'
+        ? heatmapUrl || currentResultSrc
+        : currentResultSrc
+
+  return (
+    <>
+      {(limits?.available || running) && (
+        <button
+          className="btn-secondary"
+          disabled={!image}
+          onClick={() => {
+            if (!running && limits) {
+              setCount(clamp(300, limits.minimum, limits.maximum))
+            }
+            setZoom(1)
+            setPan([0, 0])
+            setViewMode('result')
+            setOpen(true)
+          }}
+        >
+          {running ? '补画进度' : '局部精修补画'}
+        </button>
+      )}
+      {limits?.version && (
+        <button
+          className="btn-secondary"
+          disabled={running || requesting}
+          onClick={() => void act(undoLastPatch)}
+        >
+          撤销上次补画
+        </button>
+      )}
+
+      {open &&
+        currentResultSrc &&
+        createPortal(
+          <section
+            ref={workspaceRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label="局部精修工作台"
+            className="studio-refine-workspace"
+          >
+            <header className="studio-refine-topbar">
+              <div className="studio-refine-top-left">
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={requesting}
+                  onClick={requestExit}
+                >
+                  ← 返回立绘生成
+                </button>
+                <strong className="studio-refine-heading">局部精修工作台</strong>
+                {typeof limits?.layers === 'number' && (
+                  <span className="dot-num section-meta">
+                    已用 {limits.layers} / {limits.ceiling ?? safeLimit} 层
+                  </span>
+                )}
+              </div>
+
+              <Seg
+                value={viewMode}
+                options={[
+                  { value: 'result', label: '当前成品' },
+                  { value: 'reference', label: '原图对照', disabled: !refUrl },
+                  { value: 'heatmap', label: '误差热力图', disabled: !refUrl },
+                  { value: 'compare', label: '补画对比', disabled: !canCompare },
+                ]}
+                onChange={(v) => setViewMode(v as ViewMode)}
+              />
+
+              <div className="studio-refine-zoom">
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => setZoom((z) => clamp(Number((z / 1.25).toFixed(2)), 1, 6))}
+                >
+                  −
+                </button>
+                <span className="dot-num">{Math.round(zoom * 100)}%</span>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => setZoom((z) => clamp(Number((z * 1.25).toFixed(2)), 1, 6))}
+                >
+                  +
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => {
+                    setZoom(1)
+                    setPan([0, 0])
+                  }}
+                >
+                  适配
+                </button>
+              </div>
+            </header>
+
+            <div className="studio-refine-body">
+              <div
+                ref={stageRef}
+                className={
+                  'studio-refine-stage' +
+                  (spaceHeld ? ' is-panning' : '') +
+                  (viewMode === 'compare' ? ' is-comparing' : '')
+                }
+                onWheel={onStageWheel}
+                onContextMenu={(e) => e.preventDefault()}
+                onPointerDown={onStagePointerDown}
+                onPointerMove={onStagePointerMove}
+                onPointerUp={(e) => onStagePointerUp(e)}
+                onPointerCancel={(e) => onStagePointerUp(e, true)}
+                onLostPointerCapture={(e) => onStagePointerUp(e, true)}
+              >
+                <div
+                  ref={frameRef}
+                  className="studio-refine-frame"
+                  style={
+                    {
+                      aspectRatio: safeAspect,
+                      '--refine-aspect': String(safeAspect),
+                      transform: `translate3d(${pan[0]}px, ${pan[1]}px, 0) scale(${zoom})`,
+                    } as CSSProperties
+                  }
+                >
+                  {viewMode === 'compare' && canCompare ? (
+                    <>
+                      <img src={afterUrl} alt="补画后" draggable={false} />
+                      <div
+                        className="studio-refine-before"
+                        style={{ clipPath: `inset(0 ${100 - wipePct}% 0 0)` }}
+                      >
+                        <img src={beforeUrl} alt="补画前" draggable={false} />
+                      </div>
+                      <span className="studio-refine-badge is-left">补画前</span>
+                      <span className="studio-refine-badge is-right">补画后</span>
+                      <div
+                        className="studio-refine-wipe"
+                        style={{ left: `${wipePct}%` }}
+                        role="slider"
+                        tabIndex={0}
+                        aria-label="补画前后分屏线"
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={wipePct}
+                        onPointerDown={onWipePointerDown}
+                        onKeyDown={(e) => {
+                          if (e.key === 'ArrowLeft') setWipePct((v) => Math.max(0, v - 2))
+                          if (e.key === 'ArrowRight') setWipePct((v) => Math.min(100, v + 2))
+                        }}
+                      >
+                        <i />
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <img src={stageImageSrc} alt="精修画布" draggable={false} />
+                      <canvas ref={overlayRef} className="studio-refine-mask" />
+                    </>
+                  )}
+                </div>
+
+                <div className="studio-refine-stage-tip">
+                  {viewMode === 'compare'
+                    ? '左右拖动中线对比补画前后变化 · 滚轮缩放 · 右键/空格拖拽平移'
+                    : '支持多区域叠加圈选（可同时圈住双眼） · 滚轮缩放 · 右键/空格拖拽平移 · Ctrl+Z 撤销笔触'}
+                </div>
+              </div>
+
+              <aside className="panel studio-refine-sidebar">
+                <div className="ctrl-card">
+                  <div className="section-head">
+                    <span className="ctrl-label">圈选工具</span>
+                    <span className="dot-num section-meta">
+                      {maskPct > 0 ? `已选 ${maskPct < 0.1 ? '<0.1' : maskPct.toFixed(1)}%` : '未选区'}
+                    </span>
+                  </div>
+                  <div className="studio-refine-tool-grid">
+                    {(
+                      [
+                        ['ellipse', '椭圆'],
+                        ['rect', '矩形'],
+                        ['brush', '画笔'],
+                        ['eraser', '橡皮擦'],
+                      ] as [Tool, string][]
+                    ).map(([id, label]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        className={tool === id ? 'btn-primary' : 'btn-secondary'}
+                        disabled={running || viewMode === 'compare'}
+                        onClick={() => {
+                          setTool(id)
+                          if (viewMode === 'compare') setViewMode('result')
+                        }}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  {(tool === 'brush' || tool === 'eraser') && (
+                    <div className="slider-row">
+                      <div className="slider-top">
+                        <span className="section-meta">笔刷粗细</span>
+                        <span className="dot-num section-meta">{brushSize} px</span>
+                      </div>
+                      <Range
+                        aria-label="笔刷粗细"
+                        min={10}
+                        max={96}
+                        value={brushSize}
+                        disabled={running}
+                        onChange={(e) => setBrushSize(e.currentTarget.valueAsNumber)}
+                      />
+                    </div>
+                  )}
+                  <div className="studio-refine-row-2">
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      disabled={running || !canUndoStroke}
+                      onClick={undoMaskStroke}
+                    >
+                      撤销笔触
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      disabled={running || maskPct <= 0}
+                      onClick={clearMask}
+                    >
+                      清空选区
+                    </button>
+                  </div>
+                </div>
+
+                <div className="ctrl-card">
+                  <span className="ctrl-label">精修精细度</span>
+                  <Seg
+                    className="full"
+                    value={detailMode}
+                    options={[
+                      { value: 'standard', label: '标准补画' },
+                      { value: 'fine', label: '极细五官' },
+                    ]}
+                    onChange={(v) => setDetailMode(v as DetailMode)}
+                  />
+                  <span className="section-meta">
+                    {detailMode === 'fine'
+                      ? '收紧图元最大半径，专攻眼睛、高光、唇线与细小文字。'
+                      : '均衡大小图元尺度，适合补色、轮廓与中等细节区域。'}
+                  </span>
+                </div>
+
+                <div className="ctrl-card">
+                  <div className="section-head">
+                    <span className="ctrl-label">新增层数</span>
+                    <span className="dot-num section-meta">可用 {limits?.maximum ?? 0} 层</span>
+                  </div>
+                  <div className="studio-refine-presets">
+                    {[150, 300, 500].map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        className={count === n ? 'btn-primary' : 'btn-secondary'}
+                        disabled={running || requesting || !limits || n > limits.maximum}
+                        onClick={() => setCount(n)}
+                      >
+                        {n}
+                      </button>
+                    ))}
+                    <input
+                      className="num-input"
+                      aria-label="自定义新增层数"
+                      type="number"
+                      min={limits?.minimum}
+                      max={limits?.maximum}
+                      step={1}
+                      value={count || ''}
+                      disabled={running || requesting}
+                      onBlur={() => {
+                        if (limits) setCount(clamp(Math.round(count), limits.minimum, limits.maximum))
+                      }}
+                      onChange={(e) => setCount(e.currentTarget.valueAsNumber || 0)}
+                    />
+                  </div>
+                </div>
+
+                {limits?.version && (
+                  <div className="ctrl-card">
+                    <div className="section-head">
+                      <span className="ctrl-label">补画版本</span>
+                      <span className="section-meta">纯追加 · 框外零改动</span>
+                    </div>
+                    <div className="studio-refine-row-2">
+                      <button
+                        type="button"
+                        className={viewMode === 'compare' ? 'btn-primary' : 'btn-secondary'}
+                        disabled={!canCompare}
+                        onClick={() => setViewMode(viewMode === 'compare' ? 'result' : 'compare')}
+                      >
+                        {viewMode === 'compare' ? '继续圈选' : '前后对比'}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        disabled={running || requesting}
+                        onClick={() => void act(undoLastPatch)}
+                      >
+                        撤销上次补画
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div className="studio-refine-footer">
+                  {running ? (
+                    <>
+                      <div className="studio-patch-running">
+                        <div className="studio-patch-bar" aria-hidden="true">
+                          <i
+                            style={{
+                              width: `${job?.status === 'queued' ? 6 : Math.max(4, pct)}%`,
+                            }}
+                          />
+                        </div>
+                        <span role="status" className="dot-num">
+                          {job?.status === 'queued'
+                            ? '排队中…'
+                            : job?.status === 'stopping'
+                              ? '正在取消…'
+                              : pct + '%' + (progress?.eta_sec ? ' · 剩余 ' + Math.ceil(progress.eta_sec) + ' 秒' : '')}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        disabled={requesting || job?.status === 'stopping'}
+                        onClick={() =>
+                          void act(async () => setJob(await api<Job>('/jobs/' + jobId + '/cancel', {})))
+                        }
+                      >
+                        取消补画
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      disabled={!ready || requesting || viewMode === 'compare'}
+                      onClick={() => void act(submitPatch)}
+                    >
+                      {viewMode === 'compare'
+                        ? '切回「当前成品」继续补画'
+                        : maskPct <= 0
+                          ? '请先圈选补画区域'
+                          : `开始局部补画 (+${count} 层)`}
+                    </button>
+                  )}
+                </div>
+              </aside>
+            </div>
+            {leaveConfirm && (
+              <div
+                className="fl-hard-alert-backdrop"
+                role="alertdialog"
+                aria-modal="true"
+                aria-label="退出局部精修确认"
+                onClick={() => setLeaveConfirm(null)}
+              >
+                <div className="fl-hard-alert" onClick={(e) => e.stopPropagation()}>
+                  <h3>{leaveConfirm === 'running' ? '局部补画正在运行中' : '当前有未提交的圈选区域'}</h3>
+                  <p className="fl-hard-alert-desc">
+                    {leaveConfirm === 'running'
+                      ? '现在返回立绘生成页后，补画任务仍会在后台继续；你可以随时再点「补画进度」回来查看对比。'
+                      : '画布上圈选的区域尚未提交补画，返回后本次选区将被清空。'}
+                  </p>
+                  <div className="fl-hard-alert-actions">
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      onClick={() => setLeaveConfirm(null)}
+                    >
+                      {leaveConfirm === 'running' ? '留在此处查看' : '继续精修'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() => {
+                        setLeaveConfirm(null)
+                        setOpen(false)
+                      }}
+                    >
+                      {leaveConfirm === 'running' ? '后台继续并返回' : '放弃选区并返回'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </section>,
+          document.body,
+        )}
+    </>
+  )
+}

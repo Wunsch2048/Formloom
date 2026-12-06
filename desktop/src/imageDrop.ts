@@ -1,0 +1,70 @@
+import { useEffect, useState } from 'react'
+import type { DragEvent } from 'react'
+import { api, importPng, pickFile } from './api'
+import { rasterizeSvg } from './markMedia'
+
+const extension = /\.(png|jpe?g|webp|bmp|svg)$/i
+
+export async function droppedImage(file: File) {
+  if (!extension.test(file.name)) throw Error('请选择 PNG、JPG、WEBP 或 SVG 图片')
+  if (/\.svg$/i.test(file.name))
+    return rasterizeSvg(new Uint8Array(await file.arrayBuffer()))
+  const bitmap = await createImageBitmap(file).catch(() => {
+    throw Error(`无法读取「${file.name}」，请重新保存为 PNG 或 JPG 后再试`)
+  })
+  try {
+    if (Math.max(bitmap.width, bitmap.height) > 8192)
+      throw Error('图像边长不能超过 8192 像素')
+    // Keep original PNG bytes and straight-alpha values. JPEG uses a local lossless PNG decode.
+    if (/\.png$/i.test(file.name)) return importPng(new Uint8Array(await file.arrayBuffer()))
+    const canvas = document.createElement('canvas')
+    canvas.width = bitmap.width
+    canvas.height = bitmap.height
+    const context = canvas.getContext('2d')
+    if (!context) throw Error('无法解码图像')
+    context.drawImage(bitmap, 0, 0)
+    const png = await new Promise<Blob>((ok, fail) =>
+      canvas.toBlob(blob => blob ? ok(blob) : fail(Error('PNG 编码失败')), 'image/png'))
+    return importPng(new Uint8Array(await png.arrayBuffer()))
+  } finally { bitmap.close() }
+}
+
+export async function prepareArtwork(file?: File) {
+  const path = file ? null : await pickFile('image')
+  if (!file && !path) return null
+  const { asset_id } = file ? await droppedImage(file) : await api('/assets', { path })
+  const artwork = await api('/assets/' + asset_id + '/prepare', {})
+  const { size, components } = await api('/artwork/' + artwork.id + '/components')
+  if (!components.length) throw Error('图片完全透明，请选择含有可见内容的图片')
+  return { assetId: asset_id, artwork, size }
+}
+
+export function useImageDrop(active: boolean, load: (file: File) => void, onReject?: (name: string) => void) {
+  const [over, setOver] = useState(false)
+  useEffect(() => { if (!active) setOver(false) }, [active])
+  const files = (event: DragEvent) => active && event.dataTransfer.types.includes('Files')
+  return {
+    className: over ? ' fl-file-over' : '',
+    events: {
+      onDragOver(event: DragEvent<HTMLElement>) {
+        if (!files(event)) return
+        event.preventDefault()
+        event.dataTransfer.dropEffect = 'copy'
+        setOver(true)
+      },
+      onDragLeave(event: DragEvent<HTMLElement>) {
+        if (!event.relatedTarget || !(event.relatedTarget instanceof Node) ||
+            !event.currentTarget.contains(event.relatedTarget)) setOver(false)
+      },
+      onDrop(event: DragEvent<HTMLElement>) {
+        if (!files(event)) return
+        event.preventDefault()
+        setOver(false)
+        const dropped = [...event.dataTransfer.files]
+        const file = dropped.find(f => extension.test(f.name) || f.type.startsWith('image/'))
+        if (file) load(file)
+        else if (dropped[0] && onReject) onReject(dropped[0].name)
+      },
+    },
+  }
+}

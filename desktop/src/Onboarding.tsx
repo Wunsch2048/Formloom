@@ -1,0 +1,406 @@
+import { useEffect, useState } from 'react'
+import { getCurrentWindow } from '@tauri-apps/api/window'
+import { api, pickDirectory, setPgsRoot } from './api'
+import { fetchAiModelsStatus } from './aiModels'
+import { useApp } from './store'
+import { Icon } from './ui'
+import type { Data, ThemeMode } from './types'
+
+const isTauriEnv = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+
+interface OnboardingProps {
+  active?: boolean
+  tone: 'dark' | 'light'
+  reducedMotion: boolean
+  changeTheme: (theme: ThemeMode) => void
+  onAcceptTerms: () => Promise<boolean>
+  onExit: () => void
+  onFinish: () => void
+}
+
+const WORKFLOW_STEPS = [
+  { num: '01', title: '选车排雷', desc: '绑定 3D 车壳，提前标出高畸变区域' },
+  { num: '02', title: '抠图配色', desc: '本地去背裁切，整理主色与轮廓' },
+  { num: '03', title: '立绘生图', desc: 'CUDA 拟合高精度矢量，控制层数上限' },
+  { num: '04', title: '离线精修', desc: '在编辑器中逐层微调或自由手绘' },
+  { num: '05', title: '写入游戏', desc: '打包导出并安全写入 FH6 本地存档' },
+]
+
+export function Onboarding({
+  active = true,
+  tone,
+  reducedMotion,
+  changeTheme,
+  onAcceptTerms,
+  onExit,
+  onFinish,
+}: OnboardingProps) {
+  const { caps, settings, setSettings, notify, go } = useApp()
+  const [step, setStep] = useState<1 | 2 | 3 | 4>(1)
+  const [handoffDone, setHandoffDone] = useState(false)
+  const [simpleChoice, setSimpleChoice] = useState<boolean>(() => Boolean(settings.simpleMode))
+  const [termsBusy, setTermsBusy] = useState(false)
+  const [sources, setSources] = useState<Data[]>([])
+  const [checkingEnv, setCheckingEnv] = useState(false)
+  const [picking, setPicking] = useState<'media' | 'pgs' | null>(null)
+
+  useEffect(() => {
+    let alive = true
+    void fetchAiModelsStatus().then((st) => {
+      if (alive && st?.mode === 'minimal') setSimpleChoice(true)
+    })
+    return () => { alive = false }
+  }, [])
+
+  useEffect(() => {
+    if (!active || reducedMotion || handoffDone) return
+    const t = window.setTimeout(() => setHandoffDone(true), 960)
+    return () => window.clearTimeout(t)
+  }, [active, reducedMotion, handoffDone])
+
+  useEffect(() => {
+    if (step !== 3) return
+    let alive = true
+    setCheckingEnv(true)
+    void api<{ sources?: Data[] }>('/vehicles/sources')
+      .then((res) => {
+        if (!alive) return
+        const list = Array.isArray(res?.sources) ? res.sources : []
+        setSources(list)
+        if (!settings.mediaPath && list[0]?.media_dir) {
+          setSettings({ mediaPath: list[0].media_dir })
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (alive) setCheckingEnv(false)
+      })
+    return () => { alive = false }
+  }, [step, settings.mediaPath, setSettings])
+
+  const handleAgreeTerms = async () => {
+    if (termsBusy) return
+    setTermsBusy(true)
+    try {
+      const ok = await onAcceptTerms()
+      if (ok) setStep(3)
+    } finally {
+      setTermsBusy(false)
+    }
+  }
+
+  const pickMediaDir = async () => {
+    if (picking) return
+    setPicking('media')
+    try {
+      const dir = await pickDirectory()
+      if (!dir) return
+      const res = await api<{ media_dir?: string }>('/vehicles/index', { media_dir: dir })
+      const resolved = res?.media_dir || dir
+      setSettings({ mediaPath: resolved })
+      window.dispatchEvent(new Event('formloom:vehicle-index'))
+      notify('已更新 FH6 游戏媒体目录')
+    } catch (err) {
+      notify('设置游戏目录失败：' + String(err))
+    } finally {
+      setPicking(null)
+    }
+  }
+
+  const pickPgsDir = async () => {
+    if (picking) return
+    setPicking('pgs')
+    try {
+      const dir = await pickDirectory()
+      if (!dir) return
+      await setPgsRoot(dir)
+      setSettings({ pgsPath: dir })
+      notify('已指定本地存档目录，下次启动生效')
+    } catch (err) {
+      notify('设置存档目录失败：' + String(err))
+    } finally {
+      setPicking(null)
+    }
+  }
+
+  const mediaDir = settings.mediaPath || sources[0]?.media_dir || ''
+  const gpuInfo = caps?.gpu ?? caps?.gpu_platform
+  const gpuOk = Boolean(gpuInfo?.available)
+  const gpuName = gpuInfo?.name || gpuInfo?.device || (gpuOk ? 'NVIDIA CUDA 已就绪' : '未检测到兼容的 NVIDIA RTX 显卡')
+
+  return (
+    <div
+      className={'fl-onboarding ' + (tone === 'light' ? 'is-light' : 'is-dark')}
+      role="dialog"
+      aria-modal="true"
+      aria-label="欢迎使用织形 Formloom"
+    >
+      <header className="fl-onboard-bar" data-tauri-drag-region>
+        <div className="fl-onboard-brand" data-tauri-drag-region>
+          <span className="fl-onboard-dot" aria-hidden="true" />
+          <span>FORMLOOM · 织形</span>
+        </div>
+
+        <div className="fl-onboard-steps" aria-label="引导步骤">
+          {[1, 2, 3, 4].map((idx) => (
+            <span
+              key={idx}
+              className={
+                'fl-onboard-step-dot' +
+                (step === idx ? ' is-current' : step > idx ? ' is-done' : '')
+              }
+            />
+          ))}
+        </div>
+
+        <div className="fl-onboard-bar-right">
+          <button
+            type="button"
+            className="theme-switch"
+            aria-label={tone === 'dark' ? '切换到日间主题' : '切换到夜间主题'}
+            aria-pressed={tone === 'dark'}
+            onClick={() => changeTheme(tone === 'dark' ? 'light' : 'dark')}
+          >
+            <span className="theme-switch-thumb" />
+            <span className="theme-switch-icon sun">
+              <Icon name="sun" size={14} />
+            </span>
+            <span className="theme-switch-icon moon">
+              <Icon name="moon" size={13} />
+            </span>
+          </button>
+          <div className="fl-splash-win-controls">
+            <button
+              type="button"
+              className="fl-win-btn"
+              aria-label="最小化"
+              onClick={() => { if (isTauriEnv()) void getCurrentWindow().minimize().catch(() => {}) }}
+            >
+              <svg viewBox="0 0 12 12" width="11" height="11" stroke="currentColor" strokeWidth="1.35" aria-hidden="true">
+                <line x1="2" y1="6" x2="10" y2="6" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              className="fl-win-btn is-close"
+              aria-label="退出织形"
+              onClick={onExit}
+            >
+              <svg viewBox="0 0 12 12" width="11" height="11" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" aria-hidden="true">
+                <line x1="2.5" y1="2.5" x2="9.5" y2="9.5" />
+                <line x1="9.5" y1="2.5" x2="2.5" y2="9.5" />
+              </svg>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="fl-onboard-stage">
+        {step === 1 && (
+          <div
+            className={
+              'fl-onboard-hero' +
+              (active && !reducedMotion && !handoffDone ? ' is-handoff' : '') +
+              (!active ? ' is-waiting' : '')
+            }
+          >
+            <div className="fl-onboard-emblem">
+              <img src="/formloom.webp" alt="Formloom" />
+            </div>
+            <h1 className="fl-onboard-headline">更快，更细，更少层数。</h1>
+            <p className="fl-onboard-sub">
+              本地离线运行，从 3D 车壳畸变排雷、高精度矢量拟合到直接写入游戏存档一站完成。
+            </p>
+            <div className="fl-onboard-hero-actions">
+              <button
+                type="button"
+                className="fl-onboard-cta"
+                onClick={() => {
+                  setHandoffDone(true)
+                  setStep(2)
+                }}
+              >
+                <span>开始使用</span>
+                <span aria-hidden="true">→</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {step === 2 && (
+          <section className="fl-onboard-card">
+            <div className="fl-onboard-card-head">
+              <span className="fl-onboard-badge">STEP 02 · 使用约定</span>
+              <h2>使用约定与风险提示</h2>
+              <p>首次使用前请阅读并确认以下约定，后续常规更新不会重复弹出。</p>
+            </div>
+            <ul className="fl-onboard-terms">
+              <li>
+                <strong>非商业使用与手绘例外</strong>
+                <span>
+                  本软件永久免费，禁止打包售卖本体。使用自动生图/拟合功能生成的结果（含在其基础上二次修图微调的产物）仅供个人学习交流与非商业用途，禁止有偿代制或倒卖；若创作者完全独立使用内置离线编辑器人工手绘，其原创作品权益归创作者本人所有。
+                </span>
+              </li>
+              <li>
+                <strong>运行方式与账号风险</strong>
+                <span>
+                  织形不挂载、不注入游戏进程，不修改内存也不模拟键鼠，导出环节仅读写本地存档文件。但修改本地存档仍属第三方非官方操作，无法完全排除存档损坏、云同步冲突或风控风险，请务必提前备份并自行承担使用风险。
+                </span>
+              </li>
+              <li>
+                <strong>版权尊重与非官方声明</strong>
+                <span>
+                  请仅导入拥有合法使用权的素材，切勿将机绘生成结果冒充纯手绘作品；本软件与 Playground Games / Turn 10 / Microsoft 无任何关联。
+                </span>
+              </li>
+            </ul>
+            <div className="fl-onboard-card-actions">
+              <button type="button" className="fl-onboard-ghost" disabled={termsBusy} onClick={() => setStep(1)}>
+                ← 返回
+              </button>
+              <div className="fl-onboard-action-right">
+                <button type="button" className="fl-onboard-ghost" disabled={termsBusy} onClick={onExit}>
+                  退出织形
+                </button>
+                <button
+                  type="button"
+                  className="fl-onboard-cta is-sm"
+                  disabled={termsBusy}
+                  onClick={() => void handleAgreeTerms()}
+                >
+                  {termsBusy ? '保存中…' : '同意并继续 →'}
+                </button>
+              </div>
+            </div>
+          </section>
+        )}
+
+        {step === 3 && (
+          <section className="fl-onboard-card">
+            <div className="fl-onboard-card-head">
+              <span className="fl-onboard-badge">STEP 03 · 环境检查</span>
+              <h2>本机环境与游戏目录</h2>
+              <p>已自动检查常用路径与硬件状态，缺项可现在指定，也可以稍后在设置里补充。</p>
+            </div>
+            <div className="fl-onboard-env-list">
+              <div className="fl-onboard-env-row">
+                <div className="fl-onboard-env-info">
+                  <div className="fl-onboard-env-title">
+                    <span>FH6 游戏媒体目录</span>
+                    <span className={'fl-onboard-pill ' + (mediaDir ? 'is-ok' : 'is-warn')}>
+                      {checkingEnv ? '检测中…' : mediaDir ? '已就绪' : '未检测到'}
+                    </span>
+                  </div>
+                  <div className="fl-onboard-env-path">
+                    {mediaDir || '用于「01 选车排雷」加载 3D 车壳模型；未配置仍可做通用平面贴纸。'}
+                  </div>
+                </div>
+                {!mediaDir && (
+                  <button
+                    type="button"
+                    className="fl-onboard-ghost"
+                    disabled={picking !== null}
+                    onClick={() => void pickMediaDir()}
+                  >
+                    {picking === 'media' ? '选择中…' : '选择目录'}
+                  </button>
+                )}
+              </div>
+
+              <div className="fl-onboard-env-row">
+                <div className="fl-onboard-env-info">
+                  <div className="fl-onboard-env-title">
+                    <span>本地 Xbox 云存档</span>
+                    <span className="fl-onboard-pill is-ok">
+                      {settings.pgsPath ? '已指定' : '自动识别'}
+                    </span>
+                  </div>
+                  <div className="fl-onboard-env-path">
+                    {settings.pgsPath || '导出时将自动扫描本机 Xbox / Steam 存档目录，无需手动配置。'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="fl-onboard-ghost"
+                  disabled={picking !== null}
+                  onClick={() => void pickPgsDir()}
+                >
+                  {picking === 'pgs' ? '选择中…' : settings.pgsPath ? '更改' : '手动指定'}
+                </button>
+              </div>
+
+              <div className="fl-onboard-env-row">
+                <div className="fl-onboard-env-info">
+                  <div className="fl-onboard-env-title">
+                    <span>NVIDIA CUDA 加速</span>
+                    <span className={'fl-onboard-pill ' + (gpuOk ? 'is-ok' : 'is-warn')}>
+                      {gpuOk ? '已就绪' : '仅 CPU 模式'}
+                    </span>
+                  </div>
+                  <div className="fl-onboard-env-path">
+                    {gpuOk ? gpuName : (gpuInfo?.message || '03 车壳立绘生图不可用；01、02、04 CPU、05、06 仍可正常使用。')}
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div className="fl-onboard-card-actions">
+              <button type="button" className="fl-onboard-ghost" onClick={() => setStep(4)}>
+                稍后配置
+              </button>
+              <button type="button" className="fl-onboard-cta is-sm" onClick={() => setStep(4)}>
+                下一步 →
+              </button>
+            </div>
+          </section>
+        )}
+
+        {step === 4 && (
+          <section className="fl-onboard-card is-wide">
+            <div className="fl-onboard-card-head">
+              <span className="fl-onboard-badge">STEP 04 · 准备就绪</span>
+              <h2>{simpleChoice ? '两步完成生图与写入' : '五步完成一张痛车贴图'}</h2>
+              <p>
+                {simpleChoice
+                  ? '当前已启用极简模式，只保留核心生图与导出写入；随时可在「设置」切回完整工作站。'
+                  : '左侧导航栏随时可切换步骤，也可以跳过选车直接制作通用贴纸；随时可在「设置」切换极简模式。'}
+              </p>
+            </div>
+            <div className={'fl-onboard-flow' + (simpleChoice ? ' is-simple' : '')}>
+              {(simpleChoice
+                ? [
+                    { num: '03', title: '立绘生图', desc: '直接拖入图片，本地 CUDA 拟合高精度矢量图层' },
+                    { num: '05', title: '写入游戏', desc: '一键打包导出或安全写入 FH6 本地存档' },
+                  ]
+                : WORKFLOW_STEPS
+              ).map((item) => (
+                <div key={item.num} className="fl-onboard-flow-item">
+                  <span className="fl-onboard-flow-num">{item.num}</span>
+                  <strong>{item.title}</strong>
+                  <p>{item.desc}</p>
+                </div>
+              ))}
+            </div>
+            <div className="fl-onboard-card-actions">
+              <button type="button" className="fl-onboard-ghost" onClick={() => setStep(3)}>
+                ← 上一步
+              </button>
+              <button
+                type="button"
+                className="fl-onboard-cta is-sm"
+                onClick={() => {
+                  if (simpleChoice) {
+                    setSettings({ simpleMode: true, startPage: '03' })
+                    go('03')
+                  }
+                  onFinish()
+                }}
+              >
+                进入工作台 →
+              </button>
+            </div>
+          </section>
+        )}
+      </main>
+    </div>
+  )
+}

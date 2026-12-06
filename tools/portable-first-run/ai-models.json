@@ -1,0 +1,21 @@
+{
+  "id": "ai-models",
+  "version": "v1",
+  "archive_type": "zip",
+  "target_path": ".",
+  "asset_name": "formloom-ai-models-v1.zip",
+  "size_bytes": 355856424,
+  "unpacked_bytes": 388366146,
+  "file_count": 7,
+  "sha256": "83fb683266265dc8b9ff17ca36dfa5eb74d798150747c696db733264bc798727",
+  "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/assets-models-v1/formloom-ai-models-v1.zip",
+  "members": [
+    "face.onnx",
+    "isnetis.onnx",
+    "person.onnx",
+    "prompt_encoder_mask_decoder.onnx",
+    "prompt_encoder_mask_decoder.onnx_data",
+    "vision_encoder.onnx",
+    "vision_encoder.onnx_data"
+  ]
+}

@@ -1,0 +1,222 @@
+use std::{
+    fs,
+    io::{BufRead, BufReader, ErrorKind},
+    os::windows::process::CommandExt,
+    path::Path,
+    process::{Command, Stdio},
+    sync::Mutex,
+};
+use tauri::{AppHandle, Emitter};
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+const REQUIRED: &str = include_str!("../../../tools/portable-first-run/runtime-required.txt");
+static INSTALLING: Mutex<()> = Mutex::new(());
+
+#[derive(Serialize)]
+pub struct StartupCheck {
+    kind: &'static str,
+    detail: String,
+    missing: Vec<&'static str>,
+    component_bytes: u64,
+    cached: bool,
+}
+
+impl StartupCheck {
+    fn advice(kind: &'static str, detail: impl Into<String>) -> Self {
+        Self { kind, detail: detail.into(), missing: Vec::new(), component_bytes: 0, cached: false }
+    }
+}
+
+pub fn occupied(root: &Path) -> bool {
+    let path = root.join("service.lock");
+    let Ok(file) = fs::OpenOptions::new().read(true).write(true).open(path) else { return false };
+    matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+}
+
+pub fn interrupted(service: &Path) -> bool {
+    let Some(app) = service.parent() else { return false };
+    if let Some(matches) = executable_matches_catalog(app) {
+        return !matches;
+    }
+    app.join("formloom-core.json").is_file() && fs::read_dir(app).ok().is_some_and(|files| {
+        files.filter_map(Result::ok).any(|file| {
+            let name = file.file_name();
+            let name = name.to_string_lossy().to_ascii_lowercase();
+            name.strip_prefix("formloom.exe.update-")
+                .and_then(|part| part.strip_suffix(".previous"))
+                .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+                && file.file_type().is_ok_and(|kind| kind.is_file())
+        })
+    })
+}
+
+fn executable_matches_catalog(app: &Path) -> Option<bool> {
+    let catalog = app.join("FILES.json");
+    let info = fs::metadata(&catalog).ok()?;
+    if !info.is_file() || info.len() > 12 * 1024 * 1024 { return None; }
+    let value: serde_json::Value = serde_json::from_slice(&fs::read(catalog).ok()?).ok()?;
+    let expected = value["files"].as_array()?.iter().find(|item| item["path"] == "Formloom.exe")?["sha256"].as_str()?;
+    let exe = fs::read(app.join("Formloom.exe")).ok()?;
+    Some(format!("{:x}", Sha256::digest(exe)).eq_ignore_ascii_case(expected))
+}
+
+#[tauri::command]
+pub async fn check_startup_repair(host: tauri::State<'_, crate::bridge::Host>) -> Result<StartupCheck, String> {
+    let owns_session = host.owns_service_session();
+    tauri::async_runtime::spawn_blocking(move || check(owns_session)).await.map_err(|error| error.to_string())
+}
+
+fn check(owns_session: bool) -> StartupCheck {
+    let data = match crate::data_location::location() {
+        Ok(value) => value,
+        Err(error) => return StartupCheck::advice("data", error),
+    };
+    if !owns_session && occupied(&data.path) {
+        return StartupCheck::advice("occupied", "同一数据目录正由另一个织形窗口使用。请保存并正常关闭该窗口，再重新连接。");
+    }
+    let Ok(service) = crate::process::service_directory() else {
+        return StartupCheck::advice("diagnostic", "无法定位服务。请导出诊断以核对启动环境。");
+    };
+    if interrupted(&service) {
+        return StartupCheck::advice("interrupted", "安装目录的程序和清单不一致。请保留原目录，使用官方升级向导在独立目录安装；情况不明时请先导出诊断。");
+    }
+    let missing = missing(&service);
+    if missing.is_empty() {
+        return StartupCheck::advice("diagnostic", "没有发现可安全补齐的基础组件。请试重新连接，或导出诊断。");
+    }
+    let module: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tools/portable-first-run/runtime-base.json"
+    )).expect("bundled runtime metadata");
+    let component_bytes = module["size_bytes"].as_u64().unwrap_or_default();
+    let cache = data.path.join("runtime-repair/cache").join(module["asset_name"].as_str().unwrap_or(""));
+    let cached = fs::symlink_metadata(cache).is_ok_and(|metadata| metadata.is_file()
+        && metadata.len() == component_bytes);
+    StartupCheck { kind: "missing", detail: "来源为织形官方发布的基础运行包。安装前校验整个包，只补缺少的文件。".into(),
+        missing, component_bytes, cached }
+}
+
+#[tauri::command]
+pub fn open_recovery_release() -> Result<(), String> {
+    use std::ptr::null;
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    let result = unsafe { ShellExecuteW(std::ptr::null_mut(), windows_sys::w!("open"),
+        windows_sys::w!("https://github.com/Wunsch2048/Formloom/releases/latest"),
+        null(), null(), SW_SHOWNORMAL) };
+    if result as isize > 32 { Ok(()) } else { Err("无法打开官方发布页。".into()) }
+}
+
+/// Only recognize absent files in a real portable core, never general service errors.
+pub fn missing(service: &Path) -> Vec<&'static str> {
+    if std::env::var_os("FORMLOOM_SERVICE_ROOT").is_some_and(|value| !value.is_empty()) {
+        return Vec::new();
+    }
+    let Some(app) = service.parent() else { return Vec::new() };
+    if !service.join("start_service.py").is_file()
+        || !service.join("unified/service/start_service.py").is_file()
+        || !service.join("unified/service/portrait-runtime.json").is_file()
+        || !app.join("Formloom.exe").is_file()
+    {
+        return Vec::new();
+    }
+    let mut groups = Vec::new();
+    for name in REQUIRED.lines() {
+        if !matches!(fs::symlink_metadata(app.join(name)), Err(error) if error.kind() == ErrorKind::NotFound) {
+            continue;
+        }
+        let label = if name.contains("/python/") { "Python" }
+            else if name.contains("/cuda/") { "CUDA 运行文件" }
+            else if name.ends_with("/engine.json") { "引擎配置" }
+            else { "服务依赖" };
+        if !groups.contains(&label) {
+            groups.push(label);
+        }
+    }
+    groups
+}
+
+#[tauri::command]
+pub async fn repair_runtime(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || install(&app))
+        .await.map_err(|_| "补装基础运行环境的任务中断。".to_string())?
+}
+
+#[tauri::command]
+pub async fn ai_models_status(host: tauri::State<'_, crate::bridge::Host>) -> Result<serde_json::Value, String> {
+    let _activity = host.data_access()?;
+    host.model_install_status().await
+}
+
+#[tauri::command]
+pub async fn install_ai_models(app: AppHandle, host: tauri::State<'_, crate::bridge::Host>) -> Result<serde_json::Value, String> {
+    let _activity = host.data_access()?;
+    let data = host.model_data_path().await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lock = INSTALLING.try_lock().map_err(|_| "正在补装织形组件。".to_string())?;
+        let service = crate::process::service_directory().map_err(|error| error.to_string())?;
+        if interrupted(&service) { return Err("程序安装尚不完整，请先修复程序。".into()); }
+        let root = service.parent().ok_or("找不到软件安装目录")?;
+        run_helper(&app, root, &data, true)
+    }).await.map_err(|_| "补装本地 AI 模型的任务中断。".to_string())??;
+    let status = host.model_install_status().await?;
+    if status["status"] != "installed" || status["mode"] != "full" || status["verified"] != true {
+        return Err("模型未通过服务复检，请重试。".into());
+    }
+    Ok(status)
+}
+
+fn install(app: &AppHandle) -> Result<(), String> {
+    let _lock = INSTALLING.try_lock().map_err(|_| "正在补装基础运行环境。".to_string())?;
+    let service = crate::process::service_directory().map_err(|error| error.to_string())?;
+    if check(false).kind != "missing" {
+        return Err("当前启动问题不能通过补装基础运行环境解决，请重新检查。".into());
+    }
+    if missing(&service).is_empty() {
+        return Err("未发现缺失的基础运行环境文件，请重新连接。".into());
+    }
+    let root = service.parent().ok_or("找不到软件安装目录")?;
+    let data = crate::data_location::location()?.path;
+    run_helper(app, root, &data, false)?;
+    if !missing(&service).is_empty() {
+        return Err("仍有启动组件缺失，请重试。".into());
+    }
+    Ok(())
+}
+
+fn run_helper(app: &AppHandle, root: &Path, data: &Path, models: bool) -> Result<(), String> {
+    let work = tempfile::tempdir().map_err(|error| format!("无法创建补装临时目录。{error}"))?;
+    let helper = work.path().join("Formloom.RuntimeRepair.exe");
+    fs::write(&helper, include_bytes!(concat!(env!("OUT_DIR"), "/Formloom.RuntimeRepair.exe")))
+        .map_err(|error| format!("无法准备组件安装程序。{error}"))?;
+    let mut command = Command::new(helper);
+    command.args([root, data]);
+    if models { command.arg("ai-models"); }
+    let mut child = command
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn().map_err(|error| format!("无法启动组件安装程序。{error}"))?;
+    let reader = BufReader::new(child.stdout.take().expect("runtime installer stdout"));
+    let mut error = None;
+    for line in reader.lines().map_while(Result::ok) {
+        if let Some(message) = line.strip_prefix("model-progress\t") {
+            if models {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(message) {
+                    let _ = app.emit("formloom://ai-models-install", value);
+                }
+            }
+        } else if let Some(message) = line.strip_prefix("progress\t") {
+            if !models { let _ = app.emit("formloom://runtime-repair", message); }
+        } else if let Some(message) = line.strip_prefix("error\t") {
+            error = Some(message.to_owned());
+        }
+    }
+    let status = child.wait().map_err(|_| "无法读取组件安装结果。".to_string())?;
+    if !status.success() {
+        return Err(error.unwrap_or_else(|| "组件补装未完成，请重试。".into()));
+    }
+    Ok(())
+}

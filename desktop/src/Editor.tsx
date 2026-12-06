@@ -1,0 +1,3548 @@
+import { Choice, Info, Range, SelectMenu, SliderReset } from './controls'
+import { EXPORT_FORMAT_LABELS, saveFormattedBundle, useExportFormat } from './exportFormat'
+import { droppedImage, useImageDrop } from './imageDrop'
+import { useModalFocus } from './useModalFocus'
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+import { api, bytes, blobUrl, inHost, pickGroupSource } from './api'
+import { invoke } from '@tauri-apps/api/core'
+import { persist, recall, useApp, type EditorSaveOptions } from './store'
+import { Icon, Seg } from './ui'
+import { clamp, colorHex, ColorPanel, ContextMenu, EditorDock, editorChord, keys, ShortcutHelp, imagePixels, KEY_SHAPES, paletteOf,
+  referenceColors, relocateLayers, copyTransformTargets, rgbHex, samplePixel, snapGuides, ToolGlyph, tools, visibleSelection, visitLayers, MAX_CANVAS_ZOOM, MIN_CANVAS_ZOOM,
+  useShapeVectors, VectorDefs, VectorLayers, VectorHover, FeatherDefs, wheelPixels, wheelSteps } from './editorTools'
+import type { DropMode, EditorKeyBindings, MenuAction, RGB, Tool } from './editorTools'
+import { ShapeBank, ShapePreview, shapeDragType } from './ShapeBank'
+import { ColorClusterPanel, shiftRgbHsl } from './ColorClusterPanel'
+import type { Data } from './types'
+import {
+  countLayers,
+  emptySource,
+  editorDraftKey as draftKey,
+  editorProjectsRemovedEvent,
+  flatten,
+  label,
+  localMatrix,
+  lockedPath,
+  lookup,
+  newDocument,
+  nextZ,
+  openDocument,
+  publishDocument,
+  parentMatrix,
+  previewFrame,
+  viewportPreview,
+  reindex,
+  selectAt,
+  setLocalMatrix,
+  selectionBox,
+  shiftWorld,
+  siblings,
+  validName,
+} from './editorModel'
+import type { Box, CanvasView, HitMap, Layer, Path, Point } from './editorModel'
+import './editorDelivery.css'
+
+type Frame = { layers: Layer[]; selected: Path | null; extra?: Path[] }
+type Readback = { url: string; view: CanvasView }
+type SampleReadback = {element:HTMLImageElement;view:CanvasView;url:string;image?:ImageData}
+type Draft = {
+  doc: string
+  revision: number
+  session?: string
+  standalone?: boolean
+  layers: Layer[]
+  selected: Path | null
+  dirty: boolean
+  requestKey?: number
+  reference?: { mode: string; asset?: string; x: number; y: number; scale: number; opacity: number; visible: boolean }
+}
+let handledRequest: object | null = null
+function recoveryDraft(request: { source: Data; recoveryRevision?: number }, cache: Draft | null) {
+  return cache && request.recoveryRevision != null && cache.doc === request.source.document &&
+    cache.revision === request.recoveryRevision ? cache : null
+}
+const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
+const same = (a: Path | null, b: Path | null) => a?.join('.') === b?.join('.')
+const silhouettes = new WeakMap<HitMap, Map<number, string>>()
+function silhouette(catalog: HitMap, type: number) {
+  let paths = silhouettes.get(catalog)
+  if (!paths) { paths = new Map(); silhouettes.set(catalog, paths) }
+  const old = paths.get(type)
+  if (old !== undefined) return old
+  const entry = catalog[type]
+  if (!entry) return ''
+  const [l, b, r, t, encoded] = entry
+  const bits = atob(encoded), dx = (r - l) / 32, dy = (t - b) / 32
+  const parts: string[] = []
+  for (let y = 0; y < 32; y++) {
+    const filled = (x:number) => !!(bits.charCodeAt(y * 4 + (x >> 3)) & (128 >> (x % 8)))
+    for (let x = 0; x < 32; x++) {
+      if (!filled(x)) continue
+      const start = x
+      while (x < 31 && filled(x + 1)) x++
+      const w = (x - start + 1) * dx
+      parts.push('M' + (l + start * dx) + ' ' + (b + y * dy) + 'h' + w + 'v' + dy + 'h' + (-w) + 'Z')
+    }
+  }
+  const path = parts.join('')
+  paths.set(type,path)
+  return path
+}
+const filters={all:'全部',group:'编组',mask:'蒙版',hidden:'隐藏',locked:'锁定'} as const
+type LayerFilter=keyof typeof filters
+type LayerFlag='hidden'|'locked'
+const alignments = [
+  ['左','左对齐','a','M4 4v16m3-12h11m-11 8h7'],
+  ['中','水平居中','h','M12 3v18M6 8h12m-9 8h6'],
+  ['右','右对齐','d','M20 4v16m-3-12H6m11 8h-7'],
+  ['上','顶对齐','w','M4 4h16M8 7v11m8-11v7'],
+  ['居中','垂直居中','v','M3 12h18M8 6v12m8-9v6'],
+  ['下','底对齐','s','M4 20h16M8 17V6m8 11v-7'],
+] as const
+const layerDragType = 'application/x-formloom-layer'
+type LayerHit = {path: Path; ordinal: number}
+type EditorMenu = {anchor:Point; kind:'canvas'|'layer'|'picking'; hits?:LayerHit[]; error?:string}
+const TREE_ROW_HEIGHT = 34
+const TREE_OVERSCAN = 8
+const numericProps = ['x','y','sx','sy','rot','skew'] as const
+type NumericProp = typeof numericProps[number]
+const scrubStep: Record<NumericProp,number> = {x:1,y:1,sx:.01,sy:.01,rot:.5,skew:.005}
+
+function LayerSilhouette({node,catalog,vector,definition,soft}: {
+  node:Layer;catalog:HitMap;vector?:string;definition?:string;soft?:string
+}) {
+  const word = Number(node.type)
+  const entry = catalog[word]
+  if (!entry) return <span className="ed-layer-thumb" aria-hidden="true" />
+  const [left, bottom, right, top] = entry
+  const padding = Math.max(right-left, top-bottom) * .09
+  return <svg className={'ed-layer-thumb' + (node.is_mask ? ' mask' : '')}
+    viewBox={[left-padding, -top-padding, right-left+2*padding, top-bottom+2*padding].join(' ')}
+    aria-hidden="true">
+    <g transform="scale(1 -1)" mask={soft&&`url(#${soft})`}>
+      {definition
+        ? <use href={definition} shapeRendering="geometricPrecision" fill={node.is_mask ? 'currentColor' : colorHex(node.color)}/>
+        : <path d={vector??silhouette(catalog,word)} shapeRendering="geometricPrecision" fill={node.is_mask ? 'currentColor' : colorHex(node.color)}/>}
+    </g>
+  </svg>
+}
+const selections = (frame: Frame) => frame.selected ? [frame.selected, ...(frame.extra || [])] : []
+const covers = (a: Path, b: Path) => a.length <= b.length && a.every((n, i) => b[i] === n)
+function independent(paths: Path[]) {
+  return paths.filter(path => !paths.some(other => other.length < path.length && covers(other, path)))
+}
+const readCache = (): Draft | null => {
+  try {
+    return JSON.parse(localStorage.getItem(draftKey) ?? 'null')
+  } catch {
+    return null
+  }
+}
+function Button({
+  children,
+  onClick,
+  disabled,
+  title,
+  'data-tooltip': tooltip,
+  active,
+}: {
+  children: React.ReactNode
+  onClick: () => void
+  disabled?: boolean
+  title?: string
+  'data-tooltip'?: string
+  active?: boolean
+}) {
+  return (
+    <button
+      type="button"
+      className={'btn-secondary' + (active ? ' active' : '')}
+      onClick={onClick}
+      disabled={disabled}
+      aria-pressed={active}
+      data-tooltip={tooltip??title}
+    >
+      {children}
+    </button>
+  )
+}
+let meshPromise: Promise<HitMap> | undefined
+function meshCatalog() {
+  return (meshPromise ??= fetch('/editor-hit.json').then((r) => {
+    if (!r.ok) throw Error('无法加载图层选择几何')
+    return r.json()
+  }))
+}
+export function Editor() {
+  const {
+    notify,
+    editorRequest,
+    recoverySession,
+    pickLibraryGroups,
+    openLibrarySaves,
+    openProject,
+    caps,
+    project,
+    trackJob,
+    addItem,
+    items,
+    jobs,
+    page,
+    setEditorWorkspace,
+    saveWorkspace,
+    saveEditor,
+  } = useApp()
+  const [doc, setDoc] = useState<Data | null>(null),
+    [model, setModel] = useState<Frame>({ layers: [], selected: null }),
+    [catalog, setCatalog] = useState<HitMap>({})
+  const [draftCached, setDraftCached] = useState(true)
+  const [dirty, setDirty] = useState(false),
+    [busy, setBusy] = useState(false),
+    [conflict, setConflict] = useState(false),
+    [sourceConflict, setSourceConflict] = useState<Data | null>(null),
+    [revisionError, setRevisionError] = useState('')
+  const [pending, setPending] = useState<Data | null>(null),
+    [publish, setPublish] = useState(false),
+    [name, setName] = useState('FLedit'),
+    [nameError, setNameError] = useState('')
+  const [pendingName, setPendingName] = useState('')
+  const [sessionDraft, setSessionDraft] = useState<{ cache: Draft; document: Data; next: Data } | null>(null)
+  const [switchingDocument, setSwitchingDocument] = useState(false)
+  const pendingSplitReference = pending?.kind === 'split_reference'
+  const [exportFormat, setExportFormat] = useExportFormat()
+  const saveDialog = useRef<HTMLDivElement>(null)
+  useModalFocus(saveDialog, page === '06' && (publish || !!pending || !!sessionDraft), () => {
+    if (busy || switchingDocument) return
+    if (sessionDraft) return
+    if (pending) setPending(null)
+    else setPublish(false)
+  })
+  const [grid, setGrid] = useState(true),
+    [sym, setSym] = useState(false),
+    [fold, setFold] = useState<Set<string>>(new Set()),
+    [preview, setPreview] = useState<Readback|null>(null),
+    [rendering, setRendering] = useState(false)
+  const [peek, setPeek] = useState(false)
+  const [stickyPeek,setStickyPeek]=useState(false)
+  const [liveGeometry, setLiveGeometry] = useState(false)
+  const [previewHold, setPreviewHold] = useState(false)
+  const [context,setContext]=useState<EditorMenu|null>(null)
+  const [expandedHitList,setExpandedHitList]=useState(false)
+  const [flyout,setFlyout]=useState<'help'|'zoom'|null>(null)
+  const zoomButton=useRef<HTMLButtonElement>(null)
+  const helpButton=useRef<HTMLButtonElement>(null)
+  const pickerSequence=useRef(0)
+  const screenSession=useRef(false)
+  const layerTree = useRef<HTMLDivElement>(null)
+  const pendingScroll = useRef<Path | null>(null)
+  const paintFrame = useRef(0)
+  const [refPic, setRefPic] = useState(''),
+    [refAlpha, setRefAlpha] = useState(30)
+  const [referenceVisible, setReferenceVisible] = useState(true)
+  const [referenceReload, setReferenceReload] = useState(0)
+  const [aspect, setAspect] = useState(false)
+  const [tool,setTool]=useState<Tool>('select')
+  const [blankDismissed, setBlankDismissed] = useState(false)
+  useEffect(() => { setBlankDismissed(false) }, [doc?.id])
+  const [refTop,setRefTop]=useState(false)
+  const [difference,setDifference]=useState(false)
+  const [referencePose,setReferencePose]=useState({x:0,y:0,scale:1})
+  const [refBox,setRefBox]=useState<[number,number,number,number] | null>(null)
+  const [refPixels,setRefPixels]=useState<ImageData | null>(null)
+  const previewPixels=useRef<SampleReadback|null>(null)
+  const detailPixels=useRef<SampleReadback|null>(null)
+  const [spectrum,setSpectrum]=useState<string[]>([])
+  const [pen,setPen]=useState<RGB>([255,255,255])
+  const [recentColors,setRecentColors]=useState<string[]>(()=>recall('editor.colors',[]))
+  const [replaceColor,setReplaceColor]=useState<string|null>(null)
+  const [colorTolerance,setColorTolerance]=useState(0)
+  const [pins,setPins]=useState<number[]>(()=>{
+    const saved=recall<number[]>('editor.shapePins',KEY_SHAPES)
+    if(!saved.includes(16))return saved
+    return [...new Set([...saved.map(id=>id===16?102:id),...KEY_SHAPES])].slice(0,saved.length)
+  })
+  const [recentShapes,setRecentShapes]=useState<number[]>(()=>recall('editor.shapeRecent',[]))
+  const [word,setWord]=useState(101)
+  const [brushAngle,setBrushAngle]=useState(0), [brushShear,setBrushShear]=useState(0)
+  const [bindings,setBindings]=useState<EditorKeyBindings>(()=>recall('editor.keyBindings',{}))
+  const [compactTransform,setCompactTransform]=useState(()=>recall('editor.compactTransform',false))
+  const referenceAsset=useRef<{mode:'local'|'source'|'none';asset?:string}>({mode:'none'})
+  const referenceTicket=useRef(0)
+  const loadingReference=useRef(false)
+  const stroke=useRef<{id:number;type:number;from:Point;screen:Point}|null>(null)
+  const brushGhost=useRef<SVGGElement>(null)
+  const [groupScope,setGroupScope]=useState<Path|null>(null)
+  const [isolation,setIsolation]=useState<Path[]|null>(null)
+  const [scopePreview,setScopePreview]=useState<Readback|null>(null)
+  const [hovered,setHovered]=useState<Path|null>(null)
+  const [rename,setRename]=useState<{path:Path;name:string}|null>(null)
+  const [treeFilter,setTreeFilter]=useState<string|null>(null)
+  const [filterMode,setFilterMode]=useState<LayerFilter>('all')
+  const [filterClosed,setFilterClosed]=useState<Set<string>>(new Set())
+  const [focusMode,setFocusMode]=useState(false)
+  const clickAnchor=useRef<Path|null>(null)
+  const [treeViewport,setTreeViewport] = useState({top:0,height:650})
+  const draggedPaths=useRef<Path[]>([])
+  const [dropMark,setDropMark]=useState<{key:string;mode:DropMode}|null>(null)
+  const flagSweep=useRef<{before:Frame;draft:Frame;field:LayerFlag;value:boolean;pointer:number;seen:Set<string>;lastY:number;rows:{path:Path;left:number;right:number;top:number;bottom:number}[]}|null>(null)
+  const [sweeping,setSweeping]=useState(false)
+  const [insertMenu,setInsertMenu]=useState(false)
+  const [guides,setGuides]=useState<{x?:number;y?:number}>({})
+  const [hint,setHint]=useState<{at:Point;text:string}|null>(null)
+  const [loupe,setLoupe]=useState<{at:Point;rgb:RGB;pixels:string[]}|null>(null)
+  const refDrag=useRef<{from:Point;pose:typeof referencePose}|null>(null)
+  const altPress=useRef<{screen:Point;point:Point;path:Path|null}|null>(null)
+  const [view, setView] = useState({ zoom: 1, x: 0, y: 0 })
+  const [viewport, setViewport] = useState({width:0,height:0,ratio:1})
+  const [detail, setDetail] = useState<(Readback & {id:string; revision:number; layers:Layer[]}) | null>(null)
+  const detailUrl = useRef('')
+  const [marquee, setMarquee] = useState<{from: Point; to: Point} | null>(null)
+  const space = useRef(false)
+  const clipboard = useRef<Layer[]>([])
+  const past = useRef<Frame[]>([]),
+    future = useRef<Frame[]>([]),
+    [version, setVersion] = useState(0)
+  const frame = useRef(model),
+    docRef = useRef(doc),
+    dirtyRef = useRef(dirty),
+    opening = useRef(0),
+    actionLock = useRef(false),
+    intent = useRef<number | undefined>(undefined),
+    activePreview = useRef(''),
+    activeRef = useRef(''),
+    persistFailed = useRef(false)
+  const [restored, setRestored] = useState(false),
+    svg = useRef<SVGSVGElement>(null),
+    refInput = useRef<HTMLInputElement>(null)
+  const readbackQueue = useRef<Promise<void>>(Promise.resolve())
+  const drag = useRef<{
+    from: Point
+    start: Frame
+    path: Path
+    moved: boolean
+    handle?: { x: number; y: number; spin?: boolean; shear?:boolean; rotDeg?: number; obb?: Box; pivot?: Point }
+    undo?: Frame
+    bounds?: Box
+    guides?: {x:number[];y:number[]}
+  } | null>(null)
+  const scrub=useRef<{start:Frame; value:number; field:NumericProp; node:HTMLElement; pointer:number;
+    prevX:number; delta:number; raf:number; changed:boolean}|null>(null)
+  const [scrubValue,setScrubValue]=useState<number|null>(null)
+  const pan = useRef<{x: number; y: number; from: typeof view; middle?:boolean} | null>(null)
+  const middleClick=useRef<{x:number;y:number;when:number}|null>(null)
+  const retainedMotion=useRef<Frame|null>(null)
+  const rotateBurst=useRef<{base:Frame;last:Frame;total:number;center:Point;paths:Path[];timer:number;when:number}|null>(null)
+  const wheelFn=useRef<(e:WheelEvent)=>void>(()=>{})
+  const chooseShapeRef=useRef(chooseShape), replaceShapeRef=useRef(replaceShape)
+  chooseShapeRef.current=chooseShape
+  replaceShapeRef.current=replaceShape
+  const vectorPrefix='ed-geometry-'+useId()
+  const stableLayers=drag.current?.start.layers??scrub.current?.start.layers??rotateBurst.current?.base.layers??flagSweep.current?.before.layers??model.layers
+  const featherColors=useMemo(()=>{
+    const colors=new Set<string>()
+    visitLayers(stableLayers,node=>{if(node.type===228&&!node.is_mask)colors.add(colorHex(node.color).slice(1))})
+    return [...colors]
+  },[stableLayers])
+  const featherDefs=useMemo(()=> <FeatherDefs prefix={vectorPrefix} colors={featherColors}/>,[vectorPrefix,featherColors])
+  const docShapeKey=useMemo(()=>{
+    const ids=new Set<number>()
+    visitLayers(model.layers,layer=>{if(layer.type!=='group')ids.add(Number(layer.type))})
+    return [...ids].sort((a,b)=>a-b).join(',')
+  },[liveGeometry ? (drag.current?.start.layers??scrub.current?.start.layers??rotateBurst.current?.base.layers??model.layers) : model.layers])
+  const [bankReady, setBankReady] = useState(false)
+  const vectorIds=useMemo(()=>[...new Set([...(docShapeKey?docShapeKey.split(',').map(Number):[]),word])],[docShapeKey,word])
+  const vectors=useShapeVectors(vectorIds.join(','),page==='06')
+  const bankAllowed = page === '06' && (bankReady || tool === 'draw' || tool === 'mask')
+  const pinnedVectors=useShapeVectors(pins.slice(0,9).join(','), bankAllowed)
+  useEffect(() => {
+    if (page !== '06' || !doc) {
+      setBankReady(false)
+      return
+    }
+    if (bankReady) return
+    let cancelled = false
+    let idleId = 0
+    const arm = () => { if (!cancelled) setBankReady(true) }
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
+      cancelIdleCallback?: (id: number) => void
+    }
+    const timer = window.setTimeout(() => {
+      if (win.requestIdleCallback) {
+        idleId = win.requestIdleCallback(arm, { timeout: 600 })
+      } else {
+        arm()
+      }
+    }, preview ? 120 : 420)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+      if (idleId && win.cancelIdleCallback) win.cancelIdleCallback(idleId)
+    }
+  }, [page, doc?.id, Boolean(preview), bankReady])
+  useEffect(()=>{
+    stroke.current=null
+    brushGhost.current?.setAttribute('visibility','hidden')
+  },[tool,word,page,doc?.id])
+  frame.current = model
+  docRef.current = doc
+  useEffect(() => {
+    const handleRemoval = (event: Event) => {
+      const removed = (event as CustomEvent<Set<string>>).detail
+      setDoc(previous => previous?.binding?.kind === 'project_face' && removed.has(previous.binding.project)
+        ? { ...previous, binding: null, source_kind: 'c_group', orphaned_project: true }
+        : previous)
+    }
+    window.addEventListener(editorProjectsRemovedEvent, handleRemoval)
+    return () => window.removeEventListener(editorProjectsRemovedEvent, handleRemoval)
+  }, [])
+  dirtyRef.current = dirty
+  const rows = useMemo(
+      () => flatten(model.layers, catalog),
+      [model.layers, catalog],
+    ),
+    bound = useMemo(() => {
+      const boxes = selections(model).flatMap(path => {
+        const box = selectionBox(rows, path)
+        return box ? [box] : []
+      })
+      return boxes.length ? [Math.min(...boxes.map(b=>b[0])), Math.min(...boxes.map(b=>b[1])),
+        Math.max(...boxes.map(b=>b[2])), Math.max(...boxes.map(b=>b[3]))] : null
+    }, [rows, model.selected, model.extra])
+  const n = lookup(model.layers, model.selected),
+    canvas = doc?.canvas
+  const renderCanvas=useMemo(()=>canvas?previewFrame(canvas as CanvasView,rows):null,[canvas,rows])
+  const detailView = useMemo(() => canvas ? viewportPreview(canvas as CanvasView,view,viewport,canvas.renderer==='portrait') : null,
+    [canvas,view,viewport])
+  const detailKey = detailView ? JSON.stringify(detailView) : ''
+  const fittedReference = refBox ?? (canvas && refPixels ? (() => {
+    const scale = Math.min(canvas.world_width/refPixels.width, canvas.world_height/refPixels.height)
+    const width=refPixels.width*scale, height=refPixels.height*scale
+    return [canvas.center_x-width/2,canvas.center_y-height/2,width,height] as const
+  })() : null)
+  const referenceBox = fittedReference ? (() => {
+    const [x,y,w,h]=fittedReference, k=referencePose.scale
+    return [x+referencePose.x+w*(1-k)/2,y+referencePose.y+h*(1-k)/2,w*k,h*k] as const
+  })() : null
+  const count = useMemo(() => countLayers(model.layers), [model.layers])
+  const leaf = !!n && n.type !== 'group'
+  const scopedRows=useMemo(()=>rows.filter(row=>(!groupScope||covers(groupScope,row.path))&&
+    (!isolation||isolation.some(path=>covers(path,row.path)))),[rows,groupScope,isolation])
+  const scopedLayers=useMemo(()=>groupScope||isolation ? visibleSelection(model.layers,
+    isolation ?? [groupScope!]) : model.layers,[model.layers,groupScope,isolation])
+  const activeDetail = detailView && detail?.id === doc?.id && detail?.revision === doc?.revision &&
+    detail?.layers === scopedLayers ? detail : null
+  const chosenPaths=useMemo(()=>selections(model),[model.selected, model.extra])
+  const selectedKeys=useMemo(()=>new Set(chosenPaths.map(path=>path.join('.'))),[chosenPaths])
+  const treeLayers = liveGeometry&&!sweeping ? stableLayers : model.layers
+  const matchingLayers = flagSweep.current?.before.layers ?? treeLayers
+  const needle=treeFilter?.trim().toLocaleLowerCase()??''
+  const hasFilter=!!needle||filterMode!=='all'
+  const treeRows=useMemo(()=>{
+    const matches = new Set<string>()
+    if(hasFilter)visitLayers(matchingLayers,(layer,path)=>{
+      const match=filterMode==='all'||filterMode==='group'&&layer.type==='group'||
+        filterMode==='mask'&&!!layer.is_mask||filterMode==='hidden'&&!!layer.hidden||filterMode==='locked'&&!!layer.locked
+      if(!match || !label(layer).toLocaleLowerCase().includes(needle))return
+      for(let i=1;i<=path.length;i++)matches.add(path.slice(0,i).join('.'))
+    })
+    const rows:{node:Layer;path:Path;key:string;closed:boolean}[]=[]
+    function append(nodes:Layer[],parent:Path){
+      for(let i=nodes.length-1;i>=0;i--){
+        const path=[...parent,i],key=path.join('.'),node=nodes[i]
+        if(hasFilter&&!matches.has(key))continue
+        const closed=hasFilter?filterClosed.has(key):!fold.has(key)
+        rows.push({node,path,key,closed})
+        if(node.type==='group'&&!closed)append(node.children,path)
+      }
+    }
+    append(treeLayers,[])
+    return rows
+  },[treeLayers,matchingLayers,hasFilter,filterMode,needle,fold,filterClosed])
+  const treeStart=Math.min(Math.max(0,treeRows.length-1),Math.max(0,Math.floor(treeViewport.top/TREE_ROW_HEIGHT)-TREE_OVERSCAN))
+  const treeEnd=Math.min(treeRows.length,Math.ceil((treeViewport.top+treeViewport.height)/TREE_ROW_HEIGHT)+TREE_OVERSCAN)
+  const selectionPalette=useMemo(()=>!chosenPaths.length || leaf && chosenPaths.length===1 ? [] :
+    paletteOf(model.layers,chosenPaths),[model.layers,chosenPaths,leaf])
+  const documentPalette=useMemo(()=>paletteOf(model.layers).slice(0,24),[liveGeometry ? null : model.layers])
+  const activeAlpha=useMemo(()=>{
+    if (!n) return 255
+    if(leaf && chosenPaths.length===1) return n.alpha ?? 255
+    let highest=0
+    visitLayers(model.layers,(layer,path)=>{
+      if(layer.type!=='group'&&!layer.is_mask&&chosenPaths.some(s=>covers(s,path)))
+        highest=Math.max(highest,layer.alpha ?? 255)
+    })
+    return highest
+  },[model.layers,chosenPaths,n,leaf])
+  useEffect(()=>{setReplaceColor(null)},[model.selected,model.extra])
+  useEffect(()=>{persist('editor.colors',recentColors)},[recentColors])
+  useEffect(()=>{persist('editor.shapePins',pins)},[pins])
+  useEffect(()=>{persist('editor.shapeRecent',recentShapes)},[recentShapes])
+  const historyChanged = () => setVersion((v) => v + 1)
+  function change(value: Frame, prev = frame.current) {
+    if (actionLock.current) return
+    endWheelRotation()
+    retainedMotion.current=null
+    past.current = [...past.current.slice(-31), prev]
+    future.current = []
+    frame.current = value
+    setModel(value)
+    setDirty(true)
+    historyChanged()
+  }
+  function mutate(
+    fn: (nodes: Layer[], p: Path | null) => Path | null | undefined,
+  ) {
+    const base = frame.current,
+      nodes = structuredClone(base.layers),
+      sel = fn(nodes, base.selected)
+    if (sel !== undefined) change({ layers: nodes, selected: sel }, base)
+  }
+  function travel(undo: boolean) {
+    const from = undo ? past : future,
+      to = undo ? future : past,
+      previous = from.current.pop()
+    if (!previous || actionLock.current) return
+    retainedMotion.current=null
+    to.current.push(frame.current)
+    frame.current = previous
+    setModel(previous)
+    if(groupScope&&lookup(previous.layers,groupScope)?.type!=='group')setGroupScope(null)
+    if(isolation?.some(path=>!lookup(previous.layers,path)))setIsolation(null)
+    setDirty(true)
+    historyChanged()
+  }
+  function accept(d: Data, cached?: Draft | null) {
+    if (activePreview.current) URL.revokeObjectURL(activePreview.current)
+    activePreview.current = ''
+    setPreview(null)
+    setDetail(null)
+    if (detailUrl.current) URL.revokeObjectURL(detailUrl.current)
+    detailUrl.current = ''
+    previewPixels.current=null
+    detailPixels.current=null
+    retainedMotion.current=null
+    setPreviewHold(false)
+    closeContext()
+    setFlyout(null)
+    setStickyPeek(false)
+    setDoc(d)
+    setDirty(!!cached?.dirty)
+    setConflict(!!cached?.dirty && cached.revision !== d.revision)
+    setModel({
+      layers: cached?.dirty ? cached.layers : d.layers,
+      selected: cached?.selected ?? null,
+    })
+    setFold(new Set())
+    if(layerTree.current)layerTree.current.scrollTop=0
+    setTreeViewport(old=>({...old,top:0}))
+    setView({zoom: 1, x: 0, y: 0})
+    if (activeRef.current) URL.revokeObjectURL(activeRef.current)
+    activeRef.current=''
+    referenceTicket.current++
+    setReferenceReload(value=>value+1)
+    loadingReference.current=false
+    const savedReference=cached?.dirty ? cached.reference ?? d.views?.editor_reference : d.views?.editor_reference
+    referenceAsset.current=savedReference?.mode
+      ? {mode:savedReference.mode,asset:savedReference.asset}
+      : {mode:d.views?.reference?'source':'none'}
+    setRefPic('')
+    setRefAlpha(savedReference?.opacity ?? 30)
+    setReferenceVisible(savedReference?.visible ?? true)
+    setRefTop(false)
+    setDifference(false)
+    setRefBox(null)
+    setRefPixels(null)
+    setSpectrum([])
+    setReferencePose(savedReference?{x:savedReference.x,y:savedReference.y,scale:savedReference.scale}:{x:0,y:0,scale:1})
+    setGroupScope(null)
+    setIsolation(null)
+    setHovered(null)
+    setRename(null)
+    setTreeFilter(null)
+    setFilterMode('all');setFilterClosed(new Set())
+    clickAnchor.current=null;draggedPaths.current=[];setDropMark(null)
+    setTool('select')
+    setRevisionError('')
+    setPending(null)
+    setPublish(false)
+    setSourceConflict(null)
+    past.current = []
+    future.current = []
+    historyChanged()
+  }
+  async function checkedReference(path: string) {
+    const data = await bytes(path)
+    const bitmap = await createImageBitmap(new Blob([data], { type: 'image/png' }))
+    bitmap.close()
+    return data
+  }
+  function loadSplitReference(source: Data) {
+    const query = new URLSearchParams({ face: source.side, section: source.section, asset_id: source.asset_id })
+    return checkedReference('/projects/' + source.project + '/vehicle-split/' +
+      source.split + '/reference.png?' + query)
+  }
+  async function splitDestination(source: Data) {
+    const image = await loadSplitReference(source)
+    const document = await newDocument(source, true)
+    return { document, image }
+  }
+  function acceptSplit({ document, image }: Awaited<ReturnType<typeof splitDestination>>) {
+    accept(document)
+    const saved = document.views?.editor_reference
+    installReference(blobUrl(image), saved?.mode === 'local' ? undefined : document.views?.reference?.rect, false)
+  }
+  async function load(source: Data, cached?: Draft | null) {
+    const seq = ++opening.current
+    setBusy(true)
+    try {
+      if (source.kind === 'split_reference') {
+        const target = await splitDestination(source)
+        if (seq === opening.current) acceptSplit(target)
+        return
+      }
+      let d: Data
+      if (source.document) d = await openDocument(source.document)
+      else d = await newDocument(source, true)
+      if (seq === opening.current) accept(d, cached)
+    } catch (e) {
+      if (seq === opening.current) {
+        if (cached && !cached.dirty && (e as Data)?.status === 404) {
+          try {
+            accept(await newDocument(emptySource, true))
+          } catch (failure) {
+            setRevisionError(message(failure))
+          }
+        } else {
+          setRevisionError(message(e))
+          if (source.kind === 'split_reference') notify(message(e))
+        }
+      }
+    } finally {
+      if (seq === opening.current) {
+        setBusy(false)
+        setRestored(true)
+      }
+    }
+  }
+  async function chooseSessionDraft(restore: boolean) {
+    if (!sessionDraft || switchingDocument) return
+    const { cache, document, next } = sessionDraft
+    if (restore) {
+      accept(document, cache)
+      setSessionDraft(null)
+      setRestored(true)
+      return
+    }
+    setSwitchingDocument(true)
+    try {
+      await api('/editor/documents/' + cache.doc + '/discard-work', { revision: cache.revision })
+      if (readCache()?.doc === cache.doc) localStorage.removeItem(draftKey)
+      setSessionDraft(null)
+      await load(next)
+    } catch (error) {
+      setRevisionError(message(error))
+    } finally {
+      setSwitchingDocument(false)
+    }
+  }
+
+  useEffect(() => {
+    meshCatalog()
+      .then(setCatalog)
+      .catch((e) => setRevisionError(message(e)))
+    const cache = readCache()
+    const req = editorRequest
+    const explicit = req && handledRequest !== req && !req.insert ? req : null
+    if (explicit) handledRequest = explicit
+    intent.current = explicit?.key ?? (req && handledRequest === req ? req.key : undefined)
+    const next = explicit?.source ?? emptySource
+    if (explicit?.recoveryRevision != null) {
+      void load(next, recoveryDraft(explicit, cache))
+    } else if (cache?.doc && cache.session === recoverySession && !explicit) {
+      void load({ document: cache.doc }, cache)
+    } else if (cache?.doc && cache.dirty && cache.standalone !== false) {
+      const seq = ++opening.current
+      void openDocument(cache.doc).then(document => {
+        if (seq !== opening.current) return
+        if (document.binding?.project) void load(next)
+        else setSessionDraft({ cache, document, next })
+      }).catch(error => {
+        if (seq !== opening.current) return
+        if ((error as Data)?.status === 404) void load(next)
+        else setRevisionError(message(error))
+      })
+    } else {
+      void load(next)
+    }
+    return () => {
+      opening.current++
+      if (activePreview.current) URL.revokeObjectURL(activePreview.current)
+      if (activeRef.current) URL.revokeObjectURL(activeRef.current)
+      if (detailUrl.current) URL.revokeObjectURL(detailUrl.current)
+    }
+  }, [])
+  useEffect(() => {
+    if (!restored || !editorRequest || intent.current === editorRequest.key)
+      return
+    intent.current = editorRequest.key
+    handledRequest = editorRequest
+    if (editorRequest.insert) void insertGroup(editorRequest.source)
+    else if (editorRequest.recoveryRevision != null)
+      void load(editorRequest.source, recoveryDraft(editorRequest, readCache()))
+    else if (editorRequest.source.kind === 'split_reference') {
+      const source = editorRequest.source
+      const current = docRef.current
+      const prior = current?.views?.split_reference
+      const ref = referenceAsset.current
+      if (prior && prior.project === source.project && prior.side === source.side &&
+          prior.section === source.section && prior.asset_id === source.asset_id &&
+          (ref.mode === 'source' || (ref.mode === 'local' && ref.asset === source.asset_id))) return
+      if (current && (dirtyRef.current || current.source_kind !== 'blank' ||
+          frame.current.layers.length || ref.mode !== 'none')) confirmDocumentSwitch(source)
+      else void load(source)
+    }
+    else if (dirtyRef.current || (docRef.current?.temporary && docRef.current.source_kind !== 'blank'))
+      confirmDocumentSwitch(editorRequest.source)
+    else void load(editorRequest.source)
+  }, [restored, editorRequest?.key])
+  useEffect(() => {
+    if (!sessionDraft) return
+    ;(window as Data).__FORMLOOM_EDITOR_RECOVERY_PENDING__ = true
+    return () => { (window as Data).__FORMLOOM_EDITOR_RECOVERY_PENDING__ = false }
+  }, [sessionDraft])
+  useEffect(() => {
+    if (!doc || liveGeometry) return
+    const previous = readCache()
+    if (!dirty && previous?.dirty && previous.session !== recoverySession) return
+    const cache: Draft = {
+      doc: doc.id,
+      revision: doc.revision,
+      session: recoverySession,
+      standalone: !doc.binding?.project,
+      layers: dirty ? model.layers : [],
+      selected: model.selected,
+      dirty,
+      requestKey: intent.current,
+      reference: dirty ? { ...referenceAsset.current, ...referencePose, opacity: refAlpha, visible: referenceVisible } : undefined,
+    }
+    try {
+      localStorage.setItem(draftKey, JSON.stringify(cache))
+      setDraftCached(true)
+      persistFailed.current = false
+    } catch {
+      setDraftCached(false)
+      if (!persistFailed.current) {
+        persistFailed.current = true
+        notify('草稿超出本机缓存，请保存文档后离开编辑器')
+      }
+    }
+  }, [doc, model, dirty, liveGeometry, referencePose, refAlpha, referenceVisible, recoverySession])
+  useEffect(() => {
+    const hasUnsavedWork = !!doc && (dirty || (doc.temporary && doc.source_kind !== 'blank'))
+    ;(window as Data).__FORMLOOM_EDITOR_DIRTY__ = hasUnsavedWork
+    ;(window as Data).__FORMLOOM_EDITOR_WORK__ = hasUnsavedWork && doc.binding?.project
+      ? { id: doc.id, revision: doc.revision, project: doc.binding.project } : null
+    setEditorWorkspace(doc ? { id: doc.id, revision: doc.revision,
+      project: doc.binding?.kind === 'project_face' ? doc.binding.project : undefined,
+      name: doc.name, dirty: hasUnsavedWork, recoverable: draftCached } : null)
+    return () => {
+      ;(window as Data).__FORMLOOM_EDITOR_DIRTY__ = false
+      ;(window as Data).__FORMLOOM_EDITOR_WORK__ = null
+      setEditorWorkspace(null)
+    }
+  }, [dirty, doc, draftCached, setEditorWorkspace])
+  useEffect(() => {
+    if (!dirty) return
+    const warn = (e: BeforeUnloadEvent) => {
+      e.preventDefault()
+      e.returnValue = ''
+    }
+    window.addEventListener('beforeunload', warn)
+    return () => window.removeEventListener('beforeunload', warn)
+  }, [dirty])
+  useEffect(() => {
+    const requestedView = renderCanvas
+    if (!doc || !requestedView || liveGeometry || page !== '06') return
+    let active = true
+    const timer = window.setTimeout(() => {
+      readbackQueue.current = readbackQueue.current.then(async () => {
+        if (!active) return
+        setRendering(true)
+        try {
+          const png = await bytes('/editor/documents/' + doc.id + '/preview', {
+            revision: doc.revision,
+            ...(model.layers === doc.layers ? {} : {layers:model.layers}),
+            canvas: requestedView,
+          })
+          if (!active) return
+          const u = blobUrl(png, 'image/png')
+          const decoded = new Image()
+          decoded.src = u
+          try { await decoded.decode() }
+          catch (error) { URL.revokeObjectURL(u); throw error }
+          if (!active) { URL.revokeObjectURL(u); return }
+          const old = activePreview.current
+          activePreview.current = u
+          setPreview({url:u,view:requestedView})
+          previewPixels.current = {element:decoded,view:requestedView,url:u}
+          retainedMotion.current=null
+          setPreviewHold(false)
+          if (old) URL.revokeObjectURL(old)
+          setRevisionError('')
+        } catch (e) {
+          if (
+            active &&
+            !actionLock.current &&
+            docRef.current?.id === doc.id &&
+            docRef.current?.revision === doc.revision
+          ) {
+            setRevisionError(message(e))
+            if (isConflict(e)) void refreshConflict(doc.id, doc.revision)
+          }
+        } finally {
+          if (active) setRendering(false)
+        }
+      })
+    }, 95)
+    return () => {
+      active = false
+      clearTimeout(timer)
+    }
+  }, [doc?.id, doc?.revision, model.layers, liveGeometry, renderCanvas,page])
+  useLayoutEffect(() => {
+    const stage = svg.current
+    if (!stage || page !== '06') return
+    const update = () => setViewport({width:stage.clientWidth,height:stage.clientHeight,ratio:window.devicePixelRatio || 1})
+    const observer = new ResizeObserver(update)
+    observer.observe(stage)
+    window.addEventListener('resize',update)
+    update()
+    return () => { observer.disconnect(); window.removeEventListener('resize',update) }
+  }, [doc?.id,page])
+  const detailVisibilityKey = useMemo(() => {
+    const hidden: string[] = []
+    visitLayers(scopedLayers, (layer, path) => {
+      if (layer.hidden) hidden.push(path.join('.'))
+    })
+    return [
+      groupScope ? 'g:' + groupScope.join('.') : '',
+      isolation ? 'i:' + isolation.map(p => p.join('.')).join(';') : '',
+      hidden.length ? 'h:' + hidden.join(',') : '',
+    ].join('|')
+  }, [scopedLayers, groupScope, isolation])
+  const detailLayersIdsRef = useRef(new WeakMap<Layer[], number>())
+  const detailLayersSeqRef = useRef(0)
+  let detailLayersToken = detailLayersIdsRef.current.get(scopedLayers)
+  if (detailLayersToken === undefined) {
+    detailLayersToken = ++detailLayersSeqRef.current
+    detailLayersIdsRef.current.set(scopedLayers, detailLayersToken)
+  }
+  const detailCacheKey = doc && detailView
+    ? `${doc.id}@r${doc.revision}#L${detailLayersToken}|${detailVisibilityKey}|${detailKey}`
+    : ''
+  const detailCacheRef = useRef(new Map<string, { url: string; image: HTMLImageElement; view: CanvasView; layers: Layer[] }>())
+  const detailInFlightRef = useRef(false)
+  const detailPendingRef = useRef<{
+    cacheKey: string
+    docId: string
+    revision: number
+    layers: Layer[]
+    useDocLayers: boolean
+    requested: CanvasView
+  } | null>(null)
+  const detailLatestKeyRef = useRef('')
+  useEffect(() => {
+    const cache = detailCacheRef.current
+    return () => {
+      for (const entry of cache.values()) URL.revokeObjectURL(entry.url)
+      cache.clear()
+      detailPendingRef.current = null
+    }
+  }, [doc?.id])
+  useEffect(() => {
+    if (!doc || !detailView || liveGeometry || page !== '06') {
+      detailPendingRef.current = null
+      return
+    }
+    if (activeDetail && JSON.stringify(activeDetail.view) === detailKey) return
+    detailLatestKeyRef.current = detailCacheKey
+    const cached = detailCacheRef.current.get(detailCacheKey)
+    if (cached && cached.layers === scopedLayers) {
+      // Move hit to MRU position and apply immediately with 0ms latency
+      detailCacheRef.current.delete(detailCacheKey)
+      detailCacheRef.current.set(detailCacheKey, cached)
+      detailUrl.current = cached.url
+      detailPixels.current = { element: cached.image, view: cached.view, url: cached.url }
+      setDetail({ url: cached.url, view: cached.view, id: doc.id, revision: doc.revision, layers: scopedLayers })
+      return
+    }
+    const job = {
+      cacheKey: detailCacheKey,
+      docId: doc.id,
+      revision: doc.revision,
+      layers: scopedLayers,
+      useDocLayers: scopedLayers === doc.layers,
+      requested: detailView,
+    }
+    const pumpDetail = async () => {
+      if (detailInFlightRef.current) return
+      const next = detailPendingRef.current
+      if (!next) return
+      detailPendingRef.current = null
+      detailInFlightRef.current = true
+      let url = ''
+      try {
+        const png = await bytes('/editor/documents/' + next.docId + '/preview', {
+          revision: next.revision,
+          ...(next.useDocLayers ? {} : { layers: next.layers }),
+          canvas: next.requested,
+          detail: true,
+        })
+        url = blobUrl(png)
+        const image = new Image()
+        image.src = url
+        await image.decode()
+        // Store in bounded LRU cache (keyed by doc/revision/visibility/isolation/viewport)
+        const cache = detailCacheRef.current
+        const existing = cache.get(next.cacheKey)
+        if (existing && existing.url !== url) URL.revokeObjectURL(existing.url)
+        cache.delete(next.cacheKey)
+        cache.set(next.cacheKey, { url, image, view: next.requested, layers: next.layers })
+        while (cache.size > 12) {
+          const oldestKey = cache.keys().next().value
+          if (oldestKey === undefined) break
+          const evicted = cache.get(oldestKey)
+          cache.delete(oldestKey)
+          if (evicted && evicted.url !== detailUrl.current) URL.revokeObjectURL(evicted.url)
+        }
+        const settledUrl = url
+        url = ''
+        if (detailLatestKeyRef.current === next.cacheKey) {
+          detailUrl.current = settledUrl
+          detailPixels.current = { element: image, view: next.requested, url: settledUrl }
+          setDetail({ url: settledUrl, view: next.requested, id: next.docId, revision: next.revision, layers: next.layers })
+        }
+      } catch {
+        // The registered base remains visible while the viewport settles.
+      } finally {
+        if (url) URL.revokeObjectURL(url)
+        detailInFlightRef.current = false
+        if (detailPendingRef.current) void pumpDetail()
+      }
+    }
+    const timer = window.setTimeout(() => {
+      if (detailLatestKeyRef.current !== job.cacheKey) return
+      detailPendingRef.current = job
+      void pumpDetail()
+    }, 150)
+    return () => {
+      clearTimeout(timer)
+      if (detailPendingRef.current?.cacheKey === job.cacheKey) {
+        detailPendingRef.current = null
+      }
+    }
+  }, [doc?.id, doc?.revision, scopedLayers, detailKey, detailCacheKey, liveGeometry, page])
+  useEffect(()=>{
+    const source=doc?.views?.reference
+    const saved=doc?.views?.editor_reference
+    if(!doc?.id || activeRef.current || referenceAsset.current.mode==='none') return
+    let active=true
+    const id=doc.id
+    const ticket=referenceTicket.current
+    void bytes('/editor/documents/'+id+'/reference.png').then(png=>{
+      if(!active || activeRef.current || ticket!==referenceTicket.current) return
+      installReference(blobUrl(png,'image/png'),saved?.mode==='local'?undefined:source?.rect,false)
+    }).catch(error=>{if(active) notify(message(error))})
+    return ()=>{active=false}
+  },[doc?.id,referenceReload])
+  useEffect(()=>{
+    if(!refPic){setRefPixels(null);setSpectrum([]);return}
+    let active=true
+    void imagePixels(refPic).then(pixels=>{
+      if(!active) return
+      setRefPixels(pixels)
+      setSpectrum(referenceColors(pixels))
+    }).catch(error=>{if(active)notify(message(error))})
+    return ()=>{active=false}
+  },[refPic])
+  useEffect(()=>{
+    if(!doc || !renderCanvas || liveGeometry || page!=='06' || !groupScope && !isolation) {setScopePreview(null);return}
+    let active=true, url=''
+    const timer=window.setTimeout(()=>{
+      readbackQueue.current=readbackQueue.current.then(async()=>{
+        if(!active)return
+        try{
+          const png=await bytes('/editor/documents/'+doc.id+'/preview',
+            {revision:doc.revision,layers:scopedLayers,canvas:renderCanvas})
+          if(!active)return
+          url=blobUrl(png,'image/png')
+          setScopePreview({url,view:renderCanvas})
+        }catch(error){if(active)notify(message(error))}
+      })
+    },90)
+    return ()=>{active=false;clearTimeout(timer);if(url)URL.revokeObjectURL(url);setScopePreview(null)}
+  },[doc?.id,doc?.revision,scopedLayers,!!groupScope,!!isolation,liveGeometry,renderCanvas,page])
+
+  function isConflict(e: unknown) {
+    return (
+      (e as Data)?.status === 409 ||
+      /409|revision_conflict|版本冲突|已更新/.test(message(e))
+    )
+  }
+  async function refreshConflict(
+    id: string,
+    expected = docRef.current?.revision,
+  ) {
+    try {
+      const d = await openDocument(id)
+      if (
+        docRef.current?.id !== id ||
+        docRef.current?.revision !== expected ||
+        d.revision === expected
+      )
+        return
+      setDoc(d)
+      setConflict(true)
+      setDirty(true)
+    } catch (e) {
+      notify(message(e))
+    }
+  }
+  function confirmDocumentSwitch(source: Data) {
+    const current = docRef.current
+    const owner = current?.binding?.kind === 'project_face' ? current.binding.project : undefined
+    setPendingName(owner ? project?.name || '' : current?.name || '未命名贴图')
+    setPending(source)
+  }
+  function selectSource(s: Data) {
+    if (dirty || (doc?.temporary && doc.source_kind !== 'blank')) confirmDocumentSwitch(s)
+    else void load(s)
+  }
+  async function finishDocumentSwitch(save: boolean) {
+    const current = docRef.current
+    if (!pending || !current || switchingDocument) return
+    setSwitchingDocument(true)
+    try {
+      const target = pending.kind === 'split_reference' ? await splitDestination(pending) : null
+      if (target?.document.id === current.id) {
+        setPending(null)
+        return
+      }
+      if (pending.document) await openDocument(pending.document)
+      const owner = current.binding?.kind === 'project_face' ? current.binding.project : undefined
+      if (save) {
+        if (owner) {
+          if (!project || project.id !== owner) throw Error('请先打开这份编辑稿所属的工程')
+          await saveWorkspace({ id: project.id, revision: project.revision, name: pendingName }, true)
+        } else if (!await saveEditor({ name: pendingName.trim() })) throw Error('编辑文档尚未打开')
+      } else {
+        await api('/editor/documents/' + current.id + '/discard-work', { revision: current.revision, project: owner })
+        try { localStorage.removeItem(draftKey) } catch {}
+      }
+      if (target) acceptSplit(target)
+      else await load(pending)
+    } catch (error) { notify(message(error)) }
+    finally { setSwitchingDocument(false) }
+  }
+  async function attachSplitReference() {
+    const current = docRef.current
+    const source = pending
+    if (!current || source?.kind !== 'split_reference' || switchingDocument) return
+    const ticket = ++referenceTicket.current
+    loadingReference.current = true
+    setSwitchingDocument(true)
+    try {
+      const image = await loadSplitReference(source)
+      if (docRef.current?.id !== current.id || referenceTicket.current !== ticket) return
+      referenceAsset.current = { mode: 'local', asset: source.asset_id }
+      installReference(blobUrl(image))
+      touchReference()
+      setPending(null)
+    } catch (error) { notify(message(error)) }
+    finally {
+      if (referenceTicket.current === ticket) loadingReference.current = false
+      setSwitchingDocument(false)
+    }
+  }
+  async function saveCurrent(allowConflict = false) {
+    const d = docRef.current
+    if (!d) throw Error('编辑文档尚未打开')
+    if (loadingReference.current) throw Error('参考底图正在导入')
+    if (conflict && !allowConflict)
+      throw Error('请先核对较新的版本，再选择保存草稿')
+    if (!dirtyRef.current) {
+      const next = await api('/editor/documents/' + d.id + '/save-draft', { revision: d.revision })
+      docRef.current = next
+      setDoc(next)
+      return next
+    }
+    const next = await api('/editor/documents/' + d.id + '/layers', {
+      revision: d.revision,
+      layers: frame.current.layers,
+      canvas: d.canvas,
+      reference: {...referenceAsset.current,...referencePose,opacity:refAlpha,visible:referenceVisible},
+    })
+    setDoc(next)
+    docRef.current = next
+    setModel((v) => ({ ...v, layers: next.layers }))
+    setDirty(false)
+    dirtyRef.current = false
+    setConflict(false)
+    return next
+  }
+  const { registerEditorSave, registerEditorReload } = useApp()
+  const latestSave = useRef<(options: EditorSaveOptions) => Promise<Data | null>>(async () => null)
+  latestSave.current = async (options) => {
+    const current = docRef.current
+    if (!current) return null
+    if (busy || actionLock.current || liveGeometry || scrub.current) throw Error('请等当前编辑操作结束')
+    setBusy(true)
+    actionLock.current=true
+    try {
+      if (loadingReference.current || conflict) throw Error('请先核对编辑文档和参考图')
+      const result = await api('/editor/documents/' + current.id + '/save-work', {
+        ...options, revision: current.revision,
+        edit: dirtyRef.current ? { revision: current.revision, layers: frame.current.layers, canvas: current.canvas,
+          reference: { ...referenceAsset.current, ...referencePose, opacity: refAlpha, visible: referenceVisible } } : undefined,
+      })
+      const next = result.document
+      docRef.current = next
+      setDoc(next)
+      setModel(previous => ({ ...previous, layers: next.layers }))
+      dirtyRef.current = false
+      setDirty(false)
+      return result
+    }
+    finally { actionLock.current=false;setBusy(false) }
+  }
+  useEffect(()=>{
+    registerEditorSave((options)=>latestSave.current(options))
+    return ()=>registerEditorSave(null)
+  },[registerEditorSave])
+  const discardEditor = useRef<(removed: boolean) => Promise<void>>(async () => {})
+  discardEditor.current = async (removed) => {
+    if (removed) accept(await newDocument(emptySource, true))
+    else if (docRef.current) accept(await openDocument(docRef.current.id))
+  }
+  useEffect(() => {
+    registerEditorReload((removed) => discardEditor.current(removed))
+    return () => registerEditorReload(null)
+  }, [registerEditorReload])
+  async function perform(fn: () => Promise<void>) {
+    if (actionLock.current || busy) return
+    setBusy(true)
+    actionLock.current = true
+    try {
+      await fn()
+    } catch (e) {
+      setRevisionError(message(e))
+      const current = docRef.current,
+        detail = (e as Data)?.detail
+      if (current && isConflict(e)) {
+        if (detail?.code === 'editor_revision_conflict')
+          await refreshConflict(current.id)
+        else if (
+          /源产物或工程版本已经变化/.test(message(e)) &&
+          current.binding
+        ) {
+          const b = current.binding,
+            s =
+              b.kind === 'project_face'
+                ? {
+                    kind: b.kind,
+                    project: b.project,
+                    side: b.side,
+                    ...(b.instance ? { instance: b.instance } : {}),
+                  }
+                : { kind: 'module_c', job: b.job }
+          try {
+            const latest = await newDocument(s, true)
+            setSourceConflict(latest)
+            setPublish(false)
+          } catch (err) {
+            notify(message(err))
+          }
+        }
+      }
+    } finally {
+      actionLock.current = false
+      setBusy(false)
+    }
+  }
+  async function insertGroup(source:Data) {
+    const doc=docRef.current
+    if(!doc) return
+    setBusy(true);setInsertMenu(false)
+    try {
+      const imported=await api('/editor/documents/imports',{source})
+      if(docRef.current?.id!==doc.id)return
+      if(!imported.layers.length)return
+      const base=frame.current
+      if(countLayers(base.layers)+countLayers(imported.layers)>(caps?.offline_editor?.max_layers??3000)){
+        notify('插入会超过可编辑层数上限');return
+      }
+      const nodes=structuredClone(base.layers)
+      const from=imported.canvas,to=doc.canvas
+      const scale=Math.min(1,to.world_width*.65/from.world_width,to.world_height*.65/from.world_height)
+      const children=imported.layers as Layer[]
+      for(const node of children){delete node.wire_compression_level;delete node.root}
+      const group={type:'group',name:'插入图组',x:to.center_x-from.center_x*scale,
+        y:to.center_y-from.center_y*scale,sx:scale,sy:scale,rot:0,z:nextZ(nodes),children}
+      nodes.push(group)
+      change({layers:nodes,selected:[nodes.length-1]})
+    }catch(error){notify(message(error))}
+    finally{setBusy(false)}
+  }
+  function chooseShape(type:number) {
+    setWord(type)
+    if(tool==='select') add(type)
+  }
+  function replaceShape(type:number) {
+    const base=frame.current, path=base.selected
+    if (busy || actionLock.current || !(type in catalog) || !path || base.extra?.length ||
+        lockedPath(base.layers,path)) return
+    const node=lookup(base.layers,path)
+    if(!node || node.type==='group' || node.type===type)return
+    const layers=copyTransformTargets(base.layers,[path],false)
+    lookup(layers,path)!.type=type
+    change({...base,layers})
+    rememberShape(type)
+  }
+  function rememberShape(type:number) {
+    setRecentShapes(old=>[type,...old.filter(id=>id!==type)].slice(0,18))
+  }
+  function brushPose(type:number, at:Point, from?:Point, proportional=false, centered=false) {
+    if(!canvas || !catalog[type])return null
+    const extent=Math.min(canvas.world_width,canvas.world_height)
+    const pose=(center:Point,sx:number,sy:number)=>localMatrix({
+      x:center.x,y:center.y,sx,sy,rot:tool==='draw'||tool==='mask'?brushAngle:0,
+      skew:tool==='draw'||tool==='mask'?brushShear:0,
+    } as Layer)
+    if(!from)return pose(at,extent/512,extent/512)
+    const [left,bottom,right,top]=catalog[type]
+    let dx=at.x-from.x, dy=at.y-from.y
+    if(proportional){
+      const scale=Math.max(Math.abs(dx)/(right-left),Math.abs(dy)/(top-bottom))
+      dx=(dx<0?-1:1)*scale*(right-left)
+      dy=(dy<0?-1:1)*scale*(top-bottom)
+    }
+    const factor=centered?2:1
+    const sx=Math.max(extent/10000,Math.abs(dx)*factor)/(right-left)
+    const sy=Math.max(extent/10000,Math.abs(dy)*factor)/(top-bottom)
+    const center=centered?from:{x:from.x+dx/2,y:from.y+dy/2}
+    return pose(center,sx,sy)
+      .translate(-(left+right)/2,-(bottom+top)/2)
+  }
+  function mirrorBrush(pose:DOMMatrix) {
+    return new DOMMatrix().translate(2*canvas.center_x,0).scale(-1,1).multiply(pose)
+  }
+  function strokePose(at:Point,event:{clientX:number;clientY:number;shiftKey:boolean;altKey:boolean}) {
+    const active=stroke.current
+    if(!active)return brushPose(word,at)
+    const moved=Math.hypot(event.clientX-active.screen.x,event.clientY-active.screen.y)>=4
+    return moved?brushPose(active.type,at,active.from,event.shiftKey,event.altKey):brushPose(active.type,active.from)
+  }
+  function showBrush(pose:DOMMatrix|null) {
+    const ghost=brushGhost.current
+    if(!ghost)return
+    ghost.setAttribute('visibility',pose?'visible':'hidden')
+    if(!pose)return
+    ghost.children[0].setAttribute('transform',pose.toString())
+    if(sym)ghost.children[1].setAttribute('transform',mirrorBrush(pose).toString())
+  }
+  function add(type: number, at?: Point, pose?:DOMMatrix) {
+    if (!(type in catalog)) return
+    if (
+      !canvas ||
+      count + (sym ? 2 : 1) > (caps?.offline_editor?.max_layers ?? 3000)
+    ) {
+      notify('已到可编辑层数上限')
+      return
+    }
+    mutate((nodes, p) => {
+      let parent: Path = groupScope ?? []
+      if (!groupScope && p) {
+        const picked = lookup(nodes, p)!
+        parent = picked.type === 'group' ? p : p.slice(0, -1)
+      }
+      if (lockedPath(nodes,parent)) return
+      const kids = parent.length ? lookup(nodes, parent)!.children : nodes
+      const center=at??{x:canvas.center_x+(sym ? .15*canvas.world_width : 0),y:canvas.center_y}
+      const world=pose??brushPose(type,center)
+      if(!world)return
+      const inverse=parentMatrix(nodes,[...parent,0]).inverse()
+      const z=nextZ(kids)
+      const item = {
+        type, x:0, y:0, sx:1, sy:1, rot:0, skew:0,
+        color: [...pen],
+        alpha: 255,
+        is_mask: tool==='mask',
+        z,
+      }
+      if(!setLocalMatrix(item,inverse.multiply(world)))return
+      const reflected={...item,sx:-item.sx,z:z+1}
+      if(sym && !setLocalMatrix(reflected,inverse.multiply(mirrorBrush(world))))return
+      kids.push(item)
+      if(sym)kids.push(reflected)
+      rememberShape(type)
+      return [...parent, kids.length - 1]
+    })
+  }
+  function applyPenColor(color:RGB) {
+    setPen(color)
+    const hex=colorHex(color)
+    setRecentColors(old=>[hex,...old.filter(value=>value!==hex)].slice(0,16))
+  }
+  function applyColor(color:RGB) {
+    applyPenColor(color)
+    const hex=colorHex(color)
+    const base=frame.current
+    const paths=selections(base)
+    if(!paths.length)return
+    const nodes=structuredClone(base.layers)
+    let edited=false
+    visitLayers(nodes,(node,path)=>{
+      if(node.type==='group'||node.is_mask||lockedPath(nodes,path)||!paths.some(p=>covers(p,path)))return
+      if(replaceColor && colorHex(node.color)!==replaceColor)return
+      if(colorHex(node.color)===hex)return
+      node.color=[...color];edited=true
+    })
+    if(edited) {
+      change({...base,layers:nodes})
+      if(replaceColor)setReplaceColor(hex)
+    }
+  }
+  function screenPicker(apply:(color:RGB)=>void=applyColor) {
+    if(screenSession.current)return
+    const target=docRef.current?.id
+    if(inHost){
+      screenSession.current=true
+      notify('单击屏幕采色，Esc 取消')
+      void invoke<RGB|null>('pick_screen_color').then(color=>{
+        if(color&&docRef.current?.id===target)apply(color)
+      }).catch(error=>notify(message(error))).finally(()=>{screenSession.current=false})
+      return
+    }
+    const Picker=(window as any).EyeDropper
+    if(!Picker)return notify('当前 WebView 不支持屏幕吸管')
+    void new Picker().open().then((picked:{sRGBHex:string})=>{
+      if(docRef.current?.id===target)apply(rgbHex(picked.sRGBHex))
+    }).catch((error:Error)=>{if(error.name!=='AbortError')notify(error.message)})
+  }
+  useEffect(()=>{
+    if(!inHost)return
+    const cancel=()=>{
+      if(screenSession.current)void invoke('cancel_screen_color').catch(()=>{})
+    }
+    const onEscape=(event:KeyboardEvent)=>{
+      if(event.key!=='Escape'||!screenSession.current)return
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      cancel()
+    }
+    window.addEventListener('keydown',onEscape,true)
+    return ()=>{
+      window.removeEventListener('keydown',onEscape,true)
+      cancel()
+    }
+  },[page,doc?.id])
+  function changeOpacity(alpha:number) {
+    const base=frame.current,nodes=structuredClone(base.layers),paths=selections(base)
+    if(!paths.length)return
+    const items:Layer[]=[]
+    visitLayers(nodes,(node,path)=>{
+      if(node.type!=='group'&&!node.is_mask&&!lockedPath(nodes,path)&&paths.some(p=>covers(p,path)))items.push(node)
+    })
+    if(!items.length)return
+    const max=Math.max(...items.map(n=>n.alpha??255))
+    for(const item of items)item.alpha=max ? Math.round((item.alpha??255)*alpha/max) : alpha
+    change({...base,layers:nodes})
+  }
+  function selectColor() {
+    const base=frame.current
+    const source=lookup(base.layers,base.selected)
+    const hex=replaceColor || (source?.color && colorHex(source.color))
+    if(!hex)return notify('先选一个图层或选区颜色')
+    const rgb=rgbHex(hex), paths:Path[]=[]
+    for(const row of scopedRows) {
+      if(row.locked||row.node.is_mask||row.node.alpha===0)continue
+      const color=row.node.color as RGB
+      const distance=Math.hypot(...color.map((value,i)=>value-rgb[i]))
+      if(distance<=colorTolerance)paths.push(row.path)
+    }
+    if(paths.length)setModel({layers:base.layers,selected:paths.at(-1)!,extra:paths.slice(0,-1)})
+  }
+  function selectClusterPaths(paths:Path[]) {
+    if(!paths.length)return
+    setModel({layers:frame.current.layers,selected:paths.at(-1)!,extra:paths.slice(0,-1)})
+    notify(`已选中同色组 · ${paths.length} 层`)
+  }
+  function applyClusterShift(paths:Path[], dH:number, dS:number, dL:number) {
+    if(!paths.length)return
+    const base=frame.current, nodes=structuredClone(base.layers)
+    const set=new Set(paths.map(p=>p.join('.')))
+    let count=0
+    visitLayers(nodes,(node,path)=>{
+      if(node.type==='group'||node.is_mask||lockedPath(nodes,path)||!set.has(path.join('.')))return
+      const c=node.color as RGB|undefined
+      if(!c||c.length<3)return
+      node.color=shiftRgbHsl(c,dH,dS,dL)
+      count++
+    })
+    if(count){
+      change({...base,layers:nodes})
+      notify(`已批量相对调色 · ${count} 层（可 Ctrl+Z 撤销）`)
+    }
+  }
+  function deleteSpecificLayer(path:Path) {
+    const base=frame.current, nodes=structuredClone(base.layers)
+    if(lockedPath(nodes,path))return notify('该图层已锁定')
+    const list=siblings(nodes,path), i=path[path.length-1]
+    if(i<0||i>=list.length)return
+    list.splice(i,1);reindex(list)
+    setHovered(null);closeContext()
+    change({layers:nodes,selected:null})
+    notify('已删除命中图层（可 Ctrl+Z 撤销）')
+  }
+  function isolateSelected() {
+    if(isolation){setIsolation(null);return}
+    const paths=independent(selections(frame.current))
+    if(paths.length)setIsolation(paths)
+  }
+  function editRow(path:Path,fields:Data){
+    const base=frame.current,previous=lookup(base.layers,path)
+    if(!previous||Object.entries(fields).every(([key,value])=>previous[key]===value))return
+    const nodes=copyTransformTargets(base.layers,[path],false)
+    Object.assign(lookup(nodes,path)!,fields)
+    change({...base,layers:nodes})
+  }
+  function editProperties(base:Frame,fields:Data):Frame|null {
+    const paths=independent(selections(base)).filter(p=>{
+      const item=lookup(base.layers,p)
+      if(!item)return false
+      if('locked' in fields||'hidden' in fields)return p.length===1 || !lockedPath(base.layers,p.slice(0,-1))
+      return !lockedPath(base.layers,p)
+    })
+    if(!paths.length)return null
+    const nodes=copyTransformTargets(base.layers,paths,'skew' in fields)
+    let edited=false
+    for(const p of paths){
+      const target=lookup(nodes,p)!
+      if(target.type==='group'&&('color' in fields||'alpha' in fields||'is_mask' in fields))continue
+      if(target.type==='group'&&'skew' in fields){
+        const shear=new DOMMatrix([1,0,fields.skew,1,0,0])
+        if(!target.children.every((child:Layer)=>setLocalMatrix(child,shear.multiply(localMatrix(child)))))return null
+      }else{
+        const next={...fields}
+        if(aspect&&'sx' in fields&&target.sx)next.sy=target.sy*fields.sx/target.sx
+        if(aspect&&'sy' in fields&&target.sy)next.sx=target.sx*fields.sy/target.sy
+        if(!Object.entries(next).some(([key,value])=>target[key]!==value))continue
+        Object.assign(target,next)
+      }
+      edited=true
+    }
+    return edited?{...base,layers:nodes}:null
+  }
+  function modify(fields: Data) {
+    const edited=editProperties(frame.current,fields)
+    if(edited)change(edited)
+  }
+  function toggleSelected(field:'hidden'|'locked') {
+    const node=lookup(frame.current.layers,frame.current.selected)
+    if(node)modify({[field]:!node[field]})
+  }
+  function scrubDown(event:React.PointerEvent<HTMLSpanElement>,field:NumericProp) {
+    if(event.button!==0||busy||scrub.current||drag.current||!n||!model.selected||lockedPath(model.layers,model.selected))return
+    event.preventDefault()
+    endWheelRotation()
+    const node=event.currentTarget
+    node.setPointerCapture(event.pointerId)
+    scrub.current={start:frame.current,value:Number(n[field]??0),field,node,pointer:event.pointerId,
+      prevX:event.clientX,delta:0,raf:0,changed:false}
+  }
+  function updateScrub(entry:NonNullable<typeof scrub.current>) {
+    const {field,start}=entry
+    let value=Math.round(clamp(entry.value+entry.delta,-1e7,1e7)*1e5)/1e5
+    if((field==='sx'||field==='sy')&&Math.abs(value)<.0001)value=value<0||!value&&entry.value<0?-.0001:.0001
+    const changed=value!==entry.value
+    const next=changed?editProperties(start,{[field]:value}):start
+    if(!next||!changed&&!entry.changed)return
+    entry.changed=changed
+    setLiveGeometry(true);setPreviewHold(true);setScrubValue(value)
+    frame.current=next;setModel(next)
+  }
+  function scrubMove(event:React.PointerEvent<HTMLSpanElement>) {
+    const entry=scrub.current
+    if(!entry||event.pointerId!==entry.pointer)return
+    const modifier=(event.shiftKey?10:1)*(event.altKey ? .1 : 1)
+    entry.delta+=(event.clientX-entry.prevX)*scrubStep[entry.field]*modifier
+    entry.prevX=event.clientX
+    cancelAnimationFrame(entry.raf)
+    entry.raf=requestAnimationFrame(()=>updateScrub(entry))
+  }
+  function scrubFinish(event:React.PointerEvent<HTMLSpanElement>) {
+    const entry=scrub.current
+    if(!entry||entry.pointer!==event.pointerId)return
+    if(event.type==='pointerup')scrubMove(event)
+    cancelAnimationFrame(entry.raf)
+    if(event.type==='pointerup')updateScrub(entry)
+    scrub.current=null
+    if(entry.node.hasPointerCapture(entry.pointer))entry.node.releasePointerCapture(entry.pointer)
+    if(event.type==='pointerup'&&entry.changed){change(frame.current,entry.start);retainedMotion.current=entry.start}
+    else if(entry.changed){frame.current=entry.start;setModel(entry.start)}
+    setScrubValue(null);setLiveGeometry(false)
+  }
+  function choose(path: Path | null, extend = false) {
+    endWheelRotation()
+    const previous = frame.current
+    if (!path || !extend) {
+      const result = { layers: previous.layers, selected: path }
+      frame.current = result
+      setModel(result)
+      return result
+    }
+    const paths = selections(previous)
+    const next = paths.some(other => same(path, other))
+      ? paths.filter(other => !same(path, other)) : [path, ...paths]
+    const result = { layers: previous.layers, selected: next[0] || null, extra: next.slice(1) }
+    frame.current = result
+    setModel(result)
+    return result
+  }
+
+  function groupSelection(ungroup: boolean) {
+    const current = frame.current
+    const paths = independent(selections(current))
+    if(!paths.length && !ungroup) {
+      const nodes=structuredClone(current.layers)
+      const list=groupScope?lookup(nodes,groupScope)?.children as Layer[]|undefined:nodes
+      if(!list)return
+      list.push({type:'group',name:'新编组',x:0,y:0,sx:1,sy:1,rot:0,z:nextZ(list),children:[]})
+      change({layers:nodes,selected:[...(groupScope??[]),list.length-1]})
+      return
+    }
+    if (!paths.length || paths.some(path => lockedPath(current.layers, path))) return
+    const common = paths[0].slice(0,-1)
+    if (paths.some(path => !same(path.slice(0,-1), common))) return notify('请在同一原生组内编组')
+    const nodes = structuredClone(current.layers)
+    const siblingsList = siblings(nodes, paths[0])
+    const slots = paths.map(p => p.at(-1)!).sort((a,b) => a-b)
+    const first = slots[0], at = siblingsList[first]
+    if (ungroup) {
+      if (slots.length !== 1 || at.type !== 'group') return
+      const matrix = localMatrix(at)
+      if (!at.children.every((child: Layer) => setLocalMatrix(child, matrix.multiply(localMatrix(child))))) return
+      if (at.hidden) at.children.forEach((child: Layer) => { child.hidden = true })
+      const kids = at.children as Layer[]
+      if (at.wire_compression_level !== undefined && kids.length) kids[0].wire_compression_level = at.wire_compression_level
+      siblingsList.splice(first, 1, ...kids)
+      reindex(siblingsList)
+      change({layers: nodes, selected: kids.length ? [...common, first] : null,
+        extra: kids.slice(1).map((_, i) => [...common, first+i+1])})
+    } else {
+      if(slots.length===1 && at.type==='group')return
+      const children=slots.map(i=>siblingsList[i])
+      for(const i of [...slots].reverse())siblingsList.splice(i,1)
+      const atIndex=slots.at(-1)!-slots.length+1
+      reindex(children)
+      siblingsList.splice(atIndex, 0, {type:'group',name:'新编组',x:0,y:0,sx:1,sy:1,rot:0,flags:32,state:0,z:atIndex,children})
+      reindex(siblingsList)
+      change({layers:nodes,selected:[...common,atIndex]})
+    }
+  }
+
+  function pasteLayers() {
+    const copies = structuredClone(clipboard.current)
+    if (!copies.length || count + countLayers(copies) > (caps?.offline_editor?.max_layers ?? 3000)) return
+    const base = frame.current, nodes = structuredClone(base.layers)
+    const parent = base.selected?.slice(0,-1) || []
+    if (parent.length && lockedPath(nodes, parent)) return
+    const into = parent.length ? lookup(nodes, parent)!.children : nodes
+    const start = into.length
+    for (const item of copies) {
+      delete item.root
+      delete item.wire_compression_level
+      item.z = nextZ(into)
+      item.x += 4; item.y -= 4
+      into.push(item)
+    }
+    change({layers:nodes, selected:[...parent,start], extra:copies.slice(1).map((_,i)=>[...parent,start+i+1])})
+  }
+  function copyLayers() {
+    const current = frame.current
+    clipboard.current = [...independent(selections(current))]
+      .sort((a,b)=>a.join('.').localeCompare(b.join('.'), undefined, { numeric:true }))
+      .map(path => structuredClone(lookup(current.layers, path)!))
+  }
+  function remove() {
+    const base = frame.current
+    const nodes = structuredClone(base.layers)
+    const paths = independent(selections(base)).filter(path => !lockedPath(nodes,path))
+    if (paths.length > 1) {
+      paths.sort((a,b) => b.join('.').localeCompare(a.join('.'), undefined, { numeric:true }))
+      for (const p of paths) {
+        const list = siblings(nodes,p)
+        list.splice(p.at(-1)!,1)
+        reindex(list)
+      }
+      change({layers:nodes, selected:null})
+      return
+    }
+    mutate((nodes, p) => {
+      if (!p || lockedPath(nodes,p)) return
+      const list = siblings(nodes, p),
+        i = p[p.length - 1]
+      list.splice(i, 1)
+      reindex(list)
+      return list.length
+        ? [...p.slice(0, -1), Math.min(i, list.length - 1)]
+        : p.slice(0, -1).length
+          ? p.slice(0, -1)
+          : null
+    })
+  }
+  function duplicate(mirror = false) {
+    if (!mirror) { copyLayers(); pasteLayers(); return }
+    if (
+      !n ||
+      count + countLayers([n]) > (caps?.offline_editor?.max_layers ?? 3000)
+    )
+      return
+    mutate((nodes, p) => {
+      if (!p || lockedPath(nodes,p)) return
+      const list = siblings(nodes, p),
+        original = lookup(nodes, p)!,
+        copy = structuredClone(original)
+      delete copy.root
+      delete copy.wire_compression_level
+      if (mirror) {
+        copy.x = -copy.x
+        copy.rot = -copy.rot
+        copy.sx = -copy.sx
+        if (copy.skew) copy.skew = -copy.skew
+      } else {
+        copy.x += 4
+        copy.y -= 4
+      }
+      copy.z = nextZ(list)
+      list.push(copy)
+      return [...p.slice(0, -1), list.length - 1]
+    })
+  }
+  function raise(step:'top'|'bottom'|'up'|'down'='top') {
+    const base=frame.current
+    const paths=independent(selections(base)).filter(p=>!lockedPath(base.layers,p))
+    if(!paths.length)return
+    const nodes=structuredClone(base.layers)
+    const selected=new Set(paths.map(p=>lookup(nodes,p)!))
+    const parents=new Set(paths.map(p=>siblings(nodes,p)))
+    const scope=groupScope&&lookup(nodes,groupScope)
+    const isolated=isolation?.map(p=>lookup(nodes,p))
+    let changed=false
+    for(const list of parents){
+      const reordered=[...list]
+      if(step==='top'||step==='bottom'){
+        const moving=list.filter(node=>selected.has(node)), rest=list.filter(node=>!selected.has(node))
+        reordered.splice(0,list.length,...(step==='top'?[...rest,...moving]:[...moving,...rest]))
+      }else{
+        const dir=step==='up'?1:-1
+        for(let i=dir===1?reordered.length-2:1;i>=0&&i<reordered.length;i-=dir)
+          if(selected.has(reordered[i])&&!selected.has(reordered[i+dir]))
+            [reordered[i],reordered[i+dir]]=[reordered[i+dir],reordered[i]]
+      }
+      if(reordered.every((node,i)=>list[i]===node))continue
+      list.splice(0,list.length,...reordered);reindex(list);changed=true
+    }
+    if(!changed)return
+    const found=new Map<Layer,Path>()
+    visitLayers(nodes,(node,p)=>{if(selected.has(node)||node===scope||isolated?.includes(node))found.set(node,p)})
+    const ordered=[...selected].map(node=>found.get(node)!).filter(Boolean)
+    if(scope)setGroupScope(found.get(scope)??null)
+    if(isolated)setIsolation(isolated.flatMap(node=>node&&found.has(node)?[found.get(node)!]:[]))
+    if(ordered[0])revealRow(ordered[0])
+    change({...base,layers:nodes,selected:ordered[0]??null,extra:ordered.slice(1)})
+  }
+  function zoomTo(zoom:number) {
+    if(!canvas)return
+    zoom=clamp(zoom,MIN_CANVAS_ZOOM,MAX_CANVAS_ZOOM)
+    setView(previous=>({zoom,x:previous.x+canvas.width/2*(1/previous.zoom-1/zoom),
+      y:previous.y+canvas.height/2*(1/previous.zoom-1/zoom)}))
+  }
+  function fitCanvas() {setView({zoom:1,x:0,y:0})}
+  function focusSelection() {
+    if(!canvas||!bound)return
+    const [l,b,r,t]=bound
+    const zoom=clamp(.82/Math.max((r-l)/canvas.world_width,(t-b)/canvas.world_height),MIN_CANVAS_ZOOM,MAX_CANVAS_ZOOM)
+    const x=canvas.width*((l+r)/2-canvas.center_x)/canvas.world_width+canvas.width/2
+    const y=canvas.height*(canvas.center_y-(b+t)/2)/canvas.world_height+canvas.height/2
+    setView({zoom,x:x-canvas.width/(2*zoom),y:y-canvas.height/(2*zoom)})
+  }
+  function chooseGroup(path:Path) {
+    if(lookup(frame.current.layers,path)?.type!=='group'||lockedPath(frame.current.layers,path))return
+    setGroupScope(path);setIsolation(null);choose(null)
+    setFold(old=>new Set([...old,path.join('.')]))
+  }
+  function selectParent() {
+    const selected=frame.current.selected
+    const parent=selected&&selected.length>1?selected.slice(0,-1):groupScope
+    if(!parent)return
+    const above=parent.slice(0,-1)
+    setGroupScope(above.length?above:null)
+    setIsolation(null);revealRow(parent);choose(parent)
+  }
+  function levelPaths(parent:Path,visibleOnly=false) {
+    const nodes=frame.current.layers
+    const level=parent.length?lookup(nodes,parent)?.children as Layer[]|undefined:nodes
+    return (level??[]).flatMap((node,i)=>{
+      const path=[...parent,i]
+      return lockedPath(nodes,path)||visibleOnly&&node.hidden||isolation&&!isolation.some(item=>covers(item,path)||covers(path,item))?[]:[path]
+    }).reverse()
+  }
+  function selectLevel() {
+    const paths=levelPaths(groupScope??[])
+    if(!paths.length)return
+    revealRow(paths[0])
+    const value={layers:frame.current.layers,selected:paths[0],extra:paths.slice(1)}
+    frame.current=value;setModel(value)
+  }
+  function cycleLayer(reverse:boolean) {
+    const selected=frame.current.selected
+    const paths=levelPaths(selected?.slice(0,-1)??groupScope??[],true)
+    if(!paths.length)return false
+    const i=paths.findIndex(path=>same(path,selected))
+    const path=paths[i<0?(reverse?paths.length-1:0):(i+(reverse?-1:1)+paths.length)%paths.length]
+    revealRow(path);choose(path)
+    return true
+  }
+  function shift(dx: number, dy: number) {
+    const base = frame.current, nodes = structuredClone(base.layers)
+    const paths = independent(selections(base)).filter(p=>!lockedPath(nodes,p))
+    if (!paths.length) return
+    for (const p of paths) shiftWorld(lookup(nodes,p)!, parentMatrix(nodes,p), dx,dy)
+    change({...base,layers:nodes})
+  }
+  function reflect(axis: 'x' | 'y') {
+    if (!bound) return
+    const base=frame.current, nodes=structuredClone(base.layers)
+    const paths=independent(selections(base)).filter(path=>!lockedPath(nodes,path))
+    if (!paths.length) return
+    const x=(bound[0]+bound[2])/2, y=(bound[1]+bound[3])/2
+    const delta=new DOMMatrix().translate(x,y).scale(axis==='x'?-1:1,axis==='y'?-1:1).translate(-x,-y)
+    for (const path of paths) {
+      const part=lookup(nodes,path)!, parent=parentMatrix(nodes,path)
+      if (!setLocalMatrix(part,parent.inverse().multiply(delta).multiply(parent).multiply(localMatrix(part)))) return
+    }
+    change({...base,layers:nodes})
+  }
+  const keyFn = useRef<(e: KeyboardEvent) => void>(() => {})
+  keyFn.current = (e) => {
+    const target=e.target as HTMLElement
+    if(target.closest('input,textarea,select,[role=combobox],[contenteditable=true]')||busy||pending||publish||
+      scrub.current||flagSweep.current||document.querySelector('[aria-modal=true]'))return
+    const k=e.key.toLowerCase(),ctrl=e.ctrlKey||e.metaKey
+    if((k==='?'||e.code==='Slash'&&e.shiftKey)&&!ctrl&&!e.altKey){e.preventDefault();setFlyout(old=>old==='help'?null:'help');return}
+    if(target.closest('.ed-popup'))return
+    const chord=editorChord(e)
+    const remapped=Object.keys(bindings).find(key=>bindings[key]===chord)
+    if(remapped || bindings[chord]){
+      e.preventDefault()
+      if(!remapped)return
+      endWheelRotation()
+      const mode=(Object.keys(tools) as Tool[]).find(tool=>tools[tool][1]===remapped)
+      if(mode){setTool(mode);return}
+      const commands:Record<string,()=>void>={
+        [keys.undo]:()=>travel(true),[keys.redo]:()=>travel(false),
+        [keys.copy]:copyLayers,[keys.paste]:pasteLayers,[keys.duplicate]:()=>duplicate(),
+        [keys.group]:()=>groupSelection(false),[keys.ungroup]:()=>groupSelection(true),
+        [keys.flipH]:()=>reflect('x'),[keys.flipV]:()=>reflect('y'),
+        [keys.focusMode]:()=>setFocusMode(value=>!value),
+      }
+      commands[remapped]?.()
+      return
+    }
+    let action:(()=>void)|undefined
+    if(e.code==='Backslash'&&!ctrl&&!e.altKey)action=()=>setPeek(true)
+    else if(ctrl){
+      if(e.code==='Backslash'||k===keys.peek)action=()=>setFocusMode(value=>!value)
+      else if(k==='r')action=renameSelected
+      else if(k==='z'||k==='y')action=()=>travel(k==='z'&&!e.shiftKey)
+      else if(k==='c')action=copyLayers
+      else if(k==='v')action=pasteLayers
+      else if(k==='d')action=()=>duplicate()
+      else if(k==='g')action=()=>groupSelection(e.shiftKey)
+      else if(k==='a')action=selectLevel
+      else if(k===']'||k==='[')action=()=>raise(k===']'?'top':'bottom')
+      else if(k==='h'&&e.shiftKey)action=()=>toggleSelected('hidden')
+      else if(k==='l'&&e.shiftKey)action=()=>toggleSelected('locked')
+      else if(k==='='||k==='+'||k==='-')action=()=>zoomTo(view.zoom*(k==='-' ? .8 : 1.25))
+    }else if(e.altKey){
+      const alignment=alignments.find(([, ,key])=>key===k)
+      if(k==='l'&&!e.shiftKey)action=collapseAll
+      else if(k==='d'&&e.shiftKey)action=()=>duplicate(true)
+      else if(alignment&&!e.shiftKey&&bound)action=()=>align(alignment[0])
+    }else{
+      if(k==='f2')action=renameSelected
+      else if(k==='escape'&&(groupScope||isolation))action=()=>{
+        if(isolation)setIsolation(null)
+        else {setGroupScope(null);choose(null)}
+      }
+      else if(k==='enter'&&e.shiftKey)action=selectParent
+      else if(k==='enter'&&model.selected&&n?.type==='group'&&!target.closest('button'))
+        action=()=>chooseGroup(model.selected!)
+      else if(k==='tab'&&!target.closest('button,a,summary,[role=dialog]')){
+        if(cycleLayer(e.shiftKey))e.preventDefault()
+        return
+      }
+      else if(e.shiftKey&&(e.code==='Digit1'||k==='!'))action=fitCanvas
+      else if(e.shiftKey&&(e.code==='Digit2'||['@','"'].includes(k)))action=focusSelection
+      else if(!e.shiftKey&&/^[1-9]$/.test(k)&&pins[Number(k)-1])action=()=>chooseShape(pins[Number(k)-1])
+      else if(e.shiftKey&&(k==='h'||k==='v'))action=()=>reflect(k==='h'?'x':'y')
+      else if((k==='q'||k==='e')&&bound)action=()=>{
+        const x=(bound[0]+bound[2])/2,y=(bound[1]+bound[3])/2
+        transformSelection(new DOMMatrix().translate(x,y).rotate((e.shiftKey?15:1)*(k==='q'?-1:1)).translate(-x,-y))
+      }
+      else if(!e.shiftKey&&(Object.keys(tools) as Tool[]).some(mode=>tools[mode][1].toLowerCase()===k))
+        action=()=>setTool((Object.keys(tools) as Tool[]).find(mode=>tools[mode][1].toLowerCase()===k)!)
+      else if(k==='['||k===']')action=()=>raise(k===']'?'up':'down')
+      else if(k==='0')action=fitCanvas
+      else if(k===' '&&!target.closest('button,[role=treeitem]'))action=()=>{space.current=true}
+      else if(n&&(k==='delete'||k==='backspace'))action=remove
+      else if(n&&k.startsWith('arrow'))action=()=>{
+        const v=e.shiftKey?10:1
+        shift(k==='arrowright'?v:k==='arrowleft'?-v:0,k==='arrowup'?v:k==='arrowdown'?-v:0)
+      }
+    }
+    if(action){e.preventDefault();endWheelRotation();action()}
+  }
+  // The editor handles shortcuts only while its page owns the canvas.
+  useEffect(() => {
+    if (page !== '06') return
+    const f = (e: KeyboardEvent) => keyFn.current(e)
+    const resetSpace = () => { space.current = false; setPeek(false) }
+    const release = (e: KeyboardEvent) => {
+      if (e.key === ' ') space.current = false
+      if (e.code === 'Backslash') setPeek(false)
+    }
+    window.addEventListener('keydown', f)
+    window.addEventListener('keyup',release)
+    window.addEventListener('blur',resetSpace)
+    return () => {
+      window.removeEventListener('keydown', f)
+      window.removeEventListener('keyup',release)
+      window.removeEventListener('blur',resetSpace)
+      cancelAnimationFrame(paintFrame.current)
+      endWheelRotation()
+      middleClick.current=null
+      if(flagSweep.current)finishFlagSweep(false)
+      clearDrop()
+      const pendingScrub=scrub.current
+      if(pendingScrub){
+        scrub.current=null
+        cancelAnimationFrame(pendingScrub.raf)
+        frame.current=pendingScrub.start;setModel(pendingScrub.start)
+        setScrubValue(null);setLiveGeometry(false)
+      }
+      resetSpace()
+    }
+  }, [page])
+  function pointer(e: { clientX: number; clientY: number }): Point | null {
+    const m = svg.current?.getScreenCTM()
+    if (!m || !canvas) return null
+    const p = new DOMPoint(e.clientX, e.clientY).matrixTransform(m.inverse())
+    return {
+      x: (p.x / canvas.width - 0.5) * canvas.world_width + canvas.center_x,
+      y: (0.5 - p.y / canvas.height) * canvas.world_height + canvas.center_y,
+    }
+  }
+  function transformSelection(delta:DOMMatrix) {
+    const base=frame.current,nodes=structuredClone(base.layers)
+    const paths=independent(selections(base)).filter(path=>!lockedPath(nodes,path))
+    if(!paths.length)return
+    for(const path of paths) {
+      const parent=parentMatrix(nodes,path), node=lookup(nodes,path)!
+      if(!setLocalMatrix(node,parent.inverse().multiply(delta).multiply(parent).multiply(localMatrix(node))))return
+    }
+    change({...base,layers:nodes})
+  }
+  function makeDrag(from:Point,path:Path,start:Frame,undo?:Frame) {
+    const chosen=selections(start)
+    const boxes=chosen.map(path=>selectionBox(scopedRows,path)).filter((box):box is Box=>!!box)
+    const box=boxes.length ? [Math.min(...boxes.map(b=>b[0])),Math.min(...boxes.map(b=>b[1])),
+      Math.max(...boxes.map(b=>b[2])),Math.max(...boxes.map(b=>b[3]))] as Box : undefined
+    const snap={x:[canvas!.center_x],y:[canvas!.center_y]}
+    for(const row of scopedRows) {
+      if(chosen.some(p=>covers(p,row.path)))continue
+      const [l,b,r,t]=row.box
+      snap.x.push(l,(l+r)/2,r);snap.y.push(b,(b+t)/2,t)
+    }
+    snap.x.sort((a,b)=>a-b);snap.y.sort((a,b)=>a-b)
+    return {from,path,start,moved:false,undo,bounds:box,guides:snap}
+  }
+  function duplicateAtDrag(from:Point,path:Path) {
+    const before=frame.current
+    const paths=independent(selections(before).some(p=>covers(p,path))?selections(before):[path])
+      .filter(p=>!lockedPath(before.layers,p))
+    const objects=paths.map(p=>lookup(before.layers,p)!).filter(n=>n&&!n.root)
+    if(!objects.length||count+countLayers(objects)>(caps?.offline_editor?.max_layers??3000))return false
+    const nodes=structuredClone(before.layers),copies:Path[]=[]
+    for(const p of paths) {
+      const original=lookup(nodes,p)!
+      if(original.root)continue
+      const list=siblings(nodes,p),copy=structuredClone(original)
+      delete copy.wire_compression_level
+      copy.z=nextZ(list);list.push(copy)
+      copies.push([...p.slice(0,-1),list.length-1])
+    }
+    drag.current=makeDrag(from,copies[0],{layers:nodes,selected:copies[0],extra:copies.slice(1)},before)
+    drag.current.bounds=selectionBox(scopedRows,path)??undefined
+    return true
+  }
+  function enterGroup(e:React.MouseEvent<SVGSVGElement>){
+    if(tool!=='select'||e.altKey)return
+    const p=pointer(e)
+    const hit=p&&selectAt(scopedRows,catalog,p)
+    if(!hit||hit.length<2)return
+    const group=hit.slice(0,(groupScope?.length??0)+1)
+    chooseGroup(group)
+  }
+  function pointerDown(e: React.PointerEvent<SVGSVGElement>) {
+    endWheelRotation()
+    if(e.button===0)e.currentTarget.focus({preventScroll:true})
+    if(e.button===1){
+      e.preventDefault()
+      const prior=middleClick.current
+      const current={x:e.clientX,y:e.clientY,when:e.timeStamp}
+      if(prior&&current.when>=prior.when&&current.when-prior.when<=320&&
+          Math.hypot(current.x-prior.x,current.y-prior.y)<=6){
+        middleClick.current=null
+        pan.current=null
+        fitCanvas()
+        return
+      }
+      middleClick.current=current
+    }else middleClick.current=null
+    if (e.button === 1 || e.button === 0 && (tool==='hand'||tool==='select'&&space.current)) {
+      e.preventDefault()
+      pan.current={x:e.clientX,y:e.clientY,from:view,middle:e.button===1}
+      e.currentTarget.setPointerCapture(e.pointerId)
+      return
+    }
+    if (e.button !== 0 || busy || actionLock.current) return
+    const pt = pointer(e)
+    if (!pt) return
+    if(tool==='reference'){
+      if(refPic)refDrag.current={from:pt,pose:referencePose}
+      e.currentTarget.setPointerCapture(e.pointerId)
+      return
+    }
+    if(tool==='draw'||tool==='mask'){
+      if(stroke.current)return
+      stroke.current={id:e.pointerId,type:word,from:pt,screen:{x:e.clientX,y:e.clientY}}
+      e.currentTarget.setPointerCapture(e.pointerId)
+      showBrush(brushPose(word,pt))
+      return
+    }
+    const hit=selectAt(scopedRows,catalog,pt)
+    const path=hit && !isolation ? hit.slice(0,(groupScope?.length??0)+1) : hit
+    if(tool==='sample'||tool==='select'&&e.altKey){
+      altPress.current={screen:{x:e.clientX,y:e.clientY},point:pt,path:tool==='select'?path:null}
+      e.currentTarget.setPointerCapture(e.pointerId)
+      showLoupe(pt,e)
+      return
+    }
+    if(!path&&groupScope){setGroupScope(null);choose(null);return}
+    if (e.shiftKey || e.ctrlKey || e.metaKey) {
+      if (path) choose(path,true)
+      else {
+        setMarquee({from:pt,to:pt})
+        e.currentTarget.setPointerCapture(e.pointerId)
+      }
+      return
+    }
+    const selected = path && selections(frame.current).some(p => covers(p,path)) ? frame.current : choose(path)
+    if (path) {
+      drag.current = makeDrag(pt,path,selected)
+      e.currentTarget.setPointerCapture(e.pointerId)
+    } else {
+      setMarquee({from:pt,to:pt})
+      e.currentTarget.setPointerCapture(e.pointerId)
+    }
+  }
+  function resizeCursor(hx: number, hy: number, rotDeg: number, shear = false): string {
+    if (shear) return hx ? 'ns-resize' : 'ew-resize'
+    const base = Math.atan2(-hy, hx) * 180 / Math.PI
+    const deg = (((base - rotDeg) % 180) + 180) % 180
+    if (deg < 22.5 || deg >= 157.5) return 'ew-resize'
+    if (deg < 67.5) return 'nwse-resize'
+    if (deg < 112.5) return 'ns-resize'
+    return 'nesw-resize'
+  }
+  function handleDown(e: React.PointerEvent<SVGElement>, x:number,y:number, spin=false) {
+    if (e.button!==0 || busy || !model.selected || tool!=='select') return
+    endWheelRotation()
+    const from=pointer(e)
+    if (!from) return
+    e.stopPropagation()
+    svg.current?.setPointerCapture(e.pointerId)
+    drag.current={
+      ...makeDrag(from,model.selected,frame.current),
+      handle:{
+        x, y, spin,
+        shear:!!e.ctrlKey&&!spin&&(!x||!y),
+        rotDeg: singleObb?.rotDeg ?? 0,
+        obb: singleObb?.box,
+        pivot: singleObb?.pivot,
+      },
+    }
+  }
+
+  function endWheelRotation() {
+    const burst=rotateBurst.current
+    if(!burst)return
+    window.clearTimeout(burst.timer)
+    retainedMotion.current=burst.base
+    rotateBurst.current=null
+    setHint(null)
+    setLiveGeometry(false)
+  }
+  function rotateFromWheel(event:WheelEvent,angle:number) {
+    if(!angle||drag.current||scrub.current||busy||actionLock.current)return false
+    let burst=rotateBurst.current
+    const now=performance.now(), current=frame.current
+    if(burst&&(now-burst.when>400||burst.last!==current)){endWheelRotation();burst=null}
+    if(!burst){
+      const paths=independent(selections(current)).filter(p=>!lockedPath(current.layers,p))
+      const boxes=paths.map(path=>selectionBox(rows,path)).filter((box):box is Box=>!!box)
+      if(!boxes.length)return false
+      const x=(Math.min(...boxes.map(b=>b[0]))+Math.max(...boxes.map(b=>b[2])))/2
+      const y=(Math.min(...boxes.map(b=>b[1]))+Math.max(...boxes.map(b=>b[3])))/2
+      burst={base:current,last:current,paths,center:{x,y},total:0,timer:0,when:now}
+    }
+    const {x,y}=burst.center,total=burst.total+angle
+    const delta=new DOMMatrix().translate(x,y).rotate(total).translate(-x,-y)
+    const nodes=copyTransformTargets(burst.base.layers,burst.paths,true)
+    for(const path of burst.paths){
+      const parent=parentMatrix(nodes,path), node=lookup(nodes,path)!
+      if(!setLocalMatrix(node,parent.inverse().multiply(delta).multiply(parent).multiply(localMatrix(node))))return false
+    }
+    const next={...burst.base,layers:nodes}
+    if(!rotateBurst.current)change(next,burst.base)
+    else {frame.current=next;setModel(next)}
+    window.clearTimeout(burst.timer)
+    burst.last=next;burst.total=total;burst.when=now
+    burst.timer=window.setTimeout(endWheelRotation,400)
+    rotateBurst.current=burst
+    setLiveGeometry(true);setPreviewHold(true)
+    setHint({at:{x:event.clientX,y:event.clientY},text:'旋转 '+(total>0?'+':'')+total+'°'})
+    return true
+  }
+  wheelFn.current=event=>{
+    const stage=svg.current, matrix=stage?.getScreenCTM()
+    if(!stage||!matrix||!canvas)return
+    event.preventDefault()
+    const ctrl=event.ctrlKey||event.metaKey
+    const delta=wheelPixels(event,stage.clientHeight)
+    if(!delta.x&&!delta.y)return
+    if(tool!=='reference'&&event.altKey&&rotateFromWheel(event,-wheelSteps(event)*(event.shiftKey?15:1)))return
+    endWheelRotation()
+    if((event.shiftKey&&!(tool==='reference'&&ctrl))||(!ctrl&&!event.shiftKey&&!event.altKey&&Math.abs(event.deltaX)>0)){
+      const movement=new DOMPoint(event.shiftKey?(delta.y||delta.x):delta.x,event.shiftKey?0:delta.y,0,0)
+        .matrixTransform(matrix.inverse())
+      setView(previous=>({...previous,x:previous.x+movement.x,y:previous.y+movement.y}))
+      return
+    }
+    if(tool==='reference'&&refPic&&!ctrl){
+      const point=pointer(event)
+      if(!point)return
+      setReferencePose(prev=>{
+        const scale=clamp(prev.scale*Math.exp(-delta.y*.002),.1,15)
+        if(!fittedReference)return {...prev,scale}
+        const [x,y,w,h]=fittedReference
+        return {x:prev.x+(point.x-x-w/2-prev.x)*(1-scale/prev.scale),
+          y:prev.y+(point.y-y-h/2-prev.y)*(1-scale/prev.scale),scale}
+      })
+      touchReference()
+      return
+    }
+    const at=new DOMPoint(event.clientX,event.clientY).matrixTransform(matrix.inverse())
+    setView(previous=>{
+      const zoom=clamp(previous.zoom*Math.exp(-delta.y*.002),MIN_CANVAS_ZOOM,MAX_CANVAS_ZOOM)
+      const factor=previous.zoom/zoom
+      return {zoom,x:at.x+(previous.x-at.x)*factor,y:at.y+(previous.y-at.y)*factor}
+    })
+  }
+  useEffect(()=>{
+    if(page!=='06'||!canvas||!svg.current)return
+    const stage=svg.current, wheel=(event:WheelEvent)=>wheelFn.current(event)
+    stage.addEventListener('wheel',wheel,{passive:false})
+    return ()=>stage.removeEventListener('wheel',wheel)
+  },[canvas,page])
+  function pointerMove(e: React.PointerEvent<SVGSVGElement>) {
+    const moving = pan.current
+    if (moving) {
+      if(moving.middle&&Math.hypot(e.clientX-moving.x,e.clientY-moving.y)>6)middleClick.current=null
+      const m=svg.current?.getScreenCTM()
+      if (m) setView({...moving.from,x:moving.from.x-(e.clientX-moving.x)/m.a,y:moving.from.y-(e.clientY-moving.y)/m.d})
+      return
+    }
+    const p=pointer(e)
+    if(tool==='draw'||tool==='mask'){
+      if(!stroke.current||stroke.current.id===e.pointerId)showBrush(p&&!busy?strokePose(p,e):null)
+      return
+    }
+    if(refDrag.current&&p){
+      const ref=refDrag.current
+      setReferencePose({...ref.pose,x:ref.pose.x+p.x-ref.from.x,y:ref.pose.y+p.y-ref.from.y})
+      touchReference()
+      return
+    }
+    const press=altPress.current
+    if(press&&p){
+      if(press.path && Math.hypot(e.clientX-press.screen.x,e.clientY-press.screen.y)>=4){
+        altPress.current=null;setLoupe(null)
+        duplicateAtDrag(press.point,press.path)
+      }else{showLoupe(p,e);return}
+    }else if(p&&(tool==='sample'||tool==='select'&&e.altKey)&&!drag.current){showLoupe(p,e);return}
+    else if(loupe)setLoupe(null)
+    const d = drag.current
+    if (marquee && p) { setMarquee({...marquee,to:p}); return }
+    if (!d || !p) return
+    const event={shiftKey:e.shiftKey,altKey:e.altKey,clientX:e.clientX,clientY:e.clientY}
+    cancelAnimationFrame(paintFrame.current)
+    paintFrame.current = requestAnimationFrame(() => moveLayers(d,p,event))
+  }
+  function moveLayers(d: NonNullable<typeof drag.current>, p: Point,
+    event:{shiftKey:boolean;altKey:boolean;clientX:number;clientY:number}) {
+    let dx = p.x - d.from.x,
+      dy = p.y - d.from.y
+    if (grid && !d.handle) {
+      dx = Math.round(dx / 4) * 4
+      dy = Math.round(dy / 4) * 4
+    }
+    if (!d.moved && Math.abs(dx) + Math.abs(dy) < 0.001) return
+    if(!d.handle&&d.bounds&&d.guides&&!event.altKey) {
+      const units=svg.current?.getScreenCTM()
+      const tolerance={x:6*canvas!.world_width/(canvas!.width*(Math.abs(units?.a??1)||1)),
+        y:6*canvas!.world_height/(canvas!.height*(Math.abs(units?.d??1)||1))}
+      const matched=snapGuides(d.bounds,d.guides,dx,dy,tolerance)
+      dx=matched.dx;dy=matched.dy;setGuides(matched)
+    } else setGuides({})
+    const paths = independent(selections(d.start)).filter(path => !lockedPath(d.start.layers,path))
+    if (!paths.length) return
+    const nodes = copyTransformTargets(d.start.layers,paths,!!d.handle)
+    if (d.handle) {
+      const box = d.handle.obb ?? d.bounds
+      if(!box)return
+      const [l,b,r,t]=box
+      const {x,y,spin,shear}=d.handle
+      const rotDeg = d.handle.rotDeg ?? 0
+      const pivot = d.handle.pivot ?? { x: (l + r) / 2, y: (b + t) / 2 }
+      let delta: DOMMatrix,label:string
+      if (spin) {
+        const cx = d.bounds ? (d.bounds[0]+d.bounds[2])/2 : (l+r)/2
+        const cy = d.bounds ? (d.bounds[1]+d.bounds[3])/2 : (b+t)/2
+        let angle=(Math.atan2(p.y-cy,p.x-cx)-Math.atan2(d.from.y-cy,d.from.x-cx))*180/Math.PI
+        if (event.shiftKey) angle=Math.round(angle/15)*15
+        label=Math.round(angle)+'°'
+        delta=new DOMMatrix().translate(cx,cy).rotate(angle).translate(-cx,-cy)
+      } else {
+        const rad = (-rotDeg * Math.PI) / 180
+        const cR = Math.cos(rad), sR = Math.sin(rad)
+        const ldx = cR * dx - sR * dy
+        const ldy = sR * dx + cR * dy
+        const ax=event.altKey?(l+r)/2:x<0?r:x>0?l:(r+l)/2
+        const ay=event.altKey?(b+t)/2:y<0?t:y>0?b:(t+b)/2
+        const extent=event.altKey?2:1
+        let localDelta: DOMMatrix
+        if(shear){
+          const k=clamp(extent*(x ? x*ldy/Math.max(r-l,.001) : y*ldx/Math.max(t-b,.001)),-4,4)
+          localDelta=new DOMMatrix().translate(ax,ay).multiply(new DOMMatrix([1,x?k:0,y?k:0,1,0,0])).translate(-ax,-ay)
+          label='斜切 '+(Math.atan(k)*180/Math.PI).toFixed(1)+'°'
+        }else{
+          let sx=x ? Math.max(.02,1+extent*x*ldx/Math.max(r-l,.001)) : 1
+          let sy=y ? Math.max(.02,1+extent*y*ldy/Math.max(t-b,.001)) : 1
+          if (event.shiftKey || aspect) sx=sy=!y || x && Math.abs(sx-1)>=Math.abs(sy-1) ? sx : sy
+          localDelta=new DOMMatrix().translate(ax,ay).scale(sx,sy).translate(-ax,-ay)
+          label=Math.round(sx*100)+'% × '+Math.round(sy*100)+'%'
+        }
+        if (rotDeg) {
+          const toWorld = new DOMMatrix().translate(pivot.x, pivot.y).rotate(rotDeg).translate(-pivot.x, -pivot.y)
+          const toLocal = new DOMMatrix().translate(pivot.x, pivot.y).rotate(-rotDeg).translate(-pivot.x, -pivot.y)
+          delta = toWorld.multiply(localDelta).multiply(toLocal)
+        } else {
+          delta = localDelta
+        }
+      }
+      setHint({at:{x:event.clientX,y:event.clientY},text:label})
+      for (const path of paths) {
+        const parent=parentMatrix(nodes,path), node=lookup(nodes,path)!
+        if (!setLocalMatrix(node,parent.inverse().multiply(delta).multiply(parent).multiply(localMatrix(node)))) return
+      }
+    } else {
+      for (const path of paths) shiftWorld(lookup(nodes,path)!,parentMatrix(nodes,path),dx,dy)
+      setHint({at:{x:event.clientX,y:event.clientY},text:Math.round(dx)+' · '+Math.round(dy)})
+    }
+    d.moved = true
+    setLiveGeometry(true)
+    setPreviewHold(true)
+    const next = { ...d.start, layers: nodes }
+    frame.current = next
+    setModel(next)
+    setDirty(true)
+  }
+  function finishDrag(e: React.PointerEvent<SVGSVGElement>) {
+    if(stroke.current?.id===e.pointerId){
+      const at=pointer(e), type=stroke.current.type
+      const pose=at&&e.type==='pointerup'?strokePose(at,e):null
+      stroke.current=null
+      if(pose && at && !busy && !actionLock.current)add(type,at,pose)
+      showBrush(at&&pose?brushPose(type,at):null)
+      return
+    }
+    cancelAnimationFrame(paintFrame.current)
+    const at = pointer(e)
+    if(altPress.current){
+      if(e.type==='pointerup'&&at){const color=sampleCanvas(at);if(color)applyColor(color)}
+      altPress.current=null;setLoupe(null);return
+    }
+    refDrag.current=null
+    if (e.type === 'pointerup' && drag.current && at) moveLayers(drag.current,at,e)
+    else if(drag.current?.moved){frame.current=drag.current.undo??drag.current.start;setModel(frame.current);drag.current=null}
+    setLiveGeometry(false);setGuides({});setHint(null)
+    pan.current=null
+    if(e.type==='pointercancel')middleClick.current=null
+    if (marquee) {
+      const {from,to}=marquee
+      const paths=scopedRows.filter(({box,locked})=>!locked && Math.min(from.x,to.x)<=box[0]
+        && Math.max(from.x,to.x)>=box[2] && Math.min(from.y,to.y)<=box[1]
+        && Math.max(from.y,to.y)>=box[3]).map(row=>row.path)
+      if (paths.length) {
+        const next={...frame.current,selected:paths.at(-1)!,extra:paths.slice(0,-1)}
+        frame.current=next
+        setModel(next)
+      }
+      setMarquee(null)
+    }
+    const d = drag.current
+    drag.current = null
+    if (d?.moved) {
+      retainedMotion.current=d.start
+      past.current = [...past.current.slice(-31), d.undo??d.start]
+      future.current = []
+      historyChanged()
+    }
+  }
+  function closeContext() {++pickerSequence.current;setContext(null)}
+  function pickLayer(path:Path) {
+    if(!selections(frame.current).some(p=>covers(p,path)))choose(path)
+  }
+  function openLayerMenu(event: React.MouseEvent, hit: Path) {
+    event.preventDefault()
+    if(busy)return
+    ++pickerSequence.current
+    setFlyout(null);setExpandedHitList(false);pickLayer(hit)
+    setContext({kind:'layer',anchor:{x:event.clientX,y:event.clientY}})
+  }
+  async function pickOnCanvas(event: React.MouseEvent<SVGSVGElement>) {
+    event.preventDefault()
+    const point=pointer(event)
+    if(!doc||!point||busy||drag.current)return
+    const seq=++pickerSequence.current,anchor={x:event.clientX,y:event.clientY}
+    event.currentTarget.focus({preventScroll:true})
+    setFlyout(null);setExpandedHitList(false)
+    if(peek||stickyPeek){setContext({kind:'canvas',anchor});return}
+    setContext({kind:'picking',anchor})
+    try {
+      const result=await api<{layers:LayerHit[]}>('/editor/documents/'+doc.id+'/pick',{
+        revision:doc.revision,x:point.x,y:point.y,
+        ...(dirty||groupScope||isolation?{layers:scopedLayers}:{}),
+      })
+      if(pickerSequence.current!==seq)return
+      const hits=result.layers
+      if(hits.length)pickLayer(hits[0].path)
+      setContext({kind:hits.length?'layer':'canvas',anchor,hits})
+      if(hits.length>1)setExpandedHitList(true)
+    }catch(error){
+      if(pickerSequence.current===seq)setContext({kind:'canvas',anchor,error:message(error)})
+    }
+  }
+  function revealRow(path:Path) {
+    pendingScroll.current=path
+    const ancestors=path.slice(1).map((_,i)=>path.slice(0,i+1).join('.'))
+    setFold(previous=>new Set([...previous,...ancestors]))
+    if(ancestors.length)setFilterClosed(previous=>new Set([...previous].filter(key=>!ancestors.includes(key))))
+  }
+  function selectCanvasHit(path:Path) {
+    if(!lookup(frame.current.layers,path))return
+    closeContext();revealRow(path);choose(path)
+  }
+  useLayoutEffect(()=>{
+    const path=pendingScroll.current
+    if(!path||focusMode)return
+    const root=layerTree.current,key=path.join('.')
+    const row=root?.querySelector<HTMLElement>('[data-layer-path="'+key+'"]')
+    if(row){
+      pendingScroll.current=null
+      const destination=rename&&same(rename.path,path)?row.querySelector<HTMLInputElement>('input.ed-row-name'):row
+      destination?.focus({preventScroll:true})
+      row.scrollIntoView({block:'nearest',inline:'nearest'})
+    } else if(root){
+      const i=treeRows.findIndex(row=>row.key===key)
+      if(i<0){pendingScroll.current=null;return}
+      root.scrollTop=Math.max(0,i*TREE_ROW_HEIGHT-(root.clientHeight-TREE_ROW_HEIGHT)/2)
+      setTreeViewport({top:root.scrollTop,height:root.clientHeight})
+    }
+  },[model.selected,treeRows,treeStart,treeEnd,focusMode,rename?.path])
+  useLayoutEffect(()=>{
+    const root=layerTree.current
+    if(!root || focusMode || page!=='06')return
+    const track=()=>setTreeViewport({top:root.scrollTop,height:root.clientHeight})
+    const observer=new ResizeObserver(track)
+    observer.observe(root)
+    root.addEventListener('scroll',track,{passive:true})
+    track()
+    return ()=>{observer.disconnect();root.removeEventListener('scroll',track)}
+  },[focusMode,page])
+  function visibleTreeRows(){
+    return treeRows.map(row=>row.path)
+  }
+  function treeClick(event:React.MouseEvent,path:Path){
+    if(event.shiftKey){
+      const rows=visibleTreeRows(),from=rows.findIndex(p=>same(p,clickAnchor.current))
+      const to=rows.findIndex(p=>same(p,path))
+      if(from>=0&&to>=0){
+        endWheelRotation()
+        const extra=rows.slice(Math.min(from,to),Math.max(from,to)+1).filter(p=>!same(p,path))
+        const selected={layers:frame.current.layers,selected:path,extra}
+        frame.current=selected;setModel(selected)
+        return
+      }
+    }
+    clickAnchor.current=path
+    choose(path,event.ctrlKey||event.metaKey)
+  }
+  function collapseAll(){
+    setFold(new Set())
+    const groups:string[]=[]
+    visitLayers(frame.current.layers,(node,path)=>{if(node.type==='group')groups.push(path.join('.'))})
+    setFilterClosed(new Set(groups))
+  }
+  function renameRow(path:Path){
+    const node=lookup(frame.current.layers,path)
+    if(!node)return
+    endWheelRotation()
+    setFocusMode(false)
+    revealRow(path)
+    choose(path);setRename({path,name:label(node)})
+  }
+  function renameSelected(){const path=frame.current.selected;if(path)renameRow(path)}
+  function finishRename(input:HTMLInputElement,path:Path,name:string,next?:Path){
+    if(input.dataset.committed)return
+    input.dataset.committed='1'
+    const current=lookup(frame.current.layers,path)
+    if(current&&name.trim()!==label(current))editRow(path,{name:name.trim()})
+    setRename(null)
+    if(next)renameRow(next)
+    else revealRow(path)
+  }
+  function toggleFilterPanel(){
+    setTreeFilter(treeFilter===null?'':null);setFilterMode('all');setFilterClosed(new Set())
+  }
+  function clearDrop(){draggedPaths.current=[];setDropMark(null)}
+  function dropPosition(event:React.DragEvent,group:boolean):DropMode {
+    const box=event.currentTarget.getBoundingClientRect()
+    const fraction=(event.clientY-box.top)/Math.max(1,box.height)
+    return group&&fraction>.25&&fraction<.75?'inside':fraction<.5?'above':'below'
+  }
+  function validDrop(paths:Path[],target:Path|null) {
+    const layers=frame.current.layers
+    return paths.length>0&&paths.every(p=>{const layer=lookup(layers,p);return layer&&!layer.root&&!lockedPath(layers,p)})&&
+      (!target||!lockedPath(layers,target)&&!paths.some(p=>covers(p,target)))
+  }
+  function dragTreeStart(event:React.DragEvent,path:Path){
+    const current=frame.current
+    const list=selections(current)
+    const paths=independent(list.some(p=>same(p,path))?list:[path])
+    if(!validDrop(paths,null)||flagSweep.current||rename){event.preventDefault();return}
+    event.stopPropagation()
+    endWheelRotation()
+    if(!list.some(p=>same(p,path)))choose(path)
+    draggedPaths.current=paths
+    event.dataTransfer.setData(layerDragType,JSON.stringify(paths))
+    event.dataTransfer.effectAllowed='move'
+  }
+  function dragTreeOver(event:React.DragEvent,target:Path|null,mode:DropMode){
+    if(!event.dataTransfer.types.includes(layerDragType))return
+    event.stopPropagation()
+    if(!validDrop(draggedPaths.current,target)){setDropMark(null);return}
+    event.preventDefault()
+    event.dataTransfer.dropEffect='move'
+    const key=target?.join('.')??'root'
+    setDropMark(old=>old?.key===key&&old.mode===mode?old:{key,mode})
+  }
+  function dragTreeLeave(event:React.DragEvent,key:string){
+    if(event.relatedTarget instanceof Node&&event.currentTarget.contains(event.relatedTarget))return
+    setDropMark(old=>old?.key===key?null:old)
+  }
+  function dropTree(event:React.DragEvent,target:Path|null,mode:DropMode){
+    const paths=draggedPaths.current
+    clearDrop()
+    if(!event.dataTransfer.types.includes(layerDragType)||!validDrop(paths,target))return
+    event.preventDefault();event.stopPropagation()
+    const base=frame.current,nodes=structuredClone(base.layers)
+    const moved=relocateLayers(nodes,paths,target,mode)
+    if(!moved.length)return
+    setGroupScope(null);setIsolation(null);clickAnchor.current=moved[0]
+    revealRow(moved[0])
+    change({layers:nodes,selected:moved[0],extra:moved.slice(1)},base)
+  }
+  function applySweep(path:Path){
+    const entry=flagSweep.current,key=path.join('.')
+    if(!entry||entry.seen.has(key))return
+    entry.seen.add(key)
+    const node=lookup(entry.draft.layers,path)
+    if(!node||!!node[entry.field]===entry.value)return
+    const layers=copyTransformTargets(entry.draft.layers,[path],false)
+    lookup(layers,path)![entry.field]=entry.value
+    entry.draft={...entry.draft,layers}
+    frame.current=entry.draft;setModel(entry.draft)
+  }
+  function startFlagSweep(event:React.PointerEvent<HTMLButtonElement>,path:Path,field:LayerFlag){
+    if(event.button!==0||busy||flagSweep.current||!layerTree.current)return
+    const before=frame.current,node=lookup(before.layers,path)
+    if(!node)return
+    event.preventDefault();event.stopPropagation()
+    endWheelRotation()
+    layerTree.current.setPointerCapture(event.pointerId)
+    const root=layerTree.current, bounds=root.getBoundingClientRect()
+    const rows=treeRows.map(({path},index)=>({
+      path,left:bounds.left+Math.min(path.length-1,6)*8,right:bounds.right,
+      top:index*TREE_ROW_HEIGHT,bottom:(index+1)*TREE_ROW_HEIGHT-4,
+    }))
+    flagSweep.current={before,draft:before,field,value:!node[field],pointer:event.pointerId,
+      seen:new Set(),lastY:event.clientY-bounds.top+root.scrollTop,rows}
+    setSweeping(true);setLiveGeometry(true);setPreviewHold(true)
+    applySweep(path)
+  }
+  function moveFlagSweep(event:React.PointerEvent<HTMLDivElement>){
+    const entry=flagSweep.current
+    if(!entry||entry.pointer!==event.pointerId)return
+    const root=event.currentTarget, bounds=root.getBoundingClientRect()
+    const to=event.clientY-bounds.top+root.scrollTop,from=entry.lastY
+    entry.lastY=to
+    if(event.clientY<bounds.top||event.clientY>bounds.bottom)return
+    // Fast strokes can cross several rows between pointer events.
+    for(const row of entry.rows){
+      if(event.clientX>=row.left&&event.clientX<=row.right&&Math.min(from,to)<row.bottom&&Math.max(from,to)>=row.top)
+        applySweep(row.path)
+    }
+  }
+  function finishFlagSweep(apply:boolean,event?:React.PointerEvent<HTMLDivElement>){
+    const entry=flagSweep.current
+    if(!entry||event&&entry.pointer!==event.pointerId)return
+    flagSweep.current=null
+    if(layerTree.current?.hasPointerCapture(entry.pointer))layerTree.current.releasePointerCapture(entry.pointer)
+    setSweeping(false);setLiveGeometry(false)
+    if(apply&&entry.draft!==entry.before)change(entry.draft,entry.before)
+    else {frame.current=entry.before;setModel(entry.before)}
+  }
+  function tree(){
+    return treeRows.slice(treeStart,treeEnd).map(({node:v,path:p,key,closed},offset)=>{
+        const group = v.type==='group', selected=selectedKeys.has(key), locked=lockedPath(treeLayers,p)
+        return (
+          <div key={key} className="ed-tree-virtual-row" style={{top:(treeStart+offset)*TREE_ROW_HEIGHT,height:TREE_ROW_HEIGHT}}>
+            <div
+              role="treeitem"
+              data-layer-path={key}
+              aria-selected={selected}
+              aria-level={p.length}
+              data-drop={dropMark?.key===key?dropMark.mode:undefined}
+              aria-expanded={group ? !closed : undefined}
+              tabIndex={0}
+              className={
+                'layer-row' + (selected?' active':'') + (v.hidden?' is-hidden':'')
+              }
+              style={{ marginInlineStart: Math.min(p.length-1, 6) * 8 }}
+              onClick={event=>treeClick(event,p)}
+              onContextMenu={event => openLayerMenu(event, p)}
+              onPointerEnter={()=>setHovered(p)} onPointerLeave={()=>setHovered(null)}
+              onDoubleClick={event=>{event.stopPropagation();renameRow(p)}}
+              draggable={!locked&&!busy&&!sweeping&&!rename}
+              onDragStart={event=>dragTreeStart(event,p)} onDragEnd={clearDrop}
+              onDragOver={event=>dragTreeOver(event,p,dropPosition(event,group))}
+              onDragLeave={event=>dragTreeLeave(event,key)}
+              onDrop={event=>dropTree(event,p,dropPosition(event,group))}
+              onKeyDown={(e) => {
+                if(e.target!==e.currentTarget||!(e.key==='Enter'||e.key===' '))return
+                e.preventDefault();e.stopPropagation()
+                if(e.key==='Enter'&&e.shiftKey){selectParent();return}
+                if(e.key==='Enter'&&group){chooseGroup(p);return}
+                choose(p,e.shiftKey||e.ctrlKey||e.metaKey)
+              }}
+            >
+              {group ? (
+                <button
+                  className="ed-twisty"
+                  data-tooltip={closed ? '展开子组' : '收起子组'}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    if(hasFilter)setFilterClosed(old=>{const next=new Set(old);if(closed)next.delete(key);else next.add(key);return next})
+                    else setFold(old=>{const next=new Set(old);if(closed)next.add(key);else next.delete(key);return next})
+                  }}
+                >
+                  {closed ? '▸' : '▾'}
+                </button>
+              ) : (
+                <LayerSilhouette node={v} catalog={catalog} definition={'#'+vectorPrefix+'-path-'+v.type}
+                  soft={vectors[v.type]?.coverage?vectorPrefix+'-soft-'+v.type:undefined}/>
+              )}
+              {rename&&same(rename.path,p) ? <input className="ed-row-name" aria-label="图层名称"
+                autoFocus value={rename.name} maxLength={80} onFocus={e=>e.currentTarget.select()}
+                onClick={e=>e.stopPropagation()} onDoubleClick={e=>e.stopPropagation()}
+                onChange={e=>setRename({...rename,name:e.target.value})}
+                onBlur={e=>finishRename(e.currentTarget,p,rename.name)}
+                onKeyDown={e=>{
+                  e.stopPropagation()
+                  if(!['Escape','Enter','Tab'].includes(e.key))return
+                  e.preventDefault()
+                  if(e.key==='Escape'){e.currentTarget.dataset.committed='1';setRename(null);revealRow(p);return}
+                  const paths=e.key==='Tab'?visibleTreeRows():[]
+                  const i=paths.findIndex(path=>same(path,p))
+                  const next=i<0?undefined:paths[i+(e.shiftKey?-1:1)]
+                  finishRename(e.currentTarget,p,rename.name,next)
+                }}/>
+                : <span className="ed-row-name">{label(v)}{v.is_mask?' · 蒙版':''}</span>}
+              <button type="button" className="ed-mini ed-layer-flag" aria-label={v.hidden?'显示图层':'隐藏图层'}
+                data-tooltip={(v.hidden?'显示':'隐藏')+' · '+keys.hidden} aria-pressed={!!v.hidden}
+                onPointerDown={e=>startFlagSweep(e,p,'hidden')} onDoubleClick={e=>e.stopPropagation()}
+                onClick={e=>{e.stopPropagation();if(!e.detail)editRow(p,{hidden:!v.hidden})}}>
+                <ToolGlyph path={v.hidden?'M3 3l18 18M2 12s4-6 10-6 10 6 10 6-4 6-10 6-10-6-10-6':'M2 12s4-6 10-6 10 6 10 6-4 6-10 6-10-6-10-6m7 0a3 3 0 1 0 6 0 3 3 0 1 0-6 0'}/>
+              </button>
+              <button type="button" className="ed-mini ed-layer-flag" aria-label={v.locked?'解锁图层':'锁定图层'}
+                data-tooltip={(v.locked?'解锁':'锁定')+' · '+keys.lock} aria-pressed={!!v.locked}
+                onPointerDown={e=>startFlagSweep(e,p,'locked')} onDoubleClick={e=>e.stopPropagation()}
+                onClick={e=>{e.stopPropagation();if(!e.detail)editRow(p,{locked:!v.locked})}}>
+                <ToolGlyph path={v.locked?'M6 10h12v11H6zM8 10V7a4 4 0 0 1 8 0v3':'M6 10h12v11H6zM8 10V7a4 4 0 0 1 7-3'}/>
+              </button>
+              <span className="dot-num ed-layer-order">{group ? countLayers(v.children) : v.z + 1}</span>
+            </div>
+          </div>
+        )
+      })
+  }
+  function align(dir: string) {
+    if (!canvas || !bound) return
+    const [l, b, r, t] = bound,
+      cx = canvas.center_x,
+      cy = canvas.center_y,
+      w = canvas.world_width,
+      h = canvas.world_height
+    shift(
+      dir === '左'
+        ? cx - w / 2 - l
+        : dir === '中'
+          ? cx - (r + l) / 2
+          : dir === '右'
+            ? cx + w / 2 - r
+            : 0,
+      dir === '上'
+        ? cy + h / 2 - t
+        : dir === '居中'
+          ? cy - (t + b) / 2
+          : dir === '下'
+            ? cy - h / 2 - b
+            : 0,
+    )
+  }
+  async function deliver(write: boolean) {
+    if (!validName(name)) {
+      setNameError('须为 1–11 个 UTF-16 单元')
+      return
+    }
+    await perform(async () => {
+      if (write) {
+        const saved = await saveCurrent()
+        await api('/editor/documents/' + saved.id + '/writeback', {
+          revision: saved.revision,
+          name,
+        })
+        const fresh = await openDocument(saved.id)
+        accept(fresh)
+        if (saved.source_kind === 'project_face' && project?.id)
+          await openProject(project.id)
+        if (saved.source_kind === 'module_c' && saved.binding?.job) {
+          const id = saved.binding.job,
+            row = await api('/module-c/jobs/' + id)
+          const original = items.find(
+            (v) => v.source?.kind === 'module_c' && v.source?.job === id,
+          )
+          const ref = jobs.find((v) => v.kind === 'mark' && v.id === id)
+          trackJob('mark', { ...ref?.row, ...row })
+          addItem({
+            ...original,
+            id: original?.id ?? 'mark-' + id,
+            kind: 'mark',
+            label:
+              original?.label ?? ref?.row.uiLabel ?? '车标 ' + id.slice(0, 6),
+            layers: row.result.layers,
+            project: original?.project ?? ref?.row.uiProject,
+            source: { kind: 'module_c', job: id },
+            download: row.export_url || '/module-c/jobs/' + id + '/bundle.zip',
+            preview: '/module-c/jobs/' + id + '/readback-320.png',
+            meta: { version: row.editor_revision ?? 0 },
+          })
+        }
+        notify('已回写来源，独立读回已校验')
+      } else {
+        const current = docRef.current
+        if (!current) throw Error('编辑文档尚未打开')
+        const zip = !dirtyRef.current && !current.temporary
+          ? (await publishDocument(current, name)).zip
+          : await bytes('/editor/documents/' + current.id + '/draft-bundle', {
+            revision: current.revision, name, layers: frame.current.layers,
+          })
+        const result = await saveFormattedBundle(name, zip, exportFormat)
+        if (result.path) notify('已导出 ' + result.filename)
+        setPublish(false)
+      }
+    })
+  }
+  function installReference(url:string,rect?:[number,number,number,number],reset=true) {
+    const old=activeRef.current
+    activeRef.current=url
+    setRefBox(rect??null)
+    if(reset){
+      setReferencePose({x:0,y:0,scale:1})
+      setRefAlpha(30)
+      setReferenceVisible(true)
+    }
+    setRefPixels(null)
+    setSpectrum([])
+    setRefPic(url)
+    if(old) URL.revokeObjectURL(old)
+  }
+  function touchReference() {
+    dirtyRef.current=true
+    setDirty(true)
+  }
+  async function pickReference(file?:File) {
+    const id=docRef.current?.id
+    if(!file || !id)return
+    const ticket=++referenceTicket.current
+    loadingReference.current=true
+    try {
+      const {asset_id}=await droppedImage(file)
+      if(docRef.current?.id!==id || ticket!==referenceTicket.current)return
+      referenceAsset.current={mode:'local',asset:asset_id}
+      installReference(URL.createObjectURL(file))
+      touchReference()
+    } catch (error) {
+      if(ticket===referenceTicket.current)notify(message(error))
+    } finally {
+      if(ticket===referenceTicket.current)loadingReference.current=false
+    }
+  }
+  function changeReferenceOpacity(value: number) {
+    setRefAlpha(value)
+    setReferenceVisible(value > 0)
+    touchReference()
+  }
+  function sampleCanvas(at:Point):RGB|null {
+    if(!canvas)return null
+    const ref=(referenceVisible || peek || stickyPeek) && referenceBox ? samplePixel(refPixels,
+      (at.x-referenceBox[0])/referenceBox[2],1-(at.y-referenceBox[1])/referenceBox[3]) : null
+    function from(readback: SampleReadback|null) {
+      if(!readback)return null
+      const x=.5+(at.x-readback.view.center_x)/readback.view.world_width
+      const y=.5-(at.y-readback.view.center_y)/readback.view.world_height
+      if(x<0||x>=1||y<0||y>=1)return null
+      if(!readback.image){
+        const buffer=document.createElement('canvas')
+        buffer.width=readback.element.naturalWidth
+        buffer.height=readback.element.naturalHeight
+        const ctx=buffer.getContext('2d',{willReadFrequently:true})
+        if(!ctx)return null
+        ctx.drawImage(readback.element,0,0)
+        readback.image=ctx.getImageData(0,0,buffer.width,buffer.height)
+      }
+      return samplePixel(readback.image,x,y)
+    }
+    const detailed=detailPixels.current
+    const onDetail = activeDetail && detailed?.url===activeDetail.url &&
+      Math.abs(at.x-detailed.view.center_x)<detailed.view.world_width/2 &&
+      Math.abs(at.y-detailed.view.center_y)<detailed.view.world_height/2
+    const ink=from(onDetail ? detailed : previewPixels.current)
+    if(peek||stickyPeek||(tool==='reference'&&ref)||!ink)return ref?.slice(0,3) as RGB ?? null
+    if(!ref)return ink.slice(0,3) as RGB
+    if(difference)return ink.slice(0,3).map((v,i)=>Math.abs(v-ref[i])) as RGB
+    const layer=refTop?ref:ink, lower=refTop?ink:ref
+    const opacity=layer[3]/255*(refTop?refAlpha/100:1)
+    return layer.slice(0,3).map((v,i)=>Math.round(v*opacity+lower[i]*(1-opacity))) as RGB
+  }
+  function showLoupe(at:Point,event:{clientX:number;clientY:number}) {
+    const rgb=sampleCanvas(at)
+    if(!rgb||!canvas){setLoupe(null);return}
+    const pixels=Array.from({length:25},(_,i)=>{
+      const swatch=sampleCanvas({x:at.x+(i%5-2)*canvas.world_width/canvas.width,
+        y:at.y+(2-Math.floor(i/5))*canvas.world_height/canvas.height})
+      return swatch?colorHex(swatch):'transparent'
+    })
+    setLoupe({at:{x:event.clientX,y:event.clientY},rgb,pixels})
+  }
+  const drop = useImageDrop(page === '06', pickReference)
+  useEffect(()=>{closeContext();setFlyout(null)},[doc?.id,doc?.revision,page])
+  const limit = caps?.offline_editor?.max_layers ?? 3000,
+    sourceLabels: Record<string, string> = {
+      blank: '空白画布',
+      module_c: '模块 C 产物',
+      portrait_job: '立绘任务',
+      project_face: '工程车面',
+      c_group: '原生图组',
+      vinyl_library: '游戏图组副本',
+    }
+  const stageRect = (box: number[] | null) =>
+    box && canvas
+      ? {
+          x:
+            ((box[0] - canvas.center_x) / canvas.world_width + 0.5) *
+            canvas.width,
+          y:
+            (0.5 - (box[3] - canvas.center_y) / canvas.world_height) *
+            canvas.height,
+          width: ((box[2] - box[0]) / canvas.world_width) * canvas.width,
+          height: ((box[3] - box[1]) / canvas.world_height) * canvas.height,
+        }
+      : null
+  const singleObb = useMemo(() => {
+    const sel = selections(model)
+    if (sel.length !== 1 || !canvas) return null
+    const pathKey = sel[0].join('.')
+    const hit = rows.find((r) => r.path.join('.') === pathKey)
+    if (!hit || hit.node.type === 'group') return null
+    const entry = catalog[String(hit.node.type)]
+    const [x0, y0, x1, y1] = entry ? [entry[0], entry[1], entry[2], entry[3]] : [-64, -64, 64, 64]
+    const pose = hit.pose
+    const rotDeg = (Math.atan2(pose.b, pose.a) * 180) / Math.PI
+    const pivot = { x: pose.e, y: pose.f }
+    const unrot = new DOMMatrix()
+      .translate(pivot.x, pivot.y)
+      .rotate(-rotDeg)
+      .translate(-pivot.x, -pivot.y)
+      .multiply(pose)
+    const pts = [
+      unrot.transformPoint(new DOMPoint(x0, y0)),
+      unrot.transformPoint(new DOMPoint(x1, y0)),
+      unrot.transformPoint(new DOMPoint(x1, y1)),
+      unrot.transformPoint(new DOMPoint(x0, y1)),
+    ]
+    const box: Box = [
+      Math.min(...pts.map((p) => p.x)),
+      Math.min(...pts.map((p) => p.y)),
+      Math.max(...pts.map((p) => p.x)),
+      Math.max(...pts.map((p) => p.y)),
+    ]
+    const sRect = stageRect(box)
+    if (!sRect) return null
+    const stagePivot = {
+      x: ((pivot.x - canvas.center_x) / canvas.world_width + 0.5) * canvas.width,
+      y: (0.5 - (pivot.y - canvas.center_y) / canvas.world_height) * canvas.height,
+    }
+    return { box, rotDeg, pivot, stageRect: sRect, stagePivot }
+  }, [model.selected, model.extra, rows, catalog, canvas])
+  const rect = singleObb?.stageRect ?? stageRect(bound)
+  const boxTransform = singleObb && Math.abs(singleObb.rotDeg) > 0.01
+    ? `rotate(${-singleObb.rotDeg} ${singleObb.stagePivot.x} ${singleObb.stagePivot.y})`
+    : undefined
+  const activeRotDeg = singleObb?.rotDeg ?? 0
+  const boxDrag = marquee && stageRect([Math.min(marquee.from.x,marquee.to.x),Math.min(marquee.from.y,marquee.to.y),
+    Math.max(marquee.from.x,marquee.to.x),Math.max(marquee.from.y,marquee.to.y)])
+  const referenceRect=referenceBox && stageRect([referenceBox[0],referenceBox[1],
+    referenceBox[0]+referenceBox[2],referenceBox[1]+referenceBox[3]])
+  const seeReferenceOnly=peek||stickyPeek
+  const refShown=referenceVisible || seeReferenceOnly
+  const referenceImage=refShown && refPic && referenceRect && <image data-editor-reference=""
+    href={refPic} {...referenceRect} pointerEvents="none"
+    opacity={difference&&!seeReferenceOnly?1:refAlpha/100} style={{mixBlendMode:difference&&!seeReferenceOnly?'difference':'normal'}} />
+  const worldTransform=canvas ? 'translate('+canvas.width/2+' '+canvas.height/2+') scale('+
+    canvas.width/canvas.world_width+' '+(-canvas.height/canvas.world_height)+') translate('+
+    (-canvas.center_x)+' '+(-canvas.center_y)+')' : ''
+  const worldRect=(view:CanvasView|null)=>view?{x:view.center_x-view.world_width/2,
+    y:view.center_y-view.world_height/2,width:view.world_width,height:view.world_height}:{x:0,y:0,width:1,height:1}
+  const worldArea=worldRect(renderCanvas)
+  const previewRect=(view:CanvasView)=>stageRect([view.center_x-view.world_width/2,
+    view.center_y-view.world_height/2,view.center_x+view.world_width/2,view.center_y+view.world_height/2])!
+  const detailRect = activeDetail && previewRect(activeDetail.view)
+  const detailBase = (groupScope||isolation) ? scopePreview : preview
+  const baseRect = detailBase && previewRect(detailBase.view)
+  const rectPath = ({x,y,width,height}: {x:number;y:number;width:number;height:number}) =>
+    `M${x},${y}h${width}v${height}h${-width}Z`
+  const registered=canvas?.renderer==='portrait'&&!!canvas.backing_mode&&model.layers[0]?.type==='group'&&model.layers[1]?.type==='group'
+  const motionBase=drag.current?.start??scrub.current?.start??rotateBurst.current?.base??retainedMotion.current
+  const movingKey=motionBase?selections(motionBase).map(path=>path.join('.')).join(','):''
+  const movingPaths=useMemo(()=>movingKey?movingKey.split(',').map(path=>path.split('.').map(Number)):undefined,[movingKey])
+  const baselineLayers=motionBase?.layers
+  const stationaryBase=useMemo(()=>baselineLayers?flatten(baselineLayers,catalog):undefined,[baselineLayers,catalog])
+  const stationaryCanvas=useMemo(()=>canvas&&stationaryBase?previewFrame(canvas as CanvasView,stationaryBase):null,[canvas,stationaryBase])
+  const vectorDefs=useMemo(()=> <VectorDefs prefix={vectorPrefix} ids={vectorIds} shapes={vectors}
+    fallback={id=>silhouette(catalog,id)}/>,[vectorPrefix,vectorIds,vectors,catalog])
+  const insertJobs=jobs.filter(job=>job.kind==='mark' && !!(job.row.result?.layers) && job.row.status==='complete')
+  const hoveredRows=hovered&&!liveGeometry ? rows.filter(row=>covers(hovered,row.path)) : []
+  const treeBody=useMemo(()=>tree(),[treeRows,treeStart,treeEnd,selectedKeys,catalog,rename,groupScope,busy,dropMark,sweeping])
+  function viewToggle(label:string,path:string,on:boolean,action:()=>void,disabled=false,shortcut?:string) {
+    return <button type="button" aria-label={label} aria-pressed={on} data-tooltip={shortcut?label+" · "+shortcut:label}
+      disabled={disabled} onClick={action}><ToolGlyph path={path}/></button>
+  }
+  function importLocal(insert:boolean) {
+    void pickGroupSource().then(source=>{
+      if(!source)return
+      if(insert){setInsertMenu(false);void insertGroup(source)}
+      else selectSource(source)
+    }).catch(error=>notify(message(error)))
+  }
+  const titleOf=(field:'hidden'|'locked')=>field==='hidden'?(n?.hidden?'显示':'隐藏'):(n?.locked?'解锁':'锁定')
+  const transformLocked=!model.selected||lockedPath(model.layers,model.selected)
+  const action=(label:string,run:()=>void,shortcut?:string,disabled=false):MenuAction=>({label,run,shortcut,disabled})
+  const canvasMenu:MenuAction[][]=[
+    [action('粘贴',pasteLayers,keys.paste,!clipboard.current.length),action('插入图组',()=>setInsertMenu(true),undefined,!doc)],
+    [action('适应画布',fitCanvas,keys.fit),action('重置缩放',fitCanvas,keys.reset)],
+    [{label:'网格吸附',run:()=>setGrid(!grid),checked:grid},
+      {label:'对称中轴',run:()=>setSym(!sym),checked:sym},
+      {label:'透视底图',run:()=>setStickyPeek(!stickyPeek),shortcut:keys.peek,checked:stickyPeek,disabled:!refPic}],
+  ]
+  const layerMenu:MenuAction[][]=[
+    [action('复制',()=>duplicate(),keys.duplicate,transformLocked),action('粘贴',pasteLayers,keys.paste,!clipboard.current.length)],
+    [action('移至顶层',()=>raise('top'),keys.top,transformLocked),action('上移一层',()=>raise('up'),keys.up,transformLocked),
+      action('下移一层',()=>raise('down'),keys.down,transformLocked),action('移至底层',()=>raise('bottom'),keys.bottom,transformLocked)],
+    [action('编组',()=>groupSelection(false),keys.group,transformLocked),
+      action('解组',()=>groupSelection(true),keys.ungroup,transformLocked||n?.type!=='group'),
+      action(isolation?'退出隔离':'隔离编辑',isolateSelected,undefined,!n&&!isolation),
+      action('选中同色层',selectColor,undefined,!n||!leaf&&!replaceColor)],
+    [action('水平翻转',()=>reflect('x'),keys.flipH,transformLocked),action('垂直翻转',()=>reflect('y'),keys.flipV,transformLocked),
+      action(n?.is_mask?'取消蒙版':'转蒙版',()=>modify({is_mask:!n?.is_mask}),undefined,transformLocked||!leaf)],
+    [action(titleOf('hidden'),()=>toggleSelected('hidden'),keys.hidden,!n||!!model.selected&&model.selected.length>1&&lockedPath(model.layers,model.selected.slice(0,-1))),
+      action(titleOf('locked'),()=>toggleSelected('locked'),keys.lock,!n||!!model.selected&&model.selected.length>1&&lockedPath(model.layers,model.selected.slice(0,-1))),
+      {...action('删除',remove,keys.remove,transformLocked),danger:true}],
+  ]
+  const zoomMenu=[[action('适应画布',fitCanvas,keys.fit),action('聚焦所选',focusSelection,keys.focus,!bound)],
+    [50,100,200].map(value=>action(value+'%',()=>zoomTo(value/100)))]
+  function toggleFlyout(kind:'help'|'zoom') {
+    closeContext();setFlyout(value=>value===kind?null:kind)
+  }
+  const zoomRect=flyout==='zoom'?zoomButton.current?.getBoundingClientRect():null
+  const helpRect=flyout==='help'?helpButton.current?.getBoundingClientRect():null
+  const bankEnabled=bankAllowed&&restored&&!!caps?.offline_editor?.available
+  const bankDisabled=!doc||busy
+  const canReplace=leaf&&!transformLocked&&!model.extra?.length&&!bankDisabled
+  const pinnedPaths=useMemo(()=>Object.fromEntries(pins.slice(0,9).flatMap(id=>{
+    const shape=pinnedVectors[id], bounds=catalog[id]
+    if(!shape || !bounds)return []
+    const [l,b,r,t]=bounds
+    return [[id,{d:shape.d,box:[l,-t,r-l,t-b].join(' ')}]]
+  })),[pins,pinnedVectors,catalog])
+  const shapeBank=useMemo(()=> <ShapeBank enabled={bankEnabled} disabled={bankDisabled}
+    add={id=>chooseShapeRef.current(id)} replace={canReplace?id=>replaceShapeRef.current(id):undefined}
+    pins={pins} pinnedPaths={pinnedPaths} recent={recentShapes} active={word}
+    togglePin={id=>setPins(old=>old.includes(id)?old.filter(value=>value!==id):
+      old.length<9?[...old,id]:[id,...old])}/>,[bankEnabled,bankDisabled,canReplace,pins,pinnedPaths,recentShapes,word])
+  const projectColors=useMemo(()=>{
+    const colors=new Set<string>()
+    for(const entry of Object.values(project?.palette?.colors??{})){
+      const hex=typeof entry==='string'?entry:(entry as {hex?:unknown}|null)?.hex
+      if(typeof hex!=='string'||!/^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(hex))continue
+      const normalized=hex.length===4?'#'+[...hex.slice(1)].map(digit=>digit+digit).join(''):hex
+      colors.add(normalized.toLowerCase())
+    }
+    return [...colors]
+  },[project?.palette?.colors])
+  const paintPalettes=[{title:'参考色',colors:spectrum},{title:'工程色卡',colors:projectColors},
+    {title:'文档用色',colors:documentPalette},{title:'最近用色',colors:recentColors}]
+  void version
+  return (
+    <div className={'editor-grid'+(focusMode?' ed-focus-mode':'')}>
+      <aside className="panel ed-left" hidden={focusMode}>
+          <div className="section-head">
+            <span className="section-title">图层</span>
+            <div className="ed-tree-actions">
+              {viewToggle('新建编组','M3 7h7l2 2h9v11H3zM12 11v7m-4-3h8',false,()=>groupSelection(false),busy||!doc,keys.group)}
+              {viewToggle('解组','M3 4h7v7H3zM14 13h7v7h-7zM3 16h6m-3-3v6m9-13h6',false,()=>groupSelection(true),busy||n?.type!=='group',keys.ungroup)}
+              {viewToggle('全部折叠','M3 5h18M3 19h18m5-8 4 4 4-4m-11 4h2m10 0h2',false,collapseAll,false,keys.collapse)}
+              {viewToggle('删除图层','M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7',false,remove,busy||!n,keys.remove)}
+              {viewToggle('过滤图层','M3 6h18l-7 8v5l-4 2v-7z',treeFilter!==null,toggleFilterPanel)}
+            </div>
+          </div>
+          {treeFilter!==null&&<div className="ed-tree-filter">
+            <input className="text-input ed-layer-filter" aria-label="按名称过滤图层" placeholder="查找图层" autoFocus
+              value={treeFilter} onChange={e=>{setFilterClosed(new Set());setTreeFilter(e.target.value)}}/>
+            <Seg label="图层状态" className="full ed-filter-tabs" value={filterMode}
+              options={(Object.keys(filters) as LayerFilter[]).map(value=>({value,label:filters[value]}))}
+              onChange={next=>{setFilterClosed(new Set());setFilterMode(next)}}/>
+          </div>}
+          <div role="tree" aria-label="图层" className={'layer-stack'+(sweeping?' is-sweeping':'')} ref={layerTree}
+            onPointerMove={moveFlagSweep} onPointerUp={event=>finishFlagSweep(true,event)}
+            onPointerCancel={event=>finishFlagSweep(false,event)} onLostPointerCapture={event=>finishFlagSweep(false,event)}>
+            {treeRows.length>0 && <div className="ed-tree-virtual-space" style={{height:treeRows.length*TREE_ROW_HEIGHT}}>
+              {treeBody}
+            </div>}
+            <div className="ed-tree-root-drop" aria-label="移到根层" data-drop={dropMark?.key==='root'?'inside':undefined}
+              onDragOver={event=>dragTreeOver(event,null,'inside')} onDragLeave={event=>dragTreeLeave(event,'root')}
+              onDrop={event=>dropTree(event,null,'inside')}>移到根层</div>
+          </div>
+      </aside>
+      <section className="panel ed-center">
+        <div className="stage-toolbar ed-doc-toolbar">
+          <div className="fl-ed-actions">
+            <button type="button" className="btn-secondary ed-focus-button" aria-pressed={focusMode}
+              aria-label="专注绘图" data-tooltip={'专注绘图 · '+keys.focusMode} onClick={()=>setFocusMode(value=>!value)}>
+              <ToolGlyph path={focusMode?'M3 4h18v16H3zM8 4v16m8-16v16':'M3 4h18v16H3zM7 8h10v8H7z'}/>
+            </button>
+            <Button disabled={busy} onClick={()=>selectSource(emptySource)}>新建</Button>
+            <details className="ed-load-menu">
+              <summary className="btn-secondary">载入</summary>
+              <div className="fl-select-list">
+                <button type="button" onClick={e=>{e.currentTarget.closest('details')!.open=false;importLocal(false)}}>本地图组</button>
+                <button type="button" onClick={e=>{e.currentTarget.closest('details')!.open=false;pickLibraryGroups()}}>贴图库</button>
+              </div>
+            </details>
+            <Button disabled={!doc||busy} onClick={()=>setInsertMenu(true)}>插入图组</Button>
+            <Button
+              disabled={busy}
+              onClick={openLibrarySaves}
+            >
+              保存列表
+            </Button>
+            <Button
+              disabled={!doc || busy}
+              onClick={() => {
+                if (!doc) return
+                if (!window.confirm('确定删除当前编辑工程并放弃所有未保存修改吗？')) return
+                void perform(async () => {
+                  await api('/editor/documents/' + doc.id + '/delete', {}).catch(() => {})
+                  try { localStorage.removeItem(draftKey) } catch {}
+                  await load(emptySource)
+                  notify('已删除当前编辑工程')
+                })
+              }}
+            >
+              删除工程
+            </Button>
+            <Button data-tooltip={"撤销 · "+keys.undo} disabled={busy||!past.current.length} onClick={()=>travel(true)}>撤销</Button>
+            <Button data-tooltip={"重做 · "+keys.redo} disabled={busy||!future.current.length} onClick={()=>travel(false)}>重做</Button>
+          </div>
+          <div className="fl-ed-actions">
+            <span className="dot-num ed-layer-cap" aria-label="已用图层与上限">{count} / {limit}</span>
+            <button className="btn-primary" disabled={!doc||busy} onClick={()=>{setNameError('');setPublish(true)}}>导出与采用</button>
+          </div>
+        </div>
+        <div className={'ed-canvas-wrap fl-file-drop' + (grid ? ' show-grid' : '') + drop.className} {...drop.events}>
+          {doc?.source_kind === 'blank' && !count && !busy && !focusMode && !blankDismissed && (
+            <div className="ed-empty-load" aria-label="空白画布载入方式">
+              <strong>从这里开始</strong>
+              <div className="fl-ed-actions">
+                <Button onClick={() => importLocal(false)}>打开本地图组</Button>
+                <Button onClick={() => pickLibraryGroups()}>从贴图库载入</Button>
+                <Button onClick={() => { setBlankDismissed(true); setTool('draw'); svg.current?.focus() }}>空白绘制</Button>
+              </div>
+            </div>
+          )}
+          <div className="stage-corner tl ed-source-badge">
+            <i className="stage-live-dot" />
+            {doc ? doc.name || sourceLabels[doc.source_kind] : '载入中'}
+            {refPic && <button type="button" aria-label="显示参考底图" aria-pressed={refShown}
+              data-tooltip={refShown ? '隐藏底图，查看实际图层' : '显示参考底图'}
+              onClick={() => {
+                setReferenceVisible(!refShown)
+                touchReference()
+                setPeek(false)
+                setStickyPeek(false)
+                if (!refShown && refAlpha === 0) setRefAlpha(30)
+              }}>
+              {seeReferenceOnly ? '仅看底图' : !refShown ? '底图已隐藏' : difference ? '底图差异' : '底图 ' + refAlpha + '%'}
+            </button>}
+          </div>
+          {canvas&&<div className="stage-corner tr ed-stage-scale">
+            <span>{canvas.width} × {canvas.height}</span>
+            <button type="button" ref={zoomButton} aria-label={'画布缩放 '+Math.round(view.zoom*100)+'%'}
+              aria-haspopup="menu" aria-expanded={flyout==='zoom'} data-tooltip="画布缩放"
+              onClick={()=>toggleFlyout('zoom')}>
+              {Math.round(view.zoom*100)}% <ToolGlyph path="m7 10 5 5 5-5"/>
+            </button>
+            {rendering&&<span role="status">回读中</span>}
+          </div>}
+          {canvas && (
+            <svg
+              ref={svg}
+              className="ed-svg-stage"
+              viewBox={view.x+' '+view.y+' '+canvas.width/view.zoom+' '+canvas.height/view.zoom}
+              aria-label="原生图层画布" tabIndex={0}
+              onPointerDown={pointerDown}
+              onPointerMove={pointerMove}
+              onPointerUp={finishDrag}
+              onPointerCancel={finishDrag}
+              onLostPointerCapture={event=>{if(stroke.current?.id===event.pointerId)finishDrag(event)}}
+              onDoubleClick={enterGroup}
+              onAuxClick={event=>{if(event.button===1)event.preventDefault()}}
+              shapeRendering="geometricPrecision"
+              onPointerLeave={()=>{if(!altPress.current)setLoupe(null);if(!stroke.current)showBrush(null)}}
+              data-tool={tool}
+              style={{isolation:'isolate'}}
+              onContextMenu={pickOnCanvas}
+              onDragOver={e => { if (e.dataTransfer.types.includes(shapeDragType)) e.preventDefault() }}
+              onDrop={e => {
+                const id = Number(e.dataTransfer.getData(shapeDragType))
+                const at = pointer(e)
+                if (!busy && at && id in catalog) { e.preventDefault(); add(id, at) }
+              }}
+            >
+              {(seeReferenceOnly || !refTop&&!difference) && referenceImage}
+              {vectorDefs}
+              {featherDefs}
+              <defs>
+                {baseRect&&detailRect&&<clipPath id={vectorPrefix+'-detail-hole'}>
+                  <path d={rectPath(baseRect)+rectPath(detailRect)} clipRule="evenodd"/>
+                </clipPath>}
+              </defs>
+              {!seeReferenceOnly&&previewHold&&<g data-editor-live="" pointerEvents="none" transform={worldTransform}>
+                {!isolation&&<g opacity={groupScope?0.23:1}>
+                  <VectorLayers rows={rows} shapes={vectors} prefix={vectorPrefix} scope="full" area={worldArea} registered={registered}
+                    stationaryBase={stationaryBase} stationaryArea={worldRect(stationaryCanvas??renderCanvas)} changing={movingPaths}/>
+                </g>}
+                {(groupScope||isolation)&&<VectorLayers rows={scopedRows} shapes={vectors} prefix={vectorPrefix}
+                  scope="selection" area={worldArea} registered={registered}/>}
+              </g>}
+              {!seeReferenceOnly&&!previewHold&&!isolation&&preview&&<image href={preview.url} {...previewRect(preview.view)}
+                preserveAspectRatio="none" pointerEvents="none" opacity={groupScope?0.23:1}
+                clipPath={detailRect&&!groupScope?'url(#'+vectorPrefix+'-detail-hole)':undefined}/>}
+              {!seeReferenceOnly&&!previewHold&&scopePreview&&(groupScope||isolation)&&<image href={scopePreview.url}
+                {...previewRect(scopePreview.view)} preserveAspectRatio="none" pointerEvents="none"
+                clipPath={detailRect?'url(#'+vectorPrefix+'-detail-hole)':undefined}/>}
+              {!seeReferenceOnly&&!previewHold&&activeDetail&&detailRect&&
+                <image data-editor-detail="" href={activeDetail.url} {...detailRect}
+                  preserveAspectRatio="none" pointerEvents="none"/>}
+              {!seeReferenceOnly&&(refTop||difference)&&referenceImage}
+              {!seeReferenceOnly&&(tool==='draw'||tool==='mask')&&
+                <g transform={worldTransform} pointerEvents="none">
+                  <g ref={brushGhost} data-editor-brush="" visibility="hidden" opacity=".45"
+                    fill={tool==='mask'?'var(--nothing-red)':colorHex(pen)}>
+                    <use href={'#'+vectorPrefix+'-path-'+word}/>
+                    {sym&&<use href={'#'+vectorPrefix+'-path-'+word}/>}
+                  </g>
+                </g>}
+              {!seeReferenceOnly&&hoveredRows.length>0&&<g transform={worldTransform} pointerEvents="none">
+                <VectorHover rows={hoveredRows} prefix={vectorPrefix} area={worldArea}/>
+              </g>}
+              <g transform={worldTransform} pointerEvents="none" className="ed-guides">
+                {guides.x!==undefined&&<line x1={guides.x} x2={guides.x}
+                  y1={canvas.center_y-canvas.world_height*4} y2={canvas.center_y+canvas.world_height*4} vectorEffect="non-scaling-stroke"/>}
+                {guides.y!==undefined&&<line y1={guides.y} y2={guides.y}
+                  x1={canvas.center_x-canvas.world_width*4} x2={canvas.center_x+canvas.world_width*4} vectorEffect="non-scaling-stroke"/>}
+              </g>
+              {sym && (
+                <path
+                  d={'M' + canvas.width / 2 + ' 0v' + canvas.height}
+                  stroke="var(--nothing-red)"
+                  strokeDasharray="4 4"
+                  vectorEffect="non-scaling-stroke"
+                />
+              )}
+              {!seeReferenceOnly && tool==="select" && rect && <g transform={boxTransform}>
+                <rect
+                  {...rect}
+                  fill="none"
+                  stroke="var(--nothing-red)"
+                  vectorEffect="non-scaling-stroke"
+                  strokeDasharray="4 3"
+                  pointerEvents="none"
+                />
+                {selections(model).some(path=>!lockedPath(model.layers,path)) && <>
+                  {/* 4 full-length draggable edges (direct non-proportional scale; Ctrl+drag = skew) */}
+                  {[
+                    { key:'top', x1:rect.x, y1:rect.y, x2:rect.x+rect.width, y2:rect.y, hx:0, hy:1 },
+                    { key:'bottom', x1:rect.x, y1:rect.y+rect.height, x2:rect.x+rect.width, y2:rect.y+rect.height, hx:0, hy:-1 },
+                    { key:'left', x1:rect.x, y1:rect.y, x2:rect.x, y2:rect.y+rect.height, hx:-1, hy:0 },
+                    { key:'right', x1:rect.x+rect.width, y1:rect.y, x2:rect.x+rect.width, y2:rect.y+rect.height, hx:1, hy:0 },
+                  ].map(edge => (
+                    <line
+                      key={edge.key}
+                      x1={edge.x1} y1={edge.y1} x2={edge.x2} y2={edge.y2}
+                      stroke="transparent"
+                      strokeWidth={10 / view.zoom}
+                      pointerEvents="stroke"
+                      style={{ cursor: resizeCursor(edge.hx, edge.hy, activeRotDeg) }}
+                      onPointerDown={event => handleDown(event, edge.hx, edge.hy)}
+                    />
+                  ))}
+                  {/* 4 Figma-style corner outer rotation zones */}
+                  {[[-1,1],[1,1],[-1,-1],[1,-1]].map(([cxSign, cySign]) => (
+                    <circle
+                      key={'rot:'+cxSign+':'+cySign}
+                      cx={rect.x + (cxSign + 1) * rect.width / 2 + cxSign * 9 / view.zoom}
+                      cy={rect.y + (1 - cySign) * rect.height / 2 - cySign * 9 / view.zoom}
+                      r={7 / view.zoom}
+                      fill="transparent"
+                      style={{ cursor: 'grab' }}
+                      aria-label="外角旋转"
+                      onPointerDown={event => handleDown(event, 0, 0, true)}
+                    />
+                  ))}
+                  {[-1,0,1].flatMap(y=>[-1,0,1].filter(x=>x||y).map(x=>
+                    <circle key={x+':'+y} className="ed-handle"
+                      aria-label={'缩放手柄 '+x+','+y}
+                      cx={rect.x+(x+1)*rect.width/2} cy={rect.y+(1-y)*rect.height/2}
+                      r={4/view.zoom}
+                      style={{ cursor: resizeCursor(x, y, activeRotDeg) }}
+                      onPointerDown={event=>handleDown(event,x,y)}/>))}
+                  <line x1={rect.x+rect.width/2} x2={rect.x+rect.width/2}
+                    y1={rect.y} y2={rect.y-19/view.zoom} className="ed-handle-stem"/>
+                  <circle cx={rect.x+rect.width/2} cy={rect.y-19/view.zoom} r={5/view.zoom}
+                    aria-label="旋转手柄" className="ed-handle rotate"
+                    style={{ cursor: 'grab' }}
+                    onPointerDown={event=>handleDown(event,0,0,true)}/>
+                </>}
+              </g>}
+              {boxDrag && <rect {...boxDrag} className="ed-marquee" pointerEvents="none"/>}
+            </svg>
+          )}
+          {(groupScope||isolation)&&<div className="ed-scope-actions">
+            {groupScope&&<Button onClick={()=>{setGroupScope(null);setIsolation(null);choose(null)}}>退出编组</Button>}
+            {isolation&&<Button onClick={()=>setIsolation(null)}>退出隔离</Button>}
+          </div>}
+          {doc && pins.length > 0 && !focusMode && (
+            <div className="ed-hotbar" role="toolbar" aria-label="常用精修形状热栏 1-9">
+              {pins.slice(0, 9).map((id, idx) => {
+                const vec = pinnedPaths[id]
+                const isAct = (tool === 'draw' || tool === 'mask') && word === id
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    className={'ed-hotbar-btn' + (isAct ? ' active' : '')}
+                    disabled={busy}
+                    aria-pressed={isAct}
+                    data-tooltip={`图元 #${id} · 快捷键 ${idx + 1}`}
+                    onClick={() => chooseShape(id)}
+                  >
+                    <ShapePreview id={id} vector={vec} visible={page==='06'}
+                      raster={id===228||id===229||!!pinnedVectors[id]?.coverage}/>
+                    <span className="ed-hotbar-key">{idx + 1}</span>
+                  </button>
+                )
+              })}
+            </div>
+          )}
+          <EditorDock tool={tool} setTool={setTool} bindings={bindings} help={
+            <button type="button" ref={helpButton} aria-label="快捷键速查" aria-haspopup="dialog"
+              aria-expanded={flyout==='help'} data-tooltip={'快捷键速查 · '+keys.help} onClick={()=>toggleFlyout('help')}>
+              <ToolGlyph path="M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20Zm-3-13a3 3 0 1 1 4.6 2.6c-1.1.7-1.6 1.1-1.6 2.4m0 3.5h.01"/>
+            </button>} views={<>
+            {viewToggle('网格吸附','M4 4h16v16H4zM4 12h16M12 4v16',grid,()=>setGrid(!grid))}
+            {viewToggle('对称中轴','M12 2v20M9 6l-6 6 6 6m6-12 6 6-6 6',sym,()=>setSym(!sym))}
+            {viewToggle('底图置顶半透明','M4 9h16v11H4zM12 2v9m-4-5 4-4 4 4',refTop&&refShown,()=>{setRefTop(!(refTop&&refShown));setReferenceVisible(true)},!refPic)}
+            {viewToggle('透视原图 (按住 \\ 瞬切)','M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Zm10-3a3 3 0 1 0 0 6 3 3 0 0 0 0-6Z',stickyPeek,()=>setStickyPeek(!stickyPeek),!refPic)}
+            {viewToggle('差异查错 (Difference)','M13 5a8 8 0 1 0 0 14M11 5a8 8 0 1 1 0 14m1-14v14',difference&&refShown,()=>{setDifference(!(difference&&refShown));setReferenceVisible(true)},!refPic)}
+          </>}/>
+        </div>
+        {revisionError && (
+          <div role="alert" className="fl-ed-note">
+            {revisionError}
+          </div>
+        )}
+        {conflict && (
+          <div className="fl-ed-note">
+            <span className="fl-help-label">版本冲突 <Info text="本机草稿仍在，可将草稿另存至最新文档或采用服务版本。" /></span>
+            <Button
+              onClick={() =>
+                void perform(async () => {
+                  await saveCurrent(true)
+                  notify('已将草稿保存至最新文档')
+                })
+              }
+            >
+              将草稿保存到新版本
+            </Button>
+            <Button onClick={() => void load({ document: doc?.id })}>
+              采用服务版本
+            </Button>
+          </div>
+        )}
+        {sourceConflict && (
+          <div className="fl-ed-note">
+            <span className="fl-help-label">来源已更新 <Info text="当前修改仍保存在编辑文档中。" /></span>
+            <Button
+              onClick={() => selectSource({ document: sourceConflict.id })}
+            >
+              打开最新来源
+            </Button>
+            <Button onClick={() => setPublish(true)}>独立导出当前修改</Button>
+          </div>
+        )}
+      </section>
+      <aside className="panel ed-right" hidden={focusMode}>
+        <div className="ed-right-properties">
+        {(tool==='draw'||tool==='mask')&&<fieldset className="ctrl-card ed-compact-card">
+          <span className="ctrl-label">落笔变换</span>
+          <div className="prop-2col">
+            <label className="prop-field">旋转
+              <Num value={brushAngle} disabled={busy} wheelStep={1}
+                onChange={value=>setBrushAngle(((value%360)+360)%360)}/>
+            </label>
+            <label className="prop-field">斜切
+              <Num value={brushShear} disabled={busy} wheelStep={.05}
+                onChange={value=>setBrushShear(clamp(value,-8,8))}/>
+            </label>
+          </div>
+        </fieldset>}
+        {!n||tool==='reference'?<>
+          <div className="section-head"><span className="section-title">画布与参考底图</span></div>
+          <section className="ctrl-card ed-compact-card">
+            <div className="ed-reference-actions">
+              <Button onClick={()=>refInput.current?.click()}>导入底图</Button>
+              <Button disabled={!refPic} onClick={()=>{setReferencePose({x:0,y:0,scale:1});touchReference()}}>重置对位</Button>
+              <Button disabled={!refPic} onClick={()=>{
+                referenceTicket.current++
+                loadingReference.current=false
+                referenceAsset.current={mode:'none'}
+                if(activeRef.current)URL.revokeObjectURL(activeRef.current)
+                activeRef.current='';setRefPic('');setRefTop(false);setDifference(false);setStickyPeek(false)
+                touchReference()
+              }}>移除</Button>
+            </div>
+            <div className="ed-reference-opacity">
+              <label className="ed-range-label">透明度
+                <Range aria-label="参考底图透明度" disabled={!refPic} min="0" max="100" value={refAlpha}
+                  onChange={event=>changeReferenceOpacity(+event.target.value)}/>
+              </label>
+              <output className="dot-num">{refAlpha}%</output>
+              <SliderReset dirty={refAlpha !== 30} disabled={!refPic} onReset={() => changeReferenceOpacity(30)} />
+            </div>
+          </section>
+          <section className="ctrl-card ed-compact-card ed-default-pen">
+            <span className="ctrl-label">落笔默认色</span>
+            <ColorPanel value={pen} apply={applyPenColor} replace={null}
+              screen={()=>screenPicker(applyPenColor)} palettes={paintPalettes}/>
+          </section>
+          {doc && (
+            <ColorClusterPanel
+              layers={model.layers}
+              selectedPaths={[]}
+              disabled={busy}
+              onSelectCluster={selectClusterPaths}
+              onApplyShift={applyClusterShift}
+            />
+          )}
+        </>:<>
+          <div className="section-head ed-properties-head">
+            <span className="section-title">图层属性</span><span className="section-meta" data-tooltip={label(n)}>{label(n)}</span>
+          </div>
+          <fieldset className="ctrl-card ed-compact-card" disabled={transformLocked||busy}>
+            <span className="ctrl-label">对齐与镜像</span>
+            <div className="ed-compact-align" aria-label="对齐与镜像">
+              {alignments.map(([dir,name,key,path])=><button type="button" className="ed-icon-action" key={dir}
+                aria-label={name} data-tooltip={name+' · Alt+'+key.toUpperCase()} onClick={()=>align(dir)}><ToolGlyph path={path}/></button>)}
+              <button type="button" className="ed-icon-action" aria-label="水平翻转" data-tooltip={'水平翻转 · '+keys.flipH}
+                onClick={()=>reflect('x')}><ToolGlyph path="M12 3v18M9 6l-6 12h6zm6 0 6 12h-6z"/></button>
+              <button type="button" className="ed-icon-action" aria-label="垂直翻转" data-tooltip={'垂直翻转 · '+keys.flipV}
+                onClick={()=>reflect('y')}><ToolGlyph path="M3 12h18M6 9l12-6v6zm0 6 12 6v-6z"/></button>
+              <button type="button" className="ed-icon-action" aria-label="镜像复制" data-tooltip={'镜像复制 · '+keys.mirror}
+                onClick={()=>duplicate(true)}><ToolGlyph path="M12 3v18M3 7h6v10H3zm12 0h6v10h-6z"/></button>
+            </div>
+          </fieldset>
+          <fieldset disabled={transformLocked||busy} className="ctrl-card ed-compact-card">
+            <div className="ed-property-title">
+              <span className="ctrl-label">变换</span>
+              <button type="button" className="ed-icon-action"
+                aria-label={compactTransform?'展开精确变换':'收起高级变换'} aria-expanded={!compactTransform}
+                data-tooltip={compactTransform?'展开精确变换':'收起高级变换'}
+                onClick={()=>{
+                  persist('editor.compactTransform',!compactTransform)
+                  setCompactTransform(!compactTransform)
+                }}>
+                <ToolGlyph path={compactTransform?'M5 9l7 7 7-7':'M5 15l7-7 7 7'}/>
+              </button>
+              <button type="button" className="ed-icon-action" aria-label="锁定比例" aria-pressed={aspect}
+                data-tooltip="锁定比例" onClick={()=>setAspect(!aspect)}>
+                <ToolGlyph path={aspect?'M10 8l2-2a4 4 0 0 1 6 6l-2 2m-2 2-2 2a4 4 0 0 1-6-6l2-2m1 5 6-6':'M13 6l1-1a4 4 0 0 1 6 6l-1 1M5 13l-1 1a4 4 0 0 0 6 6l1-1M4 4l16 16'}/>
+              </button>
+            </div>
+            <div className="prop-2col">
+              {numericProps.filter(k=>!compactTransform||k==='x'||k==='y'||k==='rot').map(k=><label key={(model.selected??[]).join('.')+k} className="prop-field">
+                <span className="ed-scrub-label" data-prop={k} onClick={event=>event.preventDefault()}
+                  onPointerDown={event=>scrubDown(event,k)} onPointerMove={scrubMove}
+                  onPointerUp={scrubFinish} onPointerCancel={scrubFinish} onLostPointerCapture={scrubFinish}>{k.toUpperCase()}</span>
+                <Num value={scrub.current?.field===k&&scrubValue!==null?scrubValue:Number(n[k]??0)}
+                  disabled={transformLocked||busy} wheelStep={scrubStep[k]} onChange={value=>modify({[k]:value})}/>
+              </label>)}
+            </div>
+          </fieldset>
+          <fieldset className="ctrl-card ed-compact-card" disabled={transformLocked||busy}>
+            <span className="ctrl-label">外观与填充</span>
+            <ColorPanel value={replaceColor?rgbHex(replaceColor):leaf?n.color:pen} opacity={activeAlpha}
+              apply={applyColor} replace={replaceColor} setReplace={setReplaceColor} screen={screenPicker}
+              palettes={[{title:'选区色板',colors:selectionPalette,selection:true},...paintPalettes]}/>
+            <div className="ed-appearance-foot">
+              <label className="ed-range-label">透明度
+                <Range aria-label="透明度" min="0" max="255" value={activeAlpha} onChange={event=>changeOpacity(+event.target.value)}/>
+              </label>
+              <SliderReset dirty={activeAlpha !== 255} onReset={() => changeOpacity(255)} />
+              <label className="ed-mask-control">蒙版
+                <button type="button" className={'switch'+(n.is_mask?' on':'')} disabled={!leaf} role="switch"
+                  aria-label="蒙版挖孔" data-tooltip="蒙版挖孔" aria-checked={!!n.is_mask} onClick={()=>modify({is_mask:!n.is_mask})}/>
+              </label>
+            </div>
+          </fieldset>
+          {doc && (
+            <ColorClusterPanel
+              layers={model.layers}
+              selectedPaths={selections(model)}
+              disabled={busy}
+              onSelectCluster={selectClusterPaths}
+              onApplyShift={applyClusterShift}
+            />
+          )}
+          {refPic&&<label className="ed-reference-mini ctrl-card">底图透明度
+            <Range aria-label="底图透明度" min="0" max="100" value={refAlpha}
+              onChange={event=>changeReferenceOpacity(+event.target.value)}/>
+            <SliderReset dirty={refAlpha !== 30} onReset={() => changeReferenceOpacity(30)} />
+          </label>}
+        </>}
+        </div>
+        <section className="ed-right-shapes" aria-label="原生图元">
+          <div className="section-head"><span className="section-title">原生图元</span></div>
+          {shapeBank}
+        </section>
+      </aside>
+      <input type="file" accept="image/*" hidden ref={refInput}
+        onChange={event=>{pickReference(event.target.files?.[0]);event.target.value=''}}/>
+      {hint&&createPortal(<div className="ed-pointer-badge dot-num"
+        style={{left:Math.min(window.innerWidth-118,hint.at.x+13),top:Math.min(window.innerHeight-32,hint.at.y+15)}}>{hint.text}</div>,document.body)}
+      {loupe&&createPortal(<div className="ed-pointer-badge ed-loupe"
+        style={{left:Math.min(window.innerWidth-95,loupe.at.x+18),top:Math.min(window.innerHeight-110,loupe.at.y+16)}}>
+        <div>{loupe.pixels.map((px,i)=><i key={i} style={{background:px}}/>)}</div>
+        <span className="dot-num">{colorHex(loupe.rgb).toUpperCase()}</span>
+      </div>,document.body)}
+      {insertMenu&&page==='06'&&createPortal(<div className="fl-ed-scrim" onClick={()=>setInsertMenu(false)}>
+        <div className="panel fl-ed-modal" role="dialog" aria-modal="true" aria-label="插入图组" onClick={e=>e.stopPropagation()}>
+          <div className="section-head"><span className="section-title">插入图组</span><Button onClick={()=>setInsertMenu(false)}>关闭</Button></div>
+          <div className="fl-ed-actions">
+            <Button onClick={()=>importLocal(true)}>本地 C_group</Button>
+            <Button onClick={()=>{setInsertMenu(false);pickLibraryGroups(true)}}>贴图库</Button>
+          </div>
+          {insertJobs.length>0&&<div className="ed-insert-jobs"><span className="ctrl-label">04 已生成</span>
+            {insertJobs.map(job=><Button key={job.id} onClick={()=>{setInsertMenu(false);void insertGroup({kind:'module_c',job:job.id})}}>
+              {job.row.uiLabel||job.id.slice(0,8)} · {job.row.result.layers} 层
+            </Button>)}
+          </div>}
+        </div>
+      </div>,document.body)}
+      {context&&page==='06'&&<ContextMenu anchor={context.anchor}
+        label={context.kind==='layer'?'图层操作':'画布操作'} close={closeContext}
+        groups={context.kind==='picking'?[]:context.kind==='layer'?layerMenu:canvasMenu}
+        footer={context.kind==='layer'&&<label className="ed-menu-tolerance">近色容差 <Range min="0" max="80"
+          aria-label="近色容差" value={colorTolerance} onChange={e=>setColorTolerance(+e.target.value)}/><kbd>{colorTolerance}</kbd></label>}>
+        {context.kind==='picking'&&<div className="ed-menu-status" role="status">正在查找图层…</div>}
+        {context.error&&<div className="ed-menu-status" role="alert">{context.error}</div>}
+        {context.kind==='layer'&&(context.hits?.length??0)>1&&<div className="ed-menu-group">
+          <button type="button" role="menuitem" aria-expanded={expandedHitList}
+            onClick={()=>setExpandedHitList(open=>!open)} onKeyDown={e=>{
+              if(e.key==='ArrowRight'||e.key==='ArrowLeft'){e.preventDefault();setExpandedHitList(e.key==='ArrowRight')}
+            }}>
+            <span>选择下方图层 ({context.hits!.length})</span>
+            <ToolGlyph path={expandedHitList?'m7 10 5 5 5-5':'m10 7 5 5-5 5'}/>
+          </button>
+          {expandedHitList&&<div role="group" className="ed-hit-list" aria-label="鼠标下的图层" onPointerLeave={()=>setHovered(null)}>
+            {context.hits?.slice(0, 10).map(({path,ordinal})=>{
+              const node=lookup(model.layers,path)
+              return node&&<div className="ed-hit-row" key={path.join('.')} onPointerEnter={()=>setHovered(path)}>
+                <button type="button" className="ed-hit-main" role="menuitem"
+                  aria-label={'第 '+ordinal+' 层 '+label(node)} onClick={()=>{setHovered(null);selectCanvasHit(path)}}>
+                  <LayerSilhouette node={node} catalog={catalog} vector={vectors[node.type]?.d}
+                    soft={vectors[node.type]?.coverage?vectorPrefix+'-soft-'+node.type:undefined}/><span>{label(node)}</span><kbd>#{ordinal}</kbd>
+                </button>
+                <button type="button" className="ed-hit-quick" aria-label={node.hidden?'显示图层':'隐藏图层'}
+                  data-tooltip={node.hidden?'显示':'隐藏'} onClick={()=>{editRow(path,{hidden:!node.hidden})}}>
+                  <ToolGlyph path={node.hidden?'M3 3l18 18M10.6 10.6a2 2 0 0 0 2.8 2.8M9.9 5.1A10 10 0 0 1 22 12s-1.5 2.7-4.1 4.4M6.6 6.6C4 8.3 2 12 2 12s3.5 6 10 6c1.5 0 2.9-.3 4.2-.8':'M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Zm10-3a3 3 0 1 0 0 6 3 3 0 0 0 0-6Z'}/>
+                </button>
+                <button type="button" className="ed-hit-quick danger" aria-label="删除该层"
+                  data-tooltip="一键删除" onClick={()=>deleteSpecificLayer(path)}>
+                  <ToolGlyph path="M6 6l12 12M18 6 6 18"/>
+                </button>
+              </div>
+            })}
+          </div>}
+        </div>}
+      </ContextMenu>}
+      {zoomRect&&page==='06'&&<ContextMenu anchor={{x:zoomRect.right,y:zoomRect.bottom+5,fromRight:true,trigger:zoomButton.current}}
+        label="画布缩放" close={()=>setFlyout(null)} groups={zoomMenu}/>}
+      {helpRect&&page==='06'&&<ShortcutHelp anchor={{x:helpRect.right,y:helpRect.top-8,fromRight:true,above:true,trigger:helpButton.current}}
+        close={()=>setFlyout(null)} bindings={bindings} onChange={(key,chord)=>{
+          const next={...bindings}
+          if(chord)next[key]=chord
+          else delete next[key]
+          setBindings(next);persist('editor.keyBindings',next)
+        }}/>}
+      {(publish || pending || (sessionDraft && page === '06')) && createPortal(
+        <div className="fl-ed-scrim">
+          <div
+            ref={saveDialog}
+            className="panel fl-ed-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={sessionDraft ? '恢复未保存的贴图' : pendingSplitReference ? '裁切参考底图' : pending ? '切换文档' : '导出与采用'}
+          >
+            {sessionDraft ? (
+              <>
+                <div className="section-title">恢复未保存的贴图？</div>
+                {revisionError && <div className="fl-ed-note" role="alert">{revisionError}</div>}
+                <div className="fl-ed-actions">
+                  <Button disabled={switchingDocument} onClick={() => void chooseSessionDraft(true)}>恢复贴图</Button>
+                  <Button disabled={switchingDocument} onClick={() => void chooseSessionDraft(false)}>舍弃草稿</Button>
+                </div>
+              </>
+            ) : pending ? (
+              <>
+                <div className="section-title">{pendingSplitReference ? '裁切参考底图' :
+                  doc?.binding?.kind === 'project_face' ? '保存工程和车面编辑稿？' : '保存当前贴图？'}</div>
+                {pendingSplitReference && <p className="section-meta">
+                  {referenceAsset.current.mode === 'none' ? '可加入当前文档，或打开独立参考草稿。' :
+                    '替换底图会保留当前文档的图层和未保存编辑。'}
+                </p>}
+                {(!pendingSplitReference || dirty || doc?.temporary) &&
+                  <label className="fl-ed-field">
+                    {doc?.binding?.kind === 'project_face' ? '工程名称' : '贴图名称'}
+                    <input className="text-input" value={pendingName} maxLength={100} disabled={switchingDocument}
+                      onChange={event => setPendingName(event.target.value)} />
+                  </label>}
+                <div className="fl-ed-actions">
+                  {pendingSplitReference && <Button disabled={busy || switchingDocument} onClick={() => void attachSplitReference()}>
+                    {referenceAsset.current.mode === 'none' ? '用于当前文档' : '替换当前底图'}
+                  </Button>}
+                  {pendingSplitReference && !dirty && !doc?.temporary
+                    ? <Button disabled={busy || switchingDocument} onClick={() => void load(pending)}>打开独立参考草稿</Button>
+                    : <>
+                      <Button disabled={busy || switchingDocument} onClick={() => void finishDocumentSwitch(true)}>
+                        保存并切换
+                      </Button>
+                      <Button disabled={busy || switchingDocument} onClick={() => void finishDocumentSwitch(false)}>
+                        放弃草稿并切换
+                      </Button>
+                    </>}
+                  <Button disabled={busy || switchingDocument} onClick={() => setPending(null)}>取消</Button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="section-head">
+                  <span className="section-title">导出与采用</span>
+                  <Button onClick={() => setPublish(false)}>关闭</Button>
+                </div>
+                <label className="fl-ed-field">
+                  容器名称
+                  <input
+                    data-modal-initial-focus
+                    className="text-input"
+                    value={name}
+                    onChange={(e) => {
+                      setName(e.target.value)
+                      setNameError('')
+                    }}
+                  />
+                </label>
+                <label className="fl-ed-field">
+                  导出格式
+                  <SelectMenu aria-label="导出文件格式" value={exportFormat} disabled={busy} onValueChange={setExportFormat}>
+                    <Choice value="json">{EXPORT_FORMAT_LABELS.json.menu}</Choice>
+                    <Choice value="svg">{EXPORT_FORMAT_LABELS.svg.menu}</Choice>
+                    <Choice value="zip">{EXPORT_FORMAT_LABELS.zip.menu}</Choice>
+                  </SelectMenu>
+                </label>
+                <span className="section-meta">{count} 层 · {name.length}/11</span>
+                {(nameError || revisionError || count < 3) && (
+                  <div className="fl-ed-note">
+                    {nameError ||
+                      revisionError ||
+                      '导出至少需要 3 层'}
+                  </div>
+                )}
+                <div className="fl-ed-actions">
+                  <Button
+                    disabled={busy || conflict || count < 3 || !validName(name)}
+                    onClick={() => void deliver(false)}
+                  >
+                    {EXPORT_FORMAT_LABELS[exportFormat].button}
+                  </Button>
+                  {(doc?.source_kind === 'project_face' ||
+                    doc?.source_kind === 'module_c') && (
+                    <button
+                      disabled={
+                        busy || conflict || count < 3 || !validName(name)
+                      }
+                      className="btn-primary"
+                      onClick={() => void deliver(true)}
+                    >
+                      {doc?.source_kind === 'project_face'
+                        ? '采用到' + ({ left: '左车身', right: '右车身', front: '前部', rear: '后部', top_rear: '车顶' } as Data)[doc.binding.side]
+                        : '采用到车标成品'}
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        </div>, document.body
+      )}
+    </div>
+  )
+}
+function Num({
+  value,
+  onChange,
+  disabled,
+  wheelStep,
+}: {
+  value: number
+  onChange: (n: number) => void
+  disabled: boolean
+  wheelStep: number
+}) {
+  const [draft, setDraft] = useState(String(value))
+  const field=useRef<HTMLInputElement>(null)
+  const latest=useRef({value,draft,onChange,disabled,wheelStep})
+  latest.current={value,draft,onChange,disabled,wheelStep}
+  useEffect(()=>{
+    const control=field.current!
+    function wheel(event:WheelEvent){
+      if(document.activeElement!==control||latest.current.disabled||!event.deltaY)return
+      event.preventDefault();event.stopPropagation()
+      const state=latest.current,current=state.draft.trim()?Number(state.draft):state.value
+      const amount=wheelSteps(event)*state.wheelStep*(event.shiftKey?10:1)*(event.altKey ? .1 : 1)
+      const next=Math.round(clamp((Number.isFinite(current)?current:state.value)-amount,-1e7,1e7)*1e5)/1e5
+      latest.current.draft=String(next)
+      setDraft(String(next));state.onChange(next)
+    }
+    control.addEventListener('wheel',wheel,{passive:false})
+    return ()=>control.removeEventListener('wheel',wheel)
+  },[])
+  useEffect(() => setDraft(String(Number(value.toFixed(5)))), [value])
+  function commit() {
+    const v = Number(draft)
+    if (draft.trim() && Number.isFinite(v) && Math.abs(v) <= 1e7) {
+      if (v !== value) onChange(v)
+    } else setDraft(String(value))
+  }
+  return (
+    <input
+      ref={field}
+      className="num-input"
+      type="number"
+      disabled={disabled}
+      value={draft}
+      step="any"
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={commit}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') e.currentTarget.blur()
+      }}
+    />
+  )
+}

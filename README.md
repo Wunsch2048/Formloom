@@ -98,3 +98,14 @@ Windows 安装包内含当前版本的应用核心。首次安装或解压到新
 - **原创与版权尊重**：请仅导入你本人创作、已获授权或允许非商业使用的素材，尊重画师与原作者权益，切勿将机绘生成结果冒充纯手绘作品。
 - **非官方声明**：本项目为独立第三方辅助工具，与 Playground Games、Turn 10 Studios、Xbox 及 Microsoft 无任何隶属或官方合作关系；本仓库与发布包不内置、不分发任何游戏本体资产、车模或他人涂装。
 - **第三方开源组件**：随包分发的第三方开源组件、字体与运行库（包括 Sarasa Gothic、Doto、DeepGHS、IS-Net、SAM 2.1、CPython、CUDA Runtime、MSVC Redistributable、WebView2 等）许可证与版权声明详见 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)。
+
+
+## 开源范围与核心引擎说明
+
+本仓库采用 **客户端开源 + 核心引擎闭源分发（Open-Core）** 模式：
+
+- **公开源码部分（本仓库）**：
+  - `desktop/`：织形桌面客户端全部源码（React + TypeScript 界面、WebGL 启动视觉、06 离线矢量编辑器界面与 Tauri Rust 本地桥接层），公开可供社区自由审计（验证零内存注入、不模拟键鼠、不上传用户隐私与原图）及提交反馈或改进。
+  - `tools/portable-first-run/`：Windows 首次安装向导、并行升级向导与运行环境修复器源码，公开校验与下载逻辑。
+- **闭源预编译部分（通过 GitHub Releases 免费分发）**：
+  - 核心 CUDA 矢量求解引擎、3D 车壳投影与排雷算法核心及本地后端服务以预编译组件包形式随 Release 免费提供个人非商用使用，不公开引擎源码。

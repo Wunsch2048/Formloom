@@ -1,0 +1,2096 @@
+import { Choice, Info, Range, SelectMenu, SliderReset } from './controls'
+import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import { api, blobUrl, bytes } from './api'
+import { prepareArtwork, useImageDrop } from './imageDrop'
+import { activeJob, persist, recall, useApp } from './store'
+import { Seg } from './ui'
+import { CountUp, ShinyText, triggerClickSpark } from './motion/MotionPrimitives'
+import { FuseButton, LoadingIndicator, StatusMark, ThoughtLine, type MicroStatus } from './motion/MicroPrimitives'
+import type { Data, Side } from './types'
+import { Scene, useScene, sideNames } from './Scene'
+import { appearanceKey } from './Appearance'
+import { ResourceImage, useImage } from './sceneAssets'
+import { useArtImage } from './artTools'
+import { EffectsPanel, useFaceEffects } from './Artwork'
+import { faceLimit, initialFaceBudget, recommendedFaceBudget } from './faceBudget'
+import { flushFaceEffects } from './effectQueue'
+import { useReplay } from './useReplay'
+import { PortraitPatch } from './PortraitPatch'
+import { refreshSplitDelivery } from './studioTasks'
+import { fitArtworkWidth, placementFrame } from './studioPlacement'
+import './studio.css'
+export { Garage } from './Garage'
+export { StudioTasks } from './studioTasks'
+
+type Placement = {
+  center_x: number
+  center_y: number
+  width: number
+  rotation_deg: number
+  flip_x: boolean
+}
+const appliedPlacementFrame = { width: placementFrame.width * 3, height: placementFrame.height * 3 }
+
+function AppearanceOcclusion({ path }: { path: string }) {
+  const [mask, setMask] = useState('')
+  const [failed, setFailed] = useState(false)
+  const [attempt, setAttempt] = useState(0)
+  useEffect(() => {
+    let live = true
+    let url = ''
+    setMask('')
+    setFailed(false)
+    bytes(path).then(data => {
+      if (!live) return
+      url = blobUrl(data, 'image/png')
+      setMask(url)
+    }).catch(() => { if (live) setFailed(true) })
+    return () => {
+      live = false
+      if (url) URL.revokeObjectURL(url)
+    }
+  }, [path, attempt])
+  return <>
+    {mask && <div className="appearance-occlusion" aria-hidden="true" style={{maskImage:'url(' + mask + ')'}} />}
+    <span className="appearance-occlusion-key" role="status">
+      {mask ? '斜纹为不可贴区' : failed ? <>未显示不可贴区 <button type="button" className="btn-secondary btn-compact"
+        onClick={() => setAttempt(n => n + 1)}>重试</button></> : '正在读取遮挡…'}
+    </span>
+  </>
+}
+
+function drawPlacement(canvas: HTMLCanvasElement, source: HTMLImageElement, pose: Placement,
+  backing?: { image: HTMLImageElement; frame: Data }) {
+  const ctx = canvas.getContext('2d')
+  if (!ctx || !source.naturalWidth) return
+  const { width, height } = canvas
+  const scale = width * pose.width / source.naturalWidth
+  ctx.clearRect(0, 0, width, height)
+  ctx.save()
+  ctx.translate(pose.center_x * width, pose.center_y * height)
+  ctx.rotate(pose.rotation_deg * Math.PI / 180)
+  ctx.scale(pose.flip_x ? -scale : scale, scale)
+  if (backing) {
+    const [left, top, right, bottom] = backing.frame.alpha_bounds
+    const [w, h] = backing.frame.scaled_size
+    const [x, y] = backing.frame.offset
+    const sx = (right - left) / w, sy = (bottom - top) / h
+    const [ww, wh] = backing.frame.working_size
+    const padX = (backing.image.naturalWidth - ww) / 2
+    const padY = (backing.image.naturalHeight - wh) / 2
+    ctx.drawImage(backing.image, left - (x + padX) * sx - source.naturalWidth / 2,
+      top - (y + padY) * sy - source.naturalHeight / 2, backing.image.naturalWidth * sx, backing.image.naturalHeight * sy)
+  }
+  ctx.drawImage(source, -source.naturalWidth / 2, -source.naturalHeight / 2)
+  ctx.restore()
+}
+const basePlacement: Placement = {
+  center_x: 0.5,
+  center_y: 0.5,
+  width: 1,
+  rotation_deg: 0,
+  flip_x: false,
+}
+
+function poseWidthFromSlider(value: number, max: number) {
+  return Math.round(100 * (value <= 70 ? 0.1 + value / 100 : 0.8 + (value - 70) * (max - 0.8) / 30)) / 100
+}
+
+function poseWidthToSlider(width: number, max: number) {
+  return width <= 0.8 ? (width - 0.1) * 100 : 70 + (width - 0.8) * 30 / (max - 0.8)
+}
+
+function splitPreviewRegistration(spec?: Data) {
+  const atlas = spec?.atlas_size_px, bounds = spec?.alpha_bounds_xyxy
+  const work = spec?.working_size_px, scaled = spec?.scaled_size_px, offset = spec?.working_offset_xy
+  if (!atlas || !bounds || !work || !scaled || !offset) return undefined
+  const [aw, ah] = atlas, [ww, wh] = work, [sw, sh] = scaled, [ox, oy] = offset
+  const [x0, y0, x1, y1] = bounds
+  const width = (x1 - x0) / aw, height = (y1 - y0) / ah
+  const left = (spec?.working_flip_x ? aw - x1 : x0) / aw
+  const top = (spec?.working_flip_y ? ah - y1 : y0) / ah
+  const percent = (n: number) => `${100 * n}%`
+  const leftInset = spec?.working_flip_x ? ww - ox - sw : ox
+  const topInset = spec?.working_flip_y ? wh - oy - sh : oy
+  return {
+    aspect: aw / ah,
+    pose: undefined,
+    bounds: { left: percent(left), top: percent(top), width: percent(width), height: percent(height) },
+    picture: { left: percent(-leftInset / sw), top: percent(-topInset / sh), width: percent(ww / sw), height: percent(wh / sh) },
+  }
+}
+
+function ordinaryPreviewRegistration(frame: Data | undefined, pose: Placement) {
+  if (!frame?.alpha_bounds || !frame.scaled_size || !frame.offset || !frame.working_size || !frame.original_size) return undefined
+  const [width, height] = frame.original_size, [sw, sh] = frame.scaled_size
+  const [ww, wh] = frame.working_size, [ox, oy] = frame.offset
+  const [x0, y0, x1, y1] = frame.alpha_bounds
+  const percent = (n: number) => `${100 * n}%`
+  return {
+    aspect: placementFrame.width / placementFrame.height,
+    pose: {
+      left: percent(pose.center_x), top: percent(pose.center_y), width: percent(pose.width),
+      height: percent(pose.width * height / width * placementFrame.width / placementFrame.height),
+      transform: `translate(-50%, -50%) rotate(${pose.rotation_deg}deg) scaleX(${pose.flip_x ? -1 : 1})`,
+    },
+    bounds: { left: percent(x0 / width), top: percent(y0 / height), width: percent((x1 - x0) / width), height: percent((y1 - y0) / height) },
+    picture: { left: percent(-ox / sw), top: percent(-oy / sh), width: percent(ww / sw), height: percent(wh / sh) },
+  }
+}
+
+type LivePreviewMeta = {
+  seq: number
+  step: number
+  total_steps: number
+  stage: string
+  elapsed_sec?: number
+  eta_sec?: number | null
+}
+
+function formatLiveEta(sec?: number | null) {
+  if (sec == null || !Number.isFinite(sec) || sec <= 0) return ''
+  const total = Math.ceil(sec)
+  const h = Math.floor(total / 3600)
+  const m = Math.floor((total % 3600) / 60)
+  const s = total % 60
+  return h > 0
+    ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+    : `${m}:${String(s).padStart(2, '0')}`
+}
+
+function useLivePreview(jobId?: string, enabled?: boolean) {
+  const [state, setState] = useState<{ url?: string; meta?: LivePreviewMeta }>({})
+  const prevUrl = useRef<string | undefined>(undefined)
+
+  useEffect(() => {
+    if (!jobId || !enabled) {
+      if (prevUrl.current) {
+        URL.revokeObjectURL(prevUrl.current)
+        prevUrl.current = undefined
+      }
+      setState({})
+      return
+    }
+    let alive = true
+    let lastSeq = -1
+    let timer: number | undefined
+
+    const tick = async () => {
+      if (!alive) return
+      if (!document.hidden) {
+        try {
+          const status = await api<Data>('/jobs/' + jobId + '/live-status')
+          if (!alive) return
+          if (status?.available && typeof status.seq === 'number' && status.seq !== lastSeq) {
+            const raw = await bytes('/jobs/' + jobId + '/live-preview?seq=' + status.seq)
+            if (!alive) return
+            const nextUrl = blobUrl(raw, 'image/webp')
+            const img = new Image()
+            img.src = nextUrl
+            try {
+              await img.decode()
+            } catch {
+              /* Use blob URL even if decode rejects on fast swap */
+            }
+            if (!alive) {
+              URL.revokeObjectURL(nextUrl)
+              return
+            }
+            const old = prevUrl.current
+            prevUrl.current = nextUrl
+            lastSeq = status.seq
+            setState({
+              url: nextUrl,
+              meta: {
+                seq: status.seq,
+                step: Number(status.step || 0),
+                total_steps: Number(status.total_steps || 0),
+                stage: String(status.stage || ''),
+                elapsed_sec: typeof status.elapsed_sec === 'number' ? status.elapsed_sec : undefined,
+                eta_sec: typeof status.eta_sec === 'number' ? status.eta_sec : null,
+              },
+            })
+            if (old) window.setTimeout(() => URL.revokeObjectURL(old), 200)
+          }
+        } catch {
+          /* Ignore transient polling errors while frame updates */
+        }
+      }
+      if (alive) timer = window.setTimeout(tick, 1000)
+    }
+
+    const onVisibility = () => {
+      if (!document.hidden && alive) {
+        if (timer != null) window.clearTimeout(timer)
+        void tick()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    void tick()
+    return () => {
+      alive = false
+      document.removeEventListener('visibilitychange', onVisibility)
+      if (timer != null) window.clearTimeout(timer)
+      if (prevUrl.current) {
+        URL.revokeObjectURL(prevUrl.current)
+        prevUrl.current = undefined
+      }
+    }
+  }, [jobId, enabled])
+
+  return state
+}
+const opts = (v: string[][]) => v.map(([value, label]) => ({ value, label }))
+const replayDots = [
+  1, 1, 2, 2, 3, 2, 3, 4, 3, 2, 3, 4, 5, 4, 3, 2,
+  3, 4, 3, 2, 3, 4, 5, 4, 5, 4, 3, 2, 3, 4, 3, 2,
+  3, 4, 5, 4, 3, 2, 3, 4, 3, 2, 3, 2, 2, 2, 1, 1,
+]
+const paintPresets = [800, 1000, 1500, 2000, 2500]
+const paintHistoryKey = 'paint-budget-history'
+const paintHistoryLimit = 7
+const recentPaintBudgets = (values: unknown[]) =>
+  [...new Set(values.filter((n): n is number =>
+    typeof n === 'number' && Number.isInteger(n) && n >= 3 && n <= 3000 &&
+    !paintPresets.includes(n),
+  ))].slice(0, paintHistoryLimit)
+const clamp = (x: number, low: number, high: number) =>
+  Math.max(low, Math.min(x, high))
+const imagePath = (id?: string) =>
+  id ? '/artwork/' + id + '/image' : undefined
+const states: Record<string, string> = {
+  queued: '已入队',
+  running: '生成中',
+  complete: '已完成',
+  cancelled: '已中止',
+  failed: '生成失败',
+  interrupted: '任务中断',
+}
+function Switch({
+  label,
+  on,
+  disabled = false,
+  change,
+  title,
+}: {
+  label: string
+  on: boolean
+  disabled?: boolean
+  change: () => void
+  title?: string
+}) {
+  return (
+    <div className="toggle-row">
+      <span className="ctrl-label fl-help-label">{label}{title && <Info text={title} />}</span>
+      <button
+        type="button"
+        className="switch"
+        role="switch"
+        aria-label={label}
+        aria-checked={on}
+        disabled={disabled}
+        onClick={change}
+      />
+    </div>
+  )
+}
+function Slot({
+  side,
+  face,
+  splitLayers = 0,
+  active,
+  safe,
+  onClick,
+}: {
+  side: Side
+  face: Data
+  splitLayers?: number
+  active: boolean
+  safe: number
+  onClick: () => void
+}) {
+  const available = Math.min(safe, faceLimit(side)),
+    used =
+      (face.accepted?.editor_artifact?.layers ??
+        ((face.accepted?.layers || splitLayers || 0) + (face.backing?.layers || 0))) +
+      (face.occupied_layers || 0) +
+      (face.marks || []).reduce(
+        (n: number, m: Data) => n + Number(m.layers || 0),
+        0,
+      )
+  return (
+    <button
+      className={'face-item' + (active ? ' active' : '')}
+      onClick={onClick}
+      aria-pressed={active}
+    >
+      <span className="face-thumb">
+        {face.artwork_revision ? (
+          <ResourceImage path={imagePath(face.artwork_revision)} />
+        ) : face.asset_id ? (
+          '●'
+        ) : (
+          '+'
+        )}
+      </span>
+      <span className="face-info">
+        <span className="face-name">{sideNames[side]}</span>
+        <span className="face-sub">
+          <span className="dot-num">{used}</span> / {available}
+        </span>
+        <span className="face-mini-bar">
+          <span
+            style={{ width: Math.min(100, (100 * used) / available) + '%' }}
+          />
+        </span>
+      </span>
+      <StatusMark
+        status={face.accepted?.job ? 'complete' : face.asset_id ? 'queued' : 'idle'}
+        size={14}
+      />
+    </button>
+  )
+}
+
+function RunMetrics({
+  id, state, row, events, source, native, readbackStage, liveMeta, budget,
+}: {
+  id?: string
+  state: string
+  row?: Data
+  events: Data[]
+  source?: string
+  native?: string
+  readbackStage?: string
+  liveMeta?: LivePreviewMeta | null
+  budget?: number
+}) {
+  const [timeline, setTimeline] = useState<Data>()
+  const [fit, setFit] = useState<{ source: string; native: string; percent: number }>()
+  useEffect(() => {
+    if (!source || !native) return
+    const worker = new Worker(new URL('./portraitFit.worker.ts', import.meta.url), { type: 'module' })
+    worker.onmessage = ({ data }) => {
+      if (typeof data === 'number' && Number.isFinite(data)) setFit({ source, native, percent: data })
+      worker.terminate()
+    }
+    worker.postMessage({ source, native, isPreview: readbackStage === 'solver_preview' })
+    return () => worker.terminate()
+  }, [source, native, readbackStage])
+  const [now, setNow] = useState(() => Date.now() / 1000)
+  useEffect(() => {
+    if (!id || state !== 'complete') return
+    let active = true
+    api('/jobs/' + id + '/replay/timeline.json')
+      .then((data) => {
+        if (active && data.job_id === id) setTimeline(data)
+      })
+      .catch(() => {})
+    return () => { active = false }
+  }, [id, state])
+  useEffect(() => {
+    if (state !== 'running' || typeof row?.started !== 'number') return
+    setNow(Date.now() / 1000)
+    const timer = window.setInterval(() => setNow(Date.now() / 1000), 1000)
+    return () => window.clearInterval(timer)
+  }, [state, row?.started])
+
+  const currentEvents = events.filter((event) => id && event.job_id === id)
+  let layers: number | undefined
+  let elapsed: number | undefined
+  for (const event of currentEvents) {
+    const count = event.layer_counts?.delivered ?? event.layer_counts?.first ?? event.layer_counts?.active
+    if (Number.isInteger(count) && count >= 0) layers = count
+    if (typeof event.elapsed_sec === 'number') elapsed = event.elapsed_sec
+  }
+  if (id && timeline?.job_id === id && state === 'complete') {
+    layers = timeline.delivered_layers ?? layers
+    elapsed = timeline.elapsed_sec ?? elapsed
+  }
+  if (typeof row?.started === 'number') {
+    if (state === 'running') elapsed = Math.max(elapsed ?? 0, now - row.started)
+    else if (typeof row.ended === 'number') elapsed ??= row.ended - row.started
+  }
+  const seconds = Math.max(0, Math.floor(elapsed ?? 0))
+  const duration = elapsed == null ? '—' : Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0')
+  const percent = fit && source === fit.source && native === fit.native ? fit.percent : undefined
+  const liveEta = state === 'running' ? formatLiveEta(liveMeta?.eta_sec) : ''
+  const hasSteps = state === 'running' && Boolean(liveMeta?.total_steps)
+  return (
+    <div className="metric-panel" role="group" aria-label="生成指标">
+      {hasSteps && (
+        <div className="metric-live-head dot-num">
+          <span>步 {liveMeta?.step ?? 0} / {liveMeta?.total_steps}</span>
+          <span>{liveEta ? `剩余 ${liveEta}` : `已用 ${duration}`}</span>
+        </div>
+      )}
+      <div className="metric-strip">
+        <div className="metric-cell">
+          <div className="dot-num v">
+            {layers != null ? <CountUp value={layers} /> : state === 'running' && budget ? budget : '—'}
+          </div>
+          <div className="k">{state === 'running' && layers == null ? '目标层数' : '层数'}</div>
+        </div>
+        <div className="metric-cell">
+          <div className="dot-num v" data-readback={percent == null ? undefined : readbackStage} data-pixel-match={percent}>
+            {percent == null ? '—' : <CountUp value={percent} decimals={1} suffix="%" />}
+          </div>
+          <div className="k fl-help-label">拟合度 <Info text="与原图对齐后，比较成品的颜色和透明度。"/></div>
+        </div>
+        <div className="metric-cell">
+          <div className="dot-num v">{liveEta || duration}</div>
+          <div className="k">{liveEta ? '预计剩余' : '耗时'}</div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+export function Generation() {
+  const app = useApp()
+  if (app.projectRestoring) {
+    return <div className="panel studio-project-restore">
+      <LoadingIndicator label="正在恢复工程…" />
+    </div>
+  }
+  return <GenerationWorkspace app={app} />
+}
+
+function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
+  const { patch: patchEffects } = useFaceEffects()
+  const {
+    side,
+    setSide,
+    project,
+    settings,
+    faceOptions: o,
+    setFaceOptions,
+    mutateProject,
+    openEditor,
+    trackJob,
+    caps,
+    go,
+    notify,
+  } = app
+  const appearance = appearanceKey(project?.vehicle?.appearance)
+  const scene = useScene(project?.vehicle?.ordinal ? project.id : undefined, side, project?.vehicle?.ordinal, appearance)
+  const [preferManual, setPreferManual] = useState(false)
+  const [shellFailure, setShellFailure] = useState('')
+  useEffect(() => {
+    setShellFailure('')
+    setPreferManual(false)
+  }, [project?.id, project?.vehicle?.ordinal, side, appearance])
+  const face: Data = project?.faces?.[side] || {},
+    identity = (project?.id || '') + '/' + side,
+    faceUrl = '/projects/' + project?.id + '/faces/' + side
+  const [view, setView] = useState('3d'),
+    [tab, setTab] = useState('gen'),
+    [bg, setBg] = useState<string>(() => settings.canvasBg || 'neutral'),
+    [zoom, setZoom] = useState(1),
+    [split, setSplit] = useState(50),
+    [big, setBig] = useState(false)
+  const previousView = useRef(view)
+  useLayoutEffect(() => {
+    if (previousView.current === '3d' && view !== '3d') setZoom(1)
+    previousView.current = view
+  }, [view])
+  const wipePointer = useRef<number | null>(null)
+  function moveWipe(event: ReactPointerEvent<HTMLDivElement>) {
+    const { left, width } = event.currentTarget.getBoundingClientRect()
+    if (width) setSplit(Math.round(clamp((event.clientX - left) / width, 0, 1) * 100))
+  }
+  function releaseWipe(event: ReactPointerEvent<HTMLDivElement>) {
+    if (wipePointer.current !== event.pointerId) return
+    wipePointer.current = null
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId)
+  }
+  useEffect(() => {
+    if (settings.canvasBg) setBg(settings.canvasBg)
+  }, [settings.canvasBg])
+  const [busy, setBusy] = useState(false),
+    lock = useRef(false),
+    [preflight, setPreflight] = useState<{ key: string; face: Data }>(),
+    [original, setOriginal] = useState<string>()
+  const preflightKey = JSON.stringify([project?.id, side, project?.revision])
+  const pre = preflight?.key === preflightKey ? preflight.face : {}
+  const mode = 'quality',
+    gpuReady = !!(caps?.gpu ?? caps?.gpu_platform)?.available,
+    hardware = Number(caps?.modes?.[mode]?.max_capacity || 0),
+    limit = Math.min(settings.safeLimit, faceLimit(side)),
+    backing = face.backing?.layers || 0
+  const max = Math.max(
+      0,
+      Math.min(
+        limit - (face.occupied_layers || 0) - (pre.mark_layers ??
+          (face.marks || []).reduce((sum: number, mark: Data) => sum + Number(mark.layers || 0), 0)),
+        hardware,
+      ),
+    ),
+    min = Math.max(3, backing + 3)
+  const resetBudget = clamp(recommendedFaceBudget(side), min, max)
+  const [budget, setBudget] = useState(3),
+    [budgetText, setBudgetText] = useState<string | null>(null),
+    [paintHistory, setPaintHistory] = useState(() => {
+      const saved = recall<unknown>(paintHistoryKey, null)
+      if (Array.isArray(saved)) return recentPaintBudgets(saved)
+      // Older direct jobs without a capacity plan used the full face budget as-is.
+      return recentPaintBudgets(app.jobs
+        .filter(({ kind, row }) => kind === 'portrait' && row.studio &&
+          !row.studio.split && !row.portrait_capacity_plan)
+        .map(({ row }) => row.capacity))
+    }),
+    [place, setPlace] = useState<Placement>(basePlacement),
+    [dirty, setDirty] = useState(false)
+  const pose = useRef<Placement>(place),
+    budgetValue = useRef(budget),
+    editCount = useRef(0)
+  pose.current = place
+  const [pickedJob, setPickedJob] = useState(''),
+    [section, setSection] = useState('Right')
+  const setPlacement = (p: Placement) => {
+    editCount.current++
+    pose.current = p
+    setPlace(p)
+    setDirty(true)
+  }
+  const faceTasks = app.jobs
+    .filter(
+      (j) =>
+        j.kind === 'portrait' &&
+        j.row.studio?.project === project?.id &&
+        j.row.studio?.side === side,
+    )
+    .sort((a, b) => Number(b.row.created || 0) - Number(a.row.created || 0))
+  const latest = faceTasks.find((j) => j.id === pickedJob) || faceTasks[0]
+  const splitJobs = latest?.row.studio?.split
+    ? faceTasks.filter((j) => j.row.studio.split === latest.row.studio.split)
+    : []
+  const job = splitJobs.find((j) => j.row.studio.section === section) || latest
+  // A fresh WebView can see a verified project result before its local task context is restored.
+  const jobId = job?.id || pre.adoptable_job || face.accepted?.job,
+    jobState = job?.row.status || (jobId ? 'complete' : '')
+  const [showRegions, setShowRegions] = useState(true)
+  const patchPointer = face.accepted?.editor_artifact
+  const patchPath = faceUrl + '/portrait-patches'
+  const patchSplit = job?.row.studio?.split as string | undefined
+  const patchSection = job?.row.studio?.section as string | undefined
+  const patchContext = JSON.stringify([identity,jobId,patchSplit,patchSection])
+  const [patchResult,setPatchResult] = useState<{ context: string; version: string | null; layers?: number }>()
+  const knownPatch = patchResult?.context === patchContext ? patchResult : undefined
+  const patchVersion = knownPatch ? knownPatch.version
+    : patchPointer?.kind === 'portrait_patch' && face.accepted?.job === jobId ? patchPointer.id : null
+  const patchQuery = new URLSearchParams()
+  if (jobId) patchQuery.set('base_job',jobId)
+  if (patchSplit && patchSection) { patchQuery.set('split',patchSplit); patchQuery.set('section',patchSection) }
+  const patchImage = useImage(patchVersion ? patchPath + '/' + patchVersion + '/preview.png?' + patchQuery : undefined)
+  const replay = useReplay(jobId, jobState),
+    nativeImg = useImage(replay.native),
+    otherFrameImg = useImage(
+      !replay.cachedFrameUrl && replay.frame !== replay.native ? replay.frame : undefined,
+    ),
+    frameImg =
+      replay.cachedFrameUrl ||
+      (replay.frame === replay.native ? nativeImg : otherFrameImg) ||
+      nativeImg,
+    livePreview = useLivePreview(jobId, jobState === 'running' && view !== '3d' && caps?.live_preview !== false),
+    atLiveHead = jobState === 'running' && (replay.frames === 0 || replay.index >= replay.frames - 1),
+    displayFrameImg = atLiveHead && livePreview.url ? livePreview.url
+      : patchImage && replay.index >= replay.frames - 1 ? patchImage : frameImg,
+    sourceImg = useImage(replay.original)
+  const splitPlanPath = project?.id && job?.row.studio?.split
+    ? `/projects/${project.id}/vehicle-split/${job.row.studio.split}` : undefined
+  const [splitPlan, setSplitPlan] = useState<{ path: string; data?: Data }>()
+  useEffect(() => {
+    if (!splitPlanPath) return
+    let live = true
+    api(splitPlanPath).then((data) => {
+      if (live) setSplitPlan({ path: splitPlanPath, data })
+    }).catch(() => { if (live) setSplitPlan({ path: splitPlanPath }) })
+    return () => { live = false }
+  }, [splitPlanPath])
+  const workingAspect = replay.workingAspect ?? 1000 / 688
+  const compare = view === 'split' && !!sourceImg && !!displayFrameImg
+  const canSplit = !!scene.scene?.auto_crop_available && !face.backing && !face.accepted?.compact_from
+  const [splitCap, setSplitCap] = useState<Data | null>(null)
+  const splitIdentity = [project?.id, project?.vehicle?.ordinal, project?.vehicle?.kit, appearance, side, scene.scene?.model_sha256,
+    project?.faces?.top_rear?.occupied_layers, project?.faces?.top_rear?.marks?.reduce((total: number, mark: Data) => total + Number(mark.layers || 0), 0)].join('/')
+  const activeSplit = splitCap?.identity === splitIdentity ? splitCap : null
+  const bodySection = activeSplit?.body_section || 'Right'
+  const topMax = Math.min(activeSplit?.top_limit ?? 0, hardware, settings.safeLimit, 3000)
+  const topCan = !!activeSplit?.top_available && topMax >= 3
+  const crossAvailable = !!activeSplit?.glass_available || topCan
+  const crop = canSplit && !!activeSplit?.available && !!o.crop,
+    crossBody = crop && crossAvailable && !!o.glass,
+    glass = crossBody && !!activeSplit?.glass_available,
+    adjacentTop = crossBody && topCan,
+    glassMax = Math.min(1000, hardware, settings.safeLimit),
+    glassDefault = clamp(400, 3, Math.max(3, glassMax)),
+    glassBudget = clamp(Number(o.glassBudget ?? glassDefault), 3, Math.max(3, glassMax)),
+    topDefault = clamp(1000, 3, Math.max(3, topMax)),
+    topBudget = clamp(Number(o.topBudget ?? topDefault), 3, Math.max(3, topMax)),
+    topWarning = activeSplit?.top_warning_threshold ?? 1500
+  const [referenceChoice, setReferenceChoice] = useState('')
+  const referenceSections = [
+    { id: bodySection, label: '车漆' },
+    ...(glass ? [{ id: String(activeSplit?.glass_section), label: '车窗' }] : []),
+    ...(adjacentTop ? [{ id: 'Top', label: '共享顶部' }] : []),
+  ]
+  const referenceSection = referenceSections.find(section => section.id === referenceChoice)?.id ?? bodySection
+  const referenceScope = [app.page, splitIdentity, face.asset_id, crop, crossBody, referenceSection].join('/')
+  const latestReferenceScope = useRef(referenceScope)
+  latestReferenceScope.current = referenceScope
+  const splitReason = face.backing ? '请先关闭当前车面的底影。'
+    : face.accepted?.compact_from ? '此车面正在复用压缩图组，不能同时执行裁切。'
+      : !scene.scene?.auto_crop_available ? (scene.scene?.appearance_warnings?.[0] || '当前车面缺少可用的分区或贴花图集。')
+        : !activeSplit ? '正在核对车漆和玻璃的投影…'
+        : !activeSplit.available ? String(activeSplit.detail || '当前车壳资源没有裁切数据。')
+        : activeSplit.calibration === 'exact' ? '精确校准 · 原厂车面实拍参照'
+        : crossAvailable ? '自动推算 · 按可贴部位分别生成，游戏内可整体微调'
+        : '自动推算 · 此视角没有其他可贴部位'
+  const expected = useRef(identity)
+  expected.current = identity
+  const draftKey = useRef('')
+  const drag = useRef<{
+    x: number
+    y: number
+    p: Placement
+    w: number
+    h: number
+  } | null>(null)
+  useLayoutEffect(() => {
+    setView('3d')
+    setZoom(1)
+    setPickedJob('')
+    setBig(false)
+    setSection('Right')
+  }, [identity, project?.vehicle?.ordinal])
+  const restoredView = useRef<string | undefined>(undefined)
+  const recoveryTarget = faceTasks.find(j => j.id === app.restoringPortrait &&
+    (j.row.studio.vehicle == null || j.row.studio.vehicle === project?.vehicle?.ordinal))
+  const recoveredId = recoveryTarget?.id, recoveredSection = recoveryTarget?.row.studio?.section
+  useEffect(() => {
+    if (!recoveredId || restoredView.current === recoveredId) return
+    restoredView.current = recoveredId
+    setPickedJob(recoveredId)
+    if (recoveredSection) setSection(recoveredSection)
+    setView('result')
+  }, [recoveredId, recoveredSection])
+  useEffect(() => {
+    if (draftKey.current !== identity || !dirty) {
+      if (draftKey.current !== identity) setBudgetText(null)
+      draftKey.current = identity
+      budgetValue.current = Math.max(min, initialFaceBudget(side, face, max))
+      setBudget(budgetValue.current)
+      setPlace({ ...basePlacement, ...face.placement })
+      setDirty(false)
+    }
+  }, [identity, face.asset_id, face.budget, face.placement, max, min, dirty])
+  useEffect(() => {
+    let live = true
+    if (project)
+      api(
+        '/projects/' +
+          project.id +
+          '/export-preflight?revision=' +
+          project.revision,
+      )
+        .then((r) => {
+          if (live) setPreflight({ key: preflightKey, face: r.faces?.[side] || {} })
+        })
+        .catch(() => {})
+    return () => {
+      live = false
+    }
+  }, [project?.id, project?.revision, side, preflightKey])
+  useEffect(() => {
+    let live = true
+    setOriginal(undefined)
+    if (face.asset_id)
+      api<Data[]>('/assets/' + face.asset_id + '/revisions')
+        .then((list) => {
+          if (live) setOriginal(list.find((r) => !r.parent)?.id || list[0]?.id)
+        })
+        .catch(() => {})
+    return () => {
+      live = false
+    }
+  }, [face.asset_id])
+  useEffect(() => {
+    let live = true
+    setSplitCap(null)
+    if (scene.scene?.auto_crop_available)
+      api('/projects/' + project?.id + '/vehicle-split?face=' + side + '&include_top=' + (side === 'left' || side === 'right'))
+        .then((r) => {
+          if (live) setSplitCap({ ...r, identity: splitIdentity })
+        })
+        .catch(error => {
+          if (live) setSplitCap({ identity: splitIdentity, available: false, detail: String(error) })
+        })
+    return () => {
+      live = false
+    }
+  }, [scene.scene?.auto_crop_available, splitIdentity])
+  useEffect(() => {
+    if (!big) return
+    const close = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setBig(false)
+    }
+    window.addEventListener('keydown', close)
+    return () => window.removeEventListener('keydown', close)
+  }, [big])
+
+  async function operation(fn: () => Promise<void>) {
+    if (lock.current) return
+    lock.current = true
+    setBusy(true)
+    try {
+      await fn()
+    } catch (e) {
+      notify(e instanceof Error ? e.message : String(e))
+    } finally {
+      lock.current = false
+      setBusy(false)
+    }
+  }
+  async function commit(p = pose.current, requestedBudget = budgetValue.current) {
+    if (!project) throw Error('请先导入当前车面的立绘')
+    if (!Number.isInteger(requestedBudget) || requestedBudget < min || requestedBudget > max)
+      throw Error('车面预算可用范围为 ' + min + '–' + max + ' 层')
+    if (
+      !dirty &&
+      requestedBudget === face.budget &&
+      JSON.stringify(p) === JSON.stringify(face.placement)
+    )
+      return project
+    const whenSubmitted = editCount.current
+    const response = await mutateProject(faceUrl, {
+      asset_id: face.asset_id || null,
+      placement: p,
+      budget: requestedBudget,
+      occupied_layers: face.occupied_layers || 0,
+    })
+    if (expected.current === identity && editCount.current === whenSubmitted)
+      setDirty(false)
+    return response
+  }
+  async function importFace(dropped?: File) {
+    const prepared = await prepareArtwork(dropped)
+    if (!prepared) return
+    const { assetId, artwork: art, size } = prepared
+    const current = await app.ensureProject(),
+      target = current.faces[side],
+      faceUrl = '/projects/' + current.id + '/faces/' + side
+    const marks = (target.marks || []).reduce((sum: number, mark: Data) => sum + Number(mark.layers || 0), 0)
+    const importMax = Math.min(limit - (target.occupied_layers || 0) - marks, hardware || 2500)
+    if (importMax < min) throw Error('当前车面预算不足，请先减少已占用层数')
+    let placement = pose.current
+    if (
+      !target.asset_id &&
+      (Object.keys(basePlacement) as (keyof Placement)[]).every(
+        (k) => placement[k] === basePlacement[k],
+      )
+    ) {
+      placement = {
+        ...basePlacement,
+        width: fitArtworkWidth(side, size),
+      }
+    }
+    await mutateProject(faceUrl, {
+      asset_id: assetId,
+      budget: clamp(dirty ? budget : initialFaceBudget(side, target, importMax), min, importMax),
+      placement,
+      occupied_layers: face.occupied_layers || 0,
+    })
+    await mutateProject(faceUrl + '/artwork', { artwork_revision: art.id })
+    setFaceOptions({
+      effectBase: art.id,
+      effectResult: art.id,
+      edge: 'none',
+      style: 'color',
+      backMode: 'none',
+    }, current.id + '/' + side)
+    setDirty(false)
+  }
+  async function removeFace() {
+    if (!project || !face.asset_id) return
+    const faceUrl = '/projects/' + project.id + '/faces/' + side
+    await mutateProject(faceUrl, {
+      asset_id: null,
+      budget: clamp(budget, min, max),
+      placement: basePlacement,
+      occupied_layers: face.occupied_layers || 0,
+    })
+    setPlacement(basePlacement)
+    setDirty(false)
+    notify('已移除当前面原图')
+  }
+  function prepareSplit(doc: Data, submittedBudget: number) {
+    if (!activeSplit?.available) throw Error('该车型与车面没有可用的原厂分区')
+    const budgets: Data = { [bodySection]: { capacity: submittedBudget, mode } }
+    if (glass) budgets[activeSplit.glass_section] = { capacity: glassBudget, mode }
+    if (adjacentTop) budgets.Top = { capacity: topBudget, mode }
+    return api('/projects/' + doc.id + '/vehicle-split', {
+      revision: doc.revision, face: side, cross_window: crossBody, budgets,
+    })
+  }
+  async function sendSplitReference() {
+    if (!project?.id || !face.asset_id || !crop) return
+    const edit = editCount.current
+    await flushFaceEffects(identity)
+    const submittedBudget = budgetValue.current
+    const placement = pose.current
+    if (submittedBudget !== face.budget ||
+        Object.entries(placement).some(([field, value]) => face.placement?.[field] !== value))
+      await commit(placement, submittedBudget)
+    if (latestReferenceScope.current !== referenceScope || editCount.current !== edit) return
+    const doc = await api('/projects/' + project.id)
+    if (doc.faces?.[side]?.asset_id !== face.asset_id || doc.vehicle?.ordinal !== project.vehicle?.ordinal ||
+        appearanceKey(doc.vehicle?.appearance) !== appearance ||
+        Object.entries(placement).some(([field, value]) => doc.faces[side].placement[field] !== value))
+      throw Error('原画、摆位或车辆已更新，请重新裁切')
+    const plan = await prepareSplit(doc, submittedBudget)
+    if (latestReferenceScope.current !== referenceScope || editCount.current !== edit) return
+    const spec = plan.sections?.[referenceSection]
+    if (!spec?.asset_id || spec.state === 'empty') throw Error('当前分区没有裁切图案，请调整摆位或另选分区')
+    app.openEditor({ kind: 'split_reference', project: doc.id, side, split: plan.id,
+      section: referenceSection, asset_id: spec.asset_id })
+  }
+  async function generate() {
+    if (!project || !face.asset_id) throw Error('请先为当前车面载入立绘')
+    await flushFaceEffects(identity)
+    const submittedBudget = budgetValue.current
+    await commit(pose.current, submittedBudget)
+    const rememberBudget = () => {
+      const history = recentPaintBudgets([submittedBudget, ...paintHistory])
+      setPaintHistory(history)
+      persist(paintHistoryKey, history)
+    }
+    const doc = await api('/projects/' + project.id),
+      ctx: Data = { project: project.id, side, vehicle: doc.vehicle?.ordinal, shadowColor: o.shadowColor }
+    if (doc.vehicle?.ordinal !== project.vehicle?.ordinal || appearanceKey(doc.vehicle?.appearance) !== appearance)
+      throw Error('车型或外观已更改，请刷新摆位后重新提交')
+    if (crop) {
+      const plan = await prepareSplit(doc, submittedBudget)
+      const sections = referenceSections.map(s => s.id).filter(s => !plan.skipped_sections?.includes(s))
+      if (!sections.length || !sections.every((s) => plan.generation_requests?.[s]))
+        throw Error('当前摆位没有覆盖可用的生成范围，请调整摆位后重试')
+      const rows = await app.submitStudioSplit(sections.map(s => ({
+        request: {
+          ...plan.generation_requests[s],
+          request_id: 'desktop-split/' + plan.id + '/' + s,
+          split_project: doc.id,
+          record: true,
+        },
+        studio: { ...ctx, split: plan.id, section: s, sections, primarySection: bodySection },
+      })))
+      const body = rows[sections.indexOf(bodySection)]
+      if (body) {
+        rememberBudget()
+        setPickedJob(body.id)
+      }
+    } else {
+      const row = await mutateProject(faceUrl + '/jobs', {
+        mode,
+        record: true,
+        request_id: crypto.randomUUID(),
+      })
+      trackJob('portrait', { ...row, studio: ctx })
+      rememberBudget()
+      setPickedJob(row.id)
+    }
+    setView('result')
+    setSection(bodySection)
+    notify('已加入生成队列')
+  }
+  const sourceEditor =
+    jobId && jobState === 'complete'
+      ? face.accepted?.job === jobId
+        ? { kind: 'project_face', project: project?.id, side }
+        : { kind: 'portrait_job', job: jobId }
+      : undefined
+  const placementPreview =
+    face.asset_id && project
+      ? faceUrl +
+        `/placement-preview?width=${appliedPlacementFrame.width}&height=${appliedPlacementFrame.height}&revision=` +
+        project.revision
+      : undefined
+  const exactPlacement = scene.scene?.split_scope === 'stock_right_fixed_chart' && !!scene.catalog
+  const shellAvailable = !!scene.scene?.model_url && !shellFailure
+  const manualMode = !!face.asset_id && (preferManual || !!shellFailure ||
+    !!scene.error || !project?.vehicle?.ordinal)
+  const runningJob = activeJob(jobState)
+  const completed = jobState === 'complete'
+  const acceptedJob = Boolean(jobId && jobId === face.accepted?.job)
+  const exportReady = completed && (job?.row.studio?.split
+    ? job.row.deliveryState === 'ready' && app.items.some((item) =>
+        item.project === project?.id && item.meta?.splitId === job.row.studio.split)
+    : acceptedJob && pre.status === 'ready')
+  const deliveredLayers = completed
+    ? (patchVersion ? knownPatch?.layers ?? patchPointer?.layers : undefined)
+      ?? (acceptedJob ? face.accepted.layers : undefined) ?? replay.totalLayers
+    : undefined
+  const stageLayers = completed
+    ? (deliveredLayers != null ? `成品 ${deliveredLayers} 层` : '读取成品层数…')
+    : `预算 ${job?.row.capacity ?? budget} 层`
+  const canAdopt = completed && !exportReady && (
+    jobId === pre.adoptable_job || Boolean(job && job.row.deliveryState !== 'ready'))
+  const latestOverlayIds = [...replay.sequence]
+    .reverse()
+    .find((event) => Array.isArray(event.overlay_ids) && event.overlay_ids.length > 0)?.overlay_ids as
+    | string[]
+    | undefined
+  const activeRegions = runningJob
+    ? (latestOverlayIds?.length
+        ? replay.regions.filter((r) => latestOverlayIds.includes(r.id)).slice(0, 6)
+        : replay.regions.filter((r) => r.role === 'facial' || r.id === 'face').slice(0, 2))
+    : replay.regions.filter((r) => r.id === 'face' || r.id === 'face-change' || r.id === 'face-coarse').slice(0, 2)
+  const roundProgress = [...replay.sequence].reverse().find(
+    (event) => Number(event.stage_progress?.total) > 0,
+  )?.stage_progress as { completed?: number; total?: number } | undefined
+  const replayPosition = runningJob && livePreview.meta?.total_steps
+    ? Math.max(1, Math.min(replayDots.length, Math.ceil((livePreview.meta.step / livePreview.meta.total_steps) * replayDots.length)))
+    : runningJob && roundProgress?.total
+      ? Math.max(1, Math.min(replayDots.length, Math.ceil((Number(roundProgress.completed || 0) / roundProgress.total) * replayDots.length)))
+      : replay.isLayerBuildup && replay.totalLayers
+        ? Math.min(
+            replayDots.length,
+            Math.round(((replay.currentLayers ?? replay.totalLayers) / replay.totalLayers) * replayDots.length),
+          )
+        : replay.frames
+          ? Math.ceil((Math.max(0, replay.index) + 1) / replay.frames * replayDots.length) : 0
+  const manualPreview = useArtImage(manualMode ? placementPreview : undefined, placementPreview, undefined, !!face.asset_id)
+  const placementAsset = face.asset_id ? faceUrl + '/placement-preview?layer=source&revision=' + project?.revision : undefined
+  const placementSource = face.asset_id && (imagePath(face.artwork_revision) || placementAsset)
+  const sourceUrl = useArtImage(view === '3d' ? placementSource : undefined)
+  const backingPath = face.backing && view === '3d'
+    ? faceUrl + '/placement-preview?layer=backing&revision=' + project?.revision : undefined
+  const backingUrl = useArtImage(backingPath)
+  const [backingImage, setBackingImage] = useState<{ url: string; image: HTMLImageElement }>()
+  const [decoded, setDecoded] = useState<{ url: string; image: HTMLImageElement }>()
+  const [draftCanvas] = useState(() => {
+    const canvas = document.createElement('canvas')
+    canvas.width = placementFrame.width * 2
+    canvas.height = placementFrame.height * 2
+    return canvas
+  })
+  const displayDraft = useRef<HTMLCanvasElement>(null)
+  const draftReady = !!sourceUrl && decoded?.url === sourceUrl && (!face.backing || (!!backingUrl && backingImage?.url === backingUrl))
+  const maxPoseWidth = Math.max(1.8, Number(face.placement?.width) || 0, place.width)
+  const minPoseWidth = Math.min(0.1, place.width)
+  function stepPoseWidth(direction: number) {
+    updatePose('width', clamp(Math.round(place.width * 100 + direction) / 100, minPoseWidth, maxPoseWidth))
+  }
+  useEffect(() => {
+    if (!sourceUrl) return
+    let live = true
+    const image = new Image()
+    image.src = sourceUrl
+    void image.decode().then(() => {
+      if (live) setDecoded({url: sourceUrl, image})
+    }).catch(() => {})
+    return () => { live = false }
+  }, [sourceUrl])
+  useLayoutEffect(() => {
+    if (!decoded || !draftReady) return
+    drawPlacement(draftCanvas, decoded.image, place, face.backing && backingImage
+      ? { image: backingImage.image, frame: face.backing.frame } : undefined)
+    const ctx = displayDraft.current?.getContext('2d')
+    if (ctx) {
+      ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height)
+      ctx.drawImage(draftCanvas, 0, 0, ctx.canvas.width, ctx.canvas.height)
+    }
+  }, [draftReady, decoded, draftCanvas, place, manualMode, view, face.backing, backingImage])
+  useEffect(() => {
+    if (!backingUrl) return
+    let live = true
+    const image = new Image()
+    image.src = backingUrl
+    void image.decode().then(() => { if (live) setBackingImage({ url: backingUrl, image }) }).catch(() => {})
+    return () => { live = false }
+  }, [backingUrl])
+  const manualRect = useRef<HTMLDivElement>(null)
+  const splitLayersFor = (s: Side) =>
+    app.items
+      .filter(
+        (item) =>
+          item.project === project?.id &&
+          item.side === s &&
+          item.kind === 'face' &&
+          item.meta?.splitId,
+      )
+      .reduce((n, item) => Math.max(n, Number(item.layers || 0)), 0)
+  const used =
+    (pre.manual_occupied_layers ?? face.occupied_layers ?? 0) +
+    (pre.mark_layers ?? 0) +
+    (pre.editable_group_layers ??
+      face.accepted?.editor_artifact?.layers ??
+      ((face.accepted?.layers || splitLayersFor(side) || 0) + (face.accepted ? backing : 0)))
+  const phase = replay.sequence.at(-1),
+    percent = limit ? Math.round((used * 100) / limit) : 0
+  const updateRange = (value: number) => {
+    if (!Number.isFinite(value) || max < min) return
+    const next = clamp(Math.round(value), min, max)
+    setBudgetText(null)
+    if (next === budgetValue.current) return
+    editCount.current++
+    budgetValue.current = next
+    setBudget(next)
+    setDirty(true)
+  }
+  const updatePose = (k: keyof Placement, v: number | boolean) =>
+    setPlacement({ ...pose.current, [k]: v })
+  useEffect(() => {
+    if (!dirty || !project || !face.asset_id || busy || runningJob || budgetText !== null) return
+    const timer = window.setTimeout(() => {
+      void commit().catch((error) => notify(error instanceof Error ? error.message : String(error)))
+    }, 420)
+    return () => window.clearTimeout(timer)
+  }, [dirty, place, budget, budgetText, busy, runningJob, project?.id, side, face.asset_id, min, max])
+  const beginDrag = (e: React.PointerEvent<HTMLButtonElement>) => {
+    const r = (
+      manualMode && manualRect.current
+        ? manualRect.current
+        : e.currentTarget.parentElement!
+    ).getBoundingClientRect()
+    drag.current = {
+      x: e.clientX,
+      y: e.clientY,
+      p: { ...pose.current },
+      w: r.width,
+      h: r.height,
+    }
+    e.currentTarget.setPointerCapture(e.pointerId)
+  }
+  const drop = useImageDrop(app.page === '03', file => operation(() => importFace(file)))
+  const hasShell = Boolean(project?.vehicle?.ordinal)
+  return (
+    <div className={'studio-grid fl-file-drop' + (!hasShell ? ' studio-no-shell' : '') +
+      (big ? ' studio-immersive' : '') + drop.className} {...drop.events}>
+      {hasShell && <aside className="panel left-rail">
+        <div className="section-head">
+          <strong className="section-title">车身方位</strong>
+          <span className="section-meta dot-num">
+            {
+              Object.values(project?.faces || {}).filter((f: any) => f.asset_id)
+                .length
+            }{' '}
+            / 5
+          </span>
+        </div>
+        <div className="face-list">
+          {(Object.keys(sideNames) as Side[]).map((s) => (
+            <Slot
+              key={s}
+              side={s}
+              face={project?.faces?.[s] || {}}
+              splitLayers={splitLayersFor(s)}
+              active={side === s}
+              safe={settings.safeLimit}
+              onClick={() => setSide(s)}
+            />
+          ))}
+        </div>
+        <div className="face-source-card">
+          <div className="studio-bar">
+            <strong className="section-title">当前面原图</strong>
+            <span className="section-meta">{sideNames[side]}</span>
+          </div>
+          <div
+            className={'face-source-thumb' + (!face.asset_id ? ' is-clickable' : '')}
+            onClick={!face.asset_id && !busy ? () => operation(importFace) : undefined}
+          >
+            {original || face.artwork_revision ? (
+              <>
+                <ResourceImage
+                  eager
+                  path={imagePath(original || face.artwork_revision)}
+                />
+                {face.asset_id && (
+                  <button
+                    type="button"
+                    className="face-source-remove"
+                    disabled={busy}
+                    aria-label="移除当前面原图"
+                    data-tooltip="移除原图"
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      void operation(removeFace)
+                    }}
+                  >
+                    <svg viewBox="0 0 12 12" width="10" height="10" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden="true">
+                      <line x1="2.5" y1="2.5" x2="9.5" y2="9.5" />
+                      <line x1="9.5" y1="2.5" x2="2.5" y2="9.5" />
+                    </svg>
+                  </button>
+                )}
+              </>
+            ) : (
+              <span className="studio-canvas-label">点击或拖入立绘</span>
+            )}
+          </div>
+          <div className="face-source-actions">
+            <button
+              className="btn-secondary"
+              disabled={busy}
+              onClick={() => operation(importFace)}
+            >
+              {face.asset_id ? '更换原图' : '导入'}
+            </button>
+          </div>
+        </div>
+        <div className="budget-summary-box">
+          <div className="studio-bar">
+            <strong className="section-title">方位占用</strong>
+            <span className="dot-num"><CountUp value={percent} suffix="%" /></span>
+          </div>
+          <div className="studio-bar">
+            <b className="dot-num"><CountUp value={used} /></b>
+            <span className="section-meta">/ {limit}</span>
+          </div>
+          <div className="face-mini-bar">
+            <span style={{ width: Math.min(100, percent) + '%' }} />
+          </div>
+          {!!face.marks?.length && <ul className="studio-added-marks" aria-label="当前车面贴图">
+            {face.marks.map((mark: Data) => <li key={mark.id}>
+              <span>{mark.name}</span><span>{mark.layers} 层</span>
+            </li>)}
+          </ul>}
+        </div>
+      </aside>}
+
+      <section className="panel stage-panel">
+        <div className="stage-toolbar">
+          <Seg
+            value={view}
+            onChange={setView}
+            options={opts([
+              ['3d', !project?.vehicle?.ordinal || appearance && manualMode ? '二维摆位' : '3D 摆位'],
+              ['result', '生成预览'],
+              ['split', '分屏对比'],
+            ])}
+          />
+          <div className="studio-inline">
+            {!project?.vehicle?.ordinal && !!face.asset_id && <>
+              <button type="button" className="btn-secondary" disabled={busy} onClick={() => operation(importFace)}>
+                更换原图
+              </button>
+              <button type="button" className="btn-secondary" disabled={busy} onClick={() => operation(removeFace)}>
+                移除原图
+              </button>
+            </>}
+            {appearance && view === '3d' && shellAvailable && face.asset_id && <button type="button" className="btn-secondary"
+              aria-pressed={preferManual} onClick={() => setPreferManual(v => !v)}>
+              {preferManual ? '返回 3D' : '查看二维遮挡'}
+            </button>}
+            {view !== '3d' && (
+              <div className="bg-swatches">
+                {[
+                  ['neutral', '中性灰', '#484848'],
+                  ['checker', '透明棋盘', ''],
+                  ['white', '珍珠白', '#f7f8fa'],
+                  ['black', '曜石黑', '#0c0d10'],
+                  [
+                    'paint',
+                    '底漆',
+                    project?.palette?.colors?.paint?.hex || '#1a2232',
+                  ],
+                ].map(([key, label, color]) => (
+                  <button
+                    key={key}
+                    aria-label={label}
+                    data-tooltip={label}
+                    style={{ backgroundColor: color }}
+                    className={
+                      'bg-swatch ' +
+                      (key === 'checker' ? 'checker ' : '') +
+                      (bg === key ? 'active' : '')
+                    }
+                    onClick={() => setBg(key)}
+                  />
+                ))}
+              </div>
+            )}
+            <div className="zoom-ctrl">
+              <button
+                className="zoom-btn"
+                aria-label="缩小"
+                onClick={() => setZoom((z) => clamp(z - 0.1, 0.35, 3))}
+              >
+                −
+              </button>
+              <button
+                className="zoom-btn dot-num"
+                aria-label="重置缩放"
+                onClick={() => setZoom(1)}
+              >
+                {Math.round(zoom * 100)}%
+              </button>
+              <button
+                className="zoom-btn"
+                aria-label="放大"
+                onClick={() => setZoom((z) => clamp(z + 0.1, 0.35, 3))}
+              >
+                ＋
+              </button>
+            </div>
+            {view !== '3d' && activeRegions.length > 0 && (
+              <button
+                type="button"
+                className={'btn-secondary' + (showRegions ? ' on' : '')}
+                aria-pressed={showRegions}
+                data-tooltip="算法识别主体与保护区"
+                onClick={() => setShowRegions((v) => !v)}
+              >
+                识别区
+              </button>
+            )}
+            <button className="btn-secondary" onClick={() => setBig((v) => !v)}>
+              {big ? '退出大视口' : '大视口'}
+            </button>
+          </div>
+        </div>
+        <div
+          className={'canvas-viewport fl-studio-stage bg-' + (view === '3d' ? 'neutral' : bg)}
+          style={
+            view !== '3d' && bg === 'paint'
+              ? {
+                  backgroundColor:
+                    project?.palette?.colors?.paint?.hex || '#1a2232',
+                }
+              : undefined
+          }
+        >
+          <span className="stage-corner tl">
+            <i
+              className={
+                'stage-live-dot' + (jobState === 'running' ? ' pulsing' : '')
+              }
+            />
+            {project?.vehicle?.ordinal ? sideNames[side] : '二维画布'}
+            {view !== '3d' && atLiveHead && livePreview.meta && ' · 实时预览 1fps'}
+            {view === '3d' && manualMode && ' · 二维手工摆位'}
+            {view === '3d' && !manualMode && shellAvailable && !exactPlacement && ' · 3D 摆位示意'}
+            {view === '3d' && crop && (crossBody ? ' · 跨车身裁切' : ' · 仅车漆')}
+            {view === '3d' && (shellFailure || project?.vehicle?.ordinal && scene.error) && ' · ' + (shellFailure || scene.error)}
+          </span>
+          <span className="stage-corner tr">
+            {view === '3d' ? (!project?.vehicle?.ordinal || manualMode ? '' : '3D 摆位 · ') + `预算 ${budget} 层` : stageLayers}
+          </span>
+          {view === '3d' ? (
+            <>
+              {manualMode ? (
+                <div className="studio-chart-wrap">
+                  <div
+                    className="studio-manual"
+                    ref={manualRect}
+                    style={{ transform: 'scale(' + zoom + ')' }}
+                  >
+                    {draftReady ? (
+                      <canvas ref={displayDraft} width={placementFrame.width} height={placementFrame.height}
+                        aria-label="摆位草稿" />
+                    ) : manualPreview ? (
+                      <img src={manualPreview} alt="车面归一化摆位" />
+                    ) : (
+                      <div className="studio-empty">正在读取摆位</div>
+                    )}
+                    {!!appearance && activeSplit?.occlusion_url &&
+                      <AppearanceOcclusion key={activeSplit.occlusion_url + glass + adjacentTop}
+                        path={activeSplit.occlusion_url + (!crossBody ? '&body_only=true'
+                          : (!glass ? '&exclude_glass=true' : '') + (!adjacentTop ? '&exclude_top=true' : ''))} />}
+                    <button
+                      className="studio-position-handle"
+                      aria-label="拖动立绘中心"
+                      style={{
+                        left: clamp(place.center_x * 100, 0, 100) + '%',
+                        top: clamp(place.center_y * 100, 0, 100) + '%',
+                      }}
+                      onPointerDown={beginDrag}
+                      onPointerMove={(e) => {
+                        const d = drag.current
+                        if (d)
+                          setPlacement({
+                            ...d.p,
+                            center_x: d.p.center_x + (e.clientX - d.x) / d.w,
+                            center_y: d.p.center_y + (e.clientY - d.y) / d.h,
+                          })
+                      }}
+                      onPointerCancel={() => {
+                        drag.current = null
+                      }}
+                      onPointerUp={() => {
+                        if (drag.current) {
+                          drag.current = null
+                          void operation(() => commit().then(() => {}))
+                        }
+                      }}
+                    >
+                      ⌖
+                    </button>
+                  </div>
+                </div>
+              ) : shellAvailable ? (
+                <Scene
+                  info={scene}
+                  look={side}
+                  zoom={zoom}
+                  onZoomChange={setZoom}
+                  side={side}
+                  glass={glass}
+                  adjacentTop={adjacentTop}
+                  nativeCrop={!!appearance || (crop && !exactPlacement)}
+                  artworkPath={placementPreview}
+                  artworkDraft={draftReady ? draftCanvas : undefined}
+                  artworkHit={draftReady ? draftCanvas : undefined}
+                  artworkDraftVersion={place}
+                  onArtworkDrag={!!face.asset_id ? (x, y) =>
+                    setPlacement({ ...pose.current, center_x: pose.current.center_x + x, center_y: pose.current.center_y + y })
+                    : undefined}
+                  approximateArtwork={!exactPlacement}
+                  onError={setShellFailure}
+                />
+              ) : (
+                <div className="studio-empty">
+                  {!project?.vehicle?.ordinal ? (
+                    <button
+                      type="button"
+                      className="studio-canvas-label is-action"
+                      disabled={busy}
+                      onClick={() => operation(importFace)}
+                    >
+                      拖入图片或点击导入立绘（也可先在「抠图配色」去除背景）
+                    </button>
+                  ) : (
+                    <span className="studio-canvas-label">
+                      {shellFailure || scene.error
+                        ? '车壳不可用'
+                        : scene.phase === 'reading_modelbin' ? '正在解码本机车壳'
+                          : scene.phase === 'encoding_glb' ? '正在转换 3D 车壳' : '正在载入车壳'}
+                    </span>
+                  )}
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              {displayFrameImg ? (
+                <div className="studio-result">
+                  <div
+                    className="studio-result-frame"
+                    style={{
+                      transform: 'scale(' + zoom + ')',
+                      aspectRatio: workingAspect,
+                      width: `min(94cqw, ${94 * workingAspect}cqh)`,
+                    }}
+                  >
+                    <div className="studio-after" style={compare ? { clipPath: `inset(0 0 0 ${split}%)` } : undefined}>
+                      <img src={displayFrameImg} alt={atLiveHead && livePreview.url ? '实时生成预览' : '正式任务回放'} />
+                      {showRegions && activeRegions.length > 0 && (
+                        <div className="studio-region-layer" aria-hidden="true">
+                          {activeRegions.map((region) => {
+                            const [x0, y0, x1, y1] = region.focus_bbox as [number, number, number, number]
+                            return (
+                              <div
+                                key={region.id}
+                                className={'studio-region-box' + (region.role === 'face' || region.id.includes('face') ? ' is-face' : '')}
+                                style={{
+                                  left: x0 * 100 + '%',
+                                  top: y0 * 100 + '%',
+                                  width: Math.max(0, x1 - x0) * 100 + '%',
+                                  height: Math.max(0, y1 - y0) * 100 + '%',
+                                }}
+                              >
+                                {region.label && <span className="studio-region-label">{region.label}</span>}
+                              </div>
+                            )
+                          })}
+                        </div>
+                      )}
+                    </div>
+                    {compare && (
+                      <>
+                        <div className="studio-before" style={{ clipPath: `inset(0 ${100 - split}% 0 0)` }}>
+                          <img src={sourceImg} alt="工作画布原图" />
+                        </div>
+                        <div className="studio-wipe" role="slider" tabIndex={0} aria-label="分屏滑杆"
+                          aria-valuemin={0} aria-valuemax={100} aria-valuenow={split}
+                          onPointerDown={(event) => {
+                            if (event.button !== 0 || wipePointer.current !== null) return
+                            event.currentTarget.focus({ preventScroll: true })
+                            event.currentTarget.setPointerCapture(event.pointerId)
+                            wipePointer.current = event.pointerId
+                            moveWipe(event)
+                          }}
+                          onPointerMove={(event) => { if (wipePointer.current === event.pointerId) moveWipe(event) }}
+                          onPointerUp={(event) => { if (wipePointer.current === event.pointerId) moveWipe(event); releaseWipe(event) }}
+                          onPointerCancel={releaseWipe}
+                          onLostPointerCapture={releaseWipe}
+                          onKeyDown={(event) => {
+                            const delta = { ArrowLeft: -1, ArrowRight: 1 }[event.key]
+                            if (delta == null && event.key !== 'Home' && event.key !== 'End') return
+                            event.preventDefault()
+                            setSplit(current => event.key === 'Home' ? 0 : event.key === 'End' ? 100 : clamp(current + (delta ?? 0), 0, 100))
+                          }}>
+                          <div className="studio-divider" style={{ left: split + '%' }} />
+                        </div>
+                      </>
+                    )}
+                  </div>
+                  {compare && (
+                    <>
+                      <span className="split-tag left">原图</span>
+                      <span className="split-tag right">生成</span>
+                    </>
+                  )}
+                </div>
+              ) : (
+                <div className="studio-empty"><span className="studio-canvas-label">
+                  {jobId
+                    ? (states[jobState] || '读取中') +
+                      ' · ' +
+                      (phase?.summary || '等待首帧')
+                    : '尚无生成记录'}
+                </span></div>
+              )}
+              {splitJobs.length > 0 && (
+                <div className="studio-section-select">
+                  <Seg
+                    value={section}
+                    onChange={next => {
+                      setSection(next)
+                      if (latest?.row.studio?.split) app.rememberPortraitSection(latest.row.studio.split, next)
+                    }}
+                    options={splitJobs.map((j) => ({
+                      value: j.row.studio.section,
+                      label:
+                        j.row.studio.section.startsWith('Glass_') ? '车窗' :
+                          j.row.studio.section === 'Top' && bodySection !== 'Top' ? '共享顶部' : '车漆',
+                    }))}
+                  />
+                </div>
+              )}
+            </>
+          )}
+        </div>
+        <div className="stage-dock">
+          {runningJob ? (
+            <span className="studio-live-indicator" title="正在实时求解" aria-hidden="true">
+              <i />
+            </span>
+          ) : (
+            <button
+              className="play-btn"
+              disabled={replay.frames < 2}
+              onClick={() => {
+                if (view === '3d') setView('result')
+                replay.play()
+              }}
+              aria-label={
+                replay.isLayerBuildup
+                  ? (replay.playing ? '暂停图层堆叠' : '播放图层堆叠')
+                  : (replay.playing ? '暂停回放' : '播放回放')
+              }
+            >
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor" aria-hidden="true">
+                <path d={replay.playing ? 'M7 5h4v14H7zm6 0h4v14h-4z' : 'M8 5v14l11-7z'} />
+              </svg>
+            </button>
+          )}
+          <div className="replay-track-wrap">
+            <div className="studio-replay-meta">
+              <span className="studio-replay-label">
+                {runningJob
+                  ? (livePreview.meta?.stage?.startsWith('tail') || livePreview.meta?.stage?.startsWith('pack')
+                      ? 'Formloom 1.2 · 硬形定型精修'
+                      : 'Formloom 1.2 · 结构求解中')
+                  : replay.isLayerBuildup
+                    ? (replay.playing ? '正在逐层绘制' : replay.atEnd ? '图层堆叠回放' : '图层堆叠透视')
+                    : (jobId ? phase?.title || states[jobState] || '等待' : '等待生成')}
+                {!runningJob && replay.isLayerBuildup && !replay.atEnd && !replay.playing && (
+                  <button
+                    type="button"
+                    className="studio-replay-reset"
+                    onClick={() => replay.snapToEnd()}
+                  >
+                    回到成品
+                  </button>
+                )}
+              </span>
+              <span className="dot-num">
+                {runningJob && livePreview.meta?.total_steps
+                  ? `${Math.min(100, Math.round(((livePreview.meta.step ?? 0) / Math.max(1, livePreview.meta.total_steps)) * 100))}%`
+                  : runningJob && roundProgress?.total
+                    ? (roundProgress.completed ?? 0) + ' / ' + roundProgress.total + ' 轮'
+                    : replay.isLayerBuildup && typeof replay.currentLayers === 'number' && typeof replay.totalLayers === 'number'
+                      ? `${replay.currentLayers} / ${replay.totalLayers} 层 · ${Math.round(replay.currentPct ?? 100)}%`
+                      : (replay.frames ? Math.max(0, replay.index) + 1 : 0) + ' / ' + replay.frames}
+              </span>
+            </div>
+            <div className="studio-replay-dots">
+              {replayDots.map((height, index) => (
+                <span className={index === replayPosition - 1 ? 'head' : index < replayPosition ? 'filled' : ''}
+                  key={index} aria-hidden="true">
+                  {Array.from({length: height}, (_, row) => <i key={row} />)}
+                </span>
+              ))}
+              {!runningJob && (
+                <input
+                  type="range"
+                  aria-label={replay.isLayerBuildup ? '图层堆叠进度' : '回放进度'}
+                  min="0"
+                  max={Math.max(1, replay.frames - 1)}
+                  value={Math.max(0, replay.index)}
+                  disabled={replay.frames < 2}
+                  onChange={e => {
+                    if (view === '3d') setView('result')
+                    replay.seek(e.target.valueAsNumber)
+                  }}
+                />
+              )}
+            </div>
+          </div>
+          <div className="dock-actions">
+            {project?.id && jobId && <PortraitPatch key={patchContext} path={patchPath} revision={project.revision}
+              image={patchImage || nativeImg} aspect={workingAspect} safeLimit={settings.safeLimit}
+              baseJob={jobId} split={patchSplit} section={patchSection}
+              onVersion={(version,layers) => setPatchResult({context:patchContext,version,layers})}
+              onChanged={async () => {
+                if (patchSplit && splitJobs.every(row => row.row.status === 'complete') &&
+                    splitJobs.length === job?.row.studio?.sections?.length) {
+                  await refreshSplitDelivery(project.id,side,patchSplit,
+                    Object.fromEntries(splitJobs.map(row => [row.row.studio.section,row.id])),app.addItem)
+                }
+              }}
+              visible={completed && view !== '3d'} />}
+            <button
+              className={'btn-secondary' + (!sourceEditor ? ' is-disabled-hint' : '')}
+              aria-disabled={!sourceEditor}
+              onClick={() => {
+                if (!sourceEditor) {
+                  notify('请先完成本面立绘生成，再进入离线编辑器精修')
+                  return
+                }
+                openEditor(sourceEditor)
+              }}
+            >
+              进入编辑
+            </button>
+            {canAdopt ? (
+              <>
+                <FuseButton
+                  label="放弃"
+                  confirmLabel="确认放弃"
+                  danger
+                  fuseMs={2800}
+                  disabled={busy}
+                  onConfirm={() => {
+                    setPickedJob('')
+                    setView('3d')
+                    notify('已放弃当前预览成品')
+                  }}
+                />
+                <button
+                  className="btn-primary rb-star-border rb-glare-hover"
+                  disabled={busy}
+                  onClick={(e) => {
+                    triggerClickSpark(e)
+                    if (!jobId || !project) return
+                    trackJob('portrait', {
+                      id: jobId, status: 'complete',
+                      studio: job?.row.studio || { project: project.id, side, shadowColor: o.shadowColor },
+                      deliveryState: null, deliveryIssue: null,
+                    })
+                    notify('正在采用成品并加入导出…')
+                  }}
+                >
+                  采用成品
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  className={
+                    (exportReady ? 'btn-secondary' : 'btn-primary rb-glare-hover') +
+                    (!busy && !runningJob && (!face.asset_id || !hardware || !gpuReady || !Number.isInteger(budget) || budget > max || budget < min)
+                      ? ' is-disabled-hint'
+                      : '')
+                  }
+                  disabled={busy || runningJob}
+                  aria-disabled={
+                    !face.asset_id ||
+                    !hardware || !gpuReady ||
+                    busy ||
+                    runningJob ||
+                    !Number.isInteger(budget) ||
+                    budget > max ||
+                    budget < min
+                  }
+                  onClick={() => {
+                    if (!gpuReady || !hardware) {
+                      notify('当前未检测到可用的 NVIDIA RTX 显卡，无法执行立绘生成')
+                      return
+                    }
+                    if (!face.asset_id) {
+                      notify('请先拖入或点击导入当前车面立绘')
+                      return
+                    }
+                    if (budgetValue.current > max || budgetValue.current < min) {
+                      notify(`车漆层数需在 ${min} ~ ${max} 之间`)
+                      return
+                    }
+                    void operation(generate)
+                  }}
+                >
+                  {!runningJob && !completed && <span className="studio-rec-dot" aria-hidden="true" />}
+                  <span>
+                    {!gpuReady
+                      ? '生图需要 NVIDIA'
+                      : busy
+                        ? '提交中…'
+                        : runningJob
+                          ? <ShinyText>{jobState === 'queued' ? '排队中…' : '生成中…'}</ShinyText>
+                          : completed ? '重新生成' : '开始生成'}
+                  </span>
+                </button>
+                {exportReady && (
+                  <button
+                    className="btn-primary"
+                    disabled={busy}
+                    onClick={() => go('05')}
+                  >
+                    已采用 · 去导出
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+        {job?.row.deliveryState === 'review' && (
+          <div className="studio-bar studio-attention">
+            <span>{job.row.deliveryIssue}</span>
+            <button
+              className="btn-secondary"
+              onClick={() =>
+                trackJob('portrait', { id: job.id, deliveryState: null })
+              }
+            >
+              重新核验
+            </button>
+          </div>
+        )}
+      </section>
+      <aside className="panel inspector">
+        <Seg
+          className="full"
+          value={tab}
+          onChange={setTab}
+          options={opts([
+            ['gen', hasShell ? '生图与车壳' : '生图设置'],
+            ['fx', hasShell ? '底影与融车' : '底影与描边'],
+          ])}
+        />
+        {tab === 'fx' ? (
+          <div className="tab-pane active">
+            <EffectsPanel lockedPreGen={runningJob} />
+          </div>
+        ) : (
+          <div className="tab-pane active studio-gen-controls">
+            {jobId && (runningJob || jobState === 'complete' || jobState === 'failed') && (() => {
+              const stageStr = livePreview.meta?.stage || ''
+              const inTail =
+                stageStr.startsWith('A_tail') ||
+                stageStr.startsWith('hard') ||
+                stageStr.startsWith('tail') ||
+                stageStr.startsWith('pack') ||
+                replay.sequence.some((e) => e.frame_id === 'hard0')
+              const isDone = jobState === 'complete'
+              const isErr = jobState === 'failed' || jobState === 'cancelled' || job?.row.deliveryState === 'review'
+              const stepStr = livePreview.meta?.total_steps
+                ? `${livePreview.meta.step}/${livePreview.meta.total_steps}`
+                : roundProgress?.total
+                  ? `${roundProgress.completed ?? 0}/${roundProgress.total} 轮`
+                  : undefined
+              const steps: { label: string; detail?: string; status: MicroStatus }[] = [
+                {
+                  label: '原图对齐工作画布',
+                  status: isDone || runningJob ? 'complete' : 'idle',
+                },
+                {
+                  label: 'Formloom 1.2 结构求解',
+                  detail: runningJob && !inTail ? stepStr : undefined,
+                  status: isDone || inTail ? 'complete' : runningJob ? 'running' : isErr ? 'error' : 'idle',
+                },
+                {
+                  label: '硬形定型精修',
+                  detail: runningJob && inTail ? stepStr : undefined,
+                  status: isDone ? 'complete' : runningJob && inTail ? 'running' : 'idle',
+                },
+                {
+                  label: '独立回读校验',
+                  detail: isDone ? (job?.row.deliveryState === 'review' ? '待复核' : '0px 偏差') : undefined,
+                  status: job?.row.deliveryState === 'review' ? 'error' : isDone ? 'complete' : 'idle',
+                },
+              ]
+              const etaText = formatLiveEta(livePreview.meta?.eta_sec)
+              const engineTag = 'Formloom 1.2'
+              return (
+                <ThoughtLine
+                  title={
+                    runningJob
+                      ? `${engineTag} · ${inTail ? '硬形定型精修中' : '正在结构求解'}`
+                      : isDone
+                        ? `${engineTag} · ${job?.row.deliveryState === 'review' ? '交付待复核' : '已完成求解与回读'}`
+                        : `${engineTag} · ${states[jobState] || '任务记录'}`
+                  }
+                  running={runningJob}
+                  defaultOpen={runningJob}
+                  steps={steps}
+                />
+              )
+            })()}
+            <div className="ctrl-card">
+              <div className="slider-top">
+                <label className="ctrl-label" htmlFor="studio-budget">
+                  {hasShell ? '车漆层数预算' : '贴纸层数预算'}
+                </label>
+                <span className="section-meta dot-num">
+                  上限 {max} / {faceLimit(side)}
+                </span>
+                <input
+                  id="studio-budget"
+                  className="num-input"
+                  type="number"
+                  min={min}
+                  max={max}
+                  disabled={runningJob || busy || max < min}
+                  value={budgetText ?? budget}
+                  onChange={(e) => setBudgetText(e.currentTarget.value)}
+                  onBlur={(e) => {
+                    updateRange(e.currentTarget.valueAsNumber)
+                    setBudgetText(null)
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') e.currentTarget.blur()
+                    if (e.key === 'Escape') setBudgetText(null)
+                  }}
+                />
+                <SliderReset
+                  dirty={budget !== resetBudget}
+                  disabled={runningJob || busy || max < min}
+                  label="重置为默认层数"
+                  onReset={() => updateRange(resetBudget)}
+                />
+              </div>
+              <Range
+                aria-label={hasShell ? '车漆层数滑块' : '贴纸层数滑块'}
+                min={min}
+                max={Math.max(min, max)}
+                disabled={runningJob || busy || max <= min}
+                value={clamp(budget, min, Math.max(min, max))}
+                onInput={(e) => updateRange(e.currentTarget.valueAsNumber)}
+                onChange={(e) => updateRange(e.currentTarget.valueAsNumber)}
+              />
+              <div className="studio-inline studio-budget-presets" role="group" aria-label={hasShell ? '常驻和最近使用的车漆层数' : '常驻和最近使用的贴纸层数'}>
+                {[...paintPresets, ...paintHistory].map((n, index) => (
+                  <button
+                    key={n}
+                    type="button"
+                    className={'preset-chip' + (n === budget ? ' active' : '')}
+                    aria-label={n + ' 层' + (index >= paintPresets.length ? '，最近使用' : '')}
+                    aria-pressed={n === budget}
+                    disabled={runningJob || n < min || n > max}
+                    onClick={() => updateRange(n)}
+                  >
+                    {n}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="ctrl-card">
+              {hasShell && (
+                <>
+                  <Switch
+                    label="3D 反向裁切"
+                    on={crop}
+                    disabled={!canSplit || !activeSplit?.available}
+                    change={() => setFaceOptions({ crop: !crop, glass: false })}
+                    title="按车壳的可贴范围裁除车窗和禁区。"
+                  />
+                  <div className="divider" />
+                  <Switch
+                    label="跨车身裁切"
+                    on={crossBody}
+                    disabled={!canSplit || !crossAvailable}
+                    change={() => setFaceOptions({ crop: true, glass: !crossBody })}
+                    title={splitReason || '按可贴部位分别生成图组。'}
+                  />
+                  {activeSplit?.available && crossAvailable &&
+                    <span className="badge">{activeSplit.calibration === 'exact' ? '精确校准' : '自动推算'}</span>}
+                  {glass && (
+                    <div className="slider-row">
+                      <div className="slider-top">
+                        <label htmlFor="studio-glass-budget">车窗延伸层数 (≤{glassMax})</label>
+                        <span className="fl-slider-val-wrap">
+                          <input
+                            id="studio-glass-budget"
+                            className="num-input"
+                            type="number"
+                            min={3}
+                            max={glassMax}
+                            disabled={runningJob}
+                            value={glassBudget}
+                            onChange={(e) => {
+                              if (!Number.isFinite(e.target.valueAsNumber)) return
+                              setFaceOptions({ glassBudget: clamp(Math.round(e.target.valueAsNumber), 3, glassMax) })
+                            }}
+                          />
+                          <SliderReset
+                            dirty={glassBudget !== glassDefault}
+                            disabled={runningJob}
+                            onReset={() => setFaceOptions({ glassBudget: glassDefault })}
+                          />
+                        </span>
+                      </div>
+                      <Range
+                        aria-label="车窗延伸层数"
+                        min="3"
+                        max={glassMax}
+                        disabled={runningJob}
+                        value={glassBudget}
+                        onChange={(e) =>
+                          setFaceOptions({ glassBudget: clamp(+e.target.value, 3, glassMax) })
+                        }
+                      />
+                    </div>
+                  )}
+                  {adjacentTop && (
+                    <div className="slider-row">
+                      <div className="slider-top">
+                        <label htmlFor="studio-top-budget">共享顶部层数</label>
+                        <span className="fl-slider-val-wrap">
+                          <span className="section-meta dot-num">/ {topMax}</span>
+                          <input
+                            id="studio-top-budget"
+                            className="num-input"
+                            type="number"
+                            min={3}
+                            max={topMax}
+                            disabled={runningJob}
+                            value={topBudget}
+                            onChange={(e) => {
+                              if (!Number.isFinite(e.target.valueAsNumber)) return
+                              setFaceOptions({ topBudget: clamp(Math.round(e.target.valueAsNumber), 3, topMax) })
+                            }}
+                          />
+                          <SliderReset
+                            dirty={topBudget !== topDefault}
+                            disabled={runningJob}
+                            onReset={() => setFaceOptions({ topBudget: topDefault })}
+                          />
+                        </span>
+                      </div>
+                      <Range
+                        aria-label="共享顶部层数"
+                        min="3"
+                        max={topMax}
+                        disabled={runningJob}
+                        value={topBudget}
+                        onChange={(e) => setFaceOptions({ topBudget: clamp(+e.target.value, 3, topMax) })}
+                      />
+                      {topBudget > topWarning && <span className="fl-warn" role="status">
+                        超过 {topWarning} 层，另一侧可用的顶部预算将少于 {topWarning} 层。
+                      </span>}
+                    </div>
+                  )}
+                  {crop && !!face.asset_id && (
+                    <div className="studio-inline">
+                      {referenceSections.length > 1 && (
+                        <SelectMenu className="text-input" aria-label="参考底图分区" value={referenceSection}
+                          disabled={busy} onValueChange={setReferenceChoice}>
+                          {referenceSections.map(section => <Choice key={section.id} value={section.id}>{section.label}</Choice>)}
+                        </SelectMenu>
+                      )}
+                      <button type="button" className="btn-secondary" disabled={busy || runningJob}
+                        onClick={() => void operation(sendSplitReference)}>送往 06 作底图</button>
+                    </div>
+                  )}
+                  <div className="divider" />
+                </>
+              )}
+              <Switch
+                label="纯线稿模式"
+                on={o.style === 'lineart'}
+                disabled={runningJob || !face.artwork_revision}
+                title={runningJob ? '生图结束后可切换画面风格。' : undefined}
+                change={() => {
+                  patchEffects({
+                    style: o.style === 'lineart' ? 'color' : 'lineart',
+                  })
+                  setTab('fx')
+                }}
+              />
+            </div>
+            {hasShell && !!face.asset_id && (
+              <div className="ctrl-card studio-pose-card">
+                <div className="slider-top">
+                  <strong className="ctrl-label">立绘摆位精调</strong>
+                  <span className="section-meta">{dirty ? '自动同步中…' : '拖拽车壳可移动'}</span>
+                </div>
+                <div className="slider-top">
+                  <span className="section-meta">缩放</span>
+                  <span className="fl-slider-val-wrap">
+                    <b className="dot-num">{Math.round(place.width * 100)}%</b>
+                    <SliderReset
+                      dirty={Math.abs(place.width - 1) > 0.005}
+                      disabled={runningJob}
+                      onReset={() => updatePose('width', 1)}
+                    />
+                  </span>
+                </div>
+                <div className="studio-pose-row">
+                  <button
+                    type="button"
+                    className="studio-pose-step"
+                    aria-label="缩小 1%"
+                    disabled={runningJob}
+                    onClick={() => stepPoseWidth(-1)}
+                  >
+                    −
+                  </button>
+                  <Range
+                    aria-label="立绘摆位缩放"
+                    min={poseWidthToSlider(minPoseWidth, maxPoseWidth)}
+                    max="100"
+                    step="any"
+                    aria-valuetext={`${Math.round(place.width * 100)}%`}
+                    disabled={runningJob}
+                    value={poseWidthToSlider(place.width, maxPoseWidth)}
+                    onChange={(e) => updatePose('width', clamp(poseWidthFromSlider(+e.target.value, maxPoseWidth), minPoseWidth, maxPoseWidth))}
+                    onKeyDown={(event) => {
+                      const delta = { ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1 }[event.key]
+                      if (!delta) return
+                      event.preventDefault()
+                      stepPoseWidth(delta)
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="studio-pose-step"
+                    aria-label="放大 1%"
+                    disabled={runningJob}
+                    onClick={() => stepPoseWidth(1)}
+                  >
+                    +
+                  </button>
+                </div>
+                <div className="slider-top">
+                  <span className="section-meta">旋转</span>
+                  <span className="fl-slider-val-wrap">
+                    <b className="dot-num">{Math.round(place.rotation_deg)}°</b>
+                    <SliderReset
+                      dirty={Math.round(place.rotation_deg) !== 0}
+                      disabled={runningJob}
+                      onReset={() => updatePose('rotation_deg', 0)}
+                    />
+                  </span>
+                </div>
+                <div className="studio-pose-row">
+                  <button
+                    type="button"
+                    className="studio-pose-step"
+                    aria-label="逆时针旋转 1 度"
+                    disabled={runningJob}
+                    onClick={() => updatePose('rotation_deg', clamp(Math.round(place.rotation_deg) - 1, -180, 180))}
+                  >
+                    −
+                  </button>
+                  <Range
+                    aria-label="立绘摆位旋转"
+                    min="-180"
+                    max="180"
+                    step="1"
+                    disabled={runningJob}
+                    value={clamp(place.rotation_deg, -180, 180)}
+                    onChange={(e) => updatePose('rotation_deg', +e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="studio-pose-step"
+                    aria-label="顺时针旋转 1 度"
+                    disabled={runningJob}
+                    onClick={() => updatePose('rotation_deg', clamp(Math.round(place.rotation_deg) + 1, -180, 180))}
+                  >
+                    +
+                  </button>
+                </div>
+                <div className="studio-pose-actions">
+                  <button
+                    type="button"
+                    className={'btn-secondary' + (place.flip_x ? ' on' : '')}
+                    disabled={runningJob}
+                    onClick={() => updatePose('flip_x', !place.flip_x)}
+                  >
+                    水平翻转
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={runningJob || !place.rotation_deg}
+                    onClick={() => updatePose('rotation_deg', 0)}
+                  >
+                    摆正 0°
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={runningJob || (!face.artwork_revision && !draftReady) || busy}
+                    onClick={() =>
+                      operation(async () => {
+                        const { size } = face.artwork_revision ? await api(
+                          '/artwork/' + face.artwork_revision + '/components',
+                        ) : { size: [decoded?.image.naturalWidth || 1, decoded?.image.naturalHeight || 1] }
+                        const p = {
+                          ...basePlacement,
+                          width: fitArtworkWidth(side, size),
+                        }
+                        setPlacement(p)
+                        await commit(p)
+                      })
+                    }
+                  >
+                    居中适屏
+                  </button>
+                </div>
+              </div>
+            )}
+            {side === 'right' && (
+              <div className="ctrl-card">
+                <strong className="ctrl-label">右车身镜像</strong>
+                <Seg
+                  className="full"
+                  value={place.flip_x ? 'all' : 'frame'}
+                  onChange={(v) => {
+                    const p = { ...place, flip_x: v === 'all' }
+                    setPlacement(p)
+                    if (project) void operation(() => commit(p).then(() => {}))
+                  }}
+                  options={[
+                    { value: 'frame', label: '仅拉花与标' },
+                    { value: 'all', label: '含立绘' },
+                  ]}
+                />
+              </div>
+            )}
+            {!project?.vehicle?.ordinal && !face.asset_id && (
+              <button className="btn-secondary" onClick={() => go('02')}>
+                前往「抠图配色」去背
+              </button>
+            )}
+          </div>
+        )}
+        <RunMetrics key={jobId || 'idle'} id={jobId} state={jobState} row={job?.row} events={replay.sequence}
+          source={replay.original ? sourceImg : undefined} native={nativeImg} readbackStage={replay.nativeStage}
+          liveMeta={livePreview.meta} budget={budget} />
+      </aside>
+    </div>
+  )
+}

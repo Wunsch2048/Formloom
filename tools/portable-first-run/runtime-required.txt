@@ -1,0 +1,9 @@
+service/deps/python/python.exe
+service/deps/python/python312.dll
+service/deps/engine/python/python.exe
+service/deps/engine/python/python312.dll
+service/deps/engine/engine.json
+service/deps/cuda/bin/cudart64_12.dll
+service/deps/cuda/bin/msvcp140.dll
+service/unified/service/dependencies/fastapi/__init__.py
+service/unified/service/dependencies/uvicorn/__init__.py

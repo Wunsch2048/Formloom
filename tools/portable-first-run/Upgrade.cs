@@ -1,0 +1,544 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.IO.Pipes;
+using System.IO.Compression;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Reflection;
+using System.Threading;
+using System.Windows.Forms;
+using System.Web.Script.Serialization;
+
+namespace Formloom.Portable
+{
+    internal static class Upgrade
+    {
+        static string Version;
+        static string Title { get { return Version == null ? "织形 · 升级" : "织形 · 升级至 " + Version; } }
+
+        [STAThread]
+        static int Main(string[] args)
+        {
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            try
+            {
+                if (args.Length != 0)
+                {
+                    Program.SelectedInstallMode = Program.ParseInstallMode(args[args.Length - 1]);
+                    if (Program.SelectedInstallMode != null) args = args.Take(args.Length - 1).ToArray();
+                }
+                bool downloaded = args.Length == 2 && ValidVersion(args[0]) && Path.IsPathRooted(args[1]);
+                if (args.Length != 0 && !downloaded) throw new ArgumentException("升级版本参数无效。");
+                ReleaseModule core = downloaded ? null : EmbeddedCore();
+                Version = downloaded ? args[0] : core.version.TrimStart('v');
+                string profile = Environment.GetEnvironmentVariable("LOCALAPPDATA") ??
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                string roaming = Environment.GetEnvironmentVariable("APPDATA") ??
+                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+                string sharedData = Program.DataRoot();
+                string launcher = Path.Combine(roaming, "Microsoft", "Windows", "Start Menu", "Programs", "织形.lnk");
+                bool first;
+                using (var gate = new Mutex(true, @"Local\Formloom.Upgrade." + Version, out first))
+                {
+                    if (!first) throw new IOException("织形升级向导已经打开。");
+                    string old = downloaded ? Installed(args[1]) : ChooseSource(sharedData, launcher);
+                    if (old == null) return 0;
+                    string home = Path.Combine(profile, "FormloomHost", "Versions");
+                    string versionFolder = Path.Combine(home, Version);
+                    Program.BundleRoot = Path.Combine(profile, "FormloomHost", "UpgradePayload", Version);
+                    Program.IsUpgrade = true;
+                    Program.UpgradeSource = old;
+                    Program.UpgradeFolder = parent => Path.Combine(parent, "Formloom-" + Version, "app");
+                    Program.ValidateUpgradeFolder = folder =>
+                    {
+                        CheckPath(folder);
+                        if (Contains(old, folder) || Contains(folder, old) ||
+                            Contains(sharedData, folder) || Contains(folder, sharedData))
+                            throw new IOException("新版程序目录必须独立于旧程序和数据。");
+                    };
+                    string starter = Path.Combine(Program.BundleRoot, "starter");
+                    CheckPath(starter);
+                    Directory.CreateDirectory(starter);
+                    if (downloaded)
+                    {
+                        using (var loader = new PayloadWindow(starter, Version))
+                            if (loader.ShowDialog() != DialogResult.OK) return 0;
+                    }
+                    else
+                    {
+                        foreach (string name in new [] { "FILES.json", "manifest.json", core.asset_name })
+                            CopyResource(name, Path.Combine(starter, name));
+                    }
+                    var installer = new Installer(Program.BundleRoot, old);
+                    if (Program.HasWebView() && installer.AlreadyVerified(old, CancellationToken.None) &&
+                        (Program.SelectedInstallMode == null ||
+                            Program.SelectedInstallMode == Program.InstallMode(sharedData)))
+                    {
+                        MessageBox.Show("该版本已安装且组件齐全。请从原入口打开织形。", Title);
+                        return 0;
+                    }
+                    string app = Path.Combine(versionFolder, "app");
+                    // A damaged install may already occupy the default home of this version.
+                    // Prepare a separate copy before touching its shortcut.
+                    if (Contains(app, old) || Contains(old, app))
+                        app = Path.Combine(home, Version + "-repair", "app");
+                    Program.CommitUpgrade = (folder, selectedData) => Finish(installer, folder, launcher, old, sharedData, selectedData);
+                    Application.Run(new Wizard(installer, app) { Text = Title });
+                }
+                return 0;
+            }
+            catch (Exception error)
+            {
+                MessageBox.Show(error.GetBaseException().Message, Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return 1;
+            }
+        }
+
+        static bool ValidVersion(string version)
+        {
+            return System.Text.RegularExpressions.Regex.IsMatch(version ?? "", @"\A\d{1,5}\.\d{1,5}\.\d{1,5}\z");
+        }
+
+        static ReleaseModule EmbeddedCore()
+        {
+            ReleaseManifest metadata;
+            using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("manifest.json"))
+            using (var reader = new StreamReader(stream))
+                metadata = new JavaScriptSerializer().Deserialize<ReleaseManifest>(reader.ReadToEnd());
+            ReleaseModule core;
+            if (metadata == null || metadata.modules == null || !metadata.modules.TryGetValue("app-core", out core) ||
+                core == null || core.version == null ||
+                !ValidVersion(core.version.TrimStart('v')) ||
+                core.asset_name != "formloom-app-core-v" + core.version.TrimStart('v') + ".zip")
+                throw new InvalidDataException("升级器内的版本信息不完整。");
+            return core;
+        }
+
+        static bool Contains(string parent, string child)
+        {
+            string root = Path.GetFullPath(parent).TrimEnd('\\', '/');
+            string path = Path.GetFullPath(child).TrimEnd('\\', '/');
+            return path.Equals(root, StringComparison.OrdinalIgnoreCase) ||
+                path.StartsWith(root + "\\", StringComparison.OrdinalIgnoreCase);
+        }
+
+        static void CheckPath(string path)
+        {
+            for (var current = new DirectoryInfo(path); current != null; current = current.Parent)
+            {
+                if ((Directory.Exists(current.FullName) || File.Exists(current.FullName)) &&
+                    (File.GetAttributes(current.FullName) & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException("升级路径不能包含重解析点：" + current.FullName);
+            }
+        }
+
+        static string Installed(string path)
+        {
+            if (String.IsNullOrWhiteSpace(path) || !Path.IsPathRooted(path)) return null;
+            string root = Path.GetFullPath(path);
+            foreach (string candidate in new [] { root, Path.Combine(root, "app"), Path.Combine(root, "Formloom-Components", "app") })
+                if (Program.LooksLikeProduct(candidate) ||
+                    (File.Exists(Path.Combine(candidate, "FILES.json")) &&
+                        (File.Exists(Path.Combine(candidate, "Formloom.exe")) ||
+                            Directory.Exists(Path.Combine(candidate, "service")))))
+                {
+                    CheckPath(candidate);
+                    return candidate;
+                }
+            if (File.Exists(Path.Combine(root, "starter", "Formloom.Setup.exe")))
+            {
+                string receipt = Path.Combine(Program.DataRoot(), "portable-first-run", Program.Fingerprint(root) + ".txt");
+                var info = new FileInfo(receipt);
+                if (info.Exists && info.Length <= 4096 && (info.Attributes & FileAttributes.ReparsePoint) == 0)
+                {
+                    string outside = File.ReadAllText(receipt).Trim();
+                    if (Path.IsPathRooted(outside) && Program.LooksLikeProduct(outside))
+                    {
+                        CheckPath(outside);
+                        return Path.GetFullPath(outside);
+                    }
+                }
+            }
+            return null;
+        }
+
+        static string ChooseSource(string data, string launcher)
+        {
+            var candidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            Action<string> add = path =>
+            {
+                try { string app = Installed(path); if (app != null) candidates.Add(app); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                catch (ArgumentException) { }
+            };
+            string remembered = Path.Combine(data, "portable-first-run");
+            if (Directory.Exists(remembered))
+            {
+                CheckPath(remembered);
+                foreach (var file in new DirectoryInfo(remembered).EnumerateFiles("*.txt").Take(256))
+                {
+                    if (file.Length > 4096 || (file.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                    add(File.ReadAllText(file.FullName).Trim());
+                }
+            }
+            string target = ReadShortcut(launcher);
+            if (target != null && Path.IsPathRooted(target)) add(Path.GetDirectoryName(target));
+            add(Application.StartupPath);
+            if (candidates.Count == 1) return candidates.Single();
+            if (candidates.Count > 1)
+            {
+                using (var picker = new SourcePickerWindow(Title, candidates.OrderBy(x => x).ToArray()))
+                    return picker.ShowDialog() == DialogResult.OK ? picker.SelectedPath : null;
+            }
+            using (var folder = new FolderBrowserDialog { Description = "选择原来打开织形的目录，或旧版组件目录",
+                ShowNewFolderButton = false })
+            {
+                if (folder.ShowDialog() != DialogResult.OK) return null;
+                string result = Installed(folder.SelectedPath);
+                if (result == null) throw new IOException("此目录未找到完整安装的织形。若组件存在别处，请选择实际组件目录。");
+                return result;
+            }
+        }
+
+        static dynamic Shortcut(string file)
+        {
+            dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell", true));
+            return shell.CreateShortcut(file);
+        }
+
+        static string ReadShortcut(string file)
+        {
+            if (!File.Exists(file)) return null;
+            CheckPath(file);
+            return (string)Shortcut(file).TargetPath;
+        }
+
+        static void Finish(Installer installer, string app, string launcher, string old, string originalData, string selectedData)
+        {
+            Program.ValidateUpgradeFolder(app);
+            if (!String.Equals(Program.DataRoot(), originalData, StringComparison.OrdinalIgnoreCase))
+                throw new IOException("数据目录已在其他窗口更改。请重新打开升级向导。");
+            string moveTo = null;
+            if (!String.Equals(selectedData, originalData, StringComparison.OrdinalIgnoreCase))
+            {
+                if (!String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("FORMLOOM_DATA_ROOT")))
+                    throw new IOException("当前数据目录由启动环境指定。");
+                CheckPath(selectedData);
+                string oldBundle = Path.Combine(Path.GetDirectoryName(old), "starter", "Formloom.Setup.exe");
+                string protectedOld = File.Exists(oldBundle) ? Path.GetDirectoryName(old) : old;
+                foreach (string root in new [] { protectedOld, app, originalData, Program.BundleRoot })
+                    if (Contains(root, selectedData) || Contains(selectedData, root))
+                        throw new IOException("请在程序目录和原数据目录之外选择独立的空文件夹。");
+                if (Directory.Exists(selectedData) && Directory.EnumerateFileSystemEntries(selectedData).Any())
+                    throw new IOException("所选数据目录已有内容，请选择空文件夹。");
+                moveTo = selectedData;
+            }
+            if (!Program.HasWebView() || !installer.TryReady(app, false, CancellationToken.None))
+                throw new IOException("新版组件未通过校验。请回到向导重新准备。");
+            string prior = ReadShortcut(launcher);
+            string exe = Path.Combine(app, "Formloom.exe");
+            if (prior != null && !prior.Equals(exe, StringComparison.OrdinalIgnoreCase) &&
+                (!Path.IsPathRooted(prior) || !String.Equals(Installed(Path.GetDirectoryName(prior)), old,
+                    StringComparison.OrdinalIgnoreCase)))
+                throw new IOException("「织形」开始菜单入口指向另一个程序。请先从开始菜单确认对应版本。");
+            string menu = Path.GetDirectoryName(launcher);
+            CheckPath(menu);
+            Directory.CreateDirectory(menu);
+            string temporary = Path.Combine(menu, "Formloom-" + Guid.NewGuid().ToString("N") + ".lnk");
+            string backup = Path.Combine(menu, "织形（上一版本）.lnk");
+            try
+            {
+                dynamic link = Shortcut(temporary);
+                link.TargetPath = exe;
+                link.WorkingDirectory = app;
+                link.Save();
+                WaitForStartup(exe, moveTo);
+                if (!String.Equals(prior, ReadShortcut(launcher), StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("开始菜单入口在升级期间被修改，未切换入口。新版已打开。");
+                if (File.Exists(launcher)) File.Replace(temporary, launcher, backup);
+                else File.Move(temporary, launcher);
+                try
+                {
+                    if (Program.SelectedInstallMode != null)
+                    {
+                        string committedData = moveTo ?? originalData;
+                        if (!String.Equals(Path.GetFullPath(Program.DataRoot()), Path.GetFullPath(committedData),
+                            StringComparison.OrdinalIgnoreCase))
+                            throw new IOException("新版使用的数据目录与升级选择不符。");
+                        Program.SaveInstallMode(committedData, Program.SelectedInstallMode);
+                    }
+                }
+                catch
+                {
+                    if (String.Equals(ReadShortcut(launcher), exe, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (prior != null) File.Replace(backup, launcher, null);
+                        else File.Delete(launcher);
+                    }
+                    throw;
+                }
+            }
+            finally { if (File.Exists(temporary)) File.Delete(temporary); }
+        }
+
+        static void WaitForStartup(string exe, string moveTo)
+        {
+            string data = Program.DataRoot();
+            if (!Directory.Exists(data)) throw new IOException("原数据目录不可用，请先恢复原位置。");
+            string serviceLock = Path.Combine(data, "service.lock");
+            CheckPath(serviceLock);
+            using (var handle = new FileStream(serviceLock, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite))
+            {
+                try { handle.Lock(0, 1); handle.Unlock(0, 1); }
+                catch (IOException) { throw new IOException("原数据正在使用。请先保存并关闭旧版织形，再点击切换。"); }
+            }
+
+            string nonce = Guid.NewGuid().ToString("N");
+            using (var ready = new NamedPipeServerStream("Formloom.Upgrade." + nonce, PipeDirection.In,
+                1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous))
+            {
+                var start = new ProcessStartInfo(exe) { WorkingDirectory = Path.GetDirectoryName(exe), UseShellExecute = false };
+                start.EnvironmentVariables["FORMLOOM_UPGRADE_NONCE"] = nonce;
+                start.EnvironmentVariables.Remove("FORMLOOM_UPGRADE_DATA_TARGET");
+                if (moveTo != null) start.EnvironmentVariables["FORMLOOM_UPGRADE_DATA_TARGET"] = moveTo;
+                start.EnvironmentVariables.Remove("FORMLOOM_SERVICE_ROOT");
+                Program.ConfigureWebView(start);
+                var connecting = ready.BeginWaitForConnection(null, null);
+                using (var product = Process.Start(start))
+                {
+                    try
+                    {
+                        var timer = Stopwatch.StartNew();
+                        while (!connecting.AsyncWaitHandle.WaitOne(200))
+                        {
+                            if (product.HasExited) throw new IOException("新版未能启动，开始菜单入口仍指向原版。");
+                            if (timer.Elapsed >= TimeSpan.FromSeconds(105))
+                                throw new IOException("新版未及时确认工程库可用，开始菜单入口仍指向原版。");
+                        }
+                        ready.EndWaitForConnection(connecting);
+                        var pid = new byte[4];
+                        var reading = ready.BeginRead(pid, 0, pid.Length, null, null);
+                        if (!reading.AsyncWaitHandle.WaitOne(2000) || ready.EndRead(reading) != pid.Length ||
+                            BitConverter.ToInt32(pid, 0) != product.Id || product.HasExited)
+                            throw new IOException("新版启动回执不完整，未切换开始菜单入口。");
+                    }
+                    catch
+                    {
+                        if (!product.HasExited) product.CloseMainWindow();
+                        throw;
+                    }
+                }
+            }
+        }
+
+        static void CopyResource(string name, string destination)
+        {
+            CheckPath(destination);
+            string temp = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                using (var input = Assembly.GetExecutingAssembly().GetManifestResourceStream(name))
+                using (var output = new FileStream(temp, FileMode.CreateNew))
+                    input.CopyTo(output);
+                if (File.Exists(destination)) File.Replace(temp, destination, null);
+                else File.Move(temp, destination);
+            }
+            finally { if (File.Exists(temp)) File.Delete(temp); }
+        }
+    }
+
+    internal sealed class SourcePickerWindow : Form, IBackdropHost
+    {
+        readonly bool dark;
+        readonly ListBox list;
+        Bitmap backdrop;
+
+        internal string SelectedPath { get { return list.SelectedItem as string; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var cp = base.CreateParams;
+                const int WS_EX_COMPOSITED = 0x02000000;
+                cp.ExStyle |= WS_EX_COMPOSITED;
+                return cp;
+            }
+        }
+
+        internal SourcePickerWindow(string title, string[] items)
+        {
+            dark = UiDraw.IsDark();
+            Color paper = dark ? Color.FromArgb(10, 10, 12) : Color.FromArgb(247, 248, 250);
+            Color ink = dark ? Color.FromArgb(243, 244, 246) : Color.FromArgb(17, 19, 23);
+            Color muted = dark ? Color.FromArgb(156, 163, 175) : Color.FromArgb(85, 93, 107);
+            Color shellFill = dark ? Color.FromArgb(16, 17, 21) : Color.White;
+            Color cardFill = dark ? Color.FromArgb(22, 24, 28) : Color.FromArgb(246, 247, 249);
+            Color stroke = dark ? Color.FromArgb(38, 42, 50) : Color.FromArgb(218, 222, 230);
+            Color selFill = dark ? Color.FromArgb(46, 50, 60) : Color.FromArgb(228, 232, 240);
+
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
+                ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+
+            Text = title;
+            StartPosition = FormStartPosition.CenterScreen;
+            AutoScaleMode = AutoScaleMode.Dpi;
+            Font = new Font("Microsoft YaHei UI", 9.5F);
+            BackColor = paper;
+            ForeColor = ink;
+            ClientSize = UiDraw.UnifiedClientSize();
+            FormBorderStyle = FormBorderStyle.None;
+            MaximizeBox = false;
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch (ArgumentException) { }
+
+            var stage = new PageLayout { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 3, Margin = Padding.Empty };
+            stage.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            stage.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 660));
+            stage.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            stage.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+            stage.RowStyles.Add(new RowStyle(SizeType.Absolute, 396));
+            stage.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+            Controls.Add(stage);
+            Controls.Add(UiDraw.CreateTitleBar(this, dark));
+            stage.BringToFront();
+
+            var shell = new RoundedCard(shellFill, stroke, 20f)
+            {
+                Dock = DockStyle.Fill,
+                Padding = new Padding(32, 26, 32, 24),
+                Margin = Padding.Empty
+            };
+            stage.Controls.Add(shell, 1, 1);
+
+            var layout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                BackColor = shellFill,
+                ColumnCount = 1,
+                RowCount = 5,
+                Margin = Padding.Empty
+            };
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 58));
+            shell.Controls.Add(layout);
+
+            var brand = new PageLabel
+            {
+                Dock = DockStyle.Fill,
+                Text = "●  织形  FORMLOOM  //  UPGRADE",
+                Font = new Font("Segoe UI Variable Small", 8.5F, FontStyle.Bold),
+                ForeColor = muted,
+                TextAlign = ContentAlignment.MiddleLeft
+            };
+            var heading = new PageLabel
+            {
+                Dock = DockStyle.Fill,
+                Text = "选择要升级的旧版织形",
+                Font = new Font("Microsoft YaHei UI", 16F, FontStyle.Bold),
+                ForeColor = ink,
+                TextAlign = ContentAlignment.MiddleLeft
+            };
+            var hint = new PageLabel
+            {
+                Dock = DockStyle.Fill,
+                Text = "检测到本机存在多个织形安装目录，请选择本次需要升级的旧版：",
+                Font = new Font("Microsoft YaHei UI", 9F),
+                ForeColor = muted,
+                TextAlign = ContentAlignment.MiddleLeft
+            };
+
+            var listCard = new RoundedCard(cardFill, stroke, 12f)
+            {
+                Dock = DockStyle.Fill,
+                Padding = new Padding(8, 8, 8, 8),
+                Margin = new Padding(0, 6, 0, 0)
+            };
+            list = new ListBox
+            {
+                Dock = DockStyle.Fill,
+                BorderStyle = BorderStyle.None,
+                BackColor = cardFill,
+                ForeColor = ink,
+                DrawMode = DrawMode.OwnerDrawFixed,
+                ItemHeight = 34,
+                IntegralHeight = false,
+                Font = new Font("Microsoft YaHei UI", 9.5F)
+            };
+            list.Items.AddRange(items);
+            if (list.Items.Count > 0) list.SelectedIndex = 0;
+            list.DrawItem += (sender, e) =>
+            {
+                if (e.Index < 0) return;
+                bool selected = (e.State & DrawItemState.Selected) != 0;
+                using (var br = new SolidBrush(selected ? selFill : cardFill))
+                    e.Graphics.FillRectangle(br, e.Bounds);
+                var textBounds = new Rectangle(e.Bounds.X + 10, e.Bounds.Y, e.Bounds.Width - 20, e.Bounds.Height);
+                TextRenderer.DrawText(e.Graphics, list.Items[e.Index].ToString(), list.Font, textBounds, ink,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.PathEllipsis);
+            };
+            listCard.Controls.Add(list);
+
+            var actions = new PageActions
+            {
+                Dock = DockStyle.Fill,
+                FlowDirection = FlowDirection.RightToLeft,
+                WrapContents = false,
+                Padding = new Padding(0, 16, 0, 0),
+                Margin = Padding.Empty
+            };
+            var next = new PillButton(dark, "使用所选旧版")
+            {
+                Font = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Bold),
+                Size = new Size(148, 40),
+                Margin = new Padding(10, 0, 0, 0),
+                Enabled = list.SelectedIndex >= 0
+            };
+            var cancel = new PillButton(dark, "取消")
+            {
+                Font = new Font("Microsoft YaHei UI", 9.5F),
+                Size = new Size(88, 40),
+                Margin = Padding.Empty
+            };
+            actions.Controls.Add(next);
+            actions.Controls.Add(cancel);
+
+            layout.Controls.Add(brand, 0, 0);
+            layout.Controls.Add(heading, 0, 1);
+            layout.Controls.Add(hint, 0, 2);
+            layout.Controls.Add(listCard, 0, 3);
+            layout.Controls.Add(actions, 0, 4);
+
+            list.SelectedIndexChanged += (sender, args) => next.Enabled = list.SelectedIndex >= 0;
+            list.DoubleClick += (sender, args) => { if (list.SelectedIndex >= 0) DialogResult = DialogResult.OK; };
+            next.Click += (sender, args) => { if (list.SelectedIndex >= 0) DialogResult = DialogResult.OK; };
+            cancel.Click += (sender, args) => { DialogResult = DialogResult.Cancel; };
+            HandleCreated += delegate { UiDraw.ApplyFramelessStyle(Handle, dark); };
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            PaintBackdrop(this, e);
+        }
+
+        public void PaintBackdrop(Control child, PaintEventArgs e)
+        {
+            UiDraw.PaintHostBackdrop(this, child, e, ref backdrop, dark);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && backdrop != null) { backdrop.Dispose(); backdrop = null; }
+            base.Dispose(disposing);
+        }
+    }
+}

@@ -1,0 +1,177 @@
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { api, blobUrl, bytes } from './api'
+import { Choice, SelectMenu } from './controls'
+
+type Shape = { id: number; name: string; family: string; model: string }
+type Catalog = { version: number; count: number; geometry_sha256: string; items: Shape[] }
+type TilePath = { d: string; box: string }
+export const shapeDragType = 'application/x-formloom-native-shape'
+const pageSize = 64
+const pendingTiles: (() => Promise<void>)[] = []
+let activeTiles = 0
+let shapeTableWarm = false
+function workTiles() {
+  const maxConc = shapeTableWarm ? 3 : 1
+  while (activeTiles < maxConc && pendingTiles.length) {
+    activeTiles++
+    void pendingTiles.shift()!().finally(() => { activeTiles--; workTiles() })
+  }
+}
+const fontFamilies = ['Arial', 'Magneto', 'Freestyle', 'Pristina', 'English MT', 'Brush MT',
+  'Impact', 'Playbill', 'Times New Roman', 'Elephant', 'Century Gothic']
+const gameFamilies = new Map<string, string>([
+  ['Primitives', '基础图形'],
+  ['Gradient_Shapes', '渐变图形'],
+  ['Stripes', '条纹'],
+  ['Tears', '撕裂纹'],
+  ['Racing_Icons', '赛车图案'],
+  ['Flames', '火焰'],
+  ['Paint_Splats', '喷溅'],
+  ['Tribal', '部落纹样'],
+  ['Nature', '自然图案'],
+  ...Array.from({length: 4}, (_, index): [string, string] =>
+    [`Community_Vinyls_${index + 1}`, `社区图形 ${index + 1}`]),
+  ...fontFamilies.flatMap((font, index): [string, string][] => [
+    [`Upper_Letters_${index + 1}`, font + ' · 大写'],
+    [`Lower_Letters_${index + 1}`, font + ' · 小写'],
+  ]),
+])
+
+export function ShapePreview({id,vector,visible,version='',raster=false}:{
+  id:number;vector?:TilePath;visible:boolean;version?:string;raster?:boolean
+}) {
+  const path=raster?undefined:vector
+  const [preview,setPreview]=useState('')
+  const [failed,setFailed]=useState(false)
+  useEffect(()=>{
+    if(path||!visible)return
+    let live=true,url=''
+    pendingTiles.push(async()=>{
+      if(!live)return
+      try {
+        const data=await bytes('/editor/documents/shapes/'+id+'/thumbnail')
+        shapeTableWarm = true
+        if(!live)return
+        url=blobUrl(data)
+        setPreview(url)
+      }catch{if(live)setFailed(true)}
+    })
+    workTiles()
+    return ()=>{live=false;if(url)URL.revokeObjectURL(url)}
+  },[id,path,visible,version])
+  return path?<svg viewBox={path.box} aria-hidden="true" shapeRendering="geometricPrecision">
+    <path d={path.d} transform="scale(1,-1)" fill="currentColor"/>
+  </svg>:preview?<img alt="" src={preview} draggable={false} width={34} height={34}/>:
+    failed?<span role="img" aria-label="预览未加载">–</span>:
+    <span className="ed-shape-placeholder" aria-hidden="true" />
+}
+
+function Tile({ shape, version, disabled, add, replace, priority, shortcut, active, vector }: {
+  shape: Shape; version: string; disabled: boolean; add: (id: number) => void; replace?: (id:number)=>void
+  priority: boolean; shortcut?:number; active:boolean; vector?:TilePath
+}) {
+  const ref = useRef<HTMLButtonElement>(null)
+  const [shown, setShown] = useState(false)
+  useEffect(() => {
+    if (shown || priority || !ref.current) return
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) {
+        setShown(true)
+        observer.disconnect()
+      }
+    }, {rootMargin: '60px'})
+    observer.observe(ref.current)
+    return () => observer.disconnect()
+  }, [shown, priority])
+  return <button ref={ref} type="button" className="shape-tile" disabled={disabled}
+    draggable={!disabled} onDragStart={event => {
+      event.dataTransfer.effectAllowed = 'copy'
+      event.dataTransfer.setData(shapeDragType, String(shape.id))
+    }} onClick={event=>{
+      if(event.shiftKey){replace?.(shape.id);return}
+      add(shape.id)
+    }} onContextMenu={event=>{event.preventDefault();replace?.(shape.id)}}
+    aria-label={shape.id + ' ' + shape.name} aria-current={active||undefined}
+    data-tooltip={shape.name+(shortcut?' · '+shortcut:'')+(replace?' · Shift+点击替换':'')}>
+    <span className="ed-shape-preview">
+      <ShapePreview id={shape.id} vector={vector} visible={shown||priority} version={version}
+        raster={shape.family==='Gradient_Shapes'||shape.id===228||shape.id===229}/>
+    </span>
+  </button>
+}
+
+export function ShapeBank({ disabled, add, replace, enabled, pins, pinnedPaths, recent, active, togglePin }: {
+  disabled: boolean; add: (id: number) => void; replace?: (id:number)=>void; enabled: boolean
+  pins: number[]; pinnedPaths:Record<number,TilePath>; recent: number[]; active: number; togglePin:(id:number)=>void
+}) {
+  const [catalog, setCatalog] = useState<Catalog>()
+  const [error, setError] = useState('')
+  const [query, setQuery] = useState('')
+  const [category, setCategory] = useState('')
+  const [limit, setLimit] = useState(pageSize)
+  const grid = useRef<HTMLDivElement>(null), tail = useRef<HTMLDivElement>(null)
+  const scroll=useRef(0)
+  useLayoutEffect(() => {
+    if(grid.current)grid.current.scrollTop=scroll.current
+  },[category,query])
+  useEffect(() => {
+    if (!enabled || catalog) return
+    let active = true
+    void api<Catalog>('/editor/documents/shapes').then(value => {
+      if (active) setCatalog(value)
+    }).catch(() => { if (active) setError('图元库载入失败') })
+    return () => { active = false }
+  }, [enabled,catalog])
+  const term = query.trim().toLowerCase()
+  const families = new Set(catalog?.items.map(shape => shape.family))
+  const choices = [...gameFamilies].filter(([family]) => families.has(family))
+  for (const family of families) if (!gameFamilies.has(family)) choices.push([family, family])
+  const byId=new Map(catalog?.items.map(shape=>[shape.id,shape]))
+  const source=category==='__recent'?recent.flatMap(id=>byId.has(id)?[byId.get(id)!]:[]):catalog?.items??[]
+  const matches=source.filter(shape => (!category||category==='__recent'||shape.family===category)&&
+    (!term||[shape.id,shape.name,shape.family,shape.model].some(value=>String(value).toLowerCase().includes(term))))
+  useEffect(() => {
+    if (!enabled || !tail.current || !grid.current || limit >= matches.length) return
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) {
+        observer.disconnect()
+        setLimit(current => Math.min(current + pageSize, matches.length))
+      }
+    }, {root:grid.current, rootMargin:'0px 0px 112px'})
+    observer.observe(tail.current)
+    return () => observer.disconnect()
+  }, [enabled,limit,matches.length,query,category])
+  return <>
+    <div className="ed-quick-grid" aria-label="常用钉选（1–9）">
+    {pins.slice(0,9).map((id,index)=>{
+      const shape=byId.get(id)
+      return shape&&catalog&&<div className={active===id?'active':''} key={id}>
+        <Tile shape={shape} version={catalog.geometry_sha256} disabled={disabled} add={add} replace={replace}
+          active={active===id} vector={pinnedPaths[id]} priority shortcut={index+1}/>
+        <small>{index+1}</small>
+      </div>
+    })}
+    </div>
+    <div className="ed-shape-filters">
+      <input type="search" aria-label="搜索原生图元" className="text-input"
+        placeholder="搜索名称或图元 ID" value={query}
+        onChange={event => { scroll.current=0;setQuery(event.target.value);setLimit(pageSize) }}/>
+      <SelectMenu aria-label="图元分类" value={category} disabled={!catalog}
+        onValueChange={value => { scroll.current=0;setCategory(value);setLimit(pageSize) }}>
+        <Choice value="">全部</Choice>
+        <Choice value="__recent">最近</Choice>
+        {choices.map(([value, label]) => <Choice key={value} value={value}>{label}</Choice>)}
+      </SelectMenu>
+    </div>
+    {error && <p role="status">{error}</p>}
+    {catalog && <div ref={grid} onScroll={event=>{scroll.current=event.currentTarget.scrollTop}} className="shape-bank" aria-label="原生图元结果">
+      {matches.slice(0,limit).map((shape,index) => <div className="ed-shape-cell" key={shape.id}>
+        <Tile shape={shape} priority={index<4} version={catalog.geometry_sha256} disabled={disabled} add={add}
+          replace={replace} active={active===shape.id}/>
+        <button type="button" className="ed-shape-star" aria-label={'钉选 '+shape.name} aria-pressed={pins.includes(shape.id)}
+          data-tooltip="钉选图元" onClick={()=>togglePin(shape.id)}>{pins.includes(shape.id)?'★':'☆'}</button>
+      </div>)}
+      {limit<matches.length&&<div ref={tail} aria-hidden="true" className="ed-shape-tail"/>}
+    </div>}
+  </>
+}
