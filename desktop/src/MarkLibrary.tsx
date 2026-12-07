@@ -72,7 +72,7 @@ function TileImage({ account, row }: { account: string; row: Data }) {
   const version = row.revision || row.thumbnail_revision
   return <span className="art-slot-img" ref={ref}>
     {version ? visible && <ArtImage path={pathOf(account, row, version) + (row.revision ? '/thumbnail' : '/local-thumbnail')}
-      version={version} alt={row.label || row.name} /> : <Icon name="image" size={28} />}
+      version={version} alt="" /> : <Icon name="image" size={28} />}
   </span>
 }
 
@@ -116,6 +116,30 @@ export function MarkLibrary() {
   const [limit, setLimit] = useState(pageSize), [multiple, setMultiple] = useState(false)
   const [busy, setBusy] = useState(false), [reading, setReading] = useState(true), [error, setError] = useState('')
   const [duplicateImport, setDuplicateImport] = useState(false)
+  const [importReceipt, setImportReceipt] = useState<{
+    time: string
+    summary: string
+    detail?: string
+    tone: 'ok' | 'warn'
+  } | null>(() => {
+    try {
+      const raw = sessionStorage.getItem('fl.lib.importReceipt')
+      return raw ? JSON.parse(raw) : null
+    } catch { return null }
+  })
+  const [duplicateAlert, setDuplicateAlert] = useState<{
+    payload: { path?: string; data_base64?: string; filename: string; folder_id?: string }
+    addedCount: number
+    existingCount: number
+    existingItems: Data[]
+  } | null>(null)
+  const saveImportReceipt = (next: { time: string; summary: string; detail?: string; tone: 'ok' | 'warn' } | null) => {
+    setImportReceipt(next)
+    try {
+      if (next) sessionStorage.setItem('fl.lib.importReceipt', JSON.stringify(next))
+      else sessionStorage.removeItem('fl.lib.importReceipt')
+    } catch { /* ignore */ }
+  }
   const [refresh, setRefresh] = useState(0), [face, setFace] = useState<Side>(side)
   const [menu, setMenu] = useState<{ x: number; y: number; row: Data } | null>(null)
   const [confirm, setConfirm] = useState<{ action: Action; rows: Data[] } | null>(null)
@@ -394,7 +418,7 @@ export function MarkLibrary() {
     const errors: string[] = []
     for (const row of targets) {
       try { await task(row) }
-      catch (error) { errors.push((row.label || row.name) + '：' + (error as Error).message) }
+      catch (error) { errors.push((row.name || row.label) + '：' + (error as Error).message) }
     }
     if (accountRef.current === account) setFailures(errors)
     setBusy(false)
@@ -607,11 +631,33 @@ export function MarkLibrary() {
       else if (scope === 'in_game' || scope === 'editor') setScope('archived')
       setRefresh((n) => n + 1)
       setDuplicateImport(res.existing_count > 0)
+      const clock = new Date().toLocaleTimeString('zh-CN', { hour12: false })
       if (res.existing_count > 0) {
-        const status = res.count ? `已导入 ${res.count} 个，${res.existing_count} 个已存在` : `${res.existing_count} 个图组已存在`
+        const status = res.count ? `已导入 ${res.count} 个，另有 ${res.existing_count} 个已存在并跳过` : `检测到 ${res.existing_count} 个重复图组，未重复导入`
         notify(status)
+        saveImportReceipt({
+          time: clock,
+          summary: res.count ? `部分导入成功：新增 ${res.count} 个，跳过 ${res.existing_count} 个重复项` : `未新增：${res.existing_count} 个图组已在贴图库中存在`,
+          detail: payload.filename,
+          tone: 'warn',
+        })
+        setDuplicateAlert({
+          payload: { ...payload, folder_id: targetFolderId },
+          addedCount: Number(res.count || 0),
+          existingCount: Number(res.existing_count || 0),
+          existingItems: Array.isArray(res.existing) ? res.existing : [],
+        })
       } else {
-        notify(res.count > 1 ? `已导入 ${res.count} 个图组，共 ${res.layers} 层` : `已导入「${res.name}」（${res.format} · ${res.layers} 层）`)
+        const summary = res.count > 1
+          ? `导入成功：已导入 ${res.count} 个图组（共 ${res.layers} 层）`
+          : `导入成功：「${res.name}」（${res.format} · ${res.layers} 层）`
+        notify(summary)
+        saveImportReceipt({
+          time: clock,
+          summary,
+          detail: payload.filename,
+          tone: 'ok',
+        })
       }
     } catch (err) {
       notify('导入贴图失败 · ' + ((err as Error).message || String(err)))
@@ -921,6 +967,17 @@ export function MarkLibrary() {
         </div>
       </div>
 
+      {importReceipt && (
+        <div className={'fl-persistent-receipt ' + (importReceipt.tone === 'ok' ? 'is-ok' : 'is-warn')} role="status">
+          <span className="fl-receipt-dot" aria-hidden="true">{importReceipt.tone === 'ok' ? '✓' : '!'}</span>
+          <div className="fl-receipt-body">
+            <strong>{importReceipt.summary}</strong>
+            <span className="section-meta">{importReceipt.time}{importReceipt.detail ? ' · ' + importReceipt.detail : ''}</span>
+          </div>
+          <button type="button" className="btn-secondary fl-receipt-close" onClick={() => saveImportReceipt(null)}>我知道了</button>
+        </div>
+      )}
+
       {scope === 'editor' && !libraryPicker && multiple && (
       <div className="fl-lib-actions">
         <span>已选 {checkedDrafts.length} / {editorDocs.length} 份草稿</span>
@@ -1099,6 +1156,10 @@ export function MarkLibrary() {
       <div className="fl-vinyl-grid">
         {filtered.slice(0, limit).map(row => {
           const isSelected = checked.includes(keyOf(row))
+          const title = row.name || row.label || '未命名贴图'
+          const location = row.in_game ? (row.archived ? '游戏内 · 已备份' : '游戏内') : '织形本地库'
+          const details = [location, row.label !== title && row.label].filter(Boolean).join(' · ')
+          const version = row.revision || row.live_revision
           return <button type="button" key={account + keyOf(row)} className={'art-slot' + (isSelected ? ' active' : '')}
             draggable={!libraryPicker}
             onDragStart={(e) => {
@@ -1126,8 +1187,8 @@ export function MarkLibrary() {
             }}>
             <TileImage account={account} row={row} />
             <span className="art-slot-foot">
-              <strong>{row.label || row.name}</strong>
-              <span className="section-meta">{row.archived && !row.in_game ? '织形本地库' : row.archived ? '游戏内 · 已备份' : '游戏内'}</span>
+              <strong title={title}>{title}</strong>
+              <span className="section-meta fl-lib-card-info" title={version ? `${details} · 版本 ${version.slice(0, 8)}` : details}>{details}</span>
             </span>
           </button>
         })}
@@ -1312,7 +1373,7 @@ export function MarkLibrary() {
             return (
               <>
                 <h2>{actionText[confirm.action]} · {confirm.rows.length} 组</h2>
-                <ul>{confirm.rows.map(row => <li key={keyOf(row)}>{row.label || row.name}</li>)}</ul>
+                <ul>{confirm.rows.map(row => <li key={keyOf(row)}>{row.name || row.label}</li>)}</ul>
                 {hasDualCopy && (
                   <p className="section-meta" style={{ margin: 0 }}>
                     所选贴图在织形本地库中也有备份。仅移出游戏时列表仍会保留本地备份；如需从列表彻底移除，请选择「彻底删除」。
@@ -1375,6 +1436,47 @@ export function MarkLibrary() {
           </>
         ) : null}
       </dialog>
+    )}
+    {page === 'library' && duplicateAlert && createPortal(
+      <div className="fl-hard-alert-backdrop" role="alertdialog" aria-modal="true" aria-label="重复导入提醒">
+        <div className="fl-hard-alert-card" onClick={(e) => e.stopPropagation()}>
+          <div className="fl-hard-alert-head">
+            <span className="fl-hard-alert-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M12 9v4m0 4h.01M10.3 3.8 2.6 17.2A2 2 0 0 0 4.3 20h15.4a2 2 0 0 0 1.7-2.8L13.7 3.8a2 2 0 0 0-3.4 0Z" />
+              </svg>
+            </span>
+            <strong className="fl-hard-alert-title">检测到重复导入</strong>
+          </div>
+          <p className="fl-hard-alert-body">
+            {duplicateAlert.addedCount > 0
+              ? `本次已新增 ${duplicateAlert.addedCount} 个图组，另有 ${duplicateAlert.existingCount} 个图组与贴图库中已有内容完全一致，已自动跳过。`
+              : `所选文件中的 ${duplicateAlert.existingCount} 个图组已在贴图库中存在，本次未重复导入。`}
+          </p>
+          {duplicateAlert.existingItems.length > 0 && (
+            <ul className="fl-hard-alert-list">
+              {duplicateAlert.existingItems.slice(0, 6).map((item, idx) => (
+                <li key={(item.slot || idx) + '/' + idx}>
+                  <strong>{item.name || item.label || '未命名图组'}</strong>
+                  <span className="section-meta">{item.layers ? `${item.layers} 层` : ''}{item.format ? ` · ${item.format}` : ''}</span>
+                </li>
+              ))}
+              {duplicateAlert.existingItems.length > 6 && (
+                <li className="section-meta">… 还有 {duplicateAlert.existingItems.length - 6} 个重复项</li>
+              )}
+            </ul>
+          )}
+          <div className="fl-hard-alert-actions">
+            <button type="button" className="btn-secondary" onClick={() => {
+              const req = duplicateAlert.payload
+              setDuplicateAlert(null)
+              void handleImportPayload(req, true)
+            }}>仍作为副本强制导入</button>
+            <button type="button" className="btn-primary" onClick={() => setDuplicateAlert(null)}>知道了</button>
+          </div>
+        </div>
+      </div>,
+      document.body,
     )}
   </div>
 }

@@ -86,11 +86,11 @@ export const shapeNames: Record<number, string> = {
   105: '六边',
   228: '柔边',
 }
-export const countLayers = (nodes: Layer[]): number =>
-  nodes.reduce(
-    (sum, n) => sum + (n.type === 'group' ? countLayers(n.children) : 1),
-    0,
-  )
+export const countLayers = (nodes: Layer[], visibleOnly = false): number =>
+  nodes.reduce((sum, node) => {
+    if (visibleOnly && node.hidden) return sum
+    return sum + (node.type === 'group' ? countLayers(node.children, visibleOnly) : 1)
+  }, 0)
 export const validName = (s: string) =>
   s.length > 0 &&
   s.length <= 11 &&

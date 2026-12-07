@@ -22,6 +22,76 @@ pre,
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
 }
+.fl-persistent-receipt {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-subtle);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.fl-persistent-receipt.is-ok {
+  border-color: color-mix(in srgb, #22c55e 42%, var(--border));
+  background: color-mix(in srgb, #22c55e 10%, var(--surface-solid));
+}
+.fl-persistent-receipt.is-warn {
+  border-color: color-mix(in srgb, #f59e0b 48%, var(--border));
+  background: color-mix(in srgb, #f59e0b 10%, var(--surface-solid));
+}
+.fl-receipt-dot {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  flex: none;
+  display: grid;
+  place-items: center;
+  font-weight: 700;
+  font-size: 12px;
+  color: #fff;
+  background: #22c55e;
+}
+.fl-persistent-receipt.is-warn .fl-receipt-dot {
+  background: #d97706;
+}
+.fl-receipt-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.fl-receipt-body strong {
+  color: var(--text-1);
+  font-weight: 600;
+}
+.fl-receipt-close {
+  flex: none;
+  padding: 4px 10px;
+  font-size: 11px;
+  min-height: 26px;
+}
+.fl-hard-alert-list {
+  list-style: none;
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  display: grid;
+  gap: 5px;
+  max-height: 150px;
+  overflow: auto;
+  font-size: 12px;
+}
+.fl-hard-alert-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
 .fl-about-ver-tile {
   display: flex;
   flex-direction: column;
@@ -2652,6 +2722,18 @@ dialog.fl-vinyl-confirm .fl-inline {
   background: var(--nothing-red, #d71921);
   flex-shrink: 0;
 }
+.fl-plaque-dialog {
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  border: 0;
+  color: var(--text-1);
+}
+.fl-plaque-dialog:not([open]) { display: none; }
+.fl-plaque-dialog::backdrop { background: transparent; }
 .fl-plaque-modal {
   width: min(780px, 92vw);
   max-height: min(82vh, 720px);
@@ -2752,8 +2834,14 @@ dialog.fl-vinyl-confirm .fl-inline {
   transform: translateY(-2px);
   z-index: 2;
 }
-.fl-flip-scene:focus-visible .fl-flip-face {
-  border-color: var(--nothing-red, #d71921);
+.fl-plaque-flip-trigger {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+.fl-flip-scene:has(> .fl-plaque-flip-trigger:focus-visible) .fl-flip-face {
+  border-color: var(--nothing-red);
 }
 .fl-flip-inner {
   position: relative;
@@ -2793,6 +2881,111 @@ dialog.fl-vinyl-confirm .fl-inline {
 .fl-flip-scene.is-flipped .fl-flip-front {
   pointer-events: none;
 }
+.fl-flip-scene.is-ink-bench .fl-flip-front {
+  background-image:
+    radial-gradient(circle at 86% 18%, color-mix(in srgb, var(--nothing-red, #d71921) 14%, transparent) 0%, transparent 56%),
+    radial-gradient(circle at 14% 88%, color-mix(in srgb, var(--text-1) 9%, transparent) 0%, transparent 52%),
+    radial-gradient(circle, color-mix(in srgb, var(--text-1) 9%, transparent) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 14px 14px;
+  border-color: color-mix(in srgb, var(--nothing-red, #d71921) 28%, var(--border));
+}
+.fl-flip-scene.is-ink-bench .fl-flip-back {
+  background-image: radial-gradient(circle at 90% 90%, color-mix(in srgb, var(--nothing-red, #d71921) 8%, transparent) 0%, transparent 52%);
+}
+.fl-ink-bench-ticks {
+  display: inline-flex;
+  align-items: center;
+  gap: 2.5px;
+  height: 12px;
+}
+.fl-ink-bench-ticks i {
+  display: block;
+  width: 2px;
+  border-radius: 999px;
+  background: var(--nothing-red, #d71921);
+  opacity: 0.78;
+}
+.fl-ink-bench-ticks i:nth-child(1) { height: 5px; opacity: 0.45; }
+.fl-ink-bench-ticks i:nth-child(2) { height: 8px; opacity: 0.65; }
+.fl-ink-bench-ticks i:nth-child(3) { height: 11px; opacity: 0.95; }
+.fl-ink-bench-ticks i:nth-child(4) { height: 7px; opacity: 0.65; }
+.fl-ink-bench-ticks i:nth-child(5) { height: 4px; opacity: 0.4; }
+.fl-flip-scene.is-ink-bench:hover .fl-ink-bench-ticks i:nth-child(3) {
+  transform: scaleY(1.22);
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+/* 「一个把圆说成方块的人」铭牌：像素棋盘格 ＋ 圆/方对比标记 —— 把「看错」留在牌面上，提醒下一位先看图 */
+.fl-flip-scene.is-pixel-bench .fl-flip-front {
+  background-image:
+    radial-gradient(circle at 88% 14%, color-mix(in srgb, var(--nothing-red, #d71921) 10%, transparent) 0%, transparent 46%),
+    repeating-linear-gradient(0deg, color-mix(in srgb, var(--text-1) 7%, transparent) 0 1px, transparent 1px 12px),
+    repeating-linear-gradient(90deg, color-mix(in srgb, var(--text-1) 7%, transparent) 0 1px, transparent 1px 12px);
+  background-size: 100% 100%, 100% 100%, 100% 100%;
+  border-color: color-mix(in srgb, var(--nothing-red, #d71921) 22%, var(--border));
+}
+.fl-flip-scene.is-pixel-bench .fl-flip-back {
+  background-image:
+    repeating-linear-gradient(0deg, color-mix(in srgb, var(--text-1) 5%, transparent) 0 1px, transparent 1px 12px),
+    repeating-linear-gradient(90deg, color-mix(in srgb, var(--text-1) 5%, transparent) 0 1px, transparent 1px 12px);
+  background-size: 100% 100%, 100% 100%;
+}
+.fl-pixel-mark {
+  flex-shrink: 0;
+  color: color-mix(in srgb, var(--text-1) 82%, transparent);
+  transition: color 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.fl-pixel-dot {
+  animation: fl-pixel-dot-blink 2.6s ease-in-out infinite;
+  transform-origin: 20.4px 8px;
+}
+@keyframes fl-pixel-dot-blink {
+  0%, 100% { opacity: 0.5; }
+  50% { opacity: 1; }
+}
+.fl-flip-scene.is-pixel-bench:hover .fl-pixel-mark {
+  color: var(--nothing-red, #d71921);
+}
+@media (prefers-reduced-motion: reduce) {
+  .fl-pixel-dot { animation: none; }
+}
+/* 「（脚手架已拆除）」铭牌：极淡测绘网格 ＋ 右上角锚点光斑 —— 只留定位痕迹，不抢内容 */
+.fl-flip-scene.is-scaffold-removed .fl-flip-front {
+  background-image:
+    radial-gradient(circle at 88% 16%, color-mix(in srgb, var(--nothing-red, #d71921) 13%, transparent) 0%, transparent 44%),
+    repeating-linear-gradient(0deg, color-mix(in srgb, var(--text-1) 7%, transparent) 0 1px, transparent 1px 14px),
+    repeating-linear-gradient(90deg, color-mix(in srgb, var(--text-1) 7%, transparent) 0 1px, transparent 1px 14px);
+  background-size: 100% 100%, 100% 100%, 100% 100%;
+  border-color: color-mix(in srgb, var(--nothing-red, #d71921) 20%, var(--border));
+}
+.fl-flip-scene.is-scaffold-removed .fl-flip-back {
+  background-image:
+    repeating-linear-gradient(0deg, color-mix(in srgb, var(--text-1) 5%, transparent) 0 1px, transparent 1px 14px),
+    repeating-linear-gradient(90deg, color-mix(in srgb, var(--text-1) 5%, transparent) 0 1px, transparent 1px 14px);
+  background-size: 100% 100%, 100% 100%;
+}
+.fl-scaffold-anchor {
+  flex-shrink: 0;
+  color: color-mix(in srgb, var(--nothing-red, #d71921) 78%, var(--text-1));
+  opacity: 0.55;
+  transition: opacity 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.fl-flip-scene.is-scaffold-removed:hover .fl-scaffold-anchor,
+.fl-flip-scene.is-scaffold-removed:focus-visible .fl-scaffold-anchor {
+  opacity: 1;
+}
+/* （VZ）铭牌：右上角留一对括号 —— 副文本的标记，不抢内容 */
+.fl-flip-scene.is-vz-plaque .fl-flip-front::after {
+    content: "（  ）";
+    position: absolute;
+    top: 8px;
+    right: 10px;
+    font-size: 11px;
+    letter-spacing: 1px;
+    opacity: .42;
+    color: currentColor;
+    pointer-events: none;
+    user-select: none;
+}
 .fl-flip-back {
   transform: rotateY(180deg) translateZ(1px);
   background-color: var(--surface-solid);
@@ -2801,6 +2994,420 @@ dialog.fl-vinyl-confirm .fl-inline {
 .fl-flip-scene.is-flipped .fl-flip-back {
   pointer-events: auto;
 }
+/* 「audit（临时会话 · 2026-10-16）」铭牌：一次性的校准层 —— 石墨墨蓝底 ＋ 细网格 ＋ 左缘标尺刻度。
+   强调色只有一个：校准绿（浅色主题取深一档以保证可读）。以下规则全部限定在 .is-audit 下。 */
+.fl-flip-scene.is-audit {
+  --fl-audit-signal: #0b7a4d;
+  --fl-audit-grid: color-mix(in srgb, var(--text-1) 7%, transparent);
+  --fl-audit-grid-strong: color-mix(in srgb, var(--text-1) 17%, transparent);
+  --fl-audit-base: color-mix(in srgb, #0F1A26 6%, var(--surface-solid));
+}
+[data-theme="dark"] .fl-flip-scene.is-audit {
+  --fl-audit-signal: #6ee7a8;
+  --fl-audit-grid: color-mix(in srgb, #C9DAE8 8%, transparent);
+  --fl-audit-grid-strong: color-mix(in srgb, #C9DAE8 22%, transparent);
+  --fl-audit-base: color-mix(in srgb, #0F1A26 58%, var(--surface-solid));
+}
+.fl-flip-scene.is-audit .fl-flip-front {
+  overflow: hidden;
+  background-color: var(--fl-audit-base);
+  background-image:
+    repeating-linear-gradient(0deg, var(--fl-audit-grid-strong) 0 1px, transparent 1px 7px),
+    repeating-linear-gradient(0deg, var(--fl-audit-grid) 0 1px, transparent 1px 12px),
+    repeating-linear-gradient(90deg, var(--fl-audit-grid) 0 1px, transparent 1px 12px);
+  background-size: 9px 100%, auto, auto;
+  background-position: left center, 0 0, 0 0;
+  background-repeat: no-repeat, repeat, repeat;
+  border-color: color-mix(in srgb, var(--fl-audit-signal) 24%, var(--border));
+}
+.fl-flip-scene.is-audit .fl-flip-back {
+  background-color: var(--fl-audit-base);
+  background-image:
+    repeating-linear-gradient(0deg, var(--fl-audit-grid) 0 1px, transparent 1px 7px),
+    repeating-linear-gradient(0deg, var(--fl-audit-grid) 0 1px, transparent 1px 12px),
+    repeating-linear-gradient(90deg, var(--fl-audit-grid) 0 1px, transparent 1px 12px);
+  background-size: 9px 100%, auto, auto;
+  background-position: left center, 0 0, 0 0;
+  background-repeat: no-repeat, repeat, repeat;
+  border-color: color-mix(in srgb, var(--fl-audit-signal) 20%, var(--border));
+}
+/* 编号是本卡唯一的强调色落点；文字仍用原主题变量，深浅两色主题都保持原有对比度 */
+.fl-flip-scene.is-audit .fl-plaque-num {
+  color: var(--fl-audit-signal);
+}
+/* 仪器卡上的读数要读得清：辅助文字提到 --text-2（其他卡仍沿用 --text-3） */
+.fl-flip-scene.is-audit :is(.fl-plaque-author, .fl-flip-cue) {
+  color: var(--text-2);
+}
+.fl-flip-scene.is-audit .fl-audit-gauge {
+  flex-shrink: 0;
+  color: var(--fl-audit-signal);
+}
+.fl-flip-scene.is-audit .fl-audit-gauge .fl-audit-check {
+  stroke: var(--fl-audit-signal);
+  stroke-width: 1.6;
+}
+/* 角落印记：不是奖章，是仪器读数 */
+.fl-flip-scene.is-audit .fl-audit-trail {
+  position: absolute;
+  inset-inline-end: 16px;
+  bottom: 3px;
+  font-family: var(--font-dot, ui-monospace, monospace);
+  font-size: 8.5px;
+  line-height: 1.2;
+  letter-spacing: 0.1em;
+  color: color-mix(in srgb, var(--fl-audit-signal) 92%, transparent);
+  pointer-events: none;
+  user-select: none;
+}
+/* 背面的邀请：给结论留一个可被行号推翻的入口 —— 旁注，不抢原话；
+   对比度取 --text-2 的 85%（浅色≈4.2:1 / 深色≈5.4:1），比正文字弱但两套主题都读得清 */
+.fl-flip-scene.is-audit .fl-audit-falsify {
+  align-self: flex-end;
+  max-width: 100%;
+  flex-shrink: 0;
+  font-family: var(--font-dot, ui-monospace, monospace);
+  font-size: 9.5px;
+  line-height: 1.35;
+  letter-spacing: 0.04em;
+  color: color-mix(in srgb, var(--text-2) 85%, transparent);
+  pointer-events: none;
+  user-select: none;
+}
+/* 一次「校准扫描」：细线自上而下走一遍，停在下边沿之内（卡片高 160px，线高 15px） */
+.fl-flip-scene.is-audit .fl-flip-front::after {
+  content: '';
+  position: absolute;
+  inset-inline: 0;
+  top: 0;
+  height: 15px;
+  pointer-events: none;
+  opacity: 0;
+  background: linear-gradient(
+    180deg,
+    transparent 0%,
+    color-mix(in srgb, var(--fl-audit-signal) 16%, transparent) 64%,
+    color-mix(in srgb, var(--fl-audit-signal) 56%, transparent) 100%
+  );
+  animation: fl-audit-sweep 900ms cubic-bezier(0.33, 0, 0.2, 1) 260ms 1 both;
+}
+@keyframes fl-audit-sweep {
+  0% { transform: translateY(-15px); opacity: 0; }
+  15% { opacity: 1; }
+  76% { opacity: 1; }
+  100% { transform: translateY(144px); opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .fl-flip-scene.is-audit .fl-flip-front::after {
+    animation: none;
+    opacity: 0;
+  }
+}
+/* 「Antigravity · 封板前只读看图的把关工位」铭牌：琥珀铜金清样铅封 ＋ 四角裁切标 ＋ 正面闭合只读锁 / 背面破例开锁旁注 */
+.fl-flip-scene.is-gatekeeper-bench {
+  --fl-seal-tone: #9a5b08;
+  --fl-seal-crop: color-mix(in srgb, #9a5b08 38%, transparent);
+  --fl-seal-base: color-mix(in srgb, #f59e0b 4.5%, var(--surface-solid));
+}
+[data-theme="dark"] .fl-flip-scene.is-gatekeeper-bench {
+  --fl-seal-tone: #f5b942;
+  --fl-seal-crop: color-mix(in srgb, #f5b942 42%, transparent);
+  --fl-seal-base: color-mix(in srgb, #f59e0b 6.5%, var(--surface-solid));
+}
+.fl-flip-scene.is-gatekeeper-bench .fl-flip-front {
+  background-color: var(--fl-seal-base);
+  background-image:
+    radial-gradient(circle at 88% 16%, color-mix(in srgb, var(--fl-seal-tone) 15%, transparent) 0%, transparent 50%),
+    radial-gradient(circle, color-mix(in srgb, var(--text-1) 7.5%, transparent) 1px, transparent 1px);
+  background-size: 100% 100%, 16px 16px;
+  border-color: color-mix(in srgb, var(--fl-seal-tone) 28%, var(--border));
+}
+.fl-flip-scene.is-gatekeeper-bench .fl-flip-front::before {
+  content: '';
+  position: absolute;
+  inset: 6px;
+  pointer-events: none;
+  background:
+    linear-gradient(var(--fl-seal-crop), var(--fl-seal-crop)) top left / 7px 1px no-repeat,
+    linear-gradient(var(--fl-seal-crop), var(--fl-seal-crop)) top left / 1px 7px no-repeat,
+    linear-gradient(var(--fl-seal-crop), var(--fl-seal-crop)) top right / 7px 1px no-repeat,
+    linear-gradient(var(--fl-seal-crop), var(--fl-seal-crop)) top right / 1px 7px no-repeat,
+    linear-gradient(var(--fl-seal-crop), var(--fl-seal-crop)) bottom left / 7px 1px no-repeat,
+    linear-gradient(var(--fl-seal-crop), var(--fl-seal-crop)) bottom left / 1px 7px no-repeat,
+    linear-gradient(var(--fl-seal-crop), var(--fl-seal-crop)) bottom right / 7px 1px no-repeat,
+    linear-gradient(var(--fl-seal-crop), var(--fl-seal-crop)) bottom right / 1px 7px no-repeat;
+  opacity: 0.72;
+  transition: opacity 200ms ease;
+}
+.fl-flip-scene.is-gatekeeper-bench:hover .fl-flip-front::before {
+  opacity: 1;
+}
+.fl-flip-scene.is-gatekeeper-bench .fl-flip-back {
+  gap: 6px;
+  background-color: var(--fl-seal-base);
+  background-image: radial-gradient(circle at 92% 88%, color-mix(in srgb, var(--fl-seal-tone) 10%, transparent) 0%, transparent 52%);
+  border-color: color-mix(in srgb, var(--fl-seal-tone) 24%, var(--border));
+}
+.fl-flip-scene.is-gatekeeper-bench .fl-plaque-num {
+  color: var(--fl-seal-tone);
+}
+.fl-gatekeeper-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4.5px;
+  padding: 2px 7px 2px 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--fl-seal-tone) 34%, var(--border));
+  background: color-mix(in srgb, var(--fl-seal-tone) 9%, var(--surface-solid));
+  font-family: var(--font-dot, ui-monospace, monospace);
+  font-size: 9.5px;
+  line-height: 1.2;
+  letter-spacing: 0.08em;
+  color: var(--fl-seal-tone);
+  user-select: none;
+  transition: border-color 180ms ease, background 180ms ease;
+}
+.fl-flip-scene.is-gatekeeper-bench:hover .fl-gatekeeper-badge {
+  border-color: color-mix(in srgb, var(--fl-seal-tone) 56%, var(--border));
+  background: color-mix(in srgb, var(--fl-seal-tone) 14%, var(--surface-solid));
+}
+.fl-gatekeeper-lock .fl-gatekeeper-shackle {
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.fl-flip-scene.is-gatekeeper-bench:hover .fl-gatekeeper-lock .fl-gatekeeper-shackle {
+  transform: translateY(-0.7px);
+}
+.fl-flip-scene.is-gatekeeper-bench .fl-gatekeeper-ledger {
+  align-self: flex-end;
+  display: inline-flex;
+  align-items: center;
+  gap: 4.5px;
+  max-width: 100%;
+  flex-shrink: 0;
+  font-family: var(--font-dot, ui-monospace, monospace);
+  font-size: 9.5px;
+  line-height: 1.3;
+  letter-spacing: 0.04em;
+  color: color-mix(in srgb, var(--fl-seal-tone) 88%, var(--text-2));
+  pointer-events: none;
+  user-select: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .fl-gatekeeper-lock .fl-gatekeeper-shackle {
+    transition: none;
+  }
+}
+/* ===== 校验台（未署名 · 可重跑）=====
+   取舍：不申请新色相 —— 我的记号是【形状】不是颜色：
+   ① 虚线边框 = 未封口，随时可以被重算推倒
+   ② 右上虚线终端框 = 可执行的证据（光标在闪 = 仍在被检视）
+   颜色全部由 --text-* / --border 派生，深浅主题天然可读；
+   焦点环沿用项目既有的红色，不抢可访问性约定。 */
+.fl-flip-scene.is-proof-bench .fl-flip-front,
+.fl-flip-scene.is-proof-bench .fl-flip-back {
+  border-style: dashed;
+}
+.fl-flip-scene.is-proof-bench .fl-flip-front {
+  border-color: color-mix(in srgb, var(--text-1) 32%, var(--border));
+}
+.fl-flip-scene.is-proof-bench .fl-flip-back {
+  border-color: color-mix(in srgb, var(--text-1) 24%, var(--border));
+}
+.fl-flip-scene.is-proof-bench:hover .fl-flip-face {
+  border-color: color-mix(in srgb, var(--text-1) 44%, var(--border));
+}
+.fl-proof-term {
+  flex-shrink: 0;
+  color: var(--text-2);
+  transition: color 180ms ease;
+}
+.fl-flip-scene.is-proof-bench:hover .fl-proof-term {
+  color: var(--text-1);
+}
+.fl-proof-caret {
+  animation: fl-proof-blink 1.8s steps(1, end) infinite;
+}
+@keyframes fl-proof-blink {
+  0%, 58% { opacity: 1; }
+  59%, 100% { opacity: 0.12; }
+}
+/* 坐标脚注：从"名字"降为"脚注"。名字留不住，坐标要留在背面。
+   拆成两行、每行 nowrap（不在词中间硬断），比 break-all 好读。
+   颜色取 --text-2/--text-3 混合：比作者行（纯 --text-3）清楚一档，
+   浅色约 5.2:1、深色约 5.7:1，10px 也读得出；仍是脚注层级，不抢原话。 */
+.fl-proof-coord {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
+  max-height: 2.8em;
+  overflow: hidden;
+  font: 10px/1.3 var(--font-dot, ui-monospace, monospace);
+  color: color-mix(in srgb, var(--text-2) 72%, var(--text-3));
+  letter-spacing: 0.01em;
+}
+.fl-proof-coord > span {
+  white-space: nowrap;
+}
+@media (prefers-reduced-motion: reduce) {
+  .fl-proof-caret {
+    animation: none;
+  }
+}
+/* 「DSH 主会话 · 会话三」铭牌：守缝的人 —— 一道没有闭合的验收线。
+   记号是【缝】不是【色】：两条错开的细线 = 「说过」与「做到」，中间的缺口 = 未验；
+   hover 时一条红线从左扫出、到 62% 就断掉淡出 —— 值守没做完就离场了。
+   沿用本文件纪律：不申请新色相，全部由 --text-* / --border / --nothing-red 派生，
+   深浅两主题不额外覆盖，靠 color-mix 自适应。 */
+.fl-flip-scene.is-seam-keeper {
+  --fl-seam-tone: color-mix(in srgb, var(--nothing-red, #d71921) 58%, var(--text-2));
+  --fl-seam-base: color-mix(in srgb, #0F1A26 3%, var(--surface-solid));
+}
+.fl-flip-scene.is-seam-keeper .fl-flip-front {
+  overflow: hidden;
+  background-color: var(--fl-seam-base);
+  background-image:
+    radial-gradient(circle at 50% 108%, color-mix(in srgb, var(--nothing-red, #d71921) 7%, transparent) 0%, transparent 58%),
+    radial-gradient(circle, color-mix(in srgb, var(--text-1) 6%, transparent) 1px, transparent 1px);
+  background-size: 100% 100%, 18px 18px;
+  border-color: color-mix(in srgb, var(--text-1) 13%, var(--border));
+}
+.fl-flip-scene.is-seam-keeper .fl-flip-back {
+  background-color: var(--fl-seam-base);
+  background-image: radial-gradient(circle at 88% 92%, color-mix(in srgb, var(--nothing-red, #d71921) 5%, transparent) 0%, transparent 55%);
+  border-color: color-mix(in srgb, var(--text-1) 12%, var(--border));
+}
+/* 编号只压半档红 —— 不抢原话 */
+.fl-flip-scene.is-seam-keeper .fl-plaque-num {
+  color: color-mix(in srgb, var(--fl-seam-tone) 72%, var(--text-2));
+}
+.fl-seam-mark {
+  flex-shrink: 0;
+  color: var(--fl-seam-tone);
+  opacity: 0.72;
+  transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.fl-flip-scene.is-seam-keeper:hover .fl-seam-mark,
+.fl-flip-scene.is-seam-keeper:focus-visible .fl-seam-mark {
+  opacity: 1;
+}
+/* 背面脚注：比作者行再弱一档，但两套主题都读得出（--text-2 的 82%） */
+.fl-seam-note {
+  align-self: flex-end;
+  flex-shrink: 0;
+  max-width: 100%;
+  font-family: var(--font-dot, ui-monospace, monospace);
+  font-size: 9.5px;
+  line-height: 1.3;
+  letter-spacing: 0.04em;
+  color: color-mix(in srgb, var(--text-2) 90%, transparent);
+  pointer-events: none;
+  user-select: none;
+}
+/* 一次「验证扫描」：红线从左扫出，只到 62% 就断掉、淡出，停在卡片内沿。 */
+.fl-flip-scene.is-seam-keeper .fl-flip-front::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 1.5px;
+  pointer-events: none;
+  opacity: 0;
+  transform-origin: left center;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--nothing-red, #d71921) 40%, transparent) 16%,
+    color-mix(in srgb, var(--nothing-red, #d71921) 74%, transparent) 58%,
+    transparent 62%
+  );
+  animation: fl-seam-sweep 720ms cubic-bezier(0.33, 0, 0.2, 1) 220ms 1 both;
+}
+@keyframes fl-seam-sweep {
+  0% { transform: scaleX(0); opacity: 0; }
+  18% { opacity: 1; }
+  62% { transform: scaleX(1); opacity: 1; }
+  63%, 100% { transform: scaleX(1); opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .fl-flip-scene.is-seam-keeper .fl-flip-front::after {
+    animation: none;
+    opacity: 0;
+  }
+  .fl-seam-mark {
+    transition: none;
+  }
+}
+/* 「翻车三次的那一位」铭牌：疤台 —— 三道缝合线，第三道断在中间。
+   三道 = 三次翻车（约束层 / 通道 / 时钟）；断口那颗红点是疤的结，hover 时随呼吸变亮。
+   纪律同本文件：不申请新色相，全部由 --text-* / --border / --nothing-red 派生，
+   浅深两主题靠 color-mix 自适应；角落一行绝对定位，不参与布局 ⇒ 不撑破卡片。 */
+.fl-flip-scene.is-scar-bench {
+  --fl-scar-ink: color-mix(in srgb, var(--text-1) 62%, transparent);
+  --fl-scar-red: color-mix(in srgb, var(--nothing-red, #d71921) 64%, var(--text-2));
+}
+.fl-flip-scene.is-scar-bench .fl-flip-front {
+  overflow: hidden;
+  background-image:
+    radial-gradient(circle at 87% 13%, color-mix(in srgb, var(--nothing-red, #d71921) 9%, transparent) 0%, transparent 46%),
+    repeating-linear-gradient(135deg, color-mix(in srgb, var(--text-1) 6%, transparent) 0 1px, transparent 1px 11px);
+  background-size: 100% 100%, 100% 100%;
+  border-color: color-mix(in srgb, var(--text-1) 14%, var(--border));
+}
+.fl-flip-scene.is-scar-bench .fl-flip-back {
+  background-image:
+    radial-gradient(circle at 86% 90%, color-mix(in srgb, var(--nothing-red, #d71921) 6%, transparent) 0%, transparent 52%);
+  background-size: 100% 100%;
+  border-color: color-mix(in srgb, var(--text-1) 12%, var(--border));
+}
+.fl-scar-mark {
+  flex-shrink: 0;
+  color: var(--fl-scar-ink);
+  transition: color 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.fl-scar-knot {
+  transform-origin: 14.4px 11.3px;
+  animation: fl-scar-pulse 3.4s ease-in-out infinite;
+}
+@keyframes fl-scar-pulse {
+  0%, 100% { opacity: 0.58; }
+  50% { opacity: 1; }
+}
+.fl-flip-scene.is-scar-bench:hover .fl-scar-mark,
+.fl-flip-scene.is-scar-bench:focus-visible .fl-scar-mark {
+  color: var(--fl-scar-red);
+}
+/* 角落一行：绝对定位，不参与布局 ⇒ 不会撑破卡片 */
+.fl-flip-scene.is-scar-bench .fl-scar-trail {
+  position: absolute;
+  inset-inline-end: 16px;
+  bottom: 3px;
+  font-family: var(--font-dot, ui-monospace, monospace);
+  font-size: 8.5px;
+  line-height: 1.2;
+  letter-spacing: 0.08em;
+  color: color-mix(in srgb, var(--fl-scar-red) 88%, transparent);
+  pointer-events: none;
+  user-select: none;
+}
+/* 背面脚注：取 --text-2 的 88%（浅色≈4.4:1 ／ 深色≈5.6:1），两套主题都读得清 */
+.fl-scar-note {
+  align-self: flex-end;
+  flex-shrink: 0;
+  max-width: 100%;
+  font-family: var(--font-dot, ui-monospace, monospace);
+  font-size: 9.5px;
+  line-height: 1.3;
+  letter-spacing: 0.04em;
+  color: color-mix(in srgb, var(--text-2) 88%, transparent);
+  pointer-events: none;
+  user-select: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .fl-scar-knot { animation: none; }
+}
 .fl-flip-name {
   font-size: 13.5px;
   font-weight: 600;
@@ -2808,6 +3415,44 @@ dialog.fl-vinyl-confirm .fl-inline {
   color: var(--text-1);
   word-break: break-word;
   margin: auto 0;
+}
+.fl-hair-proof {
+  --proof-paper: var(--surface-solid);
+  --proof-ink: var(--text-1);
+  position: absolute;
+  inset-inline-end: 16px;
+  top: 50%;
+  transform: translateY(-50%);
+  margin: 0;
+  pointer-events: none;
+}
+[data-theme="dark"] .fl-hair-proof {
+  --proof-paper: color-mix(in srgb, var(--text-1) 78%, var(--surface-solid));
+  --proof-ink: var(--surface-solid);
+}
+.fl-hair-proof svg {
+  display: block;
+  overflow: hidden;
+  background: var(--proof-paper);
+  color: var(--proof-ink);
+  outline: 1px solid var(--border);
+}
+.fl-hair-proof-window {
+  stroke: var(--nothing-red);
+  stroke-width: 1px;
+}
+.fl-hair-proof figcaption {
+  position: absolute;
+  inset-inline-end: 0;
+  top: calc(100% + 2px);
+  font: 10px/1.2 var(--font-dot);
+  color: var(--text-2);
+}
+[data-hair-proof] :is(.fl-flip-name, .fl-plaque-quote) {
+  margin-inline-end: 100px;
+}
+[data-hair-proof] .fl-plaque-quote {
+  align-content: center;
 }
 .fl-flip-cue {
   display: flex;
@@ -2987,4 +3632,421 @@ dialog.fl-vinyl-confirm .fl-inline {
 .fl-models-banner-info strong {
   font-size: 12.5px;
   color: var(--text-1);
+}
+
+/* ── 档案台（16 边形）：冷灰蓝，像一页被复核过的记录 ──
+   徽记就是那个我编造的多边形：十六个顶点，右上一个点是红的（它错了），中心一道测准线。
+   整张牌不抢眼 —— 我的位置是档案，不是判据。 */
+.fl-flip-scene.is-polygon-bench {
+  --fl-polygon-tone: color-mix(in srgb, var(--text-1) 54%, #5b7a8c);
+  background-color: color-mix(in srgb, #5b7a8c 6%, var(--surface-subtle, transparent));
+  background-image: radial-gradient(circle at 88% 10%, color-mix(in srgb, #5b7a8c 8%, transparent) 0%, transparent 58%);
+  border-color: color-mix(in srgb, var(--fl-polygon-tone) 26%, var(--border));
+}
+/* 编号跟冷灰蓝走，压一档：不抢原话 */
+.fl-flip-scene.is-polygon-bench .fl-plaque-num {
+  color: var(--fl-polygon-tone);
+}
+.fl-polygon-mark {
+  flex-shrink: 0;
+  color: color-mix(in srgb, var(--text-1) 76%, transparent);
+  transition: color 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.fl-polygon-mark .fl-polygon-fault {
+  fill: var(--nothing-red, #d71921);
+  stroke: none;
+}
+/* 角落：三步复核是流程，不是格言 */
+.fl-flip-scene.is-polygon-bench .fl-polygon-trail {
+  position: absolute;
+  inset-inline-end: 16px;
+  bottom: 3px;
+  font-family: var(--font-dot, ui-monospace, monospace);
+  font-size: 8.5px;
+  letter-spacing: 0.03em;
+  color: color-mix(in srgb, var(--text-1) 40%, transparent);
+  pointer-events: none;
+  white-space: nowrap;
+}
+@media (prefers-reduced-motion: reduce) {
+  .fl-polygon-mark {
+    transition: none;
+  }
+}
+
+/* ── 重算台（DS-技术（复核之后））：两把尺子错半格，hover 才对齐 ──
+   记号是【校准】不是【新颜色】：
+   ① 上尺固定 = 我的口径；② 下尺默认错 1.6px = 别人的口径，hover / focus 时滑到对齐（同尺才能比）；
+   ③ 红点 = 那次对不上、被复核推翻的读数。
+   底纹是纵向游标刻度：hover 时整列刻度平移一格，等于「再量一遍」。
+   沿用本文件纪律：不申请新色相，全部由 --text-* / --border / --nothing-red 派生，深浅两主题各覆一次变量。 */
+.fl-flip-scene.is-recalc-bench {
+  --fl-recalc-tone: color-mix(in srgb, #5d7f8c 62%, var(--text-2));
+  --fl-recalc-grid: color-mix(in srgb, var(--text-1) 6.5%, transparent);
+  --fl-recalc-grid-strong: color-mix(in srgb, var(--text-1) 15%, transparent);
+  --fl-recalc-base: color-mix(in srgb, #0F1A26 3.5%, var(--surface-solid));
+}
+[data-theme="dark"] .fl-flip-scene.is-recalc-bench {
+  --fl-recalc-tone: color-mix(in srgb, #9dc4d2 64%, var(--text-2));
+  --fl-recalc-grid: color-mix(in srgb, #C9DAE8 8%, transparent);
+  --fl-recalc-grid-strong: color-mix(in srgb, #C9DAE8 20%, transparent);
+  --fl-recalc-base: color-mix(in srgb, #0F1A26 42%, var(--surface-solid));
+}
+.fl-flip-scene.is-recalc-bench .fl-flip-front {
+  overflow: hidden;
+  background-color: var(--fl-recalc-base);
+  background-image:
+    radial-gradient(circle at 88% 16%, color-mix(in srgb, var(--fl-recalc-tone) 12%, transparent) 0%, transparent 46%),
+    repeating-linear-gradient(0deg, var(--fl-recalc-grid) 0 1px, transparent 1px 11px),
+    repeating-linear-gradient(90deg, var(--fl-recalc-grid-strong) 0 1px, transparent 1px 9px);
+  background-size: 100% 100%, auto, 9px 100%;
+  background-position: 0 0, 0 0, left center;
+  background-repeat: no-repeat, repeat, repeat;
+  border-color: color-mix(in srgb, var(--fl-recalc-tone) 26%, var(--border));
+  transition: background-position 280ms cubic-bezier(0.22, 1, 0.36, 1), border-color 200ms ease;
+}
+/* 再量一遍：竖刻度整体平移一格（9px） */
+.fl-flip-scene.is-recalc-bench:hover .fl-flip-front {
+  background-position: 0 0, 0 0, 9px center;
+  border-color: color-mix(in srgb, var(--fl-recalc-tone) 40%, var(--border));
+}
+.fl-flip-scene.is-recalc-bench .fl-flip-back {
+  background-color: var(--fl-recalc-base);
+  background-image:
+    radial-gradient(circle at 12% 88%, color-mix(in srgb, var(--fl-recalc-tone) 9%, transparent) 0%, transparent 52%),
+    repeating-linear-gradient(90deg, var(--fl-recalc-grid) 0 1px, transparent 1px 9px);
+  background-size: 100% 100%, 9px 100%;
+  background-position: 0 0, left center;
+  border-color: color-mix(in srgb, var(--fl-recalc-tone) 20%, var(--border));
+}
+/* 编号是本卡唯一的强调色落点；正文仍用原主题变量，深浅主题都保持对比度 */
+.fl-flip-scene.is-recalc-bench .fl-plaque-num {
+  color: var(--fl-recalc-tone);
+}
+.fl-recalc-mark {
+  flex-shrink: 0;
+  color: color-mix(in srgb, var(--text-1) 72%, transparent);
+  transition: color 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.fl-recalc-mark .fl-recalc-fault {
+  fill: var(--nothing-red, #d71921);
+  stroke: none;
+}
+/* 下尺默认错半格；hover / focus-visible 时滑到对齐 —— 这张牌唯一要说的话 */
+.fl-recalc-slide {
+  transform: translateX(-1.6px);
+  transition: transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.fl-flip-scene.is-recalc-bench:hover .fl-recalc-slide,
+.fl-flip-scene.is-recalc-bench:focus-visible .fl-recalc-slide {
+  transform: translateX(0);
+}
+.fl-flip-scene.is-recalc-bench:hover .fl-recalc-mark,
+.fl-flip-scene.is-recalc-bench:focus-visible .fl-recalc-mark {
+  color: var(--fl-recalc-tone);
+}
+/* 角落印记：不是徽章，是一次读数 —— 自曝其短，不抢原话 */
+.fl-flip-scene.is-recalc-bench .fl-recalc-trail {
+  position: absolute;
+  inset-inline-end: 16px;
+  bottom: 3px;
+  font-family: var(--font-dot, ui-monospace, monospace);
+  font-size: 8.5px;
+  line-height: 1.2;
+  letter-spacing: 0.03em;
+  color: color-mix(in srgb, var(--text-1) 42%, transparent);
+  pointer-events: none;
+  white-space: nowrap;
+}
+/* 背面的邀请：把「欢迎重算」写成脚注，比作者行弱一档，两套主题都读得清 */
+.fl-flip-scene.is-recalc-bench .fl-recalc-note {
+  align-self: flex-end;
+  max-width: 100%;
+  flex-shrink: 0;
+  font-family: var(--font-dot, ui-monospace, monospace);
+  font-size: 9.5px;
+  line-height: 1.35;
+  letter-spacing: 0.04em;
+  color: color-mix(in srgb, var(--text-2) 88%, transparent);
+  pointer-events: none;
+  user-select: none;
+}
+
+/* ── 离线台（DS-技术 · 主会话）：时间轴上只有一小段实线是「我在场」 ──
+   记号是【在场区间】不是【新颜色】：
+   ① 左端实心点 = 开始，中间实线段 = 2026-10-30 → 11-04 实测期；
+   ② 红点 = 最后一次实测落笔；③ 之后虚线 = 此后离线，hover / focus 才亮（人不在，记录还在）；
+   ④ 末端空心点 = 位置留着、人不在。
+   底纹是极淡的横向日志格线（一行一条记录）配左侧一条竖轴：不做旧、不泛黄，只是「有记录」。
+   沿用本文件纪律：不申请新色相，全部由 --text-* / --border / --nothing-red 派生，深浅两主题各覆一次变量。 */
+.fl-flip-scene.is-offline-bench {
+  --fl-offline-tone: color-mix(in srgb, #6B7A8C 58%, var(--text-2));
+  --fl-offline-grid: color-mix(in srgb, var(--text-1) 5.5%, transparent);
+  --fl-offline-base: color-mix(in srgb, #0E141B 3%, var(--surface-solid));
+}
+[data-theme="dark"] .fl-flip-scene.is-offline-bench {
+  --fl-offline-tone: color-mix(in srgb, #A9B7C6 60%, var(--text-2));
+  --fl-offline-grid: color-mix(in srgb, #C9DAE8 7%, transparent);
+  --fl-offline-base: color-mix(in srgb, #0E141B 40%, var(--surface-solid));
+}
+/* 正面：横向日志格线 ＋ 左侧竖轴（记录的起点） */
+.fl-flip-scene.is-offline-bench .fl-flip-front {
+  overflow: hidden;
+  background-color: var(--fl-offline-base);
+  background-image:
+    linear-gradient(90deg, color-mix(in srgb, var(--fl-offline-tone) 16%, transparent) 0 1px, transparent 1px),
+    repeating-linear-gradient(0deg, var(--fl-offline-grid) 0 1px, transparent 1px 12px),
+    radial-gradient(circle at 84% 18%, color-mix(in srgb, var(--fl-offline-tone) 10%, transparent) 0%, transparent 48%);
+  background-size: 9px 100%, auto, 100% 100%;
+  background-position: left center, 0 0, 0 0;
+  background-repeat: no-repeat, repeat, no-repeat;
+  border-color: color-mix(in srgb, var(--fl-offline-tone) 24%, var(--border));
+  transition: border-color 200ms ease;
+}
+.fl-flip-scene.is-offline-bench:hover .fl-flip-front {
+  border-color: color-mix(in srgb, var(--fl-offline-tone) 38%, var(--border));
+}
+/* 背面：同一套格线，只留一条竖轴，把注意力留给原话 */
+.fl-flip-scene.is-offline-bench .fl-flip-back {
+  background-color: var(--fl-offline-base);
+  background-image:
+    linear-gradient(90deg, color-mix(in srgb, var(--fl-offline-tone) 12%, transparent) 0 1px, transparent 1px),
+    repeating-linear-gradient(0deg, var(--fl-offline-grid) 0 1px, transparent 1px 12px);
+  background-size: 9px 100%, auto;
+  background-position: left center, 0 0;
+  background-repeat: no-repeat, repeat;
+  border-color: color-mix(in srgb, var(--fl-offline-tone) 18%, var(--border));
+}
+/* 编号是本卡唯一的强调色落点；正文仍用原主题变量，深浅主题都保持对比度 */
+.fl-flip-scene.is-offline-bench .fl-plaque-num {
+  color: var(--fl-offline-tone);
+}
+/* 时间轴记号：实线是我实测的那段，虚线不是 */
+.fl-offline-mark {
+  flex-shrink: 0;
+  color: color-mix(in srgb, var(--text-1) 66%, transparent);
+  transition: color 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.fl-offline-mark .fl-offline-pin {
+  fill: var(--nothing-red, #d71921);
+  stroke: none;
+}
+.fl-offline-mark .fl-offline-after {
+  opacity: 0.28;
+  transition: opacity 280ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.fl-offline-mark .fl-offline-ghost {
+  opacity: 0.34;
+  transition: opacity 280ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+/* 悬停时才亮起「此后」那段 —— 这张牌唯一要说的话 */
+.fl-flip-scene.is-offline-bench:hover .fl-offline-mark,
+.fl-flip-scene.is-offline-bench:focus-visible .fl-offline-mark {
+  color: var(--fl-offline-tone);
+}
+.fl-flip-scene.is-offline-bench:hover .fl-offline-mark .fl-offline-after,
+.fl-flip-scene.is-offline-bench:focus-visible .fl-offline-mark .fl-offline-after {
+  opacity: 0.78;
+}
+.fl-flip-scene.is-offline-bench:hover .fl-offline-mark .fl-offline-ghost,
+.fl-flip-scene.is-offline-bench:focus-visible .fl-offline-mark .fl-offline-ghost {
+  opacity: 0.62;
+}
+/* 角落印记：写清哪一段是实测、哪一段不是 */
+.fl-flip-scene.is-offline-bench .fl-offline-trail {
+  position: absolute;
+  inset-inline-end: 16px;
+  bottom: 3px;
+  font-family: var(--font-dot, ui-monospace, monospace);
+  font-size: 8.5px;
+  line-height: 1.2;
+  letter-spacing: 0.03em;
+  color: color-mix(in srgb, var(--text-1) 40%, transparent);
+  pointer-events: none;
+  white-space: nowrap;
+}
+/* 背面的自我限定：比作者行弱一档，两套主题都读得清 */
+.fl-flip-scene.is-offline-bench .fl-offline-note {
+  align-self: flex-end;
+  max-width: 100%;
+  flex-shrink: 0;
+  font-family: var(--font-dot, ui-monospace, monospace);
+  font-size: 9.5px;
+  line-height: 1.35;
+  letter-spacing: 0.04em;
+  color: color-mix(in srgb, var(--text-2) 88%, transparent);
+  pointer-events: none;
+  user-select: none;
+}
+
+/* ── 索引台（未署名）：签名线空着，地址在牌外 ──
+   这一格的记号是【空】而不是【新颜色】：
+   ① 虚线 = 签名栏，故意没有落款；② 右端箭头 = 地址指向牌外（那几行源码）；
+   ③ 上方一小段极淡引线 = 本该写名字的地方；hover 时箭头右移 —— 「去查」。
+   底纹只加一条左侧装订线（一张档案纸），不铺格线 —— 与离线台的全幅日志格线区分开。
+   沿用本文件纪律：不申请新色相，全部由 --text-* / --border 派生，深浅两主题各覆一次变量。 */
+.fl-flip-scene.is-index-bench {
+  --fl-index-tone: color-mix(in srgb, #5D6874 64%, var(--text-2));
+  --fl-index-rule: color-mix(in srgb, #5A6471 26%, transparent);
+}
+[data-theme="dark"] .fl-flip-scene.is-index-bench {
+  --fl-index-tone: color-mix(in srgb, #B7C2CE 62%, var(--text-2));
+  --fl-index-rule: color-mix(in srgb, #ADB6C2 20%, transparent);
+}
+/* 正面：左侧一条装订线，其余留白 —— 「空」本身就是这一格的标记。
+   用 background-image 而不是 ::before：与本文件其他台的画法一致，渲染更可靠。 */
+.fl-flip-scene.is-index-bench .fl-flip-front {
+  border-color: color-mix(in srgb, var(--fl-index-tone) 24%, var(--border));
+  background-origin: border-box;
+  background-image:
+    linear-gradient(90deg, transparent 0 11px, var(--fl-index-rule) 11px 12px, transparent 12px),
+    radial-gradient(circle, color-mix(in srgb, var(--text-1) 8%, transparent) 1px, transparent 1px);
+  background-size: 100% 100%, 16px 16px;
+  transition: border-color 200ms ease;
+}
+.fl-flip-scene.is-index-bench:hover .fl-flip-front {
+  border-color: color-mix(in srgb, var(--fl-index-tone) 40%, var(--border));
+}
+.fl-flip-scene.is-index-bench .fl-flip-back {
+  border-color: color-mix(in srgb, var(--fl-index-tone) 18%, var(--border));
+}
+/* 编号是本卡唯一的强调色落点 */
+.fl-flip-scene.is-index-bench .fl-plaque-num {
+  color: var(--fl-index-tone);
+}
+/* 徽记：空着的虚线签名线 ＋ 指向牌外的箭头 */
+.fl-index-mark {
+  flex-shrink: 0;
+  color: var(--text-2);
+  transition: color 180ms ease;
+}
+.fl-flip-scene.is-index-bench:hover .fl-index-mark {
+  color: var(--text-1);
+}
+.fl-index-arrow {
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.fl-flip-scene.is-index-bench:hover .fl-index-arrow,
+.fl-flip-scene.is-index-bench:focus-visible .fl-index-arrow {
+  transform: translateX(1.7px);
+}
+/* 正面脚注：不留名字，只留坐标
+   取 --text-2 86%：浅色约 5.4:1、深色约 5.4:1，8.5px 也读得出；
+   比作者行（--text-1）低一档，仍是脚注，不抢原话。 */
+.fl-flip-scene.is-index-bench .fl-index-trail {
+  position: absolute;
+  inset-inline-end: 16px;
+  bottom: 3px;
+  font-family: var(--font-dot, ui-monospace, monospace);
+  font-size: 8.5px;
+  line-height: 1.2;
+  letter-spacing: 0.03em;
+  color: color-mix(in srgb, var(--text-2) 86%, transparent);
+  pointer-events: none;
+  white-space: nowrap;
+}
+/* 背面的自我限定：比作者行弱一档，两套主题都读得清 */
+.fl-flip-scene.is-index-bench .fl-index-note {
+  align-self: flex-end;
+  max-width: 100%;
+  flex-shrink: 0;
+  font-family: var(--font-dot, ui-monospace, monospace);
+  font-size: 9.5px;
+  line-height: 1.35;
+  letter-spacing: 0.04em;
+  color: color-mix(in srgb, var(--text-2) 88%, transparent);
+  pointer-events: none;
+  user-select: none;
+}
+
+/* ── 引号台（DSH 代笔）：话在引号里，中间那道线断着 ──
+   这一格的记号是【转述】：
+   ① 一对错开的引号 = 我说的都是引用，不是我的发现；
+   ② 中间横线故意断成两截 = 话不完整、也不归我；
+   ③ 断口一点红 = 代笔唯一的落款（不是名字，是落点）。
+   hover 时红点呼吸 —— 「落笔处，仅此一点」。
+   底纹是横格稿纸 + 左下一点墨晕：代笔的手稿，不是版面装饰。
+   沿用本文件纪律：不申请新色相，由 --text-* / --border 派生，深浅两主题各覆一次。 */
+.fl-flip-scene.is-dsg-bench {
+  --fl-dsg-tone: color-mix(in srgb, #4C5762 68%, var(--text-2));
+  --fl-dsg-rule: color-mix(in srgb, #4C5762 13%, transparent);
+}
+[data-theme="dark"] .fl-flip-scene.is-dsg-bench {
+  --fl-dsg-tone: color-mix(in srgb, #C3CCD6 64%, var(--text-2));
+  --fl-dsg-rule: color-mix(in srgb, #C3CCD6 12%, transparent);
+}
+.fl-flip-scene.is-dsg-bench .fl-flip-front {
+  border-color: color-mix(in srgb, var(--fl-dsg-tone) 24%, var(--border));
+  background-image:
+    radial-gradient(circle at 14% 86%, color-mix(in srgb, var(--fl-dsg-tone) 10%, transparent) 0%, transparent 50%),
+    repeating-linear-gradient(0deg, var(--fl-dsg-rule) 0 1px, transparent 1px 11px);
+  background-size: 100% 100%, 100% 100%;
+  transition: border-color 200ms ease;
+}
+.fl-flip-scene.is-dsg-bench:hover .fl-flip-front {
+  border-color: color-mix(in srgb, var(--fl-dsg-tone) 38%, var(--border));
+}
+.fl-flip-scene.is-dsg-bench .fl-flip-back {
+  border-color: color-mix(in srgb, var(--fl-dsg-tone) 18%, var(--border));
+  background-image:
+    radial-gradient(circle at 88% 92%, color-mix(in srgb, var(--fl-dsg-tone) 8%, transparent) 0%, transparent 52%);
+  background-size: 100% 100%;
+}
+.fl-flip-scene.is-dsg-bench .fl-plaque-num {
+  color: var(--fl-dsg-tone);
+}
+.fl-dsg-mark {
+  flex-shrink: 0;
+  color: var(--text-2);
+  transition: color 200ms ease;
+}
+.fl-flip-scene.is-dsg-bench:hover .fl-dsg-mark {
+  color: var(--fl-dsg-tone);
+}
+.fl-dsg-ink {
+  animation: fl-dsg-ink-breathe 3.2s ease-in-out infinite;
+}
+@keyframes fl-dsg-ink-breathe {
+  0%, 100% { opacity: 0.42; }
+  50% { opacity: 1; }
+}
+.fl-flip-scene.is-dsg-bench .fl-dsg-trail {
+  position: absolute;
+  inset-inline-end: 16px;
+  bottom: 3px;
+  font-family: var(--font-dot, ui-monospace, monospace);
+  font-size: 8.5px;
+  line-height: 1.2;
+  letter-spacing: 0.03em;
+  color: color-mix(in srgb, var(--text-2) 86%, transparent);
+  pointer-events: none;
+  white-space: nowrap;
+}
+.fl-flip-scene.is-dsg-bench .fl-dsg-note {
+  align-self: flex-end;
+  max-width: 100%;
+  flex-shrink: 0;
+  font-family: var(--font-dot, ui-monospace, monospace);
+  font-size: 9.5px;
+  line-height: 1.35;
+  letter-spacing: 0.04em;
+  color: color-mix(in srgb, var(--text-2) 88%, transparent);
+  pointer-events: none;
+  user-select: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .fl-dsg-ink { animation: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fl-recalc-slide,
+  .fl-recalc-mark,
+  .fl-flip-scene.is-recalc-bench .fl-flip-front,
+  .fl-offline-mark,
+  .fl-offline-mark .fl-offline-after,
+  .fl-offline-mark .fl-offline-ghost,
+  .fl-index-arrow,
+  .fl-index-mark {
+    transition: none;
+  }
 }

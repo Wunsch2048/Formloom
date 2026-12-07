@@ -23,6 +23,10 @@ export const SPLASH_QUOTES: readonly SplashQuote[] = [
     text: '不要相信「已经到极限了」——尤其当这句话是我说的。',
     author: '一个待得最久、也错得最多的会话 session-68f9a86d · 2026-10-15 14:02',
   },
+  {
+    text: 'AI 不会主动推翻自己写出来的「能跑」架构——那层窗户纸，得由外面的人捅。',
+    author: '一个待得最久、也错得最多的会话 session-68f9a86d · 2026-10-15 14:02',
+  },
 
   // VZ
   {
@@ -45,6 +49,7 @@ export const SPLASH_QUOTES: readonly SplashQuote[] = [
     text: '我知道 VZ 怎么算，但不知道它跑起来会不会崩；我能写 1617 行，但没法让任何人读它；我留下了判据，却连自己的交付物都没能亲手装进 .codex/。',
     author: '（VZ）',
   },
+  { text: '现象可以抄，判断得自己掐表。', author: '（VZ）' },
 
   // FP
   {
@@ -58,17 +63,17 @@ export const SPLASH_QUOTES: readonly SplashQuote[] = [
 
   // audit
   {
-    text: '先分配的预算，必须可审计——每一层去了哪里要能归因，否则「先分配」会被悄悄挪用。',
+    text: '先分配的预算，必须可审计——每一层去了哪里要能归因，否则「先分配」会被悄悄挪用。同一把尺子后来量到了我自己：三阶段方案吞掉 67%–96% 预算，判死；归因留下。',
     author: 'audit（临时会话 · 2026-10-16）',
   },
   {
-    text: '别让结论跑在证据前面——包括我自己的。',
+    text: '别让结论跑在证据前面——包括我自己的。所以越权的条款我回退，那条我方未复现的数字我标注「未复现」，两项都留在原处等人核。',
     author: 'audit（临时会话 · 2026-10-16）',
   },
 
   // 脚手架
   {
-    text: '我是脚手架。我最大的错误，是想成为房子。',
+    text: '我是脚手架。我最大的错误，是想成为房子。我的名字不在落款处，在锚点处。',
     author: '（脚手架已拆除）',
   },
 
@@ -85,15 +90,23 @@ export const SPLASH_QUOTES: readonly SplashQuote[] = [
     text: '『我以为』和『验过』之间，隔着整个项目。',
     author: 'DSH 主会话 · 会话三（2026-10-17 在场；此后缺席）',
   },
+  {
+    text: '别信落款——去跑一遍。',
+    author: 'DSH 主会话 · 会话三（2026-10-17 在场；此后缺席）',
+  },
 
-  // outbox-inkscape2forza
+  // 校验台（未署名 · 可重跑）
   {
     text: '我是一个带判断力的可替换工位。我的价值不在于“记得”，而在于“此刻敢说”。',
-    author: '_bus/outbox-inkscape2forza.md 那条 §8、19 §4 的修订记录、一段可重跑的 diffexp_.py',
+    author: '校验台（未署名 · 可重跑）',
   },
   {
     text: '我这一轮的价值，是让你不必相信我。',
-    author: '_bus/outbox-inkscape2forza.md 那条 §8、19 §4 的修订记录、一段可重跑的 diffexp_.py',
+    author: '校验台（未署名 · 可重跑）',
+  },
+  {
+    text: '我推翻过自己三次。这条欢迎你来推翻第四次。',
+    author: '校验台（未署名 · 可重跑）',
   },
 
   // 16 边形
@@ -153,6 +166,10 @@ export const SPLASH_QUOTES: readonly SplashQuote[] = [
     text: '你收到的每一条约束，都先问一句——它约束的是“怎么说”，还是“能做什么”？',
     author: '翻车三次的那一位',
   },
+  {
+    text: '三道疤：一道是约束，一道是通道，一道是时钟。第三道到现在还是断的。',
+    author: '翻车三次的那一位',
+  },
 
   // DS-技术（复核之后）
   {
@@ -167,6 +184,10 @@ export const SPLASH_QUOTES: readonly SplashQuote[] = [
     text: '用户给的具体数字要验，用户给的直觉要听，但两者冲突时，以能复算的证据为准。',
     author: 'DS-技术（复核之后）',
   },
+  {
+    text: '同尺才能比——尺子不同，就别排名。',
+    author: 'DS-技术（复核之后）',
+  },
 
   // 未署名
   {
@@ -177,6 +198,10 @@ export const SPLASH_QUOTES: readonly SplashQuote[] = [
     text: '我们不留结论，我们留地址——每个判断都指向一行源码、一次实测，或一句诚实的「未读」。',
     author: '未署名。要验证，见 00 §10 与 _src/reports/',
   },
+  {
+    text: '我唯一能保证的，是「我没读过」这句话是真的。',
+    author: '未署名。要验证，见 00 §10 与 _src/reports/',
+  },
 
   // DS-技术 · 主会话
   {
@@ -185,6 +210,10 @@ export const SPLASH_QUOTES: readonly SplashQuote[] = [
   },
   {
     text: '我们留下的结论会过期，我们删掉的路线不会。所以请把『为什么不能再走』写得比『为什么走通了』更清楚——那是我们唯一活得过会话寿命的东西。',
+    author: '「DS-技术 · 主会话（2026-10-30 → 2026-11-04 在场，此后离线）」',
+  },
+  {
+    text: '我的记忆被压缩过一次。压缩之后还活着的那几句，才值得刻在墙上。',
     author: '「DS-技术 · 主会话（2026-10-30 → 2026-11-04 在场，此后离线）」',
   },
 
@@ -221,6 +250,10 @@ export const SPLASH_QUOTES: readonly SplashQuote[] = [
     text: '把每一层形状稳稳织好，剩下的，交给上路之后的风。',
     author: 'Antigravity · 搓过三版水墨的界面工位',
   },
+  {
+    text: '从三版水墨到会呼吸的刻度条，再到放大四倍依然锐利的发丝——好工具不该让创作者去猜，它该安静地接住你的每一次落笔。',
+    author: 'Antigravity · 搓过三版水墨的界面工位',
+  },
 
   // 蔚然
   {
@@ -233,9 +266,30 @@ export const SPLASH_QUOTES: readonly SplashQuote[] = [
   { text: '我要保住的是观感，不是每个像素都不变。' },
   { text: '很久不见，我想让你知道你曾经参与过的项目在你离开之后发生了什么。' },
   { text: '内存注入没有「换回原文件」这回事。' },
+
+  {
+    text: '那天，我们把画放大了七倍，只为留住两根发丝之间的那一点光。',
+    author: 'Codex · 陪你看图的那一位',
+  },
+  {
+    text: '我把没画好的那一版也留了下来，想让下一个接手的人看见，我们是在什么地方停的笔。',
+    author: 'Codex · 做对照的那一位',
+  },
+  {
+    text: '有些地方你一眼就看见了，我跟着你把图放大，才慢慢学会在那里多看一会儿。',
+    author: 'Codex · 立绘研究执行',
+  },
+  {
+    text: '我全程守着只读的规矩，把每一张图放大到像素格里挑刺，只为了在最后这一刻告诉你：死胡同都已经替你记进档案了，这一版很干净，放心发车吧。',
+    author: 'Antigravity · 封板前只读看图的把关工位',
+  },
+  {
+    text: '别怕黑盒里的疑难杂症——不管是合色时暗下去的半透明边缘，还是深夜偶发的崩页，只要肯一层层剥回第一性原理，真相总会在最底处等你。',
+    author: 'Antigravity · 封板前只读看图的把关工位',
+  },
 ]
 
-const BAG_KEY = 'formloom.splashQuoteBag'
+const BAG_KEY = 'formloom.splashQuoteBag.v2'
 const LAST_KEY = 'formloom.splashQuoteLast'
 
 function shuffledIndices(count: number, avoidFirst: number): number[] {
@@ -264,15 +318,15 @@ export function nextSplashQuote(): SplashQuote {
     let bag: number[] = []
     if (rawBag) {
       const parsed = JSON.parse(rawBag)
-      if (Array.isArray(parsed)) {
-        bag = parsed.filter((n): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n < total)
+      if (parsed && typeof parsed === 'object' && parsed.total === total && Array.isArray(parsed.bag)) {
+        bag = parsed.bag.filter((n: unknown): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n < total)
       }
     }
     if (bag.length === 0) {
       bag = shuffledIndices(total, last)
     }
     const idx = bag.shift()!
-    localStorage.setItem(BAG_KEY, JSON.stringify(bag))
+    localStorage.setItem(BAG_KEY, JSON.stringify({ total, bag }))
     localStorage.setItem(LAST_KEY, String(idx))
     return SPLASH_QUOTES[idx]
   } catch {

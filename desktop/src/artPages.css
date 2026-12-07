@@ -618,6 +618,12 @@
 .fl-vinyl-grid .art-slot-foot > strong {
   width: 100%;
 }
+.fl-lib-card-info {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .fl-vinyl-tail { height: 2px; }
 .fl-vinyl-menu {
   position: fixed;

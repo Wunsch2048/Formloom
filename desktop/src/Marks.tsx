@@ -1,7 +1,7 @@
 import { droppedImage, useImageDrop } from './imageDrop'
 import { Check, Choice, Info, Range, SelectMenu } from './controls'
 import { EXPORT_FORMAT_LABELS, saveFormattedBundle, useExportFormat } from './exportFormat'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
   api,
@@ -230,8 +230,42 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
   const filtered = items.filter(
     (i) => i.kind === 'mark' && (i.project || '') === scope,
   )
-  const packed = filtered.filter((i) => chosen.includes(i.id))
+  const [stagedCandidates, setStagedCandidates] = useState<DeliveryItem[]>([])
+  const candidateList = useMemo(() => {
+    const map = new Map<string, DeliveryItem>()
+    for (const item of stagedCandidates) map.set(item.id, item)
+    for (const item of filtered) if (!map.has(item.id)) map.set(item.id, item)
+    return Array.from(map.values())
+  }, [stagedCandidates, filtered])
+  const packLimit = Math.min(3000, settings.safeLimit || 3000)
+  const packed = candidateList.filter((i) => chosen.includes(i.id))
   const total = packed.reduce((n, i) => n + i.layers, 0)
+  const currentCandidateId = selected ? 'mark-' + selected.id : ''
+  const isCurrentCandidate = Boolean(currentCandidateId && chosen.includes(currentCandidateId))
+  function toggleCurrentCandidate() {
+    if (!deliver || !selected || !row?.result) return
+    const id = 'mark-' + selected.id
+    if (chosen.includes(id)) {
+      choose((prev) => prev.filter((v) => v !== id))
+      setStagedCandidates((prev) => prev.filter((v) => v.id !== id))
+      notify('已从候选合并列表移出')
+      return
+    }
+    const candidate: DeliveryItem = {
+      id,
+      kind: 'mark',
+      label: String(row.uiLabel || row.label || '车标 ' + selected.id.slice(0, 6)),
+      layers: Number(row.result.layers || 0),
+      project: scope,
+      source: { kind: 'module_c', job: selected.id },
+      download: row.export_url || '/module-c/jobs/' + selected.id + '/bundle.zip',
+      preview: '/module-c/jobs/' + selected.id + '/readback-320.png',
+      meta: { version: row.editor_revision ?? 0 },
+    }
+    setStagedCandidates((prev) => [candidate, ...prev.filter((v) => v.id !== id)])
+    choose((prev) => (prev.includes(id) ? prev : [...prev, id]))
+    notify(`已加入候选列表（${candidate.label} · ${candidate.layers} 层）`)
+  }
   const stageArt = selected ? selected.row.uiRevision : input?.id
   const orig = useArtImage(
     stageArt ? '/artwork/' + stageArt + '/image' : undefined,
@@ -403,8 +437,9 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
       await submit(asset.asset_id, text.trim(), r.id)
     } else if (input) await submit(input.asset_id, input.label, input.id)
   }
-  async function combine() {
-    const r = await mergeMarks(packed, settings.safeLimit)
+  async function combine(exportImmediately = false) {
+    if (total > packLimit) throw Error(`合并后共 ${total} 层，超过单组 ${packLimit} 层上限`)
+    const r = await mergeMarks(packed, packLimit)
     const item: DeliveryItem = {
       id: 'pack-' + r.document,
       label: '车标合包',
@@ -416,7 +451,12 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
     }
     addItem(item)
     setPack(item)
-    notify('合包已加入导出列表')
+    if (exportImmediately && item.download) {
+      const saved = await saveFormattedBundle('FLmarks', await bytes(item.download), exportFormat)
+      if (saved.path) app.notify(`已合并导出 ${packed.length} 个图标 · ${r.count} 层（${saved.filename}）`)
+    } else {
+      notify(`已合并 ${packed.length} 个图标（${r.count} 层）并加入导出列表`)
+    }
   }
   async function previewItem(item: DeliveryItem) {
     const id = item.source?.job
@@ -683,6 +723,15 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                     <Choice value="zip">{EXPORT_FORMAT_LABELS.zip.menu}</Choice>
                   </SelectMenu>
                   <button
+                    type="button"
+                    className={isCurrentCandidate ? 'btn-primary' : 'btn-secondary'}
+                    disabled={busy}
+                    onClick={toggleCurrentCandidate}
+                    data-tooltip="将当前生成的图标暂存到右侧候选列表，便于多次生成后合并导出（上限 3000 层）"
+                  >
+                    {isCurrentCandidate ? '✓ 已在候选列表' : '+ 加入候选列表'}
+                  </button>
+                  <button
                     className="btn-secondary"
                     onClick={() =>
                       work(async () => {
@@ -767,18 +816,31 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
               </div>
               <div className="ctrl-card fl-pack">
                 <div className="ctrl-head">
-                  <span className="ctrl-label">单存档合包</span>
-                  <span
-                    className={
-                      'badge ' + (total > settings.safeLimit ? 'fl-warn' : 'ok')
-                    }
-                  >
-                    {total} / {settings.safeLimit}
-                  </span>
+                  <span className="ctrl-label">候选合并列表</span>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    {chosen.length > 0 && (
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        style={{ padding: '2px 7px', minHeight: 22, fontSize: 11 }}
+                        disabled={busy}
+                        onClick={() => { choose([]); setStagedCandidates([]); setPack(null) }}
+                      >
+                        清空
+                      </button>
+                    )}
+                    <span
+                      className={
+                        'badge ' + (total > packLimit ? 'fl-warn' : 'ok')
+                      }
+                    >
+                      {total} / {packLimit} 层
+                    </span>
+                  </div>
                 </div>
                 <div className="pack-list">
-                  {filtered.length ? (
-                    filtered.map((i) => {
+                  {candidateList.length ? (
+                    candidateList.map((i) => {
                       const jobId = String(i.source?.job ?? i.id)
                       const submitted = relevant.find(j => j.id === jobId)?.row.submitted_at
                       const time = Number.isFinite(submitted) ? new Date(submitted * 1000).toLocaleTimeString('zh-CN', {hour12:false}) + ' · ' : ''
@@ -800,41 +862,39 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                       </div>
                     )})
                   ) : (
-                    <span className="section-meta">暂无已成包图组</span>
+                    <span className="section-meta">生成图标后点「+ 加入候选列表」，可累积多个图标一次合并导出（≤ {packLimit} 层）</span>
                   )}
                 </div>
+                {total > packLimit && (
+                  <span className="section-meta fl-ed-danger">当前选中 {total} 层，已超过 {packLimit} 层上限，请取消部分勾选项</span>
+                )}
+                <div className="fl-exp-file-row">
+                  <SelectMenu aria-label="合包导出格式" value={exportFormat} disabled={busy} onValueChange={setExportFormat}>
+                    <Choice value="json">{EXPORT_FORMAT_LABELS.json.menu}</Choice>
+                    <Choice value="svg">{EXPORT_FORMAT_LABELS.svg.menu}</Choice>
+                    <Choice value="zip">{EXPORT_FORMAT_LABELS.zip.menu}</Choice>
+                  </SelectMenu>
+                  <button
+                    className="btn-primary"
+                    disabled={
+                      busy || !packed.length || total > packLimit
+                    }
+                    onClick={() => work(() => combine(true))}
+                  >
+                    合并导出 ({packed.length})
+                  </button>
+                </div>
                 <button
-                  className="btn-primary"
+                  className="btn-secondary"
                   disabled={
-                    busy || !packed.length || total > settings.safeLimit
+                    busy || !packed.length || total > packLimit
                   }
-                  onClick={() => work(combine)}
+                  onClick={() => work(() => combine(false))}
                 >
-                  合并选中图组
+                  合并并加入「05 打包导出」
                 </button>
                 {pack && (
-                  <div className="fl-exp-file-row">
-                    <SelectMenu aria-label="合包导出格式" value={exportFormat} disabled={busy} onValueChange={setExportFormat}>
-                      <Choice value="json">{EXPORT_FORMAT_LABELS.json.menu}</Choice>
-                      <Choice value="svg">{EXPORT_FORMAT_LABELS.svg.menu}</Choice>
-                      <Choice value="zip">{EXPORT_FORMAT_LABELS.zip.menu}</Choice>
-                    </SelectMenu>
-                    <button
-                      className="btn-secondary"
-                      onClick={() =>
-                        work(async () => {
-                          const saved = await saveFormattedBundle(
-                            'FLmarks',
-                            await bytes(pack.download!),
-                            exportFormat,
-                          )
-                          if (saved.path) app.notify('已导出 ' + saved.filename)
-                        })
-                      }
-                    >
-                      导出合包 ({EXPORT_FORMAT_LABELS[exportFormat].short}) · {pack.layers} 层
-                    </button>
-                  </div>
+                  <span className="section-meta">最近合包：{pack.layers} 层 · 已同步至 05 打包导出</span>
                 )}
               </div>
             </aside>

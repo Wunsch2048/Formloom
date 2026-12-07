@@ -1,5 +1,6 @@
 import { Choice, Info, SelectMenu } from './controls'
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { api, bytes, blobUrl, openExportFolder, readExportBundle, saveFile, selectDeliveryDestination } from './api'
 import { persist, recall, useApp } from './store'
 import { Switch } from './ui'
@@ -256,6 +257,25 @@ export function Delivery() {
     setError('')
   }
   const [lastWrite, setLastWrite] = useState<{ account: string; groups: WrittenGroup[] }>()
+  const [writeReceipt, setWriteReceipt] = useState<{
+    time: string
+    summary: string
+    detail: string
+    tone: 'ok' | 'warn'
+  } | null>(() => {
+    try {
+      const raw = sessionStorage.getItem('fl.exp.writeReceipt')
+      return raw ? JSON.parse(raw) : null
+    } catch { return null }
+  })
+  const [duplicateWriteAlert, setDuplicateWriteAlert] = useState<WrittenGroup[] | null>(null)
+  const saveWriteReceipt = (next: { time: string; summary: string; detail: string; tone: 'ok' | 'warn' } | null) => {
+    setWriteReceipt(next)
+    try {
+      if (next) sessionStorage.setItem('fl.exp.writeReceipt', JSON.stringify(next))
+      else sessionStorage.removeItem('fl.exp.writeReceipt')
+    } catch { /* ignore */ }
+  }
   const targetAccount = account || (options?.accounts.length === 1 ? options.accounts[0].account : '')
   const written = !accountUnavailable && lastWrite?.account === targetAccount ? lastWrite.groups : []
   useEffect(() => {
@@ -444,8 +464,19 @@ export function Delivery() {
     setLastWrite({ account: selectedAccount, groups: result.groups })
     const added = result.groups.filter(group => group.status === 'written').length
     const failed = result.groups.filter(group => group.status === 'failed').length
-    const existing = result.groups.length - added - failed
-    notify([added ? `已写入 ${added} 组` : '', existing ? `已有 ${existing} 组` : '', failed ? `${failed} 组未写入` : ''].filter(Boolean).join(' · '))
+    const existingGroups = result.groups.filter(group => group.status === 'existing')
+    const existing = existingGroups.length
+    const summaryText = [added ? `已写入游戏 ${added} 组` : '', existing ? `${existing} 组已存在（未重复写入）` : '', failed ? `${failed} 组未写入` : ''].filter(Boolean).join(' · ')
+    notify(summaryText || '写入完成')
+    saveWriteReceipt({
+      time: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+      summary: summaryText || '写入完成',
+      detail: result.groups.map(g => `${g.name} (${g.layers} 层)`).slice(0, 4).join('、'),
+      tone: failed > 0 || (existing > 0 && added === 0) ? 'warn' : 'ok',
+    })
+    if (existingGroups.length > 0) {
+      setDuplicateWriteAlert(existingGroups)
+    }
   }, true)
   const openHistory = (row: Data, action: 'folder' | 'download') =>
     void run(async () => {
@@ -484,6 +515,16 @@ export function Delivery() {
             已选 {selected.length} 项 · <CountUp value={layers} /> 层
           </span>
         </div>
+        {writeReceipt && (
+          <div className={'fl-persistent-receipt ' + (writeReceipt.tone === 'ok' ? 'is-ok' : 'is-warn')} role="status">
+            <span className="fl-receipt-dot" aria-hidden="true">{writeReceipt.tone === 'ok' ? '✓' : '!'}</span>
+            <div className="fl-receipt-body">
+              <strong>{writeReceipt.summary}</strong>
+              <span className="section-meta">{writeReceipt.time}{writeReceipt.detail ? ' · ' + writeReceipt.detail : ''}</span>
+            </div>
+            <button type="button" className="btn-secondary fl-receipt-close" onClick={() => saveWriteReceipt(null)}>我知道了</button>
+          </div>
+        )}
         <div className="export-cards">
           {cards.map((card) => (
             <div
@@ -713,6 +754,35 @@ export function Delivery() {
           </div>
         </div>
       </aside>
+      {page === '05' && duplicateWriteAlert && createPortal(
+        <div className="fl-hard-alert-backdrop" role="alertdialog" aria-modal="true" aria-label="游戏存档重复导入提醒">
+          <div className="fl-hard-alert-card" onClick={(e) => e.stopPropagation()}>
+            <div className="fl-hard-alert-head">
+              <span className="fl-hard-alert-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M12 9v4m0 4h.01M10.3 3.8 2.6 17.2A2 2 0 0 0 4.3 20h15.4a2 2 0 0 0 1.7-2.8L13.7 3.8a2 2 0 0 0-3.4 0Z" />
+                </svg>
+              </span>
+              <strong className="fl-hard-alert-title">游戏存档中已存在相同贴图</strong>
+            </div>
+            <p className="fl-hard-alert-body">
+              以下 {duplicateWriteAlert.length} 组贴图内容已存在于当前游戏存档中，本次已自动跳过，未产生重复槽位：
+            </p>
+            <ul className="fl-hard-alert-list">
+              {duplicateWriteAlert.map((g, idx) => (
+                <li key={(g.slot || idx) + '/' + idx}>
+                  <strong>{g.name}</strong>
+                  <span className="section-meta">{g.layers} 层 · 已在游戏内</span>
+                </li>
+              ))}
+            </ul>
+            <div className="fl-hard-alert-actions">
+              <button type="button" className="btn-primary" onClick={() => setDuplicateWriteAlert(null)}>我知道了</button>
+            </div>
+          </div>
+        </div>,
+        document.body,
+      )}
     </div>
   )
 }

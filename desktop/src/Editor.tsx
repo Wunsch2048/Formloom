@@ -7,7 +7,7 @@ import { createPortal } from 'react-dom'
 import { api, bytes, blobUrl, inHost, pickGroupSource } from './api'
 import { invoke } from '@tauri-apps/api/core'
 import { persist, recall, useApp, type EditorSaveOptions } from './store'
-import { Icon, Seg } from './ui'
+import { Icon, Seg, Switch } from './ui'
 import { clamp, colorHex, ColorPanel, ContextMenu, EditorDock, editorChord, keys, ShortcutHelp, imagePixels, KEY_SHAPES, paletteOf,
   referenceColors, relocateLayers, copyTransformTargets, rgbHex, samplePixel, snapGuides, ToolGlyph, tools, visibleSelection, visitLayers, MAX_CANVAS_ZOOM, MIN_CANVAS_ZOOM,
   useShapeVectors, VectorDefs, VectorLayers, VectorHover, FeatherDefs, wheelPixels, wheelSteps } from './editorTools'
@@ -103,7 +103,7 @@ const alignments = [
 const layerDragType = 'application/x-formloom-layer'
 type LayerHit = {path: Path; ordinal: number}
 type EditorMenu = {anchor:Point; kind:'canvas'|'layer'|'picking'; hits?:LayerHit[]; error?:string}
-const TREE_ROW_HEIGHT = 34
+const TREE_ROW_HEIGHT = 38
 const TREE_OVERSCAN = 8
 const numericProps = ['x','y','sx','sy','rot','skew'] as const
 type NumericProp = typeof numericProps[number]
@@ -116,11 +116,12 @@ function LayerSilhouette({node,catalog,vector,definition,soft}: {
   const entry = catalog[word]
   if (!entry) return <span className="ed-layer-thumb" aria-hidden="true" />
   const [left, bottom, right, top] = entry
-  const padding = Math.max(right-left, top-bottom) * .09
+  const padding = Math.max(right-left, top-bottom) * .12
+  const opacity = node.is_mask ? 1 : (node.alpha ?? 255) / 255
   return <svg className={'ed-layer-thumb' + (node.is_mask ? ' mask' : '')}
     viewBox={[left-padding, -top-padding, right-left+2*padding, top-bottom+2*padding].join(' ')}
     aria-hidden="true">
-    <g transform="scale(1 -1)" mask={soft&&`url(#${soft})`}>
+    <g transform="scale(1 -1)" mask={soft&&`url(#${soft})`} opacity={opacity}>
       {definition
         ? <use href={definition} shapeRendering="geometricPrecision" fill={node.is_mask ? 'currentColor' : colorHex(node.color)}/>
         : <path d={vector??silhouette(catalog,word)} shapeRendering="geometricPrecision" fill={node.is_mask ? 'currentColor' : colorHex(node.color)}/>}
@@ -197,6 +198,7 @@ export function Editor() {
     [model, setModel] = useState<Frame>({ layers: [], selected: null }),
     [catalog, setCatalog] = useState<HitMap>({})
   const [draftCached, setDraftCached] = useState(true)
+  const [previewError, setPreviewError] = useState('')
   const [dirty, setDirty] = useState(false),
     [busy, setBusy] = useState(false),
     [conflict, setConflict] = useState(false),
@@ -247,7 +249,10 @@ export function Editor() {
   const [aspect, setAspect] = useState(false)
   const [tool,setTool]=useState<Tool>('select')
   const [blankDismissed, setBlankDismissed] = useState(false)
-  useEffect(() => { setBlankDismissed(false) }, [doc?.id])
+  const [librarySync, setLibrarySync] = useState({overwrite: false, save_as: false})
+  useEffect(() => {
+    setBlankDismissed(false)
+  }, [doc?.id])
   const [refTop,setRefTop]=useState(false)
   const [difference,setDifference]=useState(false)
   const [referencePose,setReferencePose]=useState({x:0,y:0,scale:1})
@@ -429,6 +434,9 @@ export function Editor() {
     return [x+referencePose.x+w*(1-k)/2,y+referencePose.y+h*(1-k)/2,w*k,h*k] as const
   })() : null
   const count = useMemo(() => countLayers(model.layers), [model.layers])
+  const deliveryCount = useMemo(() => publish ? countLayers(model.layers, true) : 0, [publish, model.layers])
+  const layerError = deliveryCount < 3 ? '成品至少需要 3 层' : deliveryCount > 3000 ? '单个图组最多 3000 层' : ''
+  const deliveryDisabled = busy || conflict || !!layerError || !validName(name)
   const leaf = !!n && n.type !== 'group'
   const scopedRows=useMemo(()=>rows.filter(row=>(!groupScope||covers(groupScope,row.path))&&
     (!isolation||isolation.some(path=>covers(path,row.path)))),[rows,groupScope,isolation])
@@ -465,12 +473,23 @@ export function Editor() {
   },[treeLayers,matchingLayers,hasFilter,filterMode,needle,fold,filterClosed])
   const treeStart=Math.min(Math.max(0,treeRows.length-1),Math.max(0,Math.floor(treeViewport.top/TREE_ROW_HEIGHT)-TREE_OVERSCAN))
   const treeEnd=Math.min(treeRows.length,Math.ceil((treeViewport.top+treeViewport.height)/TREE_ROW_HEIGHT)+TREE_OVERSCAN)
+  const [flashPulse, setFlashPulse] = useState<{ paths: Path[]; seq: number } | null>(null)
+  const selectionSignature = chosenPaths.map(p => p.join('.')).join(',')
+  useEffect(() => {
+    if (!chosenPaths.length || liveGeometry) {
+      setFlashPulse(null)
+      return
+    }
+    setFlashPulse(prev => ({ paths: chosenPaths, seq: (prev?.seq ?? 0) + 1 }))
+    const timer = window.setTimeout(() => setFlashPulse(null), 1050)
+    return () => window.clearTimeout(timer)
+  }, [selectionSignature, doc?.id])
   const selectionPalette=useMemo(()=>!chosenPaths.length || leaf && chosenPaths.length===1 ? [] :
-    paletteOf(model.layers,chosenPaths),[model.layers,chosenPaths,leaf])
+    paletteOf(stableLayers,chosenPaths),[stableLayers,chosenPaths,leaf])
   const documentPalette=useMemo(()=>paletteOf(model.layers).slice(0,24),[liveGeometry ? null : model.layers])
   const { activeAlpha, opacityLeafCount, hasAnyGroup } = useMemo(() => {
     let groups = false
-    visitLayers(model.layers, layer => {
+    visitLayers(stableLayers, layer => {
       if (layer.type === 'group') groups = true
     })
     if (!n) return { activeAlpha: 255, opacityLeafCount: 0, hasAnyGroup: groups }
@@ -479,29 +498,32 @@ export function Editor() {
     }
     let highest = 0
     let count = 0
-    visitLayers(model.layers, (layer, path) => {
+    visitLayers(stableLayers, (layer, path) => {
       if (layer.type !== 'group' && !layer.is_mask && chosenPaths.some(s => covers(s, path))) {
         highest = Math.max(highest, layer.alpha ?? 255)
         count++
       }
     })
     return { activeAlpha: highest, opacityLeafCount: count, hasAnyGroup: groups }
-  }, [model.layers, chosenPaths, n, leaf])
+  }, [stableLayers, chosenPaths, n, leaf])
   useEffect(()=>{setReplaceColor(null)},[model.selected,model.extra])
   useEffect(()=>{persist('editor.colors',recentColors)},[recentColors])
   useEffect(()=>{persist('editor.shapePins',pins)},[pins])
   useEffect(()=>{persist('editor.shapeRecent',recentShapes)},[recentShapes])
   const historyChanged = () => setVersion((v) => v + 1)
+  function rememberEdit(previous: Frame) {
+    past.current = [...past.current.slice(-99), previous]
+    future.current = []
+    historyChanged()
+  }
   function change(value: Frame, prev = frame.current) {
     if (actionLock.current) return
     endWheelRotation()
     retainedMotion.current=null
-    past.current = [...past.current.slice(-31), prev]
-    future.current = []
+    rememberEdit(prev)
     frame.current = value
     setModel(value)
     setDirty(true)
-    historyChanged()
   }
   function mutate(
     fn: (nodes: Layer[], p: Path | null) => Path | null | undefined,
@@ -512,10 +534,11 @@ export function Editor() {
     if (sel !== undefined) change({ layers: nodes, selected: sel }, base)
   }
   function travel(undo: boolean) {
+    if (actionLock.current) return
     const from = undo ? past : future,
       to = undo ? future : past,
       previous = from.current.pop()
-    if (!previous || actionLock.current) return
+    if (!previous) return
     retainedMotion.current=null
     to.current.push(frame.current)
     frame.current = previous
@@ -540,6 +563,8 @@ export function Editor() {
     setFlyout(null)
     setStickyPeek(false)
     setDoc(d)
+    setName(d.binding?.name || (validName(d.name || '') ? d.name : 'FLedit'))
+    setPreviewError('')
     setDirty(!!cached?.dirty)
     setConflict(!!cached?.dirty && cached.revision !== d.revision)
     setModel({
@@ -802,7 +827,7 @@ export function Editor() {
           retainedMotion.current=null
           setPreviewHold(false)
           if (old) URL.revokeObjectURL(old)
-          setRevisionError('')
+          setPreviewError('')
         } catch (e) {
           if (
             active &&
@@ -810,7 +835,7 @@ export function Editor() {
             docRef.current?.id === doc.id &&
             docRef.current?.revision === doc.revision
           ) {
-            setRevisionError(message(e))
+            setPreviewError(message(e))
             if (isConflict(e)) void refreshConflict(doc.id, doc.revision)
           }
         } finally {
@@ -1144,6 +1169,7 @@ export function Editor() {
   }, [registerEditorReload])
   async function perform(fn: () => Promise<void>) {
     if (actionLock.current || busy) return
+    setRevisionError('')
     setBusy(true)
     actionLock.current = true
     try {
@@ -1232,7 +1258,10 @@ export function Editor() {
       x:center.x,y:center.y,sx,sy,rot:tool==='draw'||tool==='mask'?brushAngle:0,
       skew:tool==='draw'||tool==='mask'?brushShear:0,
     } as Layer)
-    if(!from)return pose(at,extent/512,extent/512)
+    if(!from){
+      const baseScale = (extent / 512) / Math.max(1, view.zoom)
+      return pose(at, baseScale, baseScale)
+    }
     const [left,bottom,right,top]=catalog[type]
     let dx=at.x-from.x, dy=at.y-from.y
     if(proportional){
@@ -1281,7 +1310,21 @@ export function Editor() {
       }
       if (lockedPath(nodes,parent)) return
       const kids = parent.length ? lookup(nodes, parent)!.children : nodes
-      const center=at??{x:canvas.center_x+(sym ? .15*canvas.world_width : 0),y:canvas.center_y}
+      const visibleCenter = (() => {
+        const host = svg.current?.parentElement ?? svg.current
+        if (host) {
+          const rect = host.getBoundingClientRect()
+          const hit = pointer({ clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2 })
+          if (hit && Number.isFinite(hit.x) && Number.isFinite(hit.y)) {
+            return {
+              x: hit.x + (sym ? (0.15 * canvas.world_width) / Math.max(1, view.zoom) : 0),
+              y: hit.y,
+            }
+          }
+        }
+        return { x: canvas.center_x + (sym ? 0.15 * canvas.world_width : 0), y: canvas.center_y }
+      })()
+      const center = at ?? visibleCenter
       const world=pose??brushPose(type,center)
       if(!world)return
       const inverse=parentMatrix(nodes,[...parent,0]).inverse()
@@ -2172,7 +2215,7 @@ export function Editor() {
     event:{shiftKey:boolean;altKey:boolean;clientX:number;clientY:number}) {
     let dx = p.x - d.from.x,
       dy = p.y - d.from.y
-    if (grid && !d.handle) {
+    if (grid && event.shiftKey && !d.handle) {
       dx = Math.round(dx / 4) * 4
       dy = Math.round(dy / 4) * 4
     }
@@ -2284,9 +2327,7 @@ export function Editor() {
     drag.current = null
     if (d?.moved) {
       retainedMotion.current=d.start
-      past.current = [...past.current.slice(-31), d.undo??d.start]
-      future.current = []
-      historyChanged()
+      rememberEdit(d.undo ?? d.start)
     }
   }
   function closeContext() {++pickerSequence.current;setContext(null)}
@@ -2568,7 +2609,25 @@ export function Editor() {
                   const next=i<0?undefined:paths[i+(e.shiftKey?-1:1)]
                   finishRename(e.currentTarget,p,rename.name,next)
                 }}/>
-                : <span className="ed-row-name">{label(v)}{v.is_mask?' · 蒙版':''}</span>}
+                : (() => {
+                  const customName = typeof v.name === 'string' ? v.name.trim() : ''
+                  const alphaPct = !group && !v.is_mask && (v.alpha ?? 255) < 255 ? Math.round(((v.alpha ?? 255) / 255) * 100) : null
+                  if (customName) {
+                    return <span className="ed-row-name" data-tooltip={label(v)}>
+                      {customName}
+                      {v.is_mask && <em className="ed-row-pill">蒙版</em>}
+                      {alphaPct !== null && <em className="ed-row-pill dot-num">{alphaPct}%</em>}
+                    </span>
+                  }
+                  if (group) {
+                    return <span className="ed-row-name is-muted" data-tooltip="双击可重命名编组">编组</span>
+                  }
+                  return <span className="ed-row-name ed-row-tags" data-tooltip={`${label(v)} · 双击可重命名`}>
+                    {v.is_mask ? <em className="ed-row-pill">蒙版</em> : null}
+                    {alphaPct !== null ? <em className="ed-row-pill dot-num">{alphaPct}%</em> : null}
+                    {!v.is_mask && alphaPct === null ? <span className="ed-row-hex dot-num">{colorHex(v.color).toUpperCase()}</span> : null}
+                  </span>
+                })()}
               <button type="button" className="ed-mini ed-layer-flag" aria-label={v.hidden?'显示图层':'隐藏图层'}
                 data-tooltip={(v.hidden?'显示':'隐藏')+' · '+keys.hidden} aria-pressed={!!v.hidden}
                 onPointerDown={e=>startFlagSweep(e,p,'hidden')} onDoubleClick={e=>e.stopPropagation()}
@@ -2611,6 +2670,23 @@ export function Editor() {
             : 0,
     )
   }
+  function openDelivery() {
+    const binding = docRef.current?.binding
+    if (docRef.current?.source_kind === 'vinyl_library' && binding?.name) setName(binding.name)
+    setLibrarySync({overwrite: Boolean(binding?.in_game), save_as: false})
+    setRevisionError('')
+    setNameError('')
+    setPublish(true)
+  }
+  async function refreshAfterWrite(id: string) {
+    const fresh = await openDocument(id)
+    if (docRef.current?.id !== id || docRef.current.revision > fresh.revision) return
+    docRef.current = fresh
+    setDoc(fresh)
+    setModel(previous => ({...previous, layers: fresh.layers}))
+    if (fresh.binding?.name) setName(fresh.binding.name)
+    setPublish(false)
+  }
   async function deliver(write: boolean) {
     if (!validName(name)) {
       setNameError('须为 1–11 个 UTF-16 单元')
@@ -2623,8 +2699,7 @@ export function Editor() {
           revision: saved.revision,
           name,
         })
-        const fresh = await openDocument(saved.id)
-        accept(fresh)
+        await refreshAfterWrite(saved.id)
         if (saved.source_kind === 'project_face' && project?.id)
           await openProject(project.id)
         if (saved.source_kind === 'module_c' && saved.binding?.job) {
@@ -2662,6 +2737,25 @@ export function Editor() {
         if (result.path) notify('已导出 ' + result.filename)
         setPublish(false)
       }
+    })
+  }
+  async function saveToLibrary(mode: 'overwrite' | 'save_as') {
+    if (!validName(name)) {
+      setNameError('须为 1–11 个 UTF-16 单元')
+      return
+    }
+    await perform(async () => {
+      const saved = await saveCurrent()
+      const res = await api<Data>('/editor/documents/' + saved.id + '/save-library', {
+        revision: saved.revision,
+        name: name.trim(),
+        mode,
+        write_to_game: librarySync[mode],
+      })
+      await refreshAfterWrite(saved.id)
+      const actionLabel = mode === 'overwrite' ? '已覆盖原贴图' : '已另存为新贴图'
+      const gameLabel = res.in_game ? '（已同步写入游戏存档）' : '（已保存到本地贴图库）'
+      notify(`${actionLabel}「${res.name || name.trim()}」· ${res.layers ?? deliveryCount} 层${gameLabel}`)
     })
   }
   function installReference(url:string,rect?:[number,number,number,number],reset=true) {
@@ -2844,6 +2938,7 @@ export function Editor() {
     fallback={id=>silhouette(catalog,id)}/>,[vectorPrefix,vectorIds,vectors,catalog])
   const insertJobs=jobs.filter(job=>job.kind==='mark' && !!(job.row.result?.layers) && job.row.status==='complete')
   const hoveredRows=hovered&&!liveGeometry ? rows.filter(row=>covers(hovered,row.path)) : []
+  const flashRows=flashPulse&&!liveGeometry ? rows.filter(row=>flashPulse.paths.some(p=>covers(p,row.path))) : []
   const treeBody=useMemo(()=>tree(),[treeRows,treeStart,treeEnd,selectedKeys,catalog,rename,groupScope,busy,dropMark,sweeping])
   function viewToggle(label:string,path:string,on:boolean,action:()=>void,disabled=false,shortcut?:string) {
     return <button type="button" aria-label={label} aria-pressed={on} data-tooltip={shortcut?label+" · "+shortcut:label}
@@ -2872,6 +2967,7 @@ export function Editor() {
       action('下移一层',()=>raise('down'),keys.down,transformLocked),action('移至底层',()=>raise('bottom'),keys.bottom,transformLocked)],
     [action('编组',()=>groupSelection(false),keys.group,transformLocked),
       action('解组',()=>groupSelection(true),keys.ungroup,transformLocked||n?.type!=='group'),
+      action('聚焦到选中图层',focusSelection,undefined,!bound),
       action(isolation?'退出隔离':'隔离编辑',isolateSelected,undefined,!n&&!isolation),
       action('选中同色层',selectColor,undefined,!n||!leaf&&!replaceColor)],
     [action('水平翻转',()=>reflect('x'),keys.flipH,transformLocked),action('垂直翻转',()=>reflect('y'),keys.flipV,transformLocked),
@@ -2987,16 +3083,18 @@ export function Editor() {
           </div>
           <div className="fl-ed-actions">
             <span className="dot-num ed-layer-cap" aria-label="已用图层与上限">{count} / {limit}</span>
-            <button className="btn-primary" disabled={!doc||busy} onClick={()=>{setNameError('');setPublish(true)}}>导出与采用</button>
+            <button className="btn-primary" disabled={!doc||busy} onClick={openDelivery}>导出与采用</button>
           </div>
         </div>
         <div className={'ed-canvas-wrap fl-file-drop' + (grid ? ' show-grid' : '') + drop.className} {...drop.events}>
-          {doc?.source_kind === 'blank' && !count && !busy && !focusMode && !blankDismissed && (
+          {doc?.source_kind === 'blank' && !count && !refPic && !busy && !focusMode && !blankDismissed && (
             <div className="ed-empty-load" aria-label="空白画布载入方式">
               <strong>从这里开始</strong>
+              <span className="section-meta">支持直接拖入图片作为参考底图临摹，或选择下方入口</span>
               <div className="fl-ed-actions">
                 <Button onClick={() => importLocal(false)}>打开本地图组</Button>
                 <Button onClick={() => pickLibraryGroups()}>从贴图库载入</Button>
+                <Button onClick={() => refInput.current?.click()}>导入参考底图</Button>
                 <Button onClick={() => { setBlankDismissed(true); setTool('draw'); svg.current?.focus() }}>空白绘制</Button>
               </div>
             </div>
@@ -3085,6 +3183,10 @@ export function Editor() {
                     {sym&&<use href={'#'+vectorPrefix+'-path-'+word}/>}
                   </g>
                 </g>}
+              {!seeReferenceOnly&&flashPulse&&flashRows.length>0&&<g key={'flash-'+flashPulse.seq} className="ed-layer-flash" transform={worldTransform} pointerEvents="none">
+                {flashRows.map(row=><use key={row.path.join('.')} href={'#'+vectorPrefix+'-path-'+row.node.type}
+                  transform={row.pose.toString()} className="ed-flash-shape" vectorEffect="non-scaling-stroke"/>)}
+              </g>}
               {!seeReferenceOnly&&hoveredRows.length>0&&<g transform={worldTransform} pointerEvents="none">
                 <VectorHover rows={hoveredRows} prefix={vectorPrefix} area={worldArea}/>
               </g>}
@@ -3199,9 +3301,9 @@ export function Editor() {
             {viewToggle('差异查错 (Difference)','M13 5a8 8 0 1 0 0 14M11 5a8 8 0 1 1 0 14m1-14v14',difference&&refShown,()=>{setDifference(!(difference&&refShown));setReferenceVisible(true)},!refPic)}
           </>}/>
         </div>
-        {revisionError && (
+        {(revisionError || previewError) && (
           <div role="alert" className="fl-ed-note">
-            {revisionError}
+            {revisionError || previewError}
           </div>
         )}
         {conflict && (
@@ -3230,7 +3332,7 @@ export function Editor() {
             >
               打开最新来源
             </Button>
-            <Button onClick={() => setPublish(true)}>独立导出当前修改</Button>
+            <Button onClick={openDelivery}>独立导出当前修改</Button>
           </div>
         )}
       </section>
@@ -3382,7 +3484,7 @@ export function Editor() {
           </fieldset>
           {doc && (
             <ColorClusterPanel
-              layers={model.layers}
+              layers={stableLayers}
               selectedPaths={selections(model)}
               disabled={busy}
               onSelectCluster={selectClusterPaths}
@@ -3545,17 +3647,37 @@ export function Editor() {
                     <Choice value="zip">{EXPORT_FORMAT_LABELS.zip.menu}</Choice>
                   </SelectMenu>
                 </label>
-                <span className="section-meta">{count} 层 · {name.length}/11</span>
-                {(nameError || revisionError || count < 3) && (
-                  <div className="fl-ed-note">
-                    {nameError ||
-                      revisionError ||
-                      '导出至少需要 3 层'}
+                <span className="section-meta">交付 {deliveryCount} 层{deliveryCount !== count && `（文档共 ${count} 层）`} · {name.length}/11</span>
+                {(nameError || revisionError || layerError || !validName(name)) && (
+                  <div className="fl-ed-note" role="alert">
+                    {nameError || revisionError || layerError || '名称须为 1–11 个 UTF-16 单元'}
+                  </div>
+                )}
+                {doc?.source_kind === 'vinyl_library' && doc.binding?.slot && (
+                  <div className="ctrl-card" style={{ display: 'grid', gap: 8, padding: '10px 12px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                      <strong className="ctrl-label">保存到贴图库 / 游戏</strong>
+                      <span className="section-meta">
+                        原贴图：{doc.binding.name || doc.binding.slot}（{doc.binding.in_game ? '在游戏存档内' : '本地归档'}）
+                      </span>
+                    </div>
+                    {(['overwrite', 'save_as'] as const).map(mode => {
+                      const action = mode === 'overwrite' ? '覆盖原贴图' : '另存为新贴图'
+                      return <div key={mode} className="fl-ed-library-action">
+                        <button type="button" className={mode === 'overwrite' ? 'btn-primary' : 'btn-secondary'}
+                          disabled={deliveryDisabled} onClick={() => void saveToLibrary(mode)}>{action}</button>
+                        <label className="section-meta" title="写入前需先退出游戏">
+                          同步到游戏
+                          <Switch label={action + '时同步到游戏'} checked={librarySync[mode]} disabled={busy}
+                            onChange={checked => setLibrarySync(prev => ({...prev, [mode]: checked}))} />
+                        </label>
+                      </div>
+                    })}
                   </div>
                 )}
                 <div className="fl-ed-actions">
                   <Button
-                    disabled={busy || conflict || count < 3 || !validName(name)}
+                    disabled={deliveryDisabled}
                     onClick={() => void deliver(false)}
                   >
                     {EXPORT_FORMAT_LABELS[exportFormat].button}
@@ -3563,9 +3685,7 @@ export function Editor() {
                   {(doc?.source_kind === 'project_face' ||
                     doc?.source_kind === 'module_c') && (
                     <button
-                      disabled={
-                        busy || conflict || count < 3 || !validName(name)
-                      }
+                      disabled={deliveryDisabled}
                       className="btn-primary"
                       onClick={() => void deliver(true)}
                     >

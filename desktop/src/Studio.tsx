@@ -1,5 +1,6 @@
 import { Choice, Info, Range, SelectMenu, SliderReset } from './controls'
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type WheelEvent as ReactWheelEvent } from 'react'
+import { createPortal } from 'react-dom'
 import { api, blobUrl, bytes } from './api'
 import { prepareArtwork, useImageDrop } from './imageDrop'
 import { activeJob, persist, recall, useApp } from './store'
@@ -258,6 +259,63 @@ const recentPaintBudgets = (values: unknown[]) =>
   ))].slice(0, paintHistoryLimit)
 const clamp = (x: number, low: number, high: number) =>
   Math.max(low, Math.min(x, high))
+
+async function looksLikeFlatIcon(source: Blob | string): Promise<boolean> {
+  try {
+    const blob = typeof source === 'string' ? new Blob([await bytes(source)]) : source
+    const bmp = await createImageBitmap(blob)
+    try {
+      const size = 128
+      const scale = Math.min(1, size / Math.max(bmp.width || 1, bmp.height || 1))
+      const w = Math.max(1, Math.round(bmp.width * scale))
+      const h = Math.max(1, Math.round(bmp.height * scale))
+      const canvas = document.createElement('canvas')
+      canvas.width = w
+      canvas.height = h
+      const ctx = canvas.getContext('2d', { willReadFrequently: true })
+      if (!ctx) return false
+      ctx.drawImage(bmp, 0, 0, w, h)
+      const data = ctx.getImageData(0, 0, w, h).data
+      const buckets = new Map<number, number>()
+      let opaque = 0
+      let skinLike = 0
+      let smoothGrad = 0
+      let interior = 0
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const i = (y * w + x) * 4
+          const a = data[i + 3]
+          if (a < 32) continue
+          opaque++
+          const r = data[i], g = data[i + 1], b = data[i + 2]
+          const key = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4)
+          buckets.set(key, (buckets.get(key) || 0) + 1)
+          if (r > 135 && g > 80 && b > 50 && r > g && g > b && r - b > 18 && r - g < 95) {
+            skinLike++
+          }
+          if (x + 1 < w && data[i + 7] >= 32) {
+            interior++
+            const diff = Math.abs(r - data[i + 4]) + Math.abs(g - data[i + 5]) + Math.abs(b - data[i + 6])
+            if (diff >= 6 && diff <= 42) smoothGrad++
+          }
+        }
+      }
+      if (opaque < 120) return false
+      const minBucket = Math.max(4, Math.floor(opaque * 0.004))
+      const counts: number[] = []
+      for (const c of buckets.values()) if (c >= minBucket) counts.push(c)
+      counts.sort((a, b) => b - a)
+      const top4 = counts.slice(0, 4).reduce((s, n) => s + n, 0) / opaque
+      const skinRatio = skinLike / opaque
+      const gradRatio = interior > 0 ? smoothGrad / interior : 0
+      return counts.length <= 16 && top4 >= 0.86 && skinRatio < 0.04 && gradRatio < 0.14
+    } finally {
+      bmp.close()
+    }
+  } catch {
+    return false
+  }
+}
 const imagePath = (id?: string) =>
   id ? '/artwork/' + id + '/image' : undefined
 const states: Record<string, string> = {
@@ -478,6 +536,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
   const scene = useScene(project?.vehicle?.ordinal ? project.id : undefined, side, project?.vehicle?.ordinal, appearance)
   const [preferManual, setPreferManual] = useState(false)
   const [shellFailure, setShellFailure] = useState('')
+  const [iconWarn, setIconWarn] = useState<string | null>(null)
   useEffect(() => {
     setShellFailure('')
     setPreferManual(false)
@@ -834,6 +893,8 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
       backMode: 'none',
     }, current.id + '/' + side)
     setDirty(false)
+    const isFlat = await looksLikeFlatIcon(dropped || imagePath(art.id)!)
+    if (isFlat) setIconWarn(dropped?.name || '当前图片')
   }
   async function removeFace() {
     if (!project || !face.asset_id) return
@@ -2369,6 +2430,59 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
           source={replay.original ? sourceImg : undefined} native={nativeImg} readbackStage={replay.nativeStage}
           liveMeta={livePreview.meta} budget={budget} />
       </aside>
+      {app.page === '03' && iconWarn && createPortal(
+        <div
+          className="fl-hard-alert-backdrop"
+          role="alertdialog"
+          aria-modal="true"
+          aria-label="疑似图标车标警告"
+        >
+          <div className="fl-hard-alert-card" onClick={(e) => e.stopPropagation()}>
+            <div className="fl-hard-alert-head">
+              <span className="fl-hard-alert-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M12 9v4m0 4h.01M10.3 3.8 2.6 17.2A2 2 0 0 0 4.3 20h15.4a2 2 0 0 0 1.7-2.8L13.7 3.8a2 2 0 0 0-3.4 0Z" />
+                </svg>
+              </span>
+              <strong className="fl-hard-alert-title">检测到扁平纯色图标 / 疑似车标字标</strong>
+            </div>
+            <p className="fl-hard-alert-body">
+              「{iconWarn}」色彩简洁、边缘锐利，更适合在<strong>车标字标</strong>中用硬边图标引擎生成（层数更少且轮廓更锐利）。直接用立绘引擎生成会浪费大量层数且边缘偏柔。
+            </p>
+            <div className="fl-hard-alert-actions">
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => {
+                  setIconWarn(null)
+                  void operation(removeFace)
+                }}
+              >
+                移除此图
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => setIconWarn(null)}
+              >
+                仍留在当前页
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => {
+                  setIconWarn(null)
+                  void operation(removeFace)
+                  go('04')
+                }}
+              >
+                前往车标字标
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body,
+      )}
     </div>
   )
 }
