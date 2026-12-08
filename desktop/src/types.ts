@@ -32,6 +32,7 @@ export interface Settings {
   startPage: StartPage
   canvasBg: CanvasBgPref
   simpleMode: boolean
+  simpleModePreference?: "automatic" | "manual"
   splash: boolean
   notifications: boolean
   lab: boolean

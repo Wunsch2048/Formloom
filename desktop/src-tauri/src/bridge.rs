@@ -115,6 +115,15 @@ impl Host {
         serde_json::from_slice(&read_body(reply).await?).map_err(|_| "模型状态响应格式无效。".into())
     }
 
+    pub async fn set_model_maintenance(&self, active: bool) -> Result<(), String> {
+        let session = self.session().await?;
+        let route = if active { "/artwork-models/maintenance?active=true" }
+                    else { "/artwork-models/maintenance?active=false" };
+        let reply = send(&session, Method::POST, route, None).await?;
+        if !reply.status().is_success() { return Err("无法切换模型补装状态，请重试。".into()); }
+        Ok(())
+    }
+
     pub async fn model_data_path(&self) -> Result<PathBuf, String> {
         Ok(self.session().await?.data_dir.clone())
     }
@@ -554,6 +563,22 @@ fn check_work_copy(data: &Path, path: &Path) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub async fn working_copy_editor(host: State<'_, Host>) -> Result<Option<String>, String> {
+    let _activity = host.data_access()?;
+    let data = host.model_data_path().await?;
+    tauri::async_runtime::spawn_blocking(move || crate::process::working_copy_editor(&data))
+        .await.map_err(|_| "读取外部程序路径中断")?
+}
+
+#[tauri::command]
+pub async fn clear_working_copy_editor(host: State<'_, Host>) -> Result<(), String> {
+    let _activity = host.data_access()?;
+    let data = host.model_data_path().await?;
+    tauri::async_runtime::spawn_blocking(move || crate::process::clear_working_copy_editor(&data))
+        .await.map_err(|_| "清除外部程序路径中断")?
+}
+
+#[tauri::command]
 pub async fn launch_working_copy(host: State<'_, Host>, program: String, handle: String) -> Result<Value, String> {
     let _activity = host.data_activity.read().await;
     let session = host.session().await?;
@@ -598,6 +623,9 @@ fn decode(data: &str, limit: usize) -> Result<Vec<u8>, String> {
 const DELIVERY_API: &str = "/vinyl-library/native-deliveries/";
 
 fn reject_native_route(path: &str) -> Result<(), String> {
+    if path.split('?').next() == Some("/artwork-models/maintenance") {
+        return Err("此操作只能由原生模型安装器调用".into());
+    }
     if path.starts_with(DELIVERY_API) { return Err("此操作必须通过原生保存或目录选择窗口".into()); }
     Ok(())
 }

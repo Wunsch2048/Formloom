@@ -129,6 +129,12 @@ export async function pickGroupSource() {
 export function pickDirectory() {
   return invoke<string | null>('choose_path', { kind: 'directory' })
 }
+export function workingCopyEditor() {
+  return invoke<string | null>('working_copy_editor')
+}
+export function clearWorkingCopyEditor() {
+  return invoke<void>('clear_working_copy_editor')
+}
 export function launchWorkingCopy(program: string, handle: string) {
   return invoke<void>('launch_working_copy', { program, handle })
 }

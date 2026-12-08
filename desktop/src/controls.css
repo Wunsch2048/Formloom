@@ -1,6 +1,6 @@
 .fl-select{display:inline-flex;align-items:center;justify-content:space-between;gap:9px;min-width:0;max-width:100%;padding:5px 10px;border:1px solid var(--border);border-radius:var(--r-pill);background:var(--surface-solid);text-align:left}
 .fl-select span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.fl-select svg{flex:none}.fl-select:focus-visible,.fl-check:focus-visible,.fl-info:focus-visible{outline:2px solid var(--text-1);outline-offset:2px}
-.fl-select-list,.fl-tooltip{position:fixed;z-index:9500;background:var(--surface-solid);border:1px solid var(--border-strong);border-radius:12px;box-shadow:var(--shadow-float)}
+.fl-select-list{position:fixed;z-index:9500;background:var(--surface-solid);border:1px solid var(--border-strong);border-radius:12px;box-shadow:var(--shadow-float)}
 .fl-select-list{padding:4px;overflow:auto;overscroll-behavior:contain;isolation:isolate}
 .fl-select-glide{position:absolute;left:4px;right:4px;top:0;border-radius:8px;background:var(--surface-subtle);pointer-events:none;z-index:0;opacity:0;transition:transform 210ms cubic-bezier(0.22,1,0.36,1),height 180ms cubic-bezier(0.22,1,0.36,1),opacity 120ms ease;will-change:transform,height}
 .fl-select-list [role=option]{position:relative;z-index:1;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 9px;min-height:34px;border-radius:8px;cursor:pointer;transition:color 120ms ease}
@@ -15,15 +15,25 @@
 @keyframes fl-check-pop{0%{transform:scale(0.85)}55%{transform:scale(1.12)}100%{transform:scale(1)}}
 
 /* React Bits Warm Tooltip — smooth follow glide across sibling controls */
-.fl-tooltip{pointer-events:none;max-width:min(240px,calc(100vw - 16px));padding:7px 11px;animation:fl-tooltip-enter 180ms cubic-bezier(0.22,1,0.36,1);overflow-wrap:anywhere;transition:left 220ms cubic-bezier(0.34,1.35,0.64,1),top 220ms cubic-bezier(0.34,1.35,0.64,1)}
-@keyframes fl-tooltip-enter{from{opacity:0;transform:translateY(5px) scale(0.95)}to{opacity:1;transform:translateY(0) scale(1)}}
+.fl-tooltip{position:fixed;z-index:9500;pointer-events:none;display:inline-flex;align-items:center;gap:6px;max-width:min(280px,calc(100vw - 16px));padding:6px 10px;border-radius:10px;background:var(--text-1);color:var(--bg-base,#14161a);font-size:12px;font-weight:500;line-height:1.38;box-shadow:0 8px 24px rgba(0,0,0,0.28),0 1px 3px rgba(0,0,0,0.16);overflow-wrap:anywhere;animation:fl-tooltip-enter 160ms cubic-bezier(0.22,1,0.36,1) both}
+.fl-tooltip[data-warm="true"]{animation:none;transition:left 180ms cubic-bezier(0.22,1,0.36,1),top 180ms cubic-bezier(0.22,1,0.36,1)}
+.fl-tooltip::after{content:'';position:absolute;left:var(--tip-arrow-x,50%);width:8px;height:8px;background:var(--text-1);transform:translateX(-50%) rotate(45deg);border-radius:1.5px;pointer-events:none}
+.fl-tooltip[data-side="top"]::after{bottom:-3.5px}
+.fl-tooltip[data-side="bottom"]::after{top:-3.5px}
+.fl-tooltip-text{min-width:0}
+.fl-tooltip-kbd{flex:none;display:inline-flex;align-items:center;padding:1px 5px;border-radius:5px;font-family:var(--font-sans,inherit);font-size:11px;font-weight:600;line-height:1.35;background:color-mix(in srgb,var(--bg-base,#14161a) 13%,transparent);color:color-mix(in srgb,var(--bg-base,#14161a) 78%,transparent);letter-spacing:0.02em}
+@keyframes fl-tooltip-enter{from{opacity:0;transform:translateY(4px) scale(0.96)}to{opacity:1;transform:translateY(0) scale(1)}}
 
 /* React Bits Wake Slider — thumbless vertical-tick wave slider */
 .fl-wake-slider{position:relative;display:flex;align-items:center;flex:1 1 auto;min-width:0;width:100%;height:26px;overflow:hidden;cursor:ew-resize;touch-action:none;user-select:none}
 .fl-wake-slider.is-disabled{opacity:0.42;cursor:not-allowed}
 .fl-wake-ticks{position:relative;z-index:1;display:flex;align-items:center;justify-content:space-between;width:100%;min-width:0;height:100%;gap:1px;overflow:hidden;pointer-events:none;padding:0 2px}
-.fl-wake-tick{flex:0 0 2.5px;width:2.5px;height:11px;border-radius:999px;background:color-mix(in srgb,var(--text-1) calc(20% + var(--wake,0) * 46%),transparent);transform-origin:center center;transition:transform 190ms cubic-bezier(0.22,1,0.36,1),background-color 140ms ease;will-change:transform}
+.fl-wake-tick{flex:0 0 2.5px;width:2.5px;height:11px;border-radius:999px;background:color-mix(in srgb,var(--text-1) calc(20% + var(--wake,0) * 32%),transparent);transform-origin:center center;transition:transform 420ms cubic-bezier(0.22,1,0.36,1),background-color 460ms cubic-bezier(0.22,1,0.36,1),box-shadow 460ms ease-out;will-change:transform}
+.fl-wake-slider:hover .fl-wake-tick,.fl-wake-slider.is-dragging .fl-wake-tick{transition:transform 130ms cubic-bezier(0.22,1,0.36,1),background-color 90ms ease-out,box-shadow 90ms ease-out}
 .fl-wake-tick.is-filled{background:var(--text-1);box-shadow:0 0 4px color-mix(in srgb,var(--text-1) 18%,transparent)}
+.fl-wake-tick.is-focal{background:color-mix(in srgb,var(--nothing-red,#d71921) 80%,transparent);box-shadow:0 0 5px color-mix(in srgb,var(--nothing-red,#d71921) 28%,transparent)}
+.fl-wake-tick.is-filled.is-focal{background:color-mix(in srgb,var(--nothing-red,#d71921) 88%,var(--text-1));box-shadow:0 0 5px color-mix(in srgb,var(--nothing-red,#d71921) 34%,transparent)}
+.fl-wake-slider.is-dragging .fl-wake-tick.is-focal{background:var(--nothing-red,#d71921);box-shadow:0 0 7px color-mix(in srgb,var(--nothing-red,#d71921) 48%,transparent)}
 .fl-wake-slider:has(:focus-visible) .fl-wake-ticks{outline:2px solid var(--accent);outline-offset:-2px;border-radius:6px}
 input[type="range"].fl-wake-input{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);border:0;opacity:0;pointer-events:none}
 [data-gpu-busy="true"] .fl-wake-tick{transition-duration:80ms}

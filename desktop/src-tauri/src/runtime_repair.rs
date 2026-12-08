@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 
 const REQUIRED: &str = include_str!("../../../tools/portable-first-run/runtime-required.txt");
 static INSTALLING: Mutex<()> = Mutex::new(());
+static MODEL_INSTALLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Serialize)]
 pub struct StartupCheck {
@@ -151,14 +152,19 @@ pub async fn ai_models_status(host: tauri::State<'_, crate::bridge::Host>) -> Re
 #[tauri::command]
 pub async fn install_ai_models(app: AppHandle, host: tauri::State<'_, crate::bridge::Host>) -> Result<serde_json::Value, String> {
     let _activity = host.data_access()?;
+    let _model_install = MODEL_INSTALLING.try_lock().map_err(|_| "正在补装本地 AI 模型。".to_string())?;
     let data = host.model_data_path().await?;
-    tauri::async_runtime::spawn_blocking(move || {
+    host.set_model_maintenance(true).await?;
+    let installed = tauri::async_runtime::spawn_blocking(move || {
         let _lock = INSTALLING.try_lock().map_err(|_| "正在补装织形组件。".to_string())?;
         let service = crate::process::service_directory().map_err(|error| error.to_string())?;
         if interrupted(&service) { return Err("程序安装尚不完整，请先修复程序。".into()); }
         let root = service.parent().ok_or("找不到软件安装目录")?;
         run_helper(&app, root, &data, true)
-    }).await.map_err(|_| "补装本地 AI 模型的任务中断。".to_string())??;
+    }).await.map_err(|_| "补装本地 AI 模型的任务中断。".to_string());
+    let resumed = host.set_model_maintenance(false).await;
+    installed??;
+    resumed?;
     let status = host.model_install_status().await?;
     if status["status"] != "installed" || status["mode"] != "full" || status["verified"] != true {
         return Err("模型未通过服务复检，请重试。".into());

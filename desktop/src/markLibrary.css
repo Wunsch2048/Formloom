@@ -1,13 +1,35 @@
 .fl-lib-sticky > .fl-folder-shelf {
-  /* One card row, with room for the horizontal scrollbar when it appears. */
+  /* One compact animated folder row, with room for horizontal scrollbar when needed. */
   box-sizing: border-box;
-  block-size: 132px;
+  block-size: 118px;
   padding-bottom: 4px;
   flex-wrap: nowrap;
   align-items: flex-start;
   overflow: auto hidden;
   overscroll-behavior-inline: contain;
   scrollbar-width: auto;
+}
+.fl-folder-empty-hint {
+  align-self: center;
+  margin-inline-start: 6px;
+  white-space: nowrap;
+}
+.fl-folder-crumb {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  border-radius: var(--r-md);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+}
+.fl-crumb-sep {
+  color: var(--text-3);
+}
+.fl-crumb-name {
+  font-size: 13px;
+  color: var(--text-1);
 }
 .fl-lib-sticky > .fl-folder-shelf::-webkit-scrollbar {
   height: 8px;
@@ -29,7 +51,7 @@
   grid-template-columns: minmax(0, 1fr) auto;
 }
 .fl-lib-bar > .fl-lib-query-tools {
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
 }
 .fl-lib-query-tools > strong {
   flex: none;

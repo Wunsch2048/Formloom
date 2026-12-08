@@ -105,6 +105,7 @@ pub fn run() {
                     bridge::choose_path, bridge::read_picked_file, bridge::save_file, bridge::select_delivery_destination, bridge::change_delivery_location,
                     bridge::import_png, screen_color::pick_screen_color, screen_color::cancel_screen_color, bridge::job_stream_open, bridge::job_stream_close,
                     bridge::read_export_bundle, bridge::open_export_folder, bridge::open_data_folder,
+                    bridge::working_copy_editor, bridge::clear_working_copy_editor,
                     bridge::launch_working_copy, bridge::set_pgs_root,
                     bridge::data_location, bridge::choose_data_location, bridge::migrate_data_location,
                     native_upgrade::available, native_upgrade::launch_versioned_upgrade,
@@ -119,6 +120,7 @@ pub fn run() {
                     bridge::choose_path, bridge::read_picked_file, bridge::save_file, bridge::select_delivery_destination, bridge::change_delivery_location,
                     bridge::import_png, screen_color::pick_screen_color, screen_color::cancel_screen_color, bridge::job_stream_open, bridge::job_stream_close,
                     bridge::read_export_bundle, bridge::open_export_folder, bridge::open_data_folder,
+                    bridge::working_copy_editor, bridge::clear_working_copy_editor,
                     bridge::launch_working_copy, bridge::set_pgs_root,
                     bridge::data_location, bridge::choose_data_location, bridge::migrate_data_location,
                     bridge::smoke_context, bridge::smoke_artifact, bridge::smoke_complete

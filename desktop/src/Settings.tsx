@@ -6,7 +6,7 @@ import { describeAiModelsInstall, fetchAiModelsStatus, runInstallAiModels, type 
 import { StorageSettings } from './StorageSettings'
 import { useState, useEffect } from 'react'
 import { fullStartupPages, minimalStartupPages, useApp } from './store'
-import { api, changeDeliveryLocation, pickDirectory, pickFile, setPgsRoot } from './api'
+import { api, changeDeliveryLocation, clearWorkingCopyEditor, pickDirectory, pickFile, setPgsRoot, workingCopyEditor } from './api'
 import { Seg, Switch } from './ui'
 import type { Settings, ThemeMode } from './types'
 type Relocation = { kind: 'delivery' | 'library'; directory: string }
@@ -70,7 +70,7 @@ export function Preferences({
   update: UpdateInfo
   checkUpdate: () => Promise<UpdateInfo>
 }) {
-  const { settings, setSettings, project, caps, notify, refreshModels, page: useAppPage } = useApp(),
+  const { settings, setSettings, project, caps, notify, refreshModels, applyInstallMode, page: useAppPage } = useApp(),
     [busy, setBusy] = useState(false)
   const [sources, setSources] = useState<{media_dir:string}[]>([])
   const [localLibLoc, setLocalLibLoc] = useState<{ directory: string; default_directory: string; custom: boolean } | null>(null)
@@ -82,6 +82,15 @@ export function Preferences({
   const [pendingDir, setPendingDir] = useState<Relocation | null>(null)
   const [pathMessage, setPathMessage] = useState<{ kind: Relocation['kind']; text: string; error?: boolean } | null>(null)
   const [plaqueOpen, setPlaqueOpen] = useState(false)
+  const [editorPath, setEditorPath] = useState('')
+  useEffect(() => {
+    if (useAppPage !== 'settings') return
+    let alive = true
+    void workingCopyEditor().then(path => { if (alive) setEditorPath(path || '') }).catch(() => {
+      if (alive) setEditorPath('')
+    })
+    return () => { alive = false }
+  }, [useAppPage])
   const [modelsStatus, setModelsStatus] = useState<AiModelsStatus | null>(null)
   const [modelsBusy, setModelsBusy] = useState(false)
   const [modelsProg, setModelsProg] = useState<AiModelsProgress | null>(null)
@@ -102,8 +111,11 @@ export function Preferences({
     try {
       const next = await runInstallAiModels((p) => setModelsProg(p))
       setModelsStatus(next)
+      applyInstallMode(next.mode)
       await refreshModels()
-      notify('本地 AI 抠图模型已补装完成，02 抠图配色现已可用')
+      notify(settings.simpleMode && settings.simpleModePreference === 'manual'
+        ? '本地 AI 抠图模型已补装，可在设置中退出极简模式'
+        : '本地 AI 抠图模型已补装完成，02 抠图配色现已可用')
     } catch (err) {
       notify('补装本地 AI 模型失败：' + String(err))
     } finally {
@@ -658,9 +670,8 @@ export function Preferences({
                   id={'settings-' + field}
                   aria-label={label}
                   placeholder={placeholder}
-                  readOnly={field !== 'psPath'}
-                  value={settings[field]}
-                  onChange={(e) => setSettings({ [field]: e.target.value })}
+                  readOnly
+                  value={field === 'psPath' ? editorPath : settings[field]}
                 />
                 <button
                   type="button"
@@ -676,7 +687,7 @@ export function Preferences({
                       if (v) {
                         if (field === 'pgsPath') await storePgs(v)
                         else if (field === 'mediaPath') await changeLibrary(v)
-                        else setSettings({ [field]: v })
+                        else setEditorPath(v)
                       }
                     } catch (e) {
                       notify(String(e))
@@ -698,6 +709,11 @@ export function Preferences({
                 )}
                 {field === 'deliveryPath' && settings.deliveryPath && <button type="button" className="btn-secondary btn-compact"
                   disabled={busy || !deliveryReady} aria-label="恢复默认导出交付目录" onClick={() => void applyLocation({kind:'delivery', directory:''}, false)}>默认</button>}
+                {field === 'psPath' && editorPath && <button type="button" className="btn-secondary btn-compact"
+                  disabled={busy} aria-label="清除外部 Photoshop 路径" onClick={async () => {
+                    try { await clearWorkingCopyEditor(); setEditorPath('') }
+                    catch (e) { notify(String(e)) }
+                  }}>清除</button>}
                 {field === 'pgsPath' && settings.pgsPath && (
                   <button
                     className="btn-secondary btn-compact"

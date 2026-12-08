@@ -87,6 +87,7 @@ namespace Formloom.Portable
         public long size_bytes { get; set; }
         public long unpacked_bytes { get; set; }
         public int file_count { get; set; }
+        public string[] members { get; set; }
     }
     internal sealed class ReleaseManifest
     {

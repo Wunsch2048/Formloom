@@ -30,6 +30,7 @@ export function MarkHistory({ close }: { close: () => void }) {
   const offset = offsets[offsets.length - 1]
   const [refresh, reload] = useState(0)
   const [saving, setSaving] = useState('')
+  const [confirmDelete, setConfirmDelete] = useState('')
   const [notice, setNotice] = useState('')
   const [issue, setIssue] = useState('')
   const preview = useArtImage(selected?.preview_url)
@@ -39,6 +40,7 @@ export function MarkHistory({ close }: { close: () => void }) {
     let active = true
     setIssue('')
     setNotice('')
+    setConfirmDelete('')
     setData(null)
     select(null)
     void api<Page>('/module-c/deliveries?offset=' + offset).then(page => {
@@ -46,6 +48,26 @@ export function MarkHistory({ close }: { close: () => void }) {
     }).catch(error => { if (active) setIssue(message(error)) })
     return () => { active = false }
   }, [offset, refresh])
+
+  async function removeItem(item: Item) {
+    if (saving) return
+    if (confirmDelete !== item.id) {
+      setConfirmDelete(item.id)
+      return
+    }
+    setSaving('del:' + item.id)
+    setConfirmDelete('')
+    setIssue('')
+    setNotice('')
+    try {
+      await api('/module-c/jobs/' + encodeURIComponent(item.id) + '/delete', {})
+      setData(prev => prev ? { ...prev, items: prev.items.filter(x => x.id !== item.id) } : prev)
+      if (selected?.id === item.id) select(null)
+      setNotice('已删除记录「' + item.label + '」')
+    } catch (error) {
+      setIssue(message(error))
+    } finally { setSaving('') }
+  }
 
   async function download(item: Item) {
     if (saving) return
@@ -74,9 +96,12 @@ export function MarkHistory({ close }: { close: () => void }) {
   return createPortal(
     <div className="fl-photo-shade" onClick={() => { if (!saving) close() }}>
       <section ref={dialog} className="panel fl-photo-dialog fl-mark-history" role="dialog"
-        aria-label="已生成成品" aria-modal="true" tabIndex={-1} onClick={event => event.stopPropagation()}>
+        aria-label="最近生成记录" aria-modal="true" tabIndex={-1} onClick={event => event.stopPropagation()}>
         <header className="fl-photo-head">
-          <h2>已生成成品</h2>
+          <div style={{ display: 'grid', gap: 2 }}>
+            <h2>最近生成记录</h2>
+            <span className="section-meta">车标字标的本地生成历史；需长期归档或写入游戏的成品请统一在「贴图库」管理</span>
+          </div>
           <div className="fl-photo-actions-right">
             <SelectMenu aria-label="导出文件格式" value={exportFormat} disabled={!!saving} onValueChange={setExportFormat}>
               <Choice value="json">{EXPORT_FORMAT_LABELS.json.menu}</Choice>
@@ -99,9 +124,19 @@ export function MarkHistory({ close }: { close: () => void }) {
                 aria-label={'导出 ' + item.label} onClick={() => void download(item)}>
                 {saving === item.id ? '导出中…' : '导出 ' + EXPORT_FORMAT_LABELS[exportFormat].short}
               </button>
+              <button
+                type="button"
+                className={'btn-secondary' + (confirmDelete === item.id ? ' fl-btn-danger' : ' fl-menu-danger')}
+                disabled={!!saving}
+                aria-label={'删除 ' + item.label}
+                onBlur={() => { if (confirmDelete === item.id) setConfirmDelete('') }}
+                onClick={() => void removeItem(item)}
+              >
+                {saving === 'del:' + item.id ? '删除中…' : confirmDelete === item.id ? '确认删除' : '删除'}
+              </button>
             </div>
           ))}
-          {data?.items.length === 0 && <p className="section-meta">暂无可下载成品</p>}
+          {data?.items.length === 0 && <p className="section-meta">暂无本地生成记录</p>}
           {!data && !issue && <p role="status">正在校验本机成品…</p>}
           {selected && <div className="fl-mark-history-preview">
             {preview ? <img src={preview} alt={'实包回读 ' + selected.label} /> : <span>暂无预览</span>}

@@ -6,7 +6,7 @@ import { Choice, Info, SelectMenu } from './controls'
 import { FolderFloat, LoadingIndicator } from './motion/MicroPrimitives'
 import { useApp } from './store'
 import type { Data, Side } from './types'
-import { Icon } from './ui'
+import { Icon, Seg } from './ui'
 import './markLibrary.css'
 
 const LOCAL_ACCOUNT = '0'.repeat(64)
@@ -95,6 +95,7 @@ export function MarkLibrary() {
   const [scope, setScope] = useState(librarySavedRequest ? 'editor' : 'all')
   const [query, setQuery] = useState('')
   const [customFolders, setCustomFolders] = useState<CustomFolder[]>([])
+  const [foldersCollapsed, setFoldersCollapsed] = useState(false)
   const [creatingFolder, setCreatingFolder] = useState(false)
   const [newFolderName, setNewFolderName] = useState('')
   const [renamingFolder, setRenamingFolder] = useState<{ id: string; name: string } | null>(null)
@@ -732,67 +733,95 @@ export function MarkLibrary() {
   >
     <div className="panel car-wall-box fl-lib-panel">
       <div className="fl-lib-sticky">
-      <div className="fl-folder-shelf" role="navigation" aria-label="贴图库文件夹" tabIndex={0}>
-        <FolderFloat
-          title="全部贴图"
-          subtitle={`${baseRows.length} 组`}
-          active={scope === 'all'}
-          peeks={recentPeeks(baseRows)}
-          onClick={() => setScope('all')}
-          onContextMenu={(e) => openBuiltinFolderMenu(e, 'all', '全部贴图')}
-        />
-        <FolderFloat
-          title="游戏存档内"
-          subtitle={`${inGameRows.length} 组`}
-          active={scope === 'in_game'}
-          peeks={recentPeeks(inGameRows)}
-          onClick={() => setScope('in_game')}
-          onContextMenu={(e) => openBuiltinFolderMenu(e, 'in_game', '游戏存档内')}
-        />
-          <FolderFloat
-            title="织形本地库"
-            subtitle={`${archivedRows.length} 组`}
-            active={scope === 'archived'}
-            dropActive={dropFolderId === '__archived__'}
-            peeks={recentPeeks(archivedRows)}
-            onClick={() => setScope('archived')}
-            onContextMenu={(e) => openBuiltinFolderMenu(e, 'archived', '织形本地库')}
-            onDragOver={(e) => {
-              if (e.dataTransfer.types.includes('Files') && !e.dataTransfer.types.includes(VINYL_DRAG_MIME)) {
-                e.preventDefault()
-                e.stopPropagation()
-                setDropFolderId('__archived__')
-              }
-            }}
-            onDragLeave={(e) => {
-              if (!e.currentTarget.contains(e.relatedTarget as Node)) {
-                setDropFolderId(cur => (cur === '__archived__' ? '' : cur))
-              }
-            }}
-            onDrop={async (e) => {
-              if (!e.dataTransfer.types.includes('Files') || e.dataTransfer.types.includes(VINYL_DRAG_MIME)) return
-              e.preventDefault()
-              e.stopPropagation()
-              setDropFolderId('')
-              setDragOver(false)
-              const f = e.dataTransfer.files?.[0]
-              if (!f || busy) return
-              const buf = new Uint8Array(await f.arrayBuffer())
-              setScope('archived')
-              await handleImportPayload({ data_base64: fileToBase64(buf), filename: f.name })
+      <div className="fl-lib-bar">
+        <div className="fl-inline fl-lib-query-tools">
+          {libraryPicker && <strong>{libraryPicker === 'insert' ? '插入贴图库图组' : '从贴图库载入'}</strong>}
+          <Seg
+            label="贴图来源筛选"
+            value={activeFolder ? '' : scope}
+            options={[
+              { value: 'all', label: `全部 ${baseRows.length}` },
+              { value: 'in_game', label: `游戏内 ${inGameRows.length}` },
+              { value: 'archived', label: `仅本地 ${archivedRows.length}` },
+              ...(!libraryPicker && (draftTotal > 0 || scope === 'editor')
+                ? [{ value: 'editor', label: `草稿 ${draftTotal}` }]
+                : []),
+            ]}
+            onChange={(next) => {
+              if (next) setScope(next)
             }}
           />
-        {!libraryPicker && (
-          <FolderFloat
-            title="编辑器草稿"
-            subtitle={`${draftTotal} 份`}
-            active={scope === 'editor'}
-            peeks={editorPeeks}
-            onClick={() => setScope('editor')}
-            onContextMenu={(e) => openBuiltinFolderMenu(e, 'editor', '编辑器草稿')}
-          />
-        )}
+          {scope === 'editor' ? <>
+            {draftCursors.length > 0 && <button type="button" className="btn-secondary" disabled={editorLoading}
+              onClick={() => setDraftCursors(cursors => cursors.slice(0, -1))}>上一页草稿</button>}
+            <span className="section-meta">{draftTotal} 份草稿{draftCursors.length || nextDraftCursor ? ` · 第 ${draftCursors.length + 1} 页` : ''}</span>
+            {nextDraftCursor != null && <button type="button" className="btn-secondary" disabled={editorLoading}
+              onClick={() => setDraftCursors(cursors => [...cursors, nextDraftCursor])}>下一页草稿</button>}
+          </> : (
+            <div className="fl-lib-query-fields">
+              <input className="text-input"
+                placeholder={activeFolder ? `在「${activeFolder.name}」中搜索…` : '搜索贴图库…'}
+                aria-label="搜索贴图库"
+                value={query} onChange={event => setQuery(event.target.value)} />
+              {accounts.length > 1 && <SelectMenu aria-label="贴图库账户" value={account} onValueChange={value => {
+                accountRef.current = value
+                setRows(listCache.get(value) || [])
+                setChecked([])
+                setAccount(value)
+              }}>
+                {accounts.map((item, index) => <Choice key={item.account} value={item.account}>{item.label || item.profile || `本机账号 ${index + 1}`}</Choice>)}
+              </SelectMenu>}
+            </div>
+          )}
+        </div>
+        <div className="fl-inline">
+          {!activeFolder && scope !== 'editor' && (
+            <button
+              type="button"
+              className="btn-secondary"
+              aria-expanded={!foldersCollapsed}
+              data-tooltip={foldersCollapsed ? '展开自定义动态文件夹' : '收起文件夹架以展示更多贴图'}
+              onClick={() => setFoldersCollapsed(v => !v)}
+            >
+              {foldersCollapsed ? `展开文件夹 (${customFolders.length})` : `收起文件夹`}
+            </button>
+          )}
+          <button type="button" className="btn-secondary" disabled={busy}
+            data-tooltip="支持导入 Forza Painter (.json)、织形贴图包 (.zip)、原生 C_group / .vinyl（也可直接拖入窗口或文件夹）"
+            onClick={() => void handleImportClick()}>导入贴图</button>
+          {duplicateImport && <button type="button" className="btn-secondary" disabled={busy}
+            onClick={() => void handleImportClick(undefined, true)}>导入副本</button>}
+          <button type="button" className="btn-secondary" disabled={busy || reading || editorLoading}
+            onClick={() => setRefresh(n => n + 1)}>刷新</button>
+          {!libraryPicker && <button type="button" className="btn-secondary" aria-pressed={multiple}
+            onClick={() => { setMultiple(value => !value); setChecked([]); setCheckedDrafts([]) }}>批量编辑</button>}
+        </div>
+      </div>
 
+      {activeFolder ? (
+        <div className="fl-folder-crumb" role="navigation" aria-label="当前文件夹路径">
+          <div className="fl-inline">
+            <button type="button" className="btn-secondary" onClick={() => setScope('all')}>
+              ← 全部贴图
+            </button>
+            <span className="fl-crumb-sep" aria-hidden="true">/</span>
+            <strong className="fl-crumb-name">{activeFolder.name}</strong>
+            <span className="section-meta">{count} 组</span>
+          </div>
+          {!libraryPicker && (
+            <div className="fl-inline">
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={(e) => openFolderMenu(e, activeFolder)}
+              >
+                管理文件夹 ⋯
+              </button>
+            </div>
+          )}
+        </div>
+      ) : scope !== 'editor' && !foldersCollapsed ? (
+      <div className="fl-folder-shelf" role="navigation" aria-label="自定义贴图文件夹" tabIndex={0}>
         {customFolders.map((folder) => {
           const folderRows = folder.slots.map(s => rowBySlot.get(s)).filter((r): r is Data => Boolean(r))
           if (renamingFolder?.id === folder.id) {
@@ -926,46 +955,13 @@ export function MarkLibrary() {
             </button>
           )
         )}
+        {!customFolders.length && !creatingFolder && (
+          <span className="section-meta fl-folder-empty-hint">
+            新建自定义分类文件夹后，可直接把下方贴图拖进去归类整理
+          </span>
+        )}
       </div>
-
-      <div className="fl-lib-bar">
-        <div className="fl-inline fl-lib-query-tools">
-          {libraryPicker && <strong>{libraryPicker === 'insert' ? '插入贴图库图组' : '从贴图库载入'}</strong>}
-          {scope === 'editor' ? <>
-            {draftCursors.length > 0 && <button type="button" className="btn-secondary" disabled={editorLoading}
-              onClick={() => setDraftCursors(cursors => cursors.slice(0, -1))}>上一页草稿</button>}
-            <span className="section-meta">{draftTotal} 份草稿{draftCursors.length || nextDraftCursor ? ` · 第 ${draftCursors.length + 1} 页` : ''}</span>
-            {nextDraftCursor != null && <button type="button" className="btn-secondary" disabled={editorLoading}
-              onClick={() => setDraftCursors(cursors => [...cursors, nextDraftCursor])}>下一页草稿</button>}
-          </> : (
-            <div className="fl-lib-query-fields">
-              <input className="text-input"
-                placeholder={activeFolder ? `在「${activeFolder.name}」中搜索…` : '搜索贴图库…'}
-                aria-label="搜索贴图库"
-                value={query} onChange={event => setQuery(event.target.value)} />
-              {accounts.length > 1 && <SelectMenu aria-label="贴图库账户" value={account} onValueChange={value => {
-                accountRef.current = value
-                setRows(listCache.get(value) || [])
-                setChecked([])
-                setAccount(value)
-              }}>
-                {accounts.map((item, index) => <Choice key={item.account} value={item.account}>{item.label || item.profile || `本机账号 ${index + 1}`}</Choice>)}
-              </SelectMenu>}
-            </div>
-          )}
-        </div>
-        <div className="fl-inline">
-          <button type="button" className="btn-secondary" disabled={busy}
-            data-tooltip="支持导入 Forza Painter (.json)、织形贴图包 (.zip)、原生 C_group / .vinyl（也可直接拖入窗口或文件夹）"
-            onClick={() => void handleImportClick()}>导入贴图</button>
-          {duplicateImport && <button type="button" className="btn-secondary" disabled={busy}
-            onClick={() => void handleImportClick(undefined, true)}>导入副本</button>}
-          <button type="button" className="btn-secondary" disabled={busy || reading || editorLoading}
-            onClick={() => setRefresh(n => n + 1)}>刷新</button>
-          {!libraryPicker && <button type="button" className="btn-secondary" aria-pressed={multiple}
-            onClick={() => { setMultiple(value => !value); setChecked([]); setCheckedDrafts([]) }}>批量编辑</button>}
-        </div>
-      </div>
+      ) : null}
 
       {importReceipt && (
         <div className={'fl-persistent-receipt ' + (importReceipt.tone === 'ok' ? 'is-ok' : 'is-warn')} role="status">

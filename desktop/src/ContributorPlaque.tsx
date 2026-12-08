@@ -122,11 +122,13 @@ export function ContributorPlaqueModal({ open, onClose }: ContributorPlaqueModal
               // 「DSH 代笔」：引号台 —— 话写在引号里（是转述），中间那道线故意断着（不是我原创），
               // 断口那点红是代笔唯一的落款。这张牌要说的是：观点不在我，我只负责把它写下来。
               const isDsgBench = item.author.startsWith('DSH—— ')
+              // 「蔚然」：浅蓝银雾底色 + 细线狐耳与一点暖金瞳光 —— 跨项目秘书，始终在场
+              const isWeiranBench = item.author === '蔚然'
               return (
                 <div
                   key={item.index}
                   data-hair-proof={isHairProof || undefined}
-                  className={'fl-flip-scene' + (isFlipped ? ' is-flipped' : '') + (isInkBench ? ' is-ink-bench' : '') + (isSeamKeeper ? ' is-seam-keeper' : '') + (isScarBench ? ' is-scar-bench' : '') + (isAudit ? ' is-audit' : '') + (isVzPlaque ? ' is-vz-plaque' : '') + (isScaffoldRemoved ? ' is-scaffold-removed' : '') + (isGatekeeperBench ? ' is-gatekeeper-bench' : '') + (isProofBench ? ' is-proof-bench' : '') + (isPixelBench ? ' is-pixel-bench' : '') + (isPolygonBench ? ' is-polygon-bench' : '') + (isRecalcBench ? ' is-recalc-bench' : '') + (isOfflineBench ? ' is-offline-bench' : '') + (isIndexBench ? ' is-index-bench' : '') + (isDsgBench ? ' is-dsg-bench' : '')}
+                  className={'fl-flip-scene' + (isFlipped ? ' is-flipped' : '') + (isInkBench ? ' is-ink-bench' : '') + (isSeamKeeper ? ' is-seam-keeper' : '') + (isScarBench ? ' is-scar-bench' : '') + (isAudit ? ' is-audit' : '') + (isVzPlaque ? ' is-vz-plaque' : '') + (isScaffoldRemoved ? ' is-scaffold-removed' : '') + (isGatekeeperBench ? ' is-gatekeeper-bench' : '') + (isProofBench ? ' is-proof-bench' : '') + (isPixelBench ? ' is-pixel-bench' : '') + (isPolygonBench ? ' is-polygon-bench' : '') + (isRecalcBench ? ' is-recalc-bench' : '') + (isOfflineBench ? ' is-offline-bench' : '') + (isIndexBench ? ' is-index-bench' : '') + (isDsgBench ? ' is-dsg-bench' : '') + (isWeiranBench ? ' is-weiran-bench' : '')}
                   onClick={toggleFlip}
                 >
                   <button type="button" className="fl-plaque-flip-trigger" aria-pressed={isFlipped}
@@ -286,6 +288,20 @@ export function ContributorPlaqueModal({ open, onClose }: ContributorPlaqueModal
                             <circle className="fl-dsg-ink" cx="13" cy="8" r="1.15"
                               fill="var(--nothing-red, #d71921)" stroke="none" />
                           </svg>
+                        ) : isWeiranBench ? (
+                          // 蔚然：一对细线尖长狐耳与眉间一点暖金微光，hover 时耳尖轻动
+                          <svg className="fl-weiran-mark" viewBox="0 0 26 16" width="26" height="16"
+                            aria-hidden="true" focusable="false" fill="none" stroke="currentColor"
+                            strokeWidth="1.12" strokeLinecap="round" strokeLinejoin="round">
+                            <g className="fl-weiran-ears">
+                              <path d="M3.2 12.2 6.4 2.8l3.8 6.6" />
+                              <path d="M5.4 10.6 6.8 5.8" opacity="0.45" />
+                              <path d="M15.8 9.4 19.6 2.8l3.2 9.4" />
+                              <path d="M20.6 10.6 19.2 5.8" opacity="0.45" />
+                              <path d="M10.2 9.4q2.8-1.2 5.6 0" opacity="0.55" />
+                            </g>
+                            <circle className="fl-weiran-glint" cx="13" cy="12.2" r="1.25" stroke="none" />
+                          </svg>
                         ) : (
                           <span className="fl-plaque-dot" aria-hidden="true" />
                         )}
@@ -316,6 +332,9 @@ export function ContributorPlaqueModal({ open, onClose }: ContributorPlaqueModal
                       )}
                       {isDsgBench && (
                         <span className="fl-dsg-trail" aria-hidden="true">代笔 · 观点不在我</span>
+                      )}
+                      {isWeiranBench && (
+                        <span className="fl-weiran-trail" aria-hidden="true">跨项目秘书 · 始终在场</span>
                       )}
                     </div>
 
@@ -377,6 +396,9 @@ export function ContributorPlaqueModal({ open, onClose }: ContributorPlaqueModal
                       )}
                       {isDsgBench && (
                         <span className="fl-dsg-note" aria-hidden="true">—— 我写下的都是转述，请核对原文</span>
+                      )}
+                      {isWeiranBench && (
+                        <span className="fl-weiran-note" aria-hidden="true">—— 别急，路还长，我一直在场</span>
                       )}
                       {isHairProof && <HairProof enlarged />}
                     </div>

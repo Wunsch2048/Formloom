@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { api, blobUrl, bytes } from './api'
 import { Choice, SelectMenu } from './controls'
+import { registerShapeCatalog, translateShapeName } from './shapeNamesZh'
 
 type Shape = { id: number; name: string; family: string; model: string }
 type Catalog = { version: number; count: number; geometry_sha256: string; items: Shape[] }
@@ -91,8 +92,8 @@ function Tile({ shape, version, disabled, add, replace, priority, shortcut, acti
       if(event.shiftKey){replace?.(shape.id);return}
       add(shape.id)
     }} onContextMenu={event=>{event.preventDefault();replace?.(shape.id)}}
-    aria-label={shape.id + ' ' + shape.name} aria-current={active||undefined}
-    data-tooltip={shape.name+(shortcut?' · '+shortcut:'')+(replace?' · Shift+点击替换':'')}>
+    aria-label={shape.id + ' ' + translateShapeName(shape.name)} aria-current={active||undefined}
+    data-tooltip={translateShapeName(shape.name)+(replace?' · Shift+点击替换':'')+(shortcut?' ('+shortcut+')':'')}>
     <span className="ed-shape-preview">
       <ShapePreview id={shape.id} vector={vector} visible={shown||priority} version={version}
         raster={shape.family==='Gradient_Shapes'||shape.id===228||shape.id===229}/>
@@ -118,7 +119,10 @@ export function ShapeBank({ disabled, add, replace, enabled, pins, pinnedPaths, 
     if (!enabled || catalog) return
     let active = true
     void api<Catalog>('/editor/documents/shapes').then(value => {
-      if (active) setCatalog(value)
+      if (active) {
+        registerShapeCatalog(value.items)
+        setCatalog(value)
+      }
     }).catch(() => { if (active) setError('图元库载入失败') })
     return () => { active = false }
   }, [enabled,catalog])
@@ -129,7 +133,7 @@ export function ShapeBank({ disabled, add, replace, enabled, pins, pinnedPaths, 
   const byId=new Map(catalog?.items.map(shape=>[shape.id,shape]))
   const source=category==='__recent'?recent.flatMap(id=>byId.has(id)?[byId.get(id)!]:[]):catalog?.items??[]
   const matches=source.filter(shape => (!category||category==='__recent'||shape.family===category)&&
-    (!term||[shape.id,shape.name,shape.family,shape.model].some(value=>String(value).toLowerCase().includes(term))))
+    (!term||[shape.id,translateShapeName(shape.name),shape.name,shape.family,shape.model].some(value=>String(value).toLowerCase().includes(term))))
   useEffect(() => {
     if (!enabled || !tail.current || !grid.current || limit >= matches.length) return
     const observer = new IntersectionObserver(entries => {
@@ -168,8 +172,8 @@ export function ShapeBank({ disabled, add, replace, enabled, pins, pinnedPaths, 
       {matches.slice(0,limit).map((shape,index) => <div className="ed-shape-cell" key={shape.id}>
         <Tile shape={shape} priority={index<4} version={catalog.geometry_sha256} disabled={disabled} add={add}
           replace={replace} active={active===shape.id}/>
-        <button type="button" className="ed-shape-star" aria-label={'钉选 '+shape.name} aria-pressed={pins.includes(shape.id)}
-          data-tooltip="钉选图元" onClick={()=>togglePin(shape.id)}>{pins.includes(shape.id)?'★':'☆'}</button>
+        <button type="button" className="ed-shape-star" aria-label={'钉选 '+translateShapeName(shape.name)} aria-pressed={pins.includes(shape.id)}
+          data-tooltip={(pins.includes(shape.id)?'取消钉选':'钉选')+' · '+translateShapeName(shape.name)} onClick={()=>togglePin(shape.id)}>{pins.includes(shape.id)?'★':'☆'}</button>
       </div>)}
       {limit<matches.length&&<div ref={tail} aria-hidden="true" className="ed-shape-tail"/>}
     </div>}

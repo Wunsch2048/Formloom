@@ -103,7 +103,10 @@ namespace Formloom.Portable
                 throw new InvalidDataException("织形组件清单无效。");
             var entries = inventory.files.Where(item => item != null && item.path != null &&
                 Installer.Classify(item.path) == "ai-models").ToArray();
-            if (entries.Length != module.file_count || entries.Any(item => !Installer.SafeRelative(item.path)
+            if (entries.Length != module.file_count || module.members == null ||
+                !new HashSet<string>(module.members, StringComparer.Ordinal).SetEquals(
+                    entries.Select(item => item.path.Substring(Installer.ModelWeights.Length))) ||
+                entries.Any(item => !Installer.SafeRelative(item.path)
                 || item.path.Length == Installer.ModelWeights.Length
                 || item.path.Substring(Installer.ModelWeights.Length).Contains("/")
                 || item.bytes <= 0 || item.sha256 == null || item.sha256.Length != 64)

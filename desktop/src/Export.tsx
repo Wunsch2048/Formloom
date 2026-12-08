@@ -621,7 +621,7 @@ export function Delivery() {
         {!recipe?.colors?.length && (
           <div className="fl-ed-actions">
             <span className="section-meta">尚未绑定工程五色卡</span>
-            {project && (
+            {project && !settings.simpleMode && (
               <button className="btn-secondary" onClick={() => go('02')}>
                 去抠图配色
               </button>

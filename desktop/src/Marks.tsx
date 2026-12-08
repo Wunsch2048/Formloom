@@ -14,7 +14,6 @@ import { useApp } from './store'
 import { Icon, Seg } from './ui'
 import type { Data, DeliveryItem } from './types'
 import { PhotoExtract } from './PhotoExtract'
-import { MarkHistory } from './MarkHistory'
 import { choices, useArtImage } from './artTools'
 import {
   bitmapAsset,
@@ -266,6 +265,26 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
     choose((prev) => (prev.includes(id) ? prev : [...prev, id]))
     notify(`已加入候选列表（${candidate.label} · ${candidate.layers} 层）`)
   }
+  const autoArchivedJobs = useRef(new Set<string>())
+  const sourceSlotMap = useRef(new Map<string, string>())
+  const [autoArchivedId, setAutoArchivedId] = useState('')
+  useEffect(() => {
+    if (!deliver || !selected || !row?.result) return
+    if (autoArchivedJobs.current.has(selected.id)) return
+    autoArchivedJobs.current.add(selected.id)
+    const sourceKey = String(row.asset_id || (mode === 'type' ? 'type:' + (row.uiLabel || text.trim()) : selected.id))
+    const label = String(row.uiLabel || row.label || '车标 ' + selected.id.slice(0, 6))
+    void api<{ slot: string }>('/vinyl-library/save-mark-job', {
+      job_id: selected.id,
+      name: label,
+      overwrite_slot: sourceSlotMap.current.get(sourceKey) || null,
+    }).then(res => {
+      if (res?.slot) sourceSlotMap.current.set(sourceKey, res.slot)
+      setAutoArchivedId(selected.id)
+    }).catch(() => {
+      autoArchivedJobs.current.delete(selected.id)
+    })
+  }, [deliver, selected?.id, row?.result, row?.asset_id, row?.uiLabel, row?.label, mode, text])
   const stageArt = selected ? selected.row.uiRevision : input?.id
   const orig = useArtImage(
     stageArt ? '/artwork/' + stageArt + '/image' : undefined,
@@ -531,7 +550,8 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
           </div>
         )}
         <button className="btn-secondary" type="button" disabled={photoOpen}
-          onClick={() => showHistory(true)}>已生成成品</button>
+          data-tooltip="生成的车标字标会自动归档到贴图库「车标字标」文件夹"
+          onClick={() => app.go('library')}>前往贴图库</button>
       </div>
         <div className="m04-sub active">
           <div className="m04-studio-grid">
@@ -698,7 +718,7 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
               )}
               {deliver && (
                 <div className="fl-inline fl-readback-controls">
-                  <span role="status" className="fl-generated-status"><i aria-hidden="true"/>图标已生成</span>
+                  <span role="status" className="fl-generated-status"><i aria-hidden="true"/>{autoArchivedId === selected?.id ? '已自动存入贴图库' : '图标已生成'}</span>
                   <Seg
                     value={scale}
                     options={choices([
@@ -904,7 +924,6 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
         <PhotoExtract key={input.photo.source_asset_id} input={input}
           cancel={() => showPhoto(false)} keepOriginal={useOriginal} commit={useDerived} />
       )}
-      {app.page === '04' && historyOpen && <MarkHistory close={() => showHistory(false)} />}
       {app.page === '04' && portraitWarn && createPortal(
         <div
           className="fl-hard-alert-backdrop"

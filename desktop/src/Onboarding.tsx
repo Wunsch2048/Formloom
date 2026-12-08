@@ -20,7 +20,7 @@ interface OnboardingProps {
 
 const WORKFLOW_STEPS = [
   { num: '01', title: '选车排雷', desc: '绑定 3D 车壳，提前标出高畸变区域' },
-  { num: '02', title: '抠图配色', desc: '本地去背裁切，整理主色与轮廓' },
+  { num: '02', title: '抠图配色', desc: '快速粗抠与手动修补，整理主色与轮廓' },
   { num: '03', title: '立绘生图', desc: 'CUDA 拟合高精度矢量，控制层数上限' },
   { num: '04', title: '离线精修', desc: '在编辑器中逐层微调或自由手绘' },
   { num: '05', title: '写入游戏', desc: '打包导出并安全写入 FH6 本地存档' },

@@ -1013,8 +1013,11 @@ function Queue({
                 notify('此项属于其他工作区，请打开原工程后查看')
                 return
               }
+              if (!go('04')) {
+                notify('极简模式下请在设置中开启完整界面后查看车标字标')
+                return
+              }
               onMark(j.id, scope)
-              go('04')
               close()
             }
           }
@@ -1492,17 +1495,12 @@ export default function App() {
     }
   }, [notify])
   useEffect(() => {
-    const saved = recall<Record<string, unknown>>('settings', {})
-    if (typeof saved.simpleMode === 'boolean') return
     let alive = true
     void fetchAiModelsStatus().then((st) => {
-      if (alive && st?.mode === 'minimal') {
-        app.setSettings({ simpleMode: true, startPage: '03' })
-        go('03')
-      }
+      if (alive && st) app.applyInstallMode(st.mode)
     })
     return () => { alive = false }
-  }, [])
+  }, [app.applyInstallMode])
   useEffect(() => {
     if (!settings.simpleMode) return
     if (page !== '03' && page !== '05' && page !== 'projects' && page !== 'settings') {
@@ -1590,17 +1588,12 @@ export default function App() {
     settings: <Preferences changeTheme={changeTheme} update={updateInfo} checkUpdate={checkUpdate} />,
   }
   const requestSave = useCallback(() => {
-    const workspaceDoc = app.editorWorkspace
-    const doc = page === '06' || (workspaceDoc?.dirty && workspaceDoc.project === project?.id && !!project)
-      ? workspaceDoc : null
-    if (page === '06' && !doc) { notify('编辑文档尚未打开'); return }
-    if (doc && !doc.project) {
-      setSaveConfirm({ editor: true, id: doc.id, title: doc.name || '未命名贴图', name: doc.name || '未命名贴图' })
-    } else if (project && (!doc || doc.project === project.id)) {
-      setSaveConfirm({ editor: false, id: project.id, revision: project.revision, withEditor: !!doc,
-        title: project.name || '当前工程', name: project.name || '' })
-    } else notify(doc ? '请先打开这份编辑稿所属的工程' : '请先导入素材或打开工程')
-  }, [app.editorWorkspace, page, project, notify])
+    if (page === '06') {
+      window.dispatchEvent(new CustomEvent('formloom:editor-save'))
+      return
+    }
+    if (project) notify('工程已自动保存')
+  }, [page, project, notify])
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
       if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== 's') return
@@ -1856,16 +1849,6 @@ export default function App() {
               )}
               <button
                 type="button"
-                className="fl-rail-btn"
-                aria-label={page === '06' && !app.editorWorkspace?.project ? '保存贴图' : '保存工程'}
-                data-tooltip={page === '06' && !app.editorWorkspace?.project ? '保存贴图 · Ctrl+S' : '保存工程 · Ctrl+S'}
-                onPointerEnter={(e) => moveRailHover(e.currentTarget)}
-                onClick={requestSave}
-              >
-                <Icon name="save" size={17} />
-              </button>
-              <button
-                type="button"
                 data-rail-page="true"
                 className={'fl-rail-btn' + (page === 'projects' ? ' active' : '')}
                 aria-label="工程列表"
@@ -1903,7 +1886,7 @@ export default function App() {
                     onMouseLeave={closeQuickStartSoon}
                   >
                     <div className="fl-quick-start-grid">
-                      <div><strong>做通用贴纸</strong><p>在「抠图配色」去背取色，或直接进入「立绘生图」导入图片生成贴纸。</p></div>
+                      <div><strong>做通用贴纸</strong><p>在「抠图配色」去背景取色，或直接进入「立绘生图」导入图片生成贴纸。</p></div>
                       <div><strong>做指定车壳</strong><p>先在「选车排雷」绑定车型并排查 3D 畸变，生成后到「打包导出」交付进游戏。</p></div>
                       <div><strong>整理和精修</strong><p>在「贴图库」备份和归类本地贴纸，在「离线编辑器」逐层精修细节。</p></div>
                     </div>

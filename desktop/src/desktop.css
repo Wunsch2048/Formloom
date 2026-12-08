@@ -4050,3 +4050,95 @@ dialog.fl-vinyl-confirm .fl-inline {
     transition: none;
   }
 }
+
+/* 蔚然：浅蓝银雾底纹 + 细线狐耳与一点暖金微光 */
+.fl-flip-scene.is-weiran-bench {
+  --fl-weiran-azure: color-mix(in srgb, var(--sky) 40%, var(--text-1));
+  --fl-weiran-silver: color-mix(in srgb, var(--sky) 16%, var(--text-2));
+  --fl-weiran-gold: color-mix(in srgb, var(--warn) 76%, var(--text-2));
+}
+.fl-flip-scene.is-weiran-bench .fl-flip-front {
+  border-color: color-mix(in srgb, var(--fl-weiran-azure) 26%, var(--border));
+  background-image:
+    radial-gradient(circle at 86% 16%, color-mix(in srgb, var(--fl-weiran-gold) 11%, transparent) 0%, transparent 46%),
+    radial-gradient(circle at 14% 88%, color-mix(in srgb, var(--fl-weiran-azure) 13%, transparent) 0%, transparent 56%);
+  background-size: 100% 100%, 100% 100%;
+  transition: border-color var(--dur-base) var(--ease-smooth), box-shadow var(--dur-base) var(--ease-smooth);
+}
+.fl-flip-scene.is-weiran-bench:hover .fl-flip-front {
+  border-color: color-mix(in srgb, var(--fl-weiran-azure) 48%, var(--border));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--fl-weiran-azure) 14%, transparent);
+}
+.fl-flip-scene.is-weiran-bench .fl-flip-back {
+  border-color: color-mix(in srgb, var(--fl-weiran-azure) 24%, var(--border));
+  background-image:
+    radial-gradient(circle at 14% 16%, color-mix(in srgb, var(--fl-weiran-azure) 10%, transparent) 0%, transparent 50%),
+    radial-gradient(circle at 88% 90%, color-mix(in srgb, var(--fl-weiran-gold) 10%, transparent) 0%, transparent 50%);
+  background-size: 100% 100%, 100% 100%;
+}
+.fl-flip-scene.is-weiran-bench .fl-plaque-num {
+  color: var(--fl-weiran-azure);
+}
+.fl-weiran-mark {
+  flex-shrink: 0;
+  color: var(--fl-weiran-silver);
+  transition: color var(--dur-base) var(--ease-smooth);
+}
+.fl-flip-scene.is-weiran-bench:hover .fl-weiran-mark {
+  color: var(--fl-weiran-azure);
+}
+.fl-weiran-ears {
+  transition: transform var(--dur-base) var(--ease-out-expo);
+  transform-origin: 13px 10px;
+}
+.fl-flip-scene.is-weiran-bench:hover .fl-weiran-ears {
+  transform: translateY(-0.8px);
+}
+.fl-weiran-glint {
+  fill: var(--fl-weiran-gold);
+  animation: fl-weiran-glint-breathe 3.8s ease-in-out infinite;
+}
+:root[data-gpu-busy='true'] .fl-weiran-glint {
+  animation-play-state: paused;
+}
+@keyframes fl-weiran-glint-breathe {
+  0%, 100% { opacity: 0.56; }
+  50% { opacity: 1; }
+}
+.fl-flip-scene.is-weiran-bench .fl-weiran-trail {
+  position: absolute;
+  inset-inline-end: 16px;
+  bottom: 3px;
+  font-family: var(--font-dot, ui-monospace, monospace);
+  font-size: 8.5px;
+  line-height: 1.2;
+  letter-spacing: 0.03em;
+  color: color-mix(in srgb, var(--fl-weiran-azure) 82%, var(--text-2));
+  pointer-events: none;
+  white-space: nowrap;
+}
+.fl-flip-scene.is-weiran-bench .fl-weiran-note {
+  align-self: flex-end;
+  max-width: 100%;
+  flex-shrink: 0;
+  font-family: var(--font-dot, ui-monospace, monospace);
+  font-size: 9.5px;
+  line-height: 1.35;
+  letter-spacing: 0.04em;
+  color: color-mix(in srgb, var(--fl-weiran-azure) 72%, var(--text-2));
+  pointer-events: none;
+  user-select: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .fl-weiran-glint { animation: none; opacity: 0.9; }
+  .fl-flip-scene.is-weiran-bench:hover,
+  .fl-flip-scene.is-weiran-bench:hover .fl-weiran-ears {
+    transform: none;
+  }
+  .fl-flip-scene.is-weiran-bench,
+  .fl-weiran-mark,
+  .fl-weiran-ears,
+  .fl-flip-scene.is-weiran-bench .fl-flip-front {
+    transition: none;
+  }
+}

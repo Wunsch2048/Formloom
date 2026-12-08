@@ -164,9 +164,10 @@ function useStaticPictures(rows:DrawRow[]|undefined,changing:Path[]|undefined,sh
   return cache?.plan===plan?cache.images:null
 }
 
-export function VectorLayers({rows,shapes,prefix,scope,area,registered,stationaryBase,stationaryArea=area,changing,uniformGroup=false}:{
+export function VectorLayers({rows,shapes,prefix,scope,area,registered,stationaryBase,stationaryArea=area,changing,uniformGroup=false,tint}:{
   rows:DrawRow[];shapes:Record<number,VectorShape>;prefix:string;scope:string;area:WorldBox;registered:boolean
   stationaryBase?:DrawRow[];stationaryArea?:WorldBox;changing?:Path[];uniformGroup?:boolean
+  tint?:{hex:string;layers:ReadonlySet<Layer>}
 }) {
   const baseSegments=useMemo(()=>registered&&stationaryBase?{
     backing:stationaryBase.filter(row=>row.path[0]===0),
@@ -180,8 +181,9 @@ export function VectorLayers({rows,shapes,prefix,scope,area,registered,stationar
   function paint(row:DrawRow,mask=false,opacityOverride?:number){
     const id=Number(row.node.type)
     const feather=id===featherWord&&!!shapes[id]?.coverage&&!mask
+    const hex=tint?.layers.has(row.node)?tint.hex:colorHex(row.node.color)
     return <LeafUse key={row.path.join('.')} href={'#'+prefix+'-path-'+id} transform={row.pose.toString()}
-      fill={mask?'black':feather?'url(#'+prefix+'-feather-'+featherColor(row)+')':colorHex(row.node.color)}
+      fill={mask?'black':feather?'url(#'+prefix+'-feather-'+hex.slice(1)+')':hex}
       opacity={mask?1:opacityOverride ?? (row.node.alpha??255)/255}
       soft={!feather&&shapes[id]?.coverage?'url(#'+prefix+'-soft-'+id+')':undefined}/>
   }
@@ -340,7 +342,7 @@ export function ToolGlyph({path}:{path:string}) {
   return <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={path}/></svg>
 }
 export const keys = {
-  duplicate: 'Ctrl+D', copy: 'Ctrl+C', paste: 'Ctrl+V', undo: 'Ctrl+Z', redo: 'Ctrl+Y',
+  duplicate: 'Ctrl+D', copy: 'Ctrl+C', paste: 'Ctrl+V', undo: 'Ctrl+Z', redo: 'Ctrl+Y', save: 'Ctrl+S',
   top: 'Ctrl+]', up: ']', down: '[', bottom: 'Ctrl+[',
   group: 'Ctrl+G', ungroup: 'Ctrl+Shift+G', hidden: 'Ctrl+Shift+H', lock: 'Ctrl+Shift+L',
   flipH: 'Shift+H', flipV: 'Shift+V', remove: 'Del', all: 'Ctrl+A',
@@ -368,52 +370,78 @@ const reservedEditorKeys=new Set([
 ])
 const shortcuts = [
   {title:'工具', rows:[...Object.values(tools).map(([name,key])=>[name,key]),
-    ['抓手平移','Space / 中键'],['画布吸色','Alt+单击'],['常用图元','1–9'],
-    ['等比落笔','Shift+拖拽'],['中心落笔','Alt+拖拽'],['替换图元','图元库右键 / Shift+点击']]},
-  {title:'编辑与复制', rows:[['复制',keys.duplicate],['拷贝',keys.copy],['粘贴',keys.paste],['复制拖动','Alt+拖拽'],
-    ['撤销',keys.undo],['重做',keys.redo],['删除',keys.remove],['水平翻转',keys.flipH],['垂直翻转',keys.flipV],
-    ['微调旋转','Q / E'],['旋转所选','Alt+滚轮'],['旋转 15°','Alt+Shift+滚轮'],['移动','方向键'],['斜切','Ctrl+拖动边中点']]},
+    ['临时抓手（选择工具）','Space + 拖动'],['临时取色（选择工具）','Alt+单击'],['常用图元','1–9'],
+    ['等比落笔','Shift+拖动'],['中心落笔','Alt+拖动'],['替换图元','图元库右键 / Shift+点击']]},
+  {title:'编辑与复制', rows:[['保存工程 / 贴图',keys.save],['复制图层',keys.duplicate],['镜像复制',keys.mirror],
+    ['拷贝到剪贴板',keys.copy],['粘贴',keys.paste],['拖出副本（选择工具）','Alt+拖动图层'],
+    ['撤销',keys.undo],['重做',keys.redo,'Ctrl+Shift+Z'],['删除',keys.remove],['水平翻转',keys.flipH],['垂直翻转',keys.flipV],
+    ['移动 / 快移','方向键 / Shift+方向键'],
+    ['旋转 1° / 15°','Q / E','Shift+Q / Shift+E'],['滚轮旋转 1° / 15°','Alt+滚轮','Alt+Shift+滚轮'],
+    ['按 15° 旋转','Shift+拖外角手柄'],['斜切','Ctrl+拖边侧手柄'],
+    ['网格吸附（开启后）','先拖图层，再按 Shift']]},
   {title:'图层与编组', rows:[['移至顶层',keys.top],['上移一层',keys.up],['下移一层',keys.down],['移至底层',keys.bottom],
     ['编组',keys.group],['解组',keys.ungroup],['隐藏 / 显示',keys.hidden],['锁定 / 解锁',keys.lock],
-    ['全选',keys.all],['进入编组',keys.enter],['选回父编组',keys.parent],['切换同级图层','Tab / Shift+Tab'],['连续选层','Shift+点击'],['全部折叠',keys.collapse],['重命名',keys.rename]]},
-  {title:'视图与缩放', rows:[['适应画布',keys.fit],['聚焦所选',keys.focus],['重置缩放',keys.reset],
-    ['放大',keys.zoomIn],['缩小',keys.zoomOut],['缩放画布','滚轮'],['对位时缩放画布','Ctrl/Meta+滚轮'],
-    ['平移画布','中键拖拽'],['适应画布','中键双击'],['横向平移','Shift+滚轮'],['透视底图',keys.peek],['专注绘图',keys.focusMode],['快捷键',keys.help]]},
+    ['全选同级',keys.all],['进入编组',keys.enter],['选回父编组',keys.parent],['切换同级图层','Tab / Shift+Tab'],
+    ['列表范围选层','Shift+点击'],['画布切换多选','Shift/Ctrl+点击'],['全部折叠',keys.collapse],['重命名',keys.rename]]},
+  {title:'视图与缩放', rows:[['适应画布',keys.fit,keys.reset,'中键双击'],['聚焦所选',keys.focus],
+    ['放大',keys.zoomIn],['缩小',keys.zoomOut],['缩放画布','滚轮'],['缩放底图（对位工具）','滚轮'],
+    ['对位时缩放画布','Ctrl/Meta+滚轮'],['平移画布','中键拖动'],['横向平移','Shift+滚轮'],
+    ['临时透视底图','按住 '+keys.peek],['专注绘图',keys.focusMode],['快捷键',keys.help]]},
+  {title:'调色板', rows:[['色相 1° / 10°','方向键 / Shift+方向键'],['饱和度和明度','方向键'],['切换固定（聚焦图钉）','空格 / Enter']]},
 ]
 
 type PopupAnchor = {x:number;y:number;fromRight?:boolean;above?:boolean;trigger?:HTMLElement|null}
-function Popup({anchor,close,label,className,menu=false,children}:{
-  anchor:PopupAnchor; close:()=>void; label:string; className?:string; menu?:boolean; children:ReactNode
+function Popup({anchor,close,label,className,menu=false,pinned=false,boundary,children}:{
+  anchor:PopupAnchor; close:()=>void; label:string; className?:string; menu?:boolean; pinned?:boolean;
+  boundary?:HTMLElement|null; children:ReactNode
 }) {
   const root=useRef<HTMLDivElement>(null), restore=useRef(document.activeElement)
-  const [position,setPosition]=useState({left:anchor.x,top:anchor.y})
+  const [position,setPosition]=useState<{left:number;top:number;maxWidth?:number;maxHeight?:number}>({left:anchor.x,top:anchor.y})
   const closeRef=useRef(close), triggerRef=useRef(anchor.trigger)
+  const pinnedRef=useRef(pinned)
   closeRef.current=close
   triggerRef.current=anchor.trigger
+  pinnedRef.current=pinned
   useLayoutEffect(()=>{
     const el=root.current!
+    const viewport=boundary?.closest('.fl-main-viewport')
     function positionPopup(){
-      const width=el.offsetWidth,height=el.offsetHeight
+      const area=boundary?.getBoundingClientRect()
+      const clip=viewport?.getBoundingClientRect()
+      const minX=Math.max(0,area?.left??0,clip?.left??0)+8
+      const minY=Math.max(0,area?.top??0,clip?.top??0)+8
+      const maxX=Math.min(window.innerWidth,area?.right??Infinity,clip?.right??Infinity)-8
+      const maxY=Math.min(window.innerHeight,area?.bottom??Infinity,clip?.bottom??Infinity)-8
+      const maxWidth=Math.max(0,maxX-minX),maxHeight=Math.max(0,maxY-minY)
+      const width=Math.min(el.offsetWidth,maxWidth),height=Math.min(el.offsetHeight,maxHeight)
       const left=anchor.x-(anchor.fromRight?width:0)
       const top=anchor.y-(anchor.above?height:0)
-      const coords={left:clamp(left,8,Math.max(8,window.innerWidth-width-8)),
-        top:clamp(top,8,Math.max(8,window.innerHeight-height-8))}
-      setPosition(old=>old.left===coords.left&&old.top===coords.top?old:coords)
+      const coords={left:clamp(left,minX,Math.max(minX,maxX-width)),
+        top:clamp(top,minY,Math.max(minY,maxY-height)),
+        maxWidth:boundary?maxWidth:undefined,maxHeight:boundary?maxHeight:undefined}
+      setPosition(old=>old.left===coords.left&&old.top===coords.top&&old.maxWidth===coords.maxWidth&&old.maxHeight===coords.maxHeight?old:coords)
     }
     positionPopup()
     const resize=new ResizeObserver(positionPopup)
     resize.observe(el)
+    if(boundary)resize.observe(boundary)
+    if(viewport)resize.observe(viewport)
     window.addEventListener('resize',positionPopup)
-    return ()=>{resize.disconnect();window.removeEventListener('resize',positionPopup)}
-  },[anchor.x,anchor.y,anchor.fromRight,anchor.above])
+    if(boundary)window.addEventListener('scroll',positionPopup,true)
+    return ()=>{
+      resize.disconnect()
+      window.removeEventListener('resize',positionPopup)
+      if(boundary)window.removeEventListener('scroll',positionPopup,true)
+    }
+  },[anchor.x,anchor.y,anchor.fromRight,anchor.above,boundary])
   useEffect(()=>{
     const el=root.current!
     el.focus({preventScroll:true})
     const outside=(event:globalThis.PointerEvent)=>{
-      if(!el.contains(event.target as Node)&&!triggerRef.current?.contains(event.target as Node))closeRef.current()
+      if(!pinnedRef.current&&!el.contains(event.target as Node)&&!triggerRef.current?.contains(event.target as Node))closeRef.current()
     }
     const escape=(event:KeyboardEvent)=>{
-      if(event.key==='Escape'){
+      if(event.key==='Escape'&&(!pinnedRef.current||el.contains(document.activeElement))){
         event.preventDefault();event.stopImmediatePropagation();closeRef.current()
       }
     }
@@ -486,7 +514,9 @@ export function ShortcutHelp({anchor,close,bindings,onChange}:{anchor:PopupAncho
       </label>)}
       {issue&&<span role="status">{issue}</span>}
     </div>:<div className="ed-shortcut-columns">{shortcuts.map(({title,rows})=><section key={title}>
-      <h3>{title}</h3><dl>{rows.map(([action,key])=><div key={action}><dt>{action}</dt><dd><kbd>{bindings[key]||key}</kbd></dd></div>)}</dl>
+      <h3>{title}</h3><dl>{rows.map(([action,...chords])=><div key={action}><dt>{action}</dt>
+        <dd><kbd>{chords.map(key=>bindings[key]||key).join(' / ')}</kbd></dd>
+      </div>)}</dl>
     </section>)}</div>}
   </Popup>
 }
@@ -516,52 +546,156 @@ export function PaletteSwatches({palettes,apply,replace,setReplace}:{
           onClick={()=>p.selection?setReplace?.(replace===hex?null:hex):apply(rgbHex(hex))}/>)}</div>
     </div>)}</div>
 }
-function HsvControls({value,apply}:{value:RGB;apply:(value:RGB)=>void}) {
+function HsvControls({value,apply,onPreview,disabled}:{value:RGB;apply:(value:RGB)=>void;onPreview?:(value:RGB|null)=>void;disabled:boolean}) {
+  const previewListener=useRef(onPreview)
+  previewListener.current=onPreview
+  useLayoutEffect(()=>()=>previewListener.current?.(null),[])
   const [draft,setDraft]=useState<number[]|null>(null)
-  const hsv=draft??rgbHsv(value)
-  function sv(event:PointerEvent<HTMLButtonElement>) {
+  const pending=useRef<number[]|null>(null)
+  const rangeScrub=useRef(false)
+  const actual=rgbHsv(value)
+  const hue=useRef(actual[0])
+  const chosen=useRef<{hex:string;hsv:number[]}|null>(null)
+  const lastChoice=chosen.current?.hex===colorHex(value)?chosen.current.hsv:null
+  if(actual[1]>0&&!draft&&!lastChoice)hue.current=actual[0]
+  if(!lastChoice&&!draft)chosen.current=null
+  const hsv=draft??lastChoice??[hue.current,actual[1],actual[2]]
+  function preview(next:number[]|null, notify=true) {
+    pending.current=next
+    setDraft(next)
+    if(notify) onPreview?.(next ? hsvRgb(next) : null)
+  }
+  function sv(event:PointerEvent<HTMLElement>) {
     const rect=event.currentTarget.getBoundingClientRect()
     return [hsv[0],clamp((event.clientX-rect.x)/rect.width),1-clamp((event.clientY-rect.y)/rect.height)]
   }
-  function commit(next:number[]) {setDraft(null);apply(hsvRgb(next))}
-  function setValue(i:number,n:number){const next=[...hsv];next[i]=n;commit(next)}
-  return <>
-    <button type="button" className="ed-hsv-square" aria-label="饱和度和明度色板"
+  function ring(event:PointerEvent<HTMLElement>) {
+    const rect=event.currentTarget.getBoundingClientRect()
+    const x=event.clientX-rect.left-rect.width/2, y=event.clientY-rect.top-rect.height/2
+    return x===0&&y===0?hsv:[(Math.atan2(x,-y)/(2*Math.PI)+1)%1,hsv[1],hsv[2]]
+  }
+  function commit(next:number[]) {
+    preview(null, false)
+    hue.current=next[0]
+    const rgb=hsvRgb(next)
+    chosen.current={hex:colorHex(rgb),hsv:next}
+    apply(rgb)
+  }
+  function setValue(i:number,n:number){
+    const next=[...hsv];next[i]=n
+    if(rangeScrub.current)preview(next)
+    else commit(next)
+  }
+  function colorDrag(sample:(event:PointerEvent<HTMLElement>)=>number[], hit?:(event:PointerEvent<HTMLElement>)=>boolean) {
+    return {
+      onPointerDown:(e:PointerEvent<HTMLElement>)=>{
+        if(e.button!==0||!e.isPrimary||hit&&!hit(e))return
+        e.currentTarget.setPointerCapture(e.pointerId);preview(sample(e))
+      },
+      onPointerMove:(e:PointerEvent<HTMLElement>)=>{
+        if(e.currentTarget.hasPointerCapture(e.pointerId))preview(sample(e))
+      },
+      onPointerUp:(e:PointerEvent<HTMLElement>)=>{
+        if(e.currentTarget.hasPointerCapture(e.pointerId))commit(sample(e))
+      },
+      onPointerCancel:()=>preview(null),
+      onLostPointerCapture:()=>preview(null),
+    }
+  }
+  const angle=2*Math.PI*hsv[0]
+  return <fieldset className="ed-hsv-controls" disabled={disabled}>
+    <div className="ed-hsv-wheel">
+      <button type="button" className="ed-hsv-ring" role="slider" aria-label="色相环"
+        aria-valuemin={0} aria-valuemax={359} aria-valuenow={Math.round(hsv[0]*360)%360}
+        {...colorDrag(ring,e=>{
+          const rect=e.currentTarget.getBoundingClientRect()
+          const distance=Math.hypot(e.clientX-rect.left-rect.width/2,e.clientY-rect.top-rect.height/2)/rect.width
+          return distance>=.39&&distance<=.5
+        })}
+        onKeyDown={e=>{
+          const direction=e.key==='ArrowRight'||e.key==='ArrowUp'?1:e.key==='ArrowLeft'||e.key==='ArrowDown'?-1:0
+          if(!direction&&e.key!=='Home'&&e.key!=='End')return
+          e.preventDefault();e.stopPropagation()
+          const degrees=e.key==='Home'?0:e.key==='End'?359:(Math.round(hsv[0]*360)+direction*(e.shiftKey?10:1)+360)%360
+          setValue(0,degrees/360)
+        }}>
+        <i style={{left:(50+44.5*Math.sin(angle))+'%',top:(50-44.5*Math.cos(angle))+'%'}}/>
+      </button>
+      <button type="button" className="ed-hsv-square" aria-label="饱和度和明度色板"
       style={{backgroundColor:colorHex(hsvRgb([hsv[0],1,1]))}}
-      onPointerDown={e=>{e.currentTarget.setPointerCapture(e.pointerId);setDraft(sv(e))}}
-      onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))setDraft(sv(e))}}
-      onPointerUp={e=>commit(sv(e))} onPointerCancel={()=>setDraft(null)}
+      {...colorDrag(sv)}
       onKeyDown={e=>{
         const delta:{[key:string]:[number,number]}={ArrowLeft:[-.02,0],ArrowRight:[.02,0],ArrowUp:[0,.02],ArrowDown:[0,-.02]}
         if(delta[e.key]){e.preventDefault();e.stopPropagation();commit([hsv[0],clamp(hsv[1]+delta[e.key][0]),clamp(hsv[2]+delta[e.key][1])])}
       }}>
       <i style={{left:(100*hsv[1])+'%',top:(100*(1-hsv[2]))+'%'}}/>
     </button>
+    </div>
     {['色相','饱和度','明度'].map((label,i)=>{
       const def = i === 2 ? 1 : 0
-      return <label className="ed-hsv-range" key={label}>
-        <span>{label}</span><Range aria-label={label} min="0" max="100" value={Math.round(100*hsv[i])}
-          onChange={e=>setValue(i,+e.target.value/100)}/><span className="dot-num">{Math.round(hsv[i]*(i===0?360:100))}{i===0?'°':'%'}</span>
+      const scale=i===0?360:100
+      const display=Math.min(i===0?359:100,Math.round(scale*hsv[i]))
+      return <div className="ed-hsv-range" key={label}>
+        <span>{label}</span><Range aria-label={label} min="0" max={i===0?359:100}
+          value={display}
+          onScrubStart={()=>{rangeScrub.current=true}}
+          onScrubEnd={cancelled=>{
+            rangeScrub.current=false
+            if(!cancelled&&pending.current)commit(pending.current)
+            else preview(null)
+          }}
+          onChange={e=>setValue(i,+e.target.value/scale)}/><span className="dot-num">{display}{i===0?'°':'%'}</span>
         <SliderReset dirty={Math.abs(hsv[i] - def) > 0.01} onReset={() => setValue(i, def)} />
-      </label>
+      </div>
     })}
     <div className="fl-ed-actions">
       <button className="btn-secondary" onClick={()=>setValue(2,clamp(hsv[2]+.05))}>变亮 5%</button>
       <button className="btn-secondary" onClick={()=>setValue(2,clamp(hsv[2]-.05))}>变暗 5%</button>
     </div>
-  </>
+  </fieldset>
 }
-export function ColorPanel({value,apply,palettes,replace,setReplace,screen,opacity}:{
+export type EditorPicker = {anchor:PopupAnchor;pinned:boolean;document:string|null;boundary:HTMLElement|null}
+export function EditorColorPicker({picker,setPicker,label,target,value,apply,onPreview,disabled}:{
+  picker:EditorPicker;setPicker:(next:EditorPicker|null)=>void;label:string;target:string;
+  value:RGB;apply:(value:RGB)=>void;onPreview?:(value:RGB|null)=>void;disabled:boolean
+}) {
+  const drag=useRef<{x:number;y:number}|null>(null)
+  return <Popup anchor={picker.anchor} close={()=>setPicker(null)} pinned={picker.pinned}
+    boundary={picker.boundary}
+    label="HSV 拾色器" className="ed-hsv-popup">
+    <div className="ed-hsv-head">
+      <span className="ctrl-label ed-hsv-grip" data-tooltip="拖动调色板"
+        onPointerDown={e=>{
+          if(e.button!==0||!e.isPrimary)return
+          const rect=e.currentTarget.closest('.ed-popup')!.getBoundingClientRect()
+          drag.current={x:e.clientX-rect.left,y:e.clientY-rect.top}
+          e.currentTarget.setPointerCapture(e.pointerId)
+        }}
+        onPointerMove={e=>{
+          if(!drag.current||!e.currentTarget.hasPointerCapture(e.pointerId))return
+          setPicker({...picker,anchor:{x:e.clientX-drag.current.x,y:e.clientY-drag.current.y,trigger:picker.anchor.trigger}})
+        }}
+        onLostPointerCapture={()=>{drag.current=null}}>{label}</span>
+      <button type="button" className="ed-icon-action" aria-label="固定调色板" aria-pressed={picker.pinned}
+        data-tooltip={picker.pinned?'取消固定':'固定调色板'} onClick={()=>setPicker({...picker,pinned:!picker.pinned})}>
+        <ToolGlyph path="m14 3 7 7-3 1-3 4v3l-2 2-9-9 2-2h3l4-3 1-3ZM8.5 15.5 3 21"/>
+      </button>
+      <button type="button" className="ed-icon-action" aria-label="关闭调色板" data-tooltip="关闭调色板" onClick={()=>setPicker(null)}>
+        <ToolGlyph path="m6 6 12 12M18 6 6 18"/>
+      </button>
+    </div>
+    <HsvControls key={target+'/'+disabled} value={value} apply={apply} onPreview={onPreview} disabled={disabled}/>
+  </Popup>
+}
+export function ColorPanel({value,apply,palettes,replace,setReplace,screen,opacity,pickerOpen,togglePicker}:{
   value:RGB;apply:(value:RGB)=>void;palettes:Palette[];replace:string|null
-  setReplace?:(color:string|null)=>void;screen:()=>void;opacity?:number
+  setReplace?:(color:string|null)=>void;screen:()=>void;opacity?:number;
+  pickerOpen:boolean;togglePicker:(trigger:HTMLButtonElement)=>void
 }) {
   const hex=colorHex(value).toUpperCase()
   const [hexDraft,setHexDraft]=useState<string|null>(null)
   const [invalidHex,setInvalidHex]=useState(false)
-  const [picker,setPicker]=useState(false)
   const [showPalettes,setShowPalettes]=useState(true)
-  const trigger=useRef<HTMLButtonElement>(null)
-  const rect=picker?trigger.current?.getBoundingClientRect():null
   function applyHex(){
     const raw=hexDraft?.trim().replace(/^#/,'')
     if(raw===undefined)return
@@ -579,9 +713,9 @@ export function ColorPanel({value,apply,palettes,replace,setReplace,screen,opaci
   }
   return <div className="ed-palette">
     <div className={(opacity===undefined?"ed-hex-row ed-hex-pen":"ed-hex-row")+(palettes.some(p=>p.colors.length>0)?' has-palette-toggle':'')}>
-      <button ref={trigger} type="button" className="ed-hex-preview" style={{background:hex}}
-        aria-label="HSV 拾色器" data-tooltip="HSV 拾色器" aria-haspopup="dialog" aria-expanded={picker}
-        onClick={()=>setPicker(value=>!value)}/>
+      <button type="button" className="ed-hex-preview" style={{background:hex}}
+        aria-label="HSV 拾色器" data-tooltip="HSV 拾色器" aria-haspopup="dialog" aria-expanded={pickerOpen}
+        onClick={e=>togglePicker(e.currentTarget)}/>
       <div className="ed-hex-field">
         <input className="text-input ed-hex-input" aria-label="Hex 色号" value={hexDraft??hex}
           autoComplete="off" spellCheck={false} aria-invalid={invalidHex}
@@ -606,10 +740,6 @@ export function ColorPanel({value,apply,palettes,replace,setReplace,screen,opaci
       </button>}
     </div>
     {showPalettes&&<PaletteSwatches palettes={palettes} apply={apply} replace={replace} setReplace={setReplace}/>}
-    {rect&&<Popup anchor={{x:rect.left-10,y:rect.top,fromRight:true,trigger:trigger.current}} close={()=>setPicker(false)}
-      label="HSV 拾色器" className="ed-hsv-popup">
-      <HsvControls value={value} apply={apply}/>
-    </Popup>}
   </div>
 }
 

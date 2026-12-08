@@ -1,7 +1,7 @@
 import { Check, Choice, Info, SelectMenu } from './controls'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
-import { api, launchWorkingCopy, pickFile } from './api'
+import { api, launchWorkingCopy, pickFile, workingCopyEditor } from './api'
 import { runInstallAiModels, type AiModelsProgress } from './aiModels'
 import { prepareArtwork, useImageDrop } from './imageDrop'
 import { fitArtworkWidth } from './studioPlacement'
@@ -20,6 +20,8 @@ import {
 import { rememberBackingColor } from './backingColor'
 import { draftFaceEffects, flushFaceEffects } from './effectQueue'
 import { faceLimit, initialFaceBudget } from './faceBudget'
+import { useMatteZoom } from './useMatteZoom'
+import { StatusMark } from './motion/MicroPrimitives'
 import './artPages.css'
 
 const roles: Record<string, string> = {
@@ -29,6 +31,55 @@ const roles: Record<string, string> = {
   accent: '强调色',
   text: '文字色',
 }
+type Pixel = [number, number]
+type Rect = [number, number, number, number]
+type Guide = { p: Pixel; type: 'positive' | 'negative' }
+type BrushStroke = { action: 'restore' | 'remove'; points: Pixel[]; radius: number }
+type MatteMark = Guide | BrushStroke
+type LocalDraft = { box: Rect | null; guides: Guide[] }
+type RegionMode = 'replace' | 'restore' | 'clean' | 'color'
+const blankLocal = (): LocalDraft => ({box: null, guides: []})
+
+type GuidedCandidate = { kind: 'original' | 'standard' | 'near'; artwork: Data }
+
+function GuidedMatteChoice({items, onChoose, onDismiss}: {
+  items: GuidedCandidate[]
+  onChoose: (item: GuidedCandidate) => void
+  onDismiss: () => void
+}) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const [light, setLight] = useState(true)
+  useEffect(() => {
+    const node = dialog.current
+    if (node && !node.open) node.showModal()
+    return () => { if (node?.open) node.close() }
+  }, [])
+  const titles = {original: '保留原图', standard: '标准抠图', near: '近色去背景'}
+  return <dialog ref={dialog} className="panel m02-guided-choice" aria-label="选择抠图结果"
+    onCancel={e => { e.preventDefault(); onDismiss() }}>
+    <div className="fl-inline m02-guided-heading">
+      <div className="m02-guided-title">
+        <h2>选择抠图结果</h2>
+        <span className="section-meta">检测到多个可行方案，可切换浅 / 深底色对比发丝与边缘后采用</span>
+      </div>
+      <button type="button" className="btn-secondary" aria-pressed={light} onClick={() => setLight(!light)}>
+        {light ? '切换深底' : '切换浅底'}
+      </button>
+    </div>
+    <div className="m02-guided-grid">
+      {items.map(item => <section key={item.kind}>
+        <div className="m02-guided-frame" data-light={light}>
+          <ArtImage path={'/artwork/' + item.artwork.id + '/image'} alt={titles[item.kind]} />
+        </div>
+        <button type="button" className="btn-secondary" onClick={() => onChoose(item)}>
+          {'采用 · ' + titles[item.kind]}
+        </button>
+      </section>)}
+    </div>
+    <button type="button" className="btn-secondary m02-guided-cancel" onClick={onDismiss} autoFocus>保留当前稿</button>
+  </dialog>
+}
+
 const edgeTypesCar = choices([
   ['none', '关闭'],
   ['halo', '柔雾融车'],
@@ -84,20 +135,39 @@ function modelMessage(report: Data | null, name: string) {
 function useOperation() {
   const { notify } = useApp()
   const [busy, setBusy] = useState(false)
+  const [busyLabel, setBusyLabel] = useState('')
+  const [elapsed, setElapsed] = useState(0)
   const lock = useRef(false)
+  const timerRef = useRef(0)
+  useEffect(() => () => { if (timerRef.current) window.clearInterval(timerRef.current) }, [])
   return {
     busy,
-    run: async (fn: () => Promise<void>) => {
+    busyLabel,
+    elapsed,
+    run: async (fn: () => Promise<void>, label = '正在处理画面') => {
       if (lock.current) return
       lock.current = true
+      const started = performance.now()
       setBusy(true)
+      setBusyLabel(label)
+      setElapsed(0)
+      if (timerRef.current) window.clearInterval(timerRef.current)
+      timerRef.current = window.setInterval(() => {
+        setElapsed((performance.now() - started) / 1000)
+      }, 200)
       try {
         await fn()
       } catch (e) {
         notify(e instanceof Error ? e.message : String(e))
       } finally {
+        if (timerRef.current) {
+          window.clearInterval(timerRef.current)
+          timerRef.current = 0
+        }
         lock.current = false
         setBusy(false)
+        setBusyLabel('')
+        setElapsed(0)
       }
     },
   }
@@ -581,18 +651,20 @@ export function Artwork() {
       setInstallNote('')
     }
   }
-  const { busy, run } = useOperation(),
+  const { busy, busyLabel, elapsed, run } = useOperation(),
     face = project?.faces[side] || {},
     rev = face.artwork_revision as string | undefined,
     path = '/projects/' + project?.id + '/faces/' + side
   const sideLabel = faces.find((f) => f.value === side)?.label
   const [mode, setMode] = useState('bg'),
-    [model, setModel] = useState('isnet'),
+    [stageBg, setStageBg] = useState<'checker' | 'dark' | 'light' | 'paint'>('checker'),
     [tool, setTool] = useState('remove'),
     [radius, setRadius] = useState(14)
-  const matteState = modelState(app.models, model)
+  const [guidedChoices, setGuidedChoices] = useState<{parent:string; scope:string; items:GuidedCandidate[]} | null>(null)
+  const [strokeMode, setStrokeMode] = useState<'pixel' | 'structured'>('pixel')
+  const matteState = modelState(app.models, 'isnet')
   const pointState = modelState(app.models, 'sam2.1-tiny')
-  const matteNotice = installNote || modelMessage(app.models, model)
+  const matteNotice = installNote || modelMessage(app.models, 'isnet')
   const faceDetectorReady = modelState(app.models, 'face') === 'available'
   const operationScope = useRef<object | null>(null)
   useLayoutEffect(() => {
@@ -603,9 +675,15 @@ export function Artwork() {
     [decon, setDecon] = useState(0),
     [parts, setParts] = useState<Data[]>([]),
     [remove, setRemove] = useState<number[]>([])
-  const [points, setPoints] = useState<{ p: number[]; type: string }[]>([]),
-    [strokes, setStrokes] = useState<Data[]>([]),
-    [boxes, setBoxes] = useState<Data[]>([])
+  const [marks, setMarks] = useState<MatteMark[]>([])
+  const points = marks.filter((mark): mark is Guide => 'p' in mark)
+  const strokes = marks.filter((mark): mark is BrushStroke => 'action' in mark)
+  const [boxes, setBoxes] = useState<Data[]>([])
+  const [local, setLocal] = useState<LocalDraft>(blankLocal)
+  const [localTool, setLocalTool] = useState<'box' | Guide['type']>('box')
+  const [regionMode, setRegionMode] = useState<RegionMode>('replace')
+  const [showSource, setShowSource] = useState(false)
+  const [undoSteps, setUndoSteps] = useState<{scope: string; from: string; to: string}[]>([])
   const [chooser, setChooser] = useState(false),
     [floatMode, setFloatMode] = useState(false)
   const previousFx = appliedFx.get((project?.id || '') + '/' + side)
@@ -613,18 +691,28 @@ export function Artwork() {
     (faceOptions.effectResult === rev && faceOptions.effectBase))
   const pendingVisual = effectBase && project && readyFx.get(effectSignature(effectBase,faceOptions,project))
   const displayRev = pendingVisual || rev
-  const drawing = useRef<Data | null>(null),
+  const drawing = useRef<{pointer: number; stroke: BrushStroke} | null>(null),
+    boxing = useRef<{pointer: number; start: Pixel} | null>(null),
     image = useRef<HTMLImageElement>(null),
     url = useArtImage(displayRev ? '/artwork/' + displayRev + '/image' : undefined, undefined, undefined, true)
+  const [dragBox, setDragBox] = useState<Rect | null>(null)
+  const comparing = showSource && (mode === 'bg' || mode === 'subject' || mode === 'local')
+  const sourceUrl = useArtImage(comparing && rev ? '/artwork/' + rev + '/image?view=source' : undefined, rev)
+  const visibleUrl = comparing ? sourceUrl : url
   const imageIdentity = JSON.stringify([project?.id, side, face.asset_id])
+  const canZoom = Boolean(visibleUrl || url)
+  const isDrawingMode = mode === 'subject' || mode === 'local'
+  const zoom = useMatteZoom(canZoom, imageIdentity, !isDrawingMode)
   const recentImages = useRef<{key:string; urls:string[]}>({key:'',urls:[]})
-  const artFrames = url ? Array.from(new Set([
-    ...(recentImages.current.key === imageIdentity ? recentImages.current.urls : []), url,
+  const artFrames = visibleUrl ? Array.from(new Set([
+    ...(recentImages.current.key === imageIdentity ? recentImages.current.urls : []), visibleUrl,
   ])).slice(-3) : []
   useLayoutEffect(() => {
-    if (url) recentImages.current = {key:imageIdentity,urls:artFrames}
-  }, [url, imageIdentity])
+    if (visibleUrl) recentImages.current = {key:imageIdentity,urls:artFrames}
+  }, [visibleUrl, imageIdentity])
   const [dims, setDims] = useState([1, 1])
+  const shownBox = dragBox || local.box
+  const visiblePoints = mode === 'local' ? local.guides : points
   const checkout =
     faceOptions.workingCopy?.source === face.asset_id
       ? faceOptions.workingCopy
@@ -639,6 +727,16 @@ export function Artwork() {
       prev.project === project?.id &&
       prev.side === side &&
       prev.source === face.asset_id
+    if (!sameSource || (prev.rev !== rev && rev !== expected.current)) {
+      setUndoSteps([])
+    }
+    if (!sameSource) setRegionMode('replace')
+    setLocal(blankLocal())
+    setLocalTool('box')
+    setDragBox(null)
+    boxing.current = null
+    drawing.current = null
+    setShowSource(false)
     if (
       sameSource &&
       prev.rev !== rev &&
@@ -653,9 +751,7 @@ export function Artwork() {
     setParts([])
     setRemove([])
     setBoxes([])
-    setPoints([])
-    setStrokes([])
-    drawing.current = null
+    setMarks([])
     setFloatMode(false)
     setChooser(false)
     setShrink(0)
@@ -699,8 +795,8 @@ export function Artwork() {
     if (face.backing) {
       await mutateProject(path + '/backing', { mode: 'none' }).catch(() => {})
     }
-    setPoints([])
-    setStrokes([])
+    setMarks([])
+    setUndoSteps([])
     setRemove([])
     setParts([])
     setFloatMode(false)
@@ -739,6 +835,27 @@ export function Artwork() {
     })
     if (face.backing)
       await mutateProject(path + '/backing', face.backing.config)
+  }
+  async function applyMatteRevision(row: Data) {
+    if (!rev || row.id === rev) return
+    await bind(row)
+    setUndoSteps(steps => [...steps.slice(-31), {scope: imageIdentity, from: rev, to: row.id}])
+  }
+  const lastUndo = undoSteps.at(-1)
+  const canUndoApplied = !!rev && lastUndo?.to === rev && lastUndo.scope === imageIdentity
+  const hasLocalDraft = mode === 'local' && !!local.box
+  async function undoMatte() {
+    if (hasLocalDraft) {
+      if (local.guides.length) setLocal({...local, guides: local.guides.slice(0, -1)})
+      else { setLocal(blankLocal()); setLocalTool('box') }
+      return
+    }
+    if (marks.length) { setMarks(marks.slice(0,-1)); return }
+    if (!canUndoApplied) return
+    const step = undoSteps.at(-1)!
+    await bind({id: step.from})
+    setUndoSteps(steps => steps.slice(0, -1))
+    notify('已撤销上一步抠图修改')
   }
   async function choosePalette(
     art: string,
@@ -850,6 +967,10 @@ export function Artwork() {
     )
     let art = rev, selected = remove
     if (marks.length) {
+      if (!marks.some(mark => mark.type === 'positive')) {
+        notify('请先在要保留的人物或物件上点一个前景点')
+        return
+      }
       const r = await api('/artwork/' + art + '/refine', {
         positive_xy: marks.filter((p) => p.type === 'positive').map((p) => p.p),
         negative_xy: marks.filter((p) => p.type === 'negative').map((p) => p.p),
@@ -865,14 +986,14 @@ export function Artwork() {
       }
     }
     if (scope !== operationScope.current) return
-    const r = await api('/artwork/' + art + '/edits', {
-      remove_components: selected,
-      strokes,
-      shrink_px: shrink,
-      decontaminate: decon / 100,
-    })
+    const r = selected.length || strokes.length || shrink || decon
+      ? await api('/artwork/' + art + '/edits', {
+        remove_components: selected, strokes, lock_strokes: strokes.length > 0, stroke_mode: strokes.length ? strokeMode : 'pixel',
+        shrink_px: shrink, decontaminate: decon / 100,
+      })
+      : {id: art}
     if (scope !== operationScope.current) return
-    await bind(r)
+    await applyMatteRevision(r)
     const changed = remove.length - selected.length
     notify(changed > 0 ? `已应用修改，${changed} 个形状已变化的碎点请重新勾选` : '已保存预处理修订')
   }
@@ -884,14 +1005,31 @@ export function Artwork() {
     }
     const w = await api('/artwork/' + rev + '/working-copy', {})
     setFaceOptions({ workingCopy: { ...w, source: face.asset_id } })
-    if (settings.psPath) {
-      await launchWorkingCopy(settings.psPath, w.id)
+    const editor = isTauriEnv ? await workingCopyEditor() : null
+    if (editor) {
+      await launchWorkingCopy(editor, w.id)
     } else {
       await navigator.clipboard.writeText(w.path)
       notify('已复制 PNG 工作副本路径')
     }
   }
-  function coord(e: React.PointerEvent) {
+  async function refineLocal() {
+    if (!rev || !local.box) return
+    const scope = operationScope.current
+    const result = await api('/artwork/' + rev + '/refine', {
+      roi_xyxy: local.box, roi_mode: regionMode,
+      positive_xy: local.guides.filter(p => p.type === 'positive').map(p => p.p),
+      negative_xy: local.guides.filter(p => p.type === 'negative').map(p => p.p),
+    })
+    if (scope !== operationScope.current) return
+    if (result.stats?.changed_pixels === 0) {
+      notify('框内画面没有变化，可调整选框或提示点再试')
+      return
+    }
+    await applyMatteRevision(result.artwork)
+    notify('已更新框内区域，可撤销这次精修')
+  }
+  function coord(e: React.PointerEvent): Pixel {
     const im = image.current!
     const r = im.getBoundingClientRect()
     return [
@@ -905,21 +1043,67 @@ export function Artwork() {
       ),
     ]
   }
+  function bounds(a: Pixel, b: Pixel): Rect {
+    return [Math.min(a[0],b[0]), Math.min(a[1],b[1]), Math.max(a[0],b[0])+1, Math.max(a[1],b[1])+1]
+  }
   function down(e: React.PointerEvent<SVGSVGElement>) {
-    if (mode !== 'subject' || busy) return
+    if (zoom.startPan(e)) return
+    if ((mode !== 'subject' && mode !== 'local') || busy || stale || !image.current ||
+        !image.current.complete || (!comparing && displayRev && !isArtImageReady('/artwork/' + displayRev + '/image')) ||
+        !e.isPrimary || e.button !== 0 || drawing.current || boxing.current) return
     const p = coord(e)
-    if (tool === 'positive' || tool === 'negative') {
-      setPoints((v) => [...v, { p, type: tool }])
+    if (mode === 'local') {
+      if (localTool === 'box') {
+        boxing.current = {pointer: e.pointerId, start:p}
+        setDragBox(bounds(p,p))
+        e.currentTarget.setPointerCapture(e.pointerId)
+      } else if (local.box) {
+        const [x,y,right,bottom] = local.box
+        if (p[0] < x || p[0] >= right || p[1] < y || p[1] >= bottom) {
+          notify('请把提示点放在选框内')
+        } else setLocal({...local, guides: [...local.guides, {p,type:localTool}]})
+      }
       return
     }
-    drawing.current = { action: tool, points: [p], radius }
+    if (tool === 'positive' || tool === 'negative') {
+      setMarks((v) => [...v, { p, type: tool }])
+      return
+    }
+    const stroke: BrushStroke = { action: tool === 'restore' ? 'restore' : 'remove', points: [p], radius }
+    drawing.current = {pointer:e.pointerId, stroke}
     e.currentTarget.setPointerCapture(e.pointerId)
-    setStrokes((v) => [...v, drawing.current!])
+    setMarks(v => [...v,stroke])
   }
   function move(e: React.PointerEvent) {
-    if (!drawing.current) return
-    drawing.current.points.push(coord(e))
-    setStrokes((v) => v.slice())
+    if (zoom.movePan(e)) return
+    if (boxing.current?.pointer === e.pointerId) {
+      setDragBox(bounds(boxing.current.start, coord(e)))
+      return
+    }
+    if (drawing.current?.pointer !== e.pointerId) return
+    const pts = drawing.current.stroke.points
+    const p = coord(e), prev = pts[pts.length - 1]
+    if (p[0] === prev[0] && p[1] === prev[1]) return
+    pts.push(p)
+    setMarks(v => v.slice())
+  }
+  function finish(e: React.PointerEvent, cancel = false) {
+    zoom.endPan(e)
+    if (boxing.current?.pointer === e.pointerId) {
+      const box = bounds(boxing.current.start, coord(e))
+      boxing.current = null
+      setDragBox(null)
+      if (!cancel) {
+        if (box[2]-box[0] <= 1 || box[3]-box[1] <= 1) notify('请拖出要精修的范围')
+        else { setLocal({box, guides:[]}); setLocalTool(regionMode === 'color' ? 'negative' : 'positive') }
+      }
+    }
+    if (drawing.current?.pointer === e.pointerId) {
+      const {stroke} = drawing.current
+      if (cancel) setMarks(v => v.filter(mark => mark !== stroke))
+      else move(e)
+      drawing.current = null
+    }
   }
   const stageStyle: React.CSSProperties = {}
   if (['shadow', 'soft'].includes(faceOptions.backMode)) {
@@ -957,6 +1141,52 @@ export function Artwork() {
     return () => { if (app.leaveArtwork.current === hook) app.leaveArtwork.current = null }
   }, [app.leaveArtwork, points, strokes, remove, shrink, decon, notify])
   const hasShell = Boolean(project?.vehicle?.ordinal)
+  const paintBgHex = project?.palette?.colors?.paint?.hex || '#2b303a'
+  const shortcutRef = useRef({
+    busy, rev, mode, stale, hasLocalDraft, canUndoApplied, marksLen: marks.length,
+    canApplySubject: !stale && (strokes.length > 0 || points.length > 0 || remove.length > 0),
+    canApplyLocal: Boolean(local.box) && !stale && (regionMode === 'color' ? local.guides.some(p => p.type === 'negative') : pointState === 'available'),
+    canApplyFx: !stale && (Boolean(shrink) || Boolean(decon) || remove.length > 0),
+    regionMode, guidedOpen: Boolean(guidedChoices),
+    undo: () => void run(undoMatte, '正在撤销上一步'),
+    applyEdits: () => void run(edits, '正在应用画笔精修'),
+    applyLocal: () => void run(refineLocal, regionMode === 'color' ? '正在按底色清理框内背景' : '正在执行框选修补'),
+    applyFx: () => void run(edits, '正在应用边缘调整'),
+  })
+  shortcutRef.current = {
+    busy, rev, mode, stale, hasLocalDraft, canUndoApplied, marksLen: marks.length,
+    canApplySubject: !stale && (strokes.length > 0 || points.length > 0 || remove.length > 0),
+    canApplyLocal: Boolean(local.box) && !stale && (regionMode === 'color' ? local.guides.some(p => p.type === 'negative') : pointState === 'available'),
+    canApplyFx: !stale && (Boolean(shrink) || Boolean(decon) || remove.length > 0),
+    regionMode, guidedOpen: Boolean(guidedChoices),
+    undo: () => void run(undoMatte, '正在撤销上一步'),
+    applyEdits: () => void run(edits, '正在应用画笔精修'),
+    applyLocal: () => void run(refineLocal, regionMode === 'color' ? '正在按底色清理框内背景' : '正在执行框选修补'),
+    applyFx: () => void run(edits, '正在应用边缘调整'),
+  }
+  useEffect(() => {
+    if (app.page !== '02') return
+    const onKeyDown = (e: KeyboardEvent) => {
+      const s = shortcutRef.current
+      if (s.busy || !s.rev || s.guidedOpen) return
+      const target = e.target as HTMLElement | null
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) return
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'z') {
+        if (s.canUndoApplied || s.marksLen > 0 || s.hasLocalDraft) {
+          e.preventDefault()
+          s.undo()
+        }
+        return
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        if (s.mode === 'subject' && s.canApplySubject) { e.preventDefault(); s.applyEdits() }
+        else if (s.mode === 'local' && s.canApplyLocal) { e.preventDefault(); s.applyLocal() }
+        else if (s.mode === 'fx' && s.canApplyFx) { e.preventDefault(); s.applyFx() }
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [app.page])
   const drop = useImageDrop(app.page === '02', file => run(() => importArt(file)))
   return (
     <div className={'m02-grid fl-file-drop' + drop.className} {...drop.events}>
@@ -1077,35 +1307,120 @@ export function Artwork() {
             </button>
           </div>
         </div>
-        <div className="m02-live-stage fl-stage-art">
-          {url && boxes.length > 0 && (
+        <div
+          className="m02-live-stage fl-stage-art"
+          ref={zoom.frame}
+          data-stage-bg={stageBg}
+          style={{ '--m02-paint-bg': paintBgHex } as React.CSSProperties}
+        >
+          {url && !busy && (
+            <div className="m02-bg-swatches" role="radiogroup" aria-label="预览底色">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={stageBg === 'checker'}
+                className={'m02-bg-dot is-checker' + (stageBg === 'checker' ? ' active' : '')}
+                data-tooltip="棋盘格透明底"
+                aria-label="棋盘格透明底"
+                onClick={() => setStageBg('checker')}
+              />
+              <button
+                type="button"
+                role="radio"
+                aria-checked={stageBg === 'dark'}
+                className={'m02-bg-dot is-dark' + (stageBg === 'dark' ? ' active' : '')}
+                data-tooltip="纯深色底（排查浅色毛边 / 白边）"
+                aria-label="纯深色底"
+                onClick={() => setStageBg('dark')}
+              />
+              <button
+                type="button"
+                role="radio"
+                aria-checked={stageBg === 'light'}
+                className={'m02-bg-dot is-light' + (stageBg === 'light' ? ' active' : '')}
+                data-tooltip="纯浅色底（排查深色残留）"
+                aria-label="纯浅色底"
+                onClick={() => setStageBg('light')}
+              />
+              <button
+                type="button"
+                role="radio"
+                aria-checked={stageBg === 'paint'}
+                className={'m02-bg-dot is-paint' + (stageBg === 'paint' ? ' active' : '')}
+                style={{ background: paintBgHex }}
+                data-tooltip={hasShell ? `当前车漆底色 (${paintBgHex})` : `当前主底色 (${paintBgHex})`}
+                aria-label={hasShell ? '当前车漆底色' : '当前主底色'}
+                onClick={() => setStageBg('paint')}
+              />
+            </div>
+          )}
+          {url && canZoom && <button type="button" className="btn-secondary m02-zoom-reset"
+            aria-label="恢复适应画布" data-tooltip="滚轮放大细节，空格/右键/中键/Alt 拖动平移；点击恢复全图"
+            onClick={zoom.reset}>{zoom.percent}%</button>}
+          {comparing && !sourceUrl && <span className="stage-corner tl artwork-face-note">正在载入原图…</span>}
+          {url && boxes.length > 0 && !isDrawingMode && zoom.percent === 100 && (
             <span className="stage-corner tl artwork-face-note">人脸识别参考框 · 不裁剪</span>
           )}
-          {url ? (
-            <div className="fl-art-image">
+          {busy && (
+            <>
+              <span className="stage-corner tl m02-busy-corner" role="status" aria-live="polite">
+                <i className="stage-live-dot pulsing" aria-hidden="true" />
+                <span>{busyLabel || '正在处理画面'}</span>
+                <span className="dot-num m02-busy-clock">{elapsed.toFixed(1)}s</span>
+              </span>
+              <div className="m02-busy-strip" aria-hidden="true">
+                <div className="m02-busy-strip-head">
+                  <StatusMark status="running" size={14} />
+                  <span className="m02-busy-sub">
+                    {elapsed < 1.8
+                      ? '正在提交本地计算，请稍候…'
+                      : elapsed < 6.5
+                        ? '正在运行本地 AI 模型计算前景蒙版…'
+                        : '首次加载模型权重耗时稍长，仍在正常处理中…'}
+                  </span>
+                  <span className="dot-num m02-busy-clock">{elapsed.toFixed(1)}s</span>
+                </div>
+                <div className="m02-busy-dots">
+                  {Array.from({ length: 32 }, (_, idx) => (
+                    <i key={idx} style={{ animationDelay: `${idx * 42}ms` }} />
+                  ))}
+                </div>
+              </div>
+            </>
+          )}
+          {(visibleUrl || url) ? (
+            <div className="fl-art-image" style={zoom.style}>
               {artFrames.map(frame => <img key={frame}
-                ref={frame === url ? image : undefined}
+                ref={frame === visibleUrl ? image : undefined}
                 src={frame}
-                data-current={frame === url}
-                style={frame === url ? stageStyle : {display:'none'}}
-                aria-hidden={frame !== url}
-                alt={frame === url ? (hasShell ? sideLabel + '预处理预览' : '立绘预处理预览') : ''}
+                data-current={frame === visibleUrl}
+                style={frame === visibleUrl ? stageStyle : {display:'none'}}
+                aria-hidden={frame !== visibleUrl}
+                alt={frame === visibleUrl ? (hasShell ? sideLabel + '预处理预览' : '立绘预处理预览') : ''}
                 onLoad={e => {
-                  if (frame === url) setDims([e.currentTarget.naturalWidth,e.currentTarget.naturalHeight])
+                  if (frame === visibleUrl) setDims([e.currentTarget.naturalWidth,e.currentTarget.naturalHeight])
                 }}/>)}
               <svg
                 viewBox={'0 0 ' + dims.join(' ')}
                 preserveAspectRatio="none"
                 onPointerDown={down}
                 onPointerMove={move}
-                onPointerUp={() => (drawing.current = null)}
-                onPointerCancel={() => (drawing.current = null)}
+                onPointerUp={e => finish(e)}
+                onPointerCancel={e => finish(e,true)}
+                onLostPointerCapture={e => finish(e,true)}
+                onContextMenu={e => { if (zoom.percent > 100) e.preventDefault() }}
                 style={{
                   touchAction: 'none',
-                  cursor: mode === 'subject' ? 'crosshair' : 'default',
+                  cursor: zoom.panning
+                    ? 'grabbing'
+                    : (zoom.percent > 100 && (zoom.spaceDown || !isDrawingMode))
+                      ? 'grab'
+                      : isDrawingMode
+                        ? 'crosshair'
+                        : 'default',
                 }}
               >
-                {boxes.map((b, i) => (
+                {!isDrawingMode && zoom.percent === 100 && boxes.map((b, i) => (
                   <rect
                     key={i}
                     x={b.box_xyxy[0]}
@@ -1117,23 +1432,28 @@ export function Artwork() {
                     vectorEffect="non-scaling-stroke"
                   />
                 ))}
-                {points.map(({ p, type }, i) => (
+                {mode === 'local' && shownBox && <rect
+                  x={shownBox[0]} y={shownBox[1]} width={shownBox[2]-shownBox[0]} height={shownBox[3]-shownBox[1]}
+                  className="m02-roi-box" vectorEffect="non-scaling-stroke" />}
+                {visiblePoints.map(({ p, type }, i) => (
                   <circle
                     key={i}
                     cx={p[0]}
                     cy={p[1]}
                     r={Math.max(2, dims[0] / 120)}
-                    fill={type === 'positive' ? '#5ad5a7' : '#ef4b43'}
+                    fill={type === 'positive' ? 'var(--ok)' : 'var(--nothing-red)'}
                   />
                 ))}
                 {strokes.map((s, i) => (
-                  <polyline
+                  s.points.length === 1 ? <circle key={i} cx={s.points[0][0]} cy={s.points[0][1]} r={s.radius}
+                    fill={s.action === 'remove' ? 'var(--nothing-red)' : 'var(--ok)'} opacity={0.6} /> : <polyline
                     key={i}
                     points={s.points
                       .map((p: number[]) => p.join(','))
                       .join(' ')}
                     fill="none"
-                    stroke={s.action === 'remove' ? '#ef4b4399' : '#5ad5a7aa'}
+                    stroke={s.action === 'remove' ? 'var(--nothing-red)' : 'var(--ok)'}
+                    strokeOpacity={0.6}
                     strokeWidth={s.radius * 2}
                     strokeLinecap="round"
                     strokeLinejoin="round"
@@ -1166,32 +1486,62 @@ export function Artwork() {
           )}
         </div>
         <fieldset className="ctrl-card fl-matte m02-tool-dock" disabled={busy}>
-          <fieldset className="fl-inline m02-tool-head m02-tool-controls" disabled={!rev}>
+          <fieldset className="m02-dock-head m02-tool-controls" disabled={!rev}>
             <Seg
               value={mode}
               options={choices([
-                ['bg', '一键抠图'],
-                ['subject', '画笔精修'],
-                ['fx', hasShell ? '边缘与车面效果' : '边缘与底影描边'],
+                ['bg', '01 自动去底'],
+                ['local', '02 框选修补'],
+                ['subject', '03 手动画笔'],
+                ['fx', hasShell ? '04 边缘与车面效果' : '04 边缘与装饰'],
               ])}
-              onChange={setMode}
+              onChange={next => {
+                if (next !== mode && (marks.length || local.guides.length)) {
+                  notify('请先应用修改，或清空当前标记')
+                  return
+                }
+                setMode(next)
+                setLocal(blankLocal())
+                setLocalTool('box')
+              }}
             />
-            <div className="fl-inline">
+            <div className="m02-util-bar">
+              {(mode === 'bg' || mode === 'subject' || mode === 'local') && (
+                <button
+                  type="button"
+                  className={'btn-secondary' + (comparing ? ' is-active' : '')}
+                  aria-pressed={comparing}
+                  data-tooltip="切换对比未抠图的原始图片"
+                  onClick={() => setShowSource(!comparing)}
+                >
+                  {comparing ? '返回抠图结果' : '查看原图'}
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={!canUndoApplied && !marks.length && !hasLocalDraft}
+                data-tooltip="撤销上一步抠图结果或当前画布标记 (Ctrl+Z)"
+                onClick={() => run(undoMatte, '正在撤销上一步')}
+              >
+                撤销
+              </button>
+              <span className="m02-v-div" aria-hidden="true" />
               <button
                 type="button"
                 className="btn-secondary"
                 data-tooltip="自动标出画面外孤立的微小杂点"
-                onClick={() => run(loadComponents)}
+                onClick={() => run(loadComponents, '正在扫描孤立碎点')}
               >
-                清除碎点
+                清碎点
               </button>
               <button
                 type="button"
                 className="btn-secondary"
                 data-tooltip={checkout ? '读取你在外部修图软件保存后的最新图片' : '导出临时 PNG 用 Photoshop 等软件精修，修完保存后再点此重新载入'}
-                onClick={() => run(external)}
+                onClick={() => run(external, checkout ? '正在读取外部精修图片' : '正在导出工作副本')}
               >
-                {checkout ? '重新载入 PS 修改' : '外部 PS 精修'}
+                {checkout ? '载入 PS 修改' : 'PS 精修'}
               </button>
               {floatMode && (
                 <button
@@ -1199,138 +1549,285 @@ export function Artwork() {
                   className="btn-secondary"
                   onClick={() => setChooser(!chooser)}
                 >
-                  已标碎点 {remove.length}/{parts.length}
+                  碎点 {remove.length}/{parts.length}
                 </button>
               )}
             </div>
           </fieldset>
-          {mode === 'bg' && (
-            <div className="fl-matte-model">
-              <div className="m02-model-picker">
-                <Seg
-                  label="抠图模式"
-                  value={model}
-                  options={[
-                    {value:'isnet',label:'动漫立绘'},
-                    {value:'birefnet-lite',label:'通用精细'},
-                  ]}
-                  onChange={setModel}
-                />
-                {remove.length > 0 && (
-                  <button
-                    type="button"
-                    className="btn-primary m02-remove-apply"
-                    disabled={!rev}
-                    onClick={() => run(edits)}
-                  >
-                    应用碎点清除
-                  </button>
-                )}
-              </div>
-              {matteState === 'unavailable' || installingModels ? (
-                <div className="m02-model-recovery">
-                  <span role="status" className="section-meta m02-model-notice" tabIndex={0} data-tooltip={matteNotice}>{matteNotice}</span>
-                  {isTauriEnv && <button type="button" className="btn-primary"
-                    disabled={installingModels} onClick={() => void installMissingModels()}>
-                    {installingModels ? '正在补装模型…' : '一键补装 AI 模型'}
-                  </button>}
-                  <button type="button" className="btn-secondary" disabled={installingModels}
-                    onClick={() => void app.retryModels()}>重试模型检查</button>
+
+          <div className="m02-dock-body">
+            {mode === 'bg' && (
+              <>
+                <div className="m02-dock-desc">
+                  <span className="m02-dock-lead">
+                    <i className="m02-dock-dot" aria-hidden="true" />
+                    自动去底仅作快速粗抠（适合简单背景）；复杂光影、发丝或精细配饰建议优先用「框选修补 / 手动画笔」，或直接导入外部软件抠好的透明 PNG。
+                  </span>
+                  <span className="m02-dock-tip">滚轮缩放 · 拖动平移</span>
                 </div>
-              ) : (
-                <button
-                  type="button"
-                  className="btn-primary"
-                  disabled={!rev || matteState !== 'available'}
-                  onClick={() =>
-                    run(async () => {
-                      const scope = operationScope.current
-                      const r = await api('/artwork/' + rev + '/matte', { model })
-                      if (scope !== operationScope.current) return
-                      await bind(r.artwork)
-                      notify('背景已去除')
-                    })
-                  }
-                >
-                  {busy ? '正在去背景…' : matteState === 'checking' ? '正在校验抠图模型…' : '一键去背景'}
-                </button>
-              )}
-            </div>
-          )}
-          {mode === 'subject' && (
-            <fieldset className="fl-inline m02-tool-controls" disabled={!rev}>
-              <Seg
-                value={tool}
-                options={[
-                  {value:'restore',label:'绿笔保留'}, {value:'remove',label:'红笔擦除'},
-                  {value:'positive',label:'前景点',disabled:pointState !== 'available'},
-                  {value:'negative',label:'背景点',disabled:pointState !== 'available'},
-                ]}
-                onChange={setTool}
-              />
-              {pointState !== 'available' && <Info text={pointState === 'checking' ? '正在校验精修模型' :
-                modelMessage(app.models, 'sam2.1-tiny')} />}
-              {pointState === 'unavailable' && <button type="button" className="btn-secondary"
-                onClick={() => void app.retryModels()}>重试模型检查</button>}
-              {tool !== 'positive' && tool !== 'negative' && <Slider
-                label="画笔粗细"
-                min={2}
-                max={80}
-                value={radius}
-                onChange={setRadius}
-              />}
-              <button
-                type="button"
-                className="btn-secondary"
-                disabled={!strokes.length && !points.length}
-                onClick={() => {
-                  setStrokes([])
-                  setPoints([])
-                }}
-              >
-                清空画笔
-              </button>
-              <button
-                type="button"
-                className="btn-primary"
-                disabled={stale || (!strokes.length && !points.length && !remove.length)}
-                onClick={() => run(edits)}
-              >
-                {busy ? '正在应用…' : '应用修改'}
-              </button>
-            </fieldset>
-          )}
-          {mode === 'fx' && (
-            <fieldset className="m02-fx-dock m02-tool-controls" disabled={!rev}>
-              <div className="fl-inline">
-                <Slider
-                  label="边缘收边"
-                  min={-2}
-                  max={12}
-                  value={shrink}
-                  unit="px"
-                  onChange={setShrink}
-                />
-                <Slider
-                  label="去杂色边"
-                  min={0}
-                  max={100}
-                  value={decon}
-                  unit="%"
-                  onChange={setDecon}
-                />
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  disabled={stale || (!shrink && !decon && !remove.length)}
-                  onClick={() => run(edits)}
-                >
-                  应用边缘调整
-                </button>
-              </div>
-              <EffectsPanel />
-            </fieldset>
-          )}
+                <div className="m02-dock-row">
+                  <div className="m02-dock-groups">
+                    <div className="m02-grp">
+                      <span className="m02-grp-label">内置模型 · 动漫立绘（IS-Net + 近色重测）</span>
+                    </div>
+                    {(matteState === 'unavailable' || installingModels) && (
+                      <div className="m02-model-recovery">
+                        <span role="status" className="section-meta m02-model-notice" tabIndex={0} data-tooltip={matteNotice}>{matteNotice}</span>
+                        {isTauriEnv && <button type="button" className="btn-primary"
+                          disabled={installingModels} onClick={() => void installMissingModels()}>
+                          {installingModels ? '正在补装模型…' : '一键补装 AI 模型'}
+                        </button>}
+                        <button type="button" className="btn-secondary" disabled={installingModels}
+                          onClick={() => void app.retryModels()}>重试模型检查</button>
+                      </div>
+                    )}
+                  </div>
+                  <div className="m02-dock-actions">
+                    {remove.length > 0 && (
+                      <button
+                        type="button"
+                        className="btn-secondary m02-remove-apply"
+                        disabled={!rev}
+                        onClick={() => run(edits, '正在应用碎点清除')}
+                      >
+                        应用碎点清除
+                      </button>
+                    )}
+                    {!(matteState === 'unavailable' || installingModels) && (
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        disabled={!rev || matteState !== 'available'}
+                        onClick={() =>
+                          run(async () => {
+                            const scope = operationScope.current
+                            const r = await api('/artwork/' + rev + '/matte', { model: 'isnet', force:true, quality: 'guided' })
+                            if (scope !== operationScope.current) return
+                            if (rev && r.candidates?.length > 1) {
+                              setGuidedChoices({parent:rev, scope:imageIdentity, items:r.candidates})
+                              return
+                            }
+                            if (r.stats?.changed_pixels === 0) {
+                              if (r.stats?.guidance?.decision === 'strongly_supported_transparent_original') {
+                                notify('已保留透明原图')
+                                return
+                              }
+                              notify('已重新识别，结果与当前画面相同')
+                              return
+                            }
+                            await applyMatteRevision(r.artwork)
+                            notify('抠图完成，可在框选修补 / 手动画笔微调，或在 04 边缘清理中收边去白边')
+                          }, '正在一键去背景（动漫立绘）')
+                        }
+                      >
+                        {busy ? '正在去背景…' : matteState === 'checking' ? '正在校验抠图模型…' : '一键去背景'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </>
+            )}
+
+            {mode === 'local' && (
+              <fieldset className="m02-tool-controls m02-dock-stack" disabled={!rev}>
+                <div className="m02-dock-desc">
+                  <span className="m02-dock-lead" role="status">
+                    <i className="m02-dock-dot" aria-hidden="true" />
+                    {regionMode === 'color'
+                      ? local.box
+                        ? '在发丝间点取要清除的背景色，分开的空隙可分别点选，框外保持不变。'
+                        : '先在图上拖框圈住残留背景，再点取要清除的底色（无需 AI 模型）。'
+                      : pointState !== 'available'
+                        ? pointState === 'checking' ? '正在校验精修模型…' : modelMessage(app.models, 'sam2.1-tiny')
+                        : local.box
+                          ? '在框内点出要保留（绿点）或去除（红点）的部位，再点右侧「精修选区」。'
+                          : '在图上拖框圈住抠错的局部（如漏抠的细小配饰或发丝残留），再点提示点重算，框外保持不变。'}
+                  </span>
+                  <span className="m02-dock-tip">空格 / 右键拖动平移</span>
+                </div>
+                <div className="m02-dock-row">
+                  <div className="m02-dock-groups">
+                    <div className="m02-grp">
+                      <span className="m02-grp-label">修补方式</span>
+                      <Info text="只补缺口：只找回误删的前景；只去背景：只清掉残留底色；重算框内：按提示点重抠整个选框；按底色清理：无需 AI 模型，按点取的颜色清理发丝缝隙。" />
+                      <SelectMenu aria-label="精修方式" value={regionMode}
+                        onValueChange={v => {
+                          setRegionMode(v as RegionMode)
+                          if (local.box) setLocalTool(v === 'color' ? 'negative' : 'positive')
+                        }}>
+                        <Choice value="restore">只补缺口</Choice>
+                        <Choice value="clean">只去背景</Choice>
+                        <Choice value="replace">重算框内</Choice>
+                        <Choice value="color">按底色清理</Choice>
+                      </SelectMenu>
+                    </div>
+                    <span className="m02-v-div" aria-hidden="true" />
+                    <div className="m02-grp">
+                      <span className="m02-grp-label">画布标记</span>
+                      <Info text="先画选框圈住目标，再在框内打点：绿点 = 保留前景，红点 = 去除背景（按底色清理时红点用于取要清掉的底色）。" />
+                      <Seg label="局部工具" value={localTool} options={[
+                        {value:'box', label: local.box ? '重画选框' : '画选框'},
+                        {value:'positive', label:'前景点', disabled:!local.box || regionMode === 'color'},
+                        {value:'negative', label: regionMode === 'color' ? '取底色点' : '背景点', disabled:!local.box},
+                      ]} onChange={v => setLocalTool(v as typeof localTool)} />
+                    </div>
+                  </div>
+                  <div className="m02-dock-actions">
+                    <button type="button" className="btn-secondary" disabled={!local.box}
+                      onClick={() => { setLocal(blankLocal()); setLocalTool('box') }}>清空选框</button>
+                    <button type="button" className="btn-primary" disabled={!local.box || stale ||
+                      (regionMode === 'color' ? !local.guides.some(p => p.type === 'negative') : pointState !== 'available')}
+                      onClick={() => run(refineLocal, regionMode === 'color' ? '正在按底色清理框内背景' : '正在执行框选修补')}>{busy ? '正在修补…' : '精修选区'}</button>
+                  </div>
+                </div>
+              </fieldset>
+            )}
+
+            {mode === 'subject' && (
+              <fieldset className="m02-tool-controls m02-dock-stack" disabled={!rev}>
+                <div className="m02-dock-desc">
+                  <span className="m02-dock-lead">
+                    <i className="m02-dock-dot" aria-hidden="true" />
+                    {tool === 'restore'
+                      ? '保留刷：从原图刷回误删部位，应用后后续精修也会尊重你的手动笔迹。'
+                      : tool === 'remove'
+                        ? '去除刷：刷掉多余残留背景，应用后后续精修也会保持这些区域透明。'
+                        : '点选精修：在图上点出前景（绿点）或背景（红点），由 AI 自动识别并修补整块区域。'}
+                  </span>
+                  <span className="m02-dock-tip">空格 / 右键拖动平移</span>
+                </div>
+                <div className="m02-dock-row">
+                  <div className="m02-dock-groups">
+                    <div className="m02-grp">
+                      <span className="m02-grp-label">画笔与点选</span>
+                      <Info text="保留刷 / 去除刷：直接手绘涂抹，应用后会锁定笔迹；前景点 / 背景点：打点让 AI 自动识别并补全或去除整块区域。" />
+                      <Seg
+                        value={tool}
+                        options={[
+                          {value:'restore',label:'保留刷'}, {value:'remove',label:'去除刷'},
+                          {value:'positive',label:'前景点',disabled:pointState !== 'available'},
+                          {value:'negative',label:'背景点',disabled:pointState !== 'available'},
+                        ]}
+                        onChange={setTool}
+                      />
+                    </div>
+                    {pointState !== 'available' && (
+                      <div className="m02-grp">
+                        <Info text={pointState === 'checking' ? '正在校验精修模型' : modelMessage(app.models, 'sam2.1-tiny')} />
+                        {pointState === 'unavailable' && (
+                          <button type="button" className="btn-secondary" onClick={() => void app.retryModels()}>
+                            重试模型检查
+                          </button>
+                        )}
+                      </div>
+                    )}
+                    {(tool === 'restore' || tool === 'remove') && (
+                      <>
+                        <span className="m02-v-div" aria-hidden="true" />
+                        <div className="m02-grp">
+                          <span className="m02-grp-label">笔刷范围</span>
+                          <Info text="仅笔迹：按画笔涂抹区域直接生效；边缘保护：自动贴合线稿与色块轮廓，涂到边缘时不易越界蹭脏主体。" />
+                          <SelectMenu aria-label="画笔范围"
+                            value={strokeMode} onValueChange={v => setStrokeMode(v as typeof strokeMode)}>
+                            <Choice value="pixel">仅笔迹</Choice>
+                            <Choice value="structured">边缘保护</Choice>
+                          </SelectMenu>
+                        </div>
+                      </>
+                    )}
+                    {tool !== 'positive' && tool !== 'negative' && (
+                      <>
+                        <span className="m02-v-div" aria-hidden="true" />
+                        <div className="m02-grp m02-grp-slider">
+                          <Slider
+                            label="笔刷半径"
+                            min={1}
+                            max={80}
+                            unit="px"
+                            value={radius}
+                            onChange={setRadius}
+                          />
+                        </div>
+                      </>
+                    )}
+                  </div>
+                  <div className="m02-dock-actions">
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      disabled={!marks.length}
+                      onClick={() => setMarks([])}
+                    >
+                      清空标记
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      disabled={stale || (!strokes.length && !points.length && !remove.length)}
+                      onClick={() => run(edits, '正在应用画笔精修')}
+                    >
+                      {busy ? '正在应用…' : '应用修改'}
+                    </button>
+                  </div>
+                </div>
+              </fieldset>
+            )}
+
+            {mode === 'fx' && (
+              <fieldset className="m02-fx-dock m02-tool-controls" disabled={!rev}>
+                <div className="m02-sub-section">
+                  <div className="m02-sub-head">
+                    <span>抠图边缘清理</span>
+                    <Info text="边缘收边：正值向内缩掉一圈毛边或白边，负值轻微向外扩张；去杂色边：消除半透明边缘残留的背景色光晕。" />
+                    <small>向内收边或消除残留的浅色 / 背景溢色边</small>
+                  </div>
+                  <div className="m02-dock-row">
+                    <div className="m02-dock-groups">
+                      <div className="m02-grp m02-grp-slider">
+                        <Slider
+                          label="边缘收边"
+                          min={-2}
+                          max={12}
+                          value={shrink}
+                          unit="px"
+                          onChange={setShrink}
+                        />
+                      </div>
+                      <span className="m02-v-div" aria-hidden="true" />
+                      <div className="m02-grp m02-grp-slider">
+                        <Slider
+                          label="去杂色边"
+                          min={0}
+                          max={100}
+                          value={decon}
+                          unit="%"
+                          onChange={setDecon}
+                        />
+                      </div>
+                    </div>
+                    <div className="m02-dock-actions">
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        disabled={stale || (!shrink && !decon && !remove.length)}
+                        onClick={() => run(edits, '正在应用边缘调整')}
+                      >
+                        应用边缘调整
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                <div className="m02-sub-divider" aria-hidden="true" />
+                <div className="m02-sub-section">
+                  <div className="m02-sub-head">
+                    <span>{hasShell ? '底影、描边与车面效果' : '底影与描边装饰'}</span>
+                    <small>叠加在抠图结果上的出图风格与外轮廓效果</small>
+                  </div>
+                  <EffectsPanel />
+                </div>
+              </fieldset>
+            )}
+          </div>
           {chooser && (
             <div className="fl-parts">
               {parts.map((p) => (
@@ -1358,6 +1855,15 @@ export function Artwork() {
           )}
         </fieldset>
       </section>
+      {guidedChoices && guidedChoices.parent === rev && guidedChoices.scope === imageIdentity &&
+        <GuidedMatteChoice items={guidedChoices.items}
+          onDismiss={() => setGuidedChoices(null)}
+          onChoose={item => run(async () => {
+            if (busy) return
+            await applyMatteRevision(item.artwork)
+            setGuidedChoices(null)
+            notify('已采用抠图结果，可撤销')
+          }, '正在应用所选抠图结果')} />}
     </div>
   )
 }

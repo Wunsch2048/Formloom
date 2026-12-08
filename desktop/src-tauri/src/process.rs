@@ -151,6 +151,19 @@ pub fn editor_is_authorized(data: &Path, path: &Path) -> Result<bool, String> {
     }))
 }
 
+pub fn working_copy_editor(data: &Path) -> Result<Option<String>, String> {
+    let Some(saved) = read_settings(data)?.working_copy_editor else { return Ok(None) };
+    if !editor_is_authorized(data, &saved.path)? {
+        return Ok(None);
+    }
+    let path = saved.path.to_str().ok_or("程序路径含无效字符")?;
+    Ok(Some(path.strip_prefix(r"\\?\").unwrap_or(path).to_owned()))
+}
+
+pub fn clear_working_copy_editor(data: &Path) -> Result<(), String> {
+    update_settings(data, |settings| settings.working_copy_editor = None)
+}
+
 fn pgs_directory(data: &Path) -> Result<Option<PathBuf>, Box<dyn Error>> {
     if std::env::var_os("FORMLOOM_DESKTOP_ISOLATE_PGS").is_some() {
         let isolated = data.join("pgs-isolated");

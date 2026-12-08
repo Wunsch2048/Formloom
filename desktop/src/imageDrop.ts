@@ -5,6 +5,20 @@ import { rasterizeSvg } from './markMedia'
 
 const extension = /\.(png|jpe?g|webp|bmp|svg)$/i
 
+function hasPngSignature(bytes: Uint8Array) {
+  return (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  )
+}
+
 export async function droppedImage(file: File) {
   if (!extension.test(file.name)) throw Error('请选择 PNG、JPG、WEBP 或 SVG 图片')
   if (/\.svg$/i.test(file.name))
@@ -15,8 +29,18 @@ export async function droppedImage(file: File) {
   try {
     if (Math.max(bitmap.width, bitmap.height) > 8192)
       throw Error('图像边长不能超过 8192 像素')
-    // Keep original PNG bytes and straight-alpha values. JPEG uses a local lossless PNG decode.
-    if (/\.png$/i.test(file.name)) return importPng(new Uint8Array(await file.arrayBuffer()))
+    // Keep original PNG bytes and straight-alpha values only when the file is truly a valid PNG.
+    // WebP/JPEG files saved with a .png extension (or non-standard PNG chunks) fall back to canvas re-encode.
+    if (/\.png$/i.test(file.name)) {
+      const raw = new Uint8Array(await file.arrayBuffer())
+      if (hasPngSignature(raw)) {
+        try {
+          return await importPng(raw)
+        } catch {
+          // Fall through to lossless canvas PNG re-encode below.
+        }
+      }
+    }
     const canvas = document.createElement('canvas')
     canvas.width = bitmap.width
     canvas.height = bitmap.height

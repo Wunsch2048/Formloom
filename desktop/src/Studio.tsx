@@ -1900,7 +1900,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                 }
               }}
               visible={completed && view !== '3d'} />}
-            <button
+            {!settings.simpleMode && <button
               className={'btn-secondary' + (!sourceEditor ? ' is-disabled-hint' : '')}
               aria-disabled={!sourceEditor}
               onClick={() => {
@@ -1912,7 +1912,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
               }}
             >
               进入编辑
-            </button>
+            </button>}
             {canAdopt ? (
               <>
                 <FuseButton
@@ -2240,7 +2240,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                       </span>}
                     </div>
                   )}
-                  {crop && !!face.asset_id && (
+                  {!app.settings.simpleMode && crop && !!face.asset_id && (
                     <div className="studio-inline">
                       {referenceSections.length > 1 && (
                         <SelectMenu className="text-input" aria-label="参考底图分区" value={referenceSection}
@@ -2419,9 +2419,9 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                 />
               </div>
             )}
-            {!project?.vehicle?.ordinal && !face.asset_id && (
+            {!settings.simpleMode && !project?.vehicle?.ordinal && !face.asset_id && (
               <button className="btn-secondary" onClick={() => go('02')}>
-                前往「抠图配色」去背
+                前往「抠图配色」去背景
               </button>
             )}
           </div>
@@ -2467,17 +2467,15 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
               >
                 仍留在当前页
               </button>
-              <button
+              {!settings.simpleMode && <button
                 type="button"
                 className="btn-primary"
                 onClick={() => {
-                  setIconWarn(null)
-                  void operation(removeFace)
-                  go('04')
+                  if (go('04')) setIconWarn(null)
                 }}
               >
                 前往车标字标
-              </button>
+              </button>}
             </div>
           </div>
         </div>,

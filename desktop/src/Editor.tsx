@@ -8,11 +8,12 @@ import { api, bytes, blobUrl, inHost, pickGroupSource } from './api'
 import { invoke } from '@tauri-apps/api/core'
 import { persist, recall, useApp, type EditorSaveOptions } from './store'
 import { Icon, Seg, Switch } from './ui'
-import { clamp, colorHex, ColorPanel, ContextMenu, EditorDock, editorChord, keys, ShortcutHelp, imagePixels, KEY_SHAPES, paletteOf,
+import { clamp, colorHex, ColorPanel, ContextMenu, EditorColorPicker, EditorDock, editorChord, keys, ShortcutHelp, imagePixels, KEY_SHAPES, paletteOf,
   referenceColors, relocateLayers, copyTransformTargets, rgbHex, samplePixel, snapGuides, ToolGlyph, tools, visibleSelection, visitLayers, MAX_CANVAS_ZOOM, MIN_CANVAS_ZOOM,
   useShapeVectors, VectorDefs, VectorLayers, VectorHover, FeatherDefs, wheelPixels, wheelSteps } from './editorTools'
-import type { DropMode, EditorKeyBindings, MenuAction, RGB, Tool } from './editorTools'
+import type { DropMode, EditorKeyBindings, EditorPicker, MenuAction, RGB, Tool } from './editorTools'
 import { ShapeBank, ShapePreview, shapeDragType } from './ShapeBank'
+import { getShapeZhName } from './shapeNamesZh'
 import { ColorClusterPanel, shiftRgbHsl } from './ColorClusterPanel'
 import type { Data } from './types'
 import {
@@ -108,6 +109,7 @@ const TREE_OVERSCAN = 8
 const numericProps = ['x','y','sx','sy','rot','skew'] as const
 type NumericProp = typeof numericProps[number]
 const scrubStep: Record<NumericProp,number> = {x:1,y:1,sx:.01,sy:.01,rot:.5,skew:.005}
+const transformLabel: Record<NumericProp,string> = {x:'水平位置',y:'垂直位置',sx:'水平缩放',sy:'垂直缩放',rot:'旋转角度',skew:'斜切'}
 
 function LayerSilhouette({node,catalog,vector,definition,soft}: {
   node:Layer;catalog:HitMap;vector?:string;definition?:string;soft?:string
@@ -178,6 +180,7 @@ function meshCatalog() {
 export function Editor() {
   const {
     notify,
+    go,
     editorRequest,
     recoverySession,
     pickLibraryGroups,
@@ -198,6 +201,8 @@ export function Editor() {
     [model, setModel] = useState<Frame>({ layers: [], selected: null }),
     [catalog, setCatalog] = useState<HitMap>({})
   const [draftCached, setDraftCached] = useState(true)
+  const [colorPicker,setColorPicker]=useState<EditorPicker|null>(null)
+  useLayoutEffect(()=>{setColorPicker(null)},[page,doc?.id])
   const [previewError, setPreviewError] = useState('')
   const [dirty, setDirty] = useState(false),
     [busy, setBusy] = useState(false),
@@ -232,6 +237,7 @@ export function Editor() {
   const [opacityMode, setOpacityMode] = useState<'scale' | 'uniform'>('scale')
   const [uniformGroupPreview, setUniformGroupPreview] = useState(false)
   const opacityScrub = useRef<{ start: Frame; max: number; changed: boolean } | null>(null)
+  const [colorPreview, setColorPreview] = useState<{ frame: Frame; hex: string } | null>(null)
   const [context,setContext]=useState<EditorMenu|null>(null)
   const [expandedHitList,setExpandedHitList]=useState(false)
   const [flyout,setFlyout]=useState<'help'|'zoom'|null>(null)
@@ -250,9 +256,49 @@ export function Editor() {
   const [tool,setTool]=useState<Tool>('select')
   const [blankDismissed, setBlankDismissed] = useState(false)
   const [librarySync, setLibrarySync] = useState({overwrite: false, save_as: false})
+  const [libraryFolders, setLibraryFolders] = useState<{ id: string; name: string }[]>([])
+  const [saveFolderId, setSaveFolderId] = useState<string>(() => recall<string>('editor.lastFolderId', ''))
+  useEffect(() => {
+    const onSaveShortcut = () => {
+      if (doc && !busy) setPublish(true)
+    }
+    window.addEventListener('formloom:editor-save', onSaveShortcut)
+    return () => window.removeEventListener('formloom:editor-save', onSaveShortcut)
+  }, [doc, busy])
+  useEffect(() => {
+    if (!publish) return
+    let live = true
+    void (async () => {
+      try {
+        let acct = (doc?.binding?.account as string | undefined) || ''
+        if (!acct) {
+          const accts = await api<Data[]>('/vinyl-library/accounts')
+          acct = String(accts[0]?.account || '0'.repeat(64))
+        }
+        const res = await api<{ folders: { id: string; name: string }[] }>(
+          '/vinyl-library/' + encodeURIComponent(acct) + '/folders',
+        )
+        if (!live) return
+        const list = res.folders || []
+        setLibraryFolders(list)
+        setSaveFolderId(cur => (cur && !list.some(f => f.id === cur) ? '' : cur))
+      } catch {
+        if (live) setLibraryFolders([])
+      }
+    })()
+    return () => { live = false }
+  }, [publish, doc?.binding?.account])
+  const [splitPieces, setSplitPieces] = useState<{
+    project: string
+    side: string
+    split: string
+    items: { section: string; label: string; asset_id: string }[]
+  } | null>(null)
+  const [splitLoading, setSplitLoading] = useState(false)
   useEffect(() => {
     setBlankDismissed(false)
   }, [doc?.id])
+  useEffect(() => { setSplitPieces(null) }, [project?.id, project?.revision])
   const [refTop,setRefTop]=useState(false)
   const [difference,setDifference]=useState(false)
   const [referencePose,setReferencePose]=useState({x:0,y:0,scale:1})
@@ -445,6 +491,17 @@ export function Editor() {
   const activeDetail = detailView && detail?.id === doc?.id && detail?.revision === doc?.revision &&
     detail?.layers === scopedLayers ? detail : null
   const chosenPaths=useMemo(()=>selections(model),[model.selected, model.extra])
+  const pickerOpen=!!colorPicker
+  const previewTargets=useMemo(()=>{
+    const targets=new Set<Layer>()
+    if(pickerOpen&&chosenPaths.length)visitLayers(model.layers,(node,path)=>{
+      if(node.type==='group'||node.is_mask||lockedPath(model.layers,path)||!chosenPaths.some(p=>covers(p,path)))return
+      if(!replaceColor||colorHex(node.color)===replaceColor)targets.add(node)
+    })
+    return targets
+  },[pickerOpen,model.layers,chosenPaths,replaceColor])
+  const canvasTint=page==='06'&&colorPreview?.frame===model&&previewTargets.size
+    ?{hex:colorPreview.hex,layers:previewTargets}:undefined
   const selectedKeys=useMemo(()=>new Set(chosenPaths.map(path=>path.join('.'))),[chosenPaths])
   const treeLayers = liveGeometry&&!sweeping ? stableLayers : model.layers
   const matchingLayers = flagSweep.current?.before.layers ?? treeLayers
@@ -473,17 +530,6 @@ export function Editor() {
   },[treeLayers,matchingLayers,hasFilter,filterMode,needle,fold,filterClosed])
   const treeStart=Math.min(Math.max(0,treeRows.length-1),Math.max(0,Math.floor(treeViewport.top/TREE_ROW_HEIGHT)-TREE_OVERSCAN))
   const treeEnd=Math.min(treeRows.length,Math.ceil((treeViewport.top+treeViewport.height)/TREE_ROW_HEIGHT)+TREE_OVERSCAN)
-  const [flashPulse, setFlashPulse] = useState<{ paths: Path[]; seq: number } | null>(null)
-  const selectionSignature = chosenPaths.map(p => p.join('.')).join(',')
-  useEffect(() => {
-    if (!chosenPaths.length || liveGeometry) {
-      setFlashPulse(null)
-      return
-    }
-    setFlashPulse(prev => ({ paths: chosenPaths, seq: (prev?.seq ?? 0) + 1 }))
-    const timer = window.setTimeout(() => setFlashPulse(null), 1050)
-    return () => window.clearTimeout(timer)
-  }, [selectionSignature, doc?.id])
   const selectionPalette=useMemo(()=>!chosenPaths.length || leaf && chosenPaths.length===1 ? [] :
     paletteOf(stableLayers,chosenPaths),[stableLayers,chosenPaths,leaf])
   const documentPalette=useMemo(()=>paletteOf(model.layers).slice(0,24),[liveGeometry ? null : model.layers])
@@ -619,6 +665,75 @@ export function Editor() {
     const query = new URLSearchParams({ face: source.side, section: source.section, asset_id: source.asset_id })
     return checkedReference('/projects/' + source.project + '/vehicle-split/' +
       source.split + '/reference.png?' + query)
+  }
+  const splitEligibleFaces = useMemo(() => {
+    if (!project?.vehicle?.ordinal || !project.faces) return [] as string[]
+    return Object.entries(project.faces)
+      .filter(([, f]) => Boolean((f as Data)?.asset_id))
+      .map(([k]) => k)
+  }, [project?.id, project?.revision, project?.vehicle?.ordinal, project?.faces])
+  const splitSectionLabel = (section: string) =>
+    section === 'Top' ? '共享顶部' : /glass/i.test(section) ? '车窗' : '车漆主面'
+  async function loadProjectSplitPieces(targetSide?: string) {
+    if (!project?.id || !project.vehicle?.ordinal || splitLoading) return
+    const chosenSide = targetSide || splitEligibleFaces[0]
+    if (!chosenSide) {
+      notify('请先在 02/03 为当前工程车面导入立绘')
+      return
+    }
+    setSplitLoading(true)
+    try {
+      const fresh = await api<Data>('/projects/' + project.id)
+      const faceData = fresh.faces?.[chosenSide]
+      if (!faceData?.asset_id) throw Error('当前车面尚未载入立绘')
+      const bodyBudget = Math.max(3, Math.min(3000, Number(faceData.budget) || 2500))
+      let plan: Data
+      try {
+        plan = await api<Data>('/projects/' + fresh.id + '/vehicle-split', {
+          revision: fresh.revision,
+          face: chosenSide,
+          cross_window: true,
+          budgets: {
+            [chosenSide === 'left' ? 'Left' : chosenSide === 'right' ? 'Right' : chosenSide === 'front' ? 'Front' : chosenSide === 'rear' ? 'Rear' : 'Top']: {
+              capacity: bodyBudget,
+              mode: 'color',
+            },
+          },
+        })
+      } catch {
+        plan = await api<Data>('/projects/' + fresh.id + '/vehicle-split', {
+          revision: fresh.revision,
+          face: chosenSide,
+          cross_window: false,
+          budgets: {},
+        })
+      }
+      const items = Object.entries((plan.sections || {}) as Record<string, Data>)
+        .filter(([, spec]) => Boolean(spec?.asset_id) && spec?.state !== 'empty')
+        .map(([section, spec]) => ({
+          section,
+          label: splitSectionLabel(section),
+          asset_id: String(spec.asset_id),
+        }))
+      if (!items.length) throw Error('当前摆位没有可用的车壳裁切分片，请先在 03 调整摆位')
+      setSplitPieces({ project: fresh.id, side: chosenSide, split: String(plan.id), items })
+      if (items.length === 1) {
+        selectSource({
+          kind: 'split_reference',
+          project: fresh.id,
+          side: chosenSide,
+          split: String(plan.id),
+          section: items[0].section,
+          asset_id: items[0].asset_id,
+        })
+      } else {
+        notify(`已生成 ${items.length} 个车壳裁切分片，点击下方分区即可导入作参考底图`)
+      }
+    } catch (e) {
+      notify(message(e))
+    } finally {
+      setSplitLoading(false)
+    }
   }
   async function splitDestination(source: Data) {
     const image = await loadSplitReference(source)
@@ -1350,22 +1465,46 @@ export function Editor() {
     const hex=colorHex(color)
     setRecentColors(old=>[hex,...old.filter(value=>value!==hex)].slice(0,16))
   }
+  function paintLayersColor(base: Frame, color: RGB, matchReplace: string | null) {
+    const hex = colorHex(color)
+    const paths = selections(base)
+    if (!paths.length) return null
+    const nodes = structuredClone(base.layers)
+    let edited = false
+    visitLayers(nodes, (node, path) => {
+      if (node.type === 'group' || node.is_mask || lockedPath(nodes, path) || !paths.some(p => covers(p, path))) return
+      if (matchReplace && colorHex(node.color) !== matchReplace) return
+      if (colorHex(node.color) === hex) return
+      node.color = [...color]
+      edited = true
+    })
+    return edited ? { ...base, layers: nodes } : null
+  }
+  function previewColor(color: RGB | null) {
+    if (!color) {
+      setColorPreview(null)
+      return
+    }
+    if (busy || actionLock.current || liveGeometry || frame.current!==model) return
+    const hex=colorHex(color)
+    setColorPreview(previous=>{
+      if(previous?.frame===model&&previous.hex===hex)return previous
+      for(const node of previewTargets){
+        if(colorHex(node.color)!==hex)return {frame:model,hex}
+      }
+      return null
+    })
+  }
   function applyColor(color:RGB) {
     applyPenColor(color)
     const hex=colorHex(color)
     const base=frame.current
-    const paths=selections(base)
-    if(!paths.length)return
-    const nodes=structuredClone(base.layers)
-    let edited=false
-    visitLayers(nodes,(node,path)=>{
-      if(node.type==='group'||node.is_mask||lockedPath(nodes,path)||!paths.some(p=>covers(p,path)))return
-      if(replaceColor && colorHex(node.color)!==replaceColor)return
-      if(colorHex(node.color)===hex)return
-      node.color=[...color];edited=true
-    })
-    if(edited) {
-      change({...base,layers:nodes})
+    setColorPreview(null)
+    if(actionLock.current)return
+    const next=paintLayersColor(base, color, replaceColor)
+    if(next) {
+      if(canvasTint)setPreviewHold(true)
+      change(next, base)
       if(replaceColor)setReplaceColor(hex)
     }
   }
@@ -1491,7 +1630,7 @@ export function Editor() {
     })
     if(count){
       change({...base,layers:nodes})
-      notify(`已批量相对调色 · ${count} 层（可 Ctrl+Z 撤销）`)
+      notify(`已批量相对调色 · ${count} 层（可 ${shortcutLabel(keys.undo)} 撤销）`)
     }
   }
   function deleteSpecificLayer(path:Path) {
@@ -1502,7 +1641,7 @@ export function Editor() {
     list.splice(i,1);reindex(list)
     setHovered(null);closeContext()
     change({layers:nodes,selected:null})
-    notify('已删除命中图层（可 Ctrl+Z 撤销）')
+    notify(`已删除命中图层（可 ${shortcutLabel(keys.undo)} 撤销）`)
   }
   function isolateSelected() {
     if(isolation){setIsolation(null);return}
@@ -1837,11 +1976,12 @@ export function Editor() {
   const keyFn = useRef<(e: KeyboardEvent) => void>(() => {})
   keyFn.current = (e) => {
     const target=e.target as HTMLElement
-    if(target.closest('input,textarea,select,[role=combobox],[contenteditable=true]')||busy||pending||publish||
-      scrub.current||flagSweep.current||document.querySelector('[aria-modal=true]'))return
     const k=e.key.toLowerCase(),ctrl=e.ctrlKey||e.metaKey
+    const pickerUndo=ctrl&&(k==='z'||k==='y')&&!!target.closest('.ed-hsv-popup')
+    if(!pickerUndo&&target.closest('input,textarea,select,[role=combobox],[contenteditable=true]')||busy||pending||publish||
+      scrub.current||flagSweep.current||document.querySelector('[aria-modal=true]'))return
     if((k==='?'||e.code==='Slash'&&e.shiftKey)&&!ctrl&&!e.altKey){e.preventDefault();setFlyout(old=>old==='help'?null:'help');return}
-    if(target.closest('.ed-popup'))return
+    if(!pickerUndo&&target.closest('.ed-popup'))return
     const chord=editorChord(e)
     const remapped=Object.keys(bindings).find(key=>bindings[key]===chord)
     if(remapped || bindings[chord]){
@@ -2750,10 +2890,11 @@ export function Editor() {
         revision: saved.revision,
         name: name.trim(),
         mode,
-        write_to_game: librarySync[mode],
+        write_to_game: doc?.source_kind === 'vinyl_library' ? librarySync[mode] : false,
+        folder_id: saveFolderId || null,
       })
       await refreshAfterWrite(saved.id)
-      const actionLabel = mode === 'overwrite' ? '已覆盖原贴图' : '已另存为新贴图'
+      const actionLabel = doc?.source_kind === 'vinyl_library' && mode === 'overwrite' ? '已覆盖原贴图' : '已存入贴图库'
       const gameLabel = res.in_game ? '（已同步写入游戏存档）' : '（已保存到本地贴图库）'
       notify(`${actionLabel}「${res.name || name.trim()}」· ${res.layers ?? deliveryCount} 层${gameLabel}`)
     })
@@ -2938,10 +3079,26 @@ export function Editor() {
     fallback={id=>silhouette(catalog,id)}/>,[vectorPrefix,vectorIds,vectors,catalog])
   const insertJobs=jobs.filter(job=>job.kind==='mark' && !!(job.row.result?.layers) && job.row.status==='complete')
   const hoveredRows=hovered&&!liveGeometry ? rows.filter(row=>covers(hovered,row.path)) : []
-  const flashRows=flashPulse&&!liveGeometry ? rows.filter(row=>flashPulse.paths.some(p=>covers(p,row.path))) : []
+  const flashRows=useMemo(()=>{
+    if(page!=='06'||seeReferenceOnly||liveGeometry||!selectedKeys.size)return []
+    return scopedRows.filter(row=>{
+      // Later erase masks cut the selected ink even when the mask row itself isn't selected.
+      if(row.node.is_mask)return true
+      let key=''
+      return row.path.some(index=>{
+        key=key ? key+'.'+index : String(index)
+        return selectedKeys.has(key)
+      })
+    }).map(row=>{
+      // Keep faint ink locatable. Native coverage still preserves soft edges and holes.
+      const alpha=row.node.alpha??255
+      return !row.node.is_mask&&alpha>0&&alpha<128 ? {...row,node:{...row.node,alpha:128}} : row
+    })
+  },[page,seeReferenceOnly,liveGeometry,selectedKeys,scopedRows])
   const treeBody=useMemo(()=>tree(),[treeRows,treeStart,treeEnd,selectedKeys,catalog,rename,groupScope,busy,dropMark,sweeping])
+  function shortcutLabel(key:string) {return bindings[key]||key}
   function viewToggle(label:string,path:string,on:boolean,action:()=>void,disabled=false,shortcut?:string) {
-    return <button type="button" aria-label={label} aria-pressed={on} data-tooltip={shortcut?label+" · "+shortcut:label}
+    return <button type="button" aria-label={label} aria-pressed={on} data-tooltip={shortcut?label+" · "+shortcutLabel(shortcut):label}
       disabled={disabled} onClick={action}><ToolGlyph path={path}/></button>
   }
   function importLocal(insert:boolean) {
@@ -2953,7 +3110,17 @@ export function Editor() {
   }
   const titleOf=(field:'hidden'|'locked')=>field==='hidden'?(n?.hidden?'显示':'隐藏'):(n?.locked?'解锁':'锁定')
   const transformLocked=!model.selected||lockedPath(model.layers,model.selected)
-  const action=(label:string,run:()=>void,shortcut?:string,disabled=false):MenuAction=>({label,run,shortcut,disabled})
+  const pickerVisible=page==='06'&&!focusMode&&colorPicker?.document===(doc?.id??null)
+  const pickedPaths=n?selections(model):[]
+  const layerColor=replaceColor?rgbHex(replaceColor):leaf?n.color:pen
+  function toggleColorPicker(trigger:HTMLButtonElement) {
+    const rect=trigger.getBoundingClientRect()
+    setColorPicker(pickerVisible?null:{document:doc?.id??null,pinned:false,
+      boundary:trigger.closest<HTMLElement>('#page-m06'),
+      anchor:{x:rect.left-8,y:rect.top,fromRight:true,trigger}})
+  }
+  const action=(label:string,run:()=>void,shortcut?:string,disabled=false):MenuAction=>
+    ({label,run,shortcut:shortcut&&shortcutLabel(shortcut),disabled})
   const canvasMenu:MenuAction[][]=[
     [action('粘贴',pasteLayers,keys.paste,!clipboard.current.length),action('插入图组',()=>setInsertMenu(true),undefined,!doc)],
     [action('适应画布',fitCanvas,keys.fit),action('重置缩放',fitCanvas,keys.reset)],
@@ -2967,7 +3134,7 @@ export function Editor() {
       action('下移一层',()=>raise('down'),keys.down,transformLocked),action('移至底层',()=>raise('bottom'),keys.bottom,transformLocked)],
     [action('编组',()=>groupSelection(false),keys.group,transformLocked),
       action('解组',()=>groupSelection(true),keys.ungroup,transformLocked||n?.type!=='group'),
-      action('聚焦到选中图层',focusSelection,undefined,!bound),
+      action('聚焦到选中图层',focusSelection,keys.focus,!bound),
       action(isolation?'退出隔离':'隔离编辑',isolateSelected,undefined,!n&&!isolation),
       action('选中同色层',selectColor,undefined,!n||!leaf&&!replaceColor)],
     [action('水平翻转',()=>reflect('x'),keys.flipH,transformLocked),action('垂直翻转',()=>reflect('y'),keys.flipV,transformLocked),
@@ -3045,7 +3212,7 @@ export function Editor() {
         <div className="stage-toolbar ed-doc-toolbar">
           <div className="fl-ed-actions">
             <button type="button" className="btn-secondary ed-focus-button" aria-pressed={focusMode}
-              aria-label="专注绘图" data-tooltip={'专注绘图 · '+keys.focusMode} onClick={()=>setFocusMode(value=>!value)}>
+              aria-label="专注绘图" data-tooltip={'专注绘图 · '+shortcutLabel(keys.focusMode)} onClick={()=>setFocusMode(value=>!value)}>
               <ToolGlyph path={focusMode?'M3 4h18v16H3zM8 4v16m8-16v16':'M3 4h18v16H3zM7 8h10v8H7z'}/>
             </button>
             <Button disabled={busy} onClick={()=>selectSource(emptySource)}>新建</Button>
@@ -3059,9 +3226,10 @@ export function Editor() {
             <Button disabled={!doc||busy} onClick={()=>setInsertMenu(true)}>插入图组</Button>
             <Button
               disabled={busy}
-              onClick={openLibrarySaves}
+              data-tooltip="前往贴图库管理已保存贴图"
+              onClick={() => go('library')}
             >
-              保存列表
+              贴图库
             </Button>
             <Button
               disabled={!doc || busy}
@@ -3078,8 +3246,8 @@ export function Editor() {
             >
               删除工程
             </Button>
-            <Button data-tooltip={"撤销 · "+keys.undo} disabled={busy||!past.current.length} onClick={()=>travel(true)}>撤销</Button>
-            <Button data-tooltip={"重做 · "+keys.redo} disabled={busy||!future.current.length} onClick={()=>travel(false)}>重做</Button>
+            <Button data-tooltip={"撤销 · "+shortcutLabel(keys.undo)} disabled={busy||!past.current.length} onClick={()=>travel(true)}>撤销</Button>
+            <Button data-tooltip={"重做 · "+shortcutLabel(keys.redo)} disabled={busy||!future.current.length} onClick={()=>travel(false)}>重做</Button>
           </div>
           <div className="fl-ed-actions">
             <span className="dot-num ed-layer-cap" aria-label="已用图层与上限">{count} / {limit}</span>
@@ -3095,6 +3263,11 @@ export function Editor() {
                 <Button onClick={() => importLocal(false)}>打开本地图组</Button>
                 <Button onClick={() => pickLibraryGroups()}>从贴图库载入</Button>
                 <Button onClick={() => refInput.current?.click()}>导入参考底图</Button>
+                {splitEligibleFaces.length > 0 && (
+                  <Button disabled={splitLoading} onClick={() => void loadProjectSplitPieces()}>
+                    {splitLoading ? '裁切分片中…' : '导入车壳裁切底图'}
+                  </Button>
+                )}
                 <Button onClick={() => { setBlankDismissed(true); setTool('draw'); svg.current?.focus() }}>空白绘制</Button>
               </div>
             </div>
@@ -3151,27 +3324,29 @@ export function Editor() {
               {(seeReferenceOnly || !refTop&&!difference) && referenceImage}
               {vectorDefs}
               {featherDefs}
+              {canvasTint&&!featherColors.includes(canvasTint.hex.slice(1))&&
+                <FeatherDefs prefix={vectorPrefix} colors={[canvasTint.hex.slice(1)]}/>}
               <defs>
                 {baseRect&&detailRect&&<clipPath id={vectorPrefix+'-detail-hole'}>
                   <path d={rectPath(baseRect)+rectPath(detailRect)} clipRule="evenodd"/>
                 </clipPath>}
               </defs>
-              {!seeReferenceOnly&&(previewHold||uniformGroupPreview)&&<g data-editor-live="" pointerEvents="none" transform={worldTransform}>
+              {!seeReferenceOnly&&(previewHold||uniformGroupPreview||canvasTint)&&<g data-editor-live="" pointerEvents="none" transform={worldTransform}>
                 {!isolation&&<g opacity={groupScope?0.23:1}>
                   <VectorLayers rows={rows} shapes={vectors} prefix={vectorPrefix} scope="full" area={worldArea} registered={registered}
-                    stationaryBase={uniformGroupPreview?undefined:stationaryBase} stationaryArea={worldRect(stationaryCanvas??renderCanvas)} changing={movingPaths}
-                    uniformGroup={uniformGroupPreview}/>
+                    stationaryBase={uniformGroupPreview||canvasTint?undefined:stationaryBase} stationaryArea={worldRect(stationaryCanvas??renderCanvas)} changing={movingPaths}
+                    uniformGroup={uniformGroupPreview} tint={canvasTint}/>
                 </g>}
                 {(groupScope||isolation)&&<VectorLayers rows={scopedRows} shapes={vectors} prefix={vectorPrefix}
-                  scope="selection" area={worldArea} registered={registered} uniformGroup={uniformGroupPreview}/>}
+                  scope="selection" area={worldArea} registered={registered} uniformGroup={uniformGroupPreview} tint={canvasTint}/>}
               </g>}
-              {!seeReferenceOnly&&!previewHold&&!uniformGroupPreview&&!isolation&&preview&&<image href={preview.url} {...previewRect(preview.view)}
+              {!seeReferenceOnly&&!previewHold&&!uniformGroupPreview&&!canvasTint&&!isolation&&preview&&<image href={preview.url} {...previewRect(preview.view)}
                 preserveAspectRatio="none" pointerEvents="none" opacity={groupScope?0.23:1}
                 clipPath={detailRect&&!groupScope?'url(#'+vectorPrefix+'-detail-hole)':undefined}/>}
-              {!seeReferenceOnly&&!previewHold&&!uniformGroupPreview&&scopePreview&&(groupScope||isolation)&&<image href={scopePreview.url}
+              {!seeReferenceOnly&&!previewHold&&!uniformGroupPreview&&!canvasTint&&scopePreview&&(groupScope||isolation)&&<image href={scopePreview.url}
                 {...previewRect(scopePreview.view)} preserveAspectRatio="none" pointerEvents="none"
                 clipPath={detailRect?'url(#'+vectorPrefix+'-detail-hole)':undefined}/>}
-              {!seeReferenceOnly&&!previewHold&&!uniformGroupPreview&&activeDetail&&detailRect&&
+              {!seeReferenceOnly&&!previewHold&&!uniformGroupPreview&&!canvasTint&&activeDetail&&detailRect&&
                 <image data-editor-detail="" href={activeDetail.url} {...detailRect}
                   preserveAspectRatio="none" pointerEvents="none"/>}
               {!seeReferenceOnly&&(refTop||difference)&&referenceImage}
@@ -3183,9 +3358,14 @@ export function Editor() {
                     {sym&&<use href={'#'+vectorPrefix+'-path-'+word}/>}
                   </g>
                 </g>}
-              {!seeReferenceOnly&&flashPulse&&flashRows.length>0&&<g key={'flash-'+flashPulse.seq} className="ed-layer-flash" transform={worldTransform} pointerEvents="none">
-                {flashRows.map(row=><use key={row.path.join('.')} href={'#'+vectorPrefix+'-path-'+row.node.type}
-                  transform={row.pose.toString()} className="ed-flash-shape" vectorEffect="non-scaling-stroke"/>)}
+              {flashRows.length>0&&<g transform={worldTransform} pointerEvents="none" aria-hidden="true">
+                <defs><mask id={vectorPrefix+'-flash'} maskUnits="userSpaceOnUse" {...worldArea} style={{maskType:'alpha'}}>
+                  <VectorLayers rows={flashRows} shapes={vectors} prefix={vectorPrefix} scope="flash" area={worldArea} registered={registered}/>
+                  {flashRows.filter(row=>row.node.is_mask&&selectedKeys.has(row.path.join('.'))).map(row=>
+                    <use key={row.path.join('.')} href={'#'+vectorPrefix+'-path-'+row.node.type} transform={row.pose.toString()}
+                      mask={vectors[row.node.type]?.coverage?'url(#'+vectorPrefix+'-soft-'+row.node.type+')':undefined}/>)}
+                </mask></defs>
+                <rect {...worldArea} className="ed-layer-flash" mask={'url(#'+vectorPrefix+'-flash)'}/>
               </g>}
               {!seeReferenceOnly&&hoveredRows.length>0&&<g transform={worldTransform} pointerEvents="none">
                 <VectorHover rows={hoveredRows} prefix={vectorPrefix} area={worldArea}/>
@@ -3278,7 +3458,8 @@ export function Editor() {
                     className={'ed-hotbar-btn' + (isAct ? ' active' : '')}
                     disabled={busy}
                     aria-pressed={isAct}
-                    data-tooltip={`图元 #${id} · 快捷键 ${idx + 1}`}
+                    aria-label={`${getShapeZhName(id)} (${idx + 1})`}
+                    data-tooltip={`${getShapeZhName(id)} (${idx + 1})`}
                     onClick={() => chooseShape(id)}
                   >
                     <ShapePreview id={id} vector={vec} visible={page==='06'}
@@ -3294,7 +3475,7 @@ export function Editor() {
               aria-expanded={flyout==='help'} data-tooltip={'快捷键速查 · '+keys.help} onClick={()=>toggleFlyout('help')}>
               <ToolGlyph path="M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20Zm-3-13a3 3 0 1 1 4.6 2.6c-1.1.7-1.6 1.1-1.6 2.4m0 3.5h.01"/>
             </button>} views={<>
-            {viewToggle('网格吸附','M4 4h16v16H4zM4 12h16M12 4v16',grid,()=>setGrid(!grid))}
+            {viewToggle('网格吸附','M4 4h16v16H4zM4 12h16M12 4v16',grid,()=>setGrid(!grid),false,'开启后先拖图层，再按 Shift')}
             {viewToggle('对称中轴','M12 2v20M9 6l-6 6 6 6m6-12 6 6-6 6',sym,()=>setSym(!sym))}
             {viewToggle('底图置顶半透明','M4 9h16v11H4zM12 2v9m-4-5 4-4 4 4',refTop&&refShown,()=>{setRefTop(!(refTop&&refShown));setReferenceVisible(true)},!refPic)}
             {viewToggle('透视原图 (按住 \\ 瞬切)','M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Zm10-3a3 3 0 1 0 0 6 3 3 0 0 0 0-6Z',stickyPeek,()=>setStickyPeek(!stickyPeek),!refPic)}
@@ -3356,6 +3537,12 @@ export function Editor() {
           <section className="ctrl-card ed-compact-card">
             <div className="ed-reference-actions">
               <Button onClick={()=>refInput.current?.click()}>导入底图</Button>
+              {splitEligibleFaces.length > 0 && (
+                <Button disabled={busy || splitLoading} data-tooltip="拉取当前工程的车壳拼接裁切分片（车漆/车窗/车顶）作为手绘参考底图"
+                  onClick={() => void loadProjectSplitPieces()}>
+                  {splitLoading ? '裁切中…' : '车壳裁切分片'}
+                </Button>
+              )}
               <Button disabled={!refPic} onClick={()=>{setReferencePose({x:0,y:0,scale:1});touchReference()}}>重置对位</Button>
               <Button disabled={!refPic} onClick={()=>{
                 referenceTicket.current++
@@ -3366,6 +3553,29 @@ export function Editor() {
                 touchReference()
               }}>移除</Button>
             </div>
+            {splitPieces && splitPieces.items.length > 0 && (
+              <div className="ed-reference-actions" role="group" aria-label="车壳裁切分片参考底图">
+                {splitPieces.items.map((item) => (
+                  <Button
+                    key={item.section}
+                    disabled={busy}
+                    data-tooltip={`载入「${item.label}」裁切分片作为参考底图`}
+                    onClick={() =>
+                      selectSource({
+                        kind: 'split_reference',
+                        project: splitPieces.project,
+                        side: splitPieces.side,
+                        split: splitPieces.split,
+                        section: item.section,
+                        asset_id: item.asset_id,
+                      })
+                    }
+                  >
+                    载入 · {item.label}
+                  </Button>
+                ))}
+              </div>
+            )}
             <div className="ed-reference-opacity">
               <label className="ed-range-label">透明度
                 <Range aria-label="参考底图透明度" disabled={!refPic} min="0" max="100" value={refAlpha}
@@ -3377,7 +3587,7 @@ export function Editor() {
           </section>
           <section className="ctrl-card ed-compact-card ed-default-pen">
             <span className="ctrl-label">落笔默认色</span>
-            <ColorPanel value={pen} apply={applyPenColor} replace={null}
+            <ColorPanel value={pen} apply={applyPenColor} replace={null} pickerOpen={pickerVisible} togglePicker={toggleColorPicker}
               screen={()=>screenPicker(applyPenColor)} palettes={paintPalettes}/>
           </section>
           {doc && (
@@ -3398,9 +3608,9 @@ export function Editor() {
             <div className="ed-compact-align" aria-label="对齐与镜像">
               {alignments.map(([dir,name,key,path])=><button type="button" className="ed-icon-action" key={dir}
                 aria-label={name} data-tooltip={name+' · Alt+'+key.toUpperCase()} onClick={()=>align(dir)}><ToolGlyph path={path}/></button>)}
-              <button type="button" className="ed-icon-action" aria-label="水平翻转" data-tooltip={'水平翻转 · '+keys.flipH}
+                <button type="button" className="ed-icon-action" aria-label="水平翻转" data-tooltip={'水平翻转 · '+(bindings[keys.flipH]||keys.flipH)}
                 onClick={()=>reflect('x')}><ToolGlyph path="M12 3v18M9 6l-6 12h6zm6 0 6 12h-6z"/></button>
-              <button type="button" className="ed-icon-action" aria-label="垂直翻转" data-tooltip={'垂直翻转 · '+keys.flipV}
+              <button type="button" className="ed-icon-action" aria-label="垂直翻转" data-tooltip={'垂直翻转 · '+(bindings[keys.flipV]||keys.flipV)}
                 onClick={()=>reflect('y')}><ToolGlyph path="M3 12h18M6 9l12-6v6zm0 6 12 6v-6z"/></button>
               <button type="button" className="ed-icon-action" aria-label="镜像复制" data-tooltip={'镜像复制 · '+keys.mirror}
                 onClick={()=>duplicate(true)}><ToolGlyph path="M12 3v18M3 7h6v10H3zm12 0h6v10h-6z"/></button>
@@ -3424,7 +3634,8 @@ export function Editor() {
               </button>
             </div>
             <div className="prop-2col">
-              {numericProps.filter(k=>!compactTransform||k==='x'||k==='y'||k==='rot').map(k=><label key={(model.selected??[]).join('.')+k} className="prop-field">
+              {numericProps.filter(k=>!compactTransform||k==='x'||k==='y'||k==='rot').map(k=><label key={(model.selected??[]).join('.')+k} className="prop-field"
+                data-tooltip={transformLabel[k]+' · 拖动标签或输入数值'}>
                 <span className="ed-scrub-label" data-prop={k} onClick={event=>event.preventDefault()}
                   onPointerDown={event=>scrubDown(event,k)} onPointerMove={scrubMove}
                   onPointerUp={scrubFinish} onPointerCancel={scrubFinish} onLostPointerCapture={scrubFinish}>{k.toUpperCase()}</span>
@@ -3435,7 +3646,7 @@ export function Editor() {
           </fieldset>
           <fieldset className="ctrl-card ed-compact-card" disabled={transformLocked||busy}>
             <span className="ctrl-label">外观与填充</span>
-            <ColorPanel value={replaceColor?rgbHex(replaceColor):leaf?n.color:pen} opacity={activeAlpha}
+            <ColorPanel value={layerColor} opacity={activeAlpha} pickerOpen={pickerVisible} togglePicker={toggleColorPicker}
               apply={applyColor} replace={replaceColor} setReplace={setReplaceColor} screen={screenPicker}
               palettes={[{title:'选区色板',colors:selectionPalette,selection:true},...paintPalettes]}/>
             <div className="ed-opacity-block">
@@ -3526,6 +3737,11 @@ export function Editor() {
           </div>}
         </div>
       </div>,document.body)}
+      {pickerVisible&&colorPicker&&<EditorColorPicker picker={colorPicker} setPicker={setColorPicker}
+        target={pickedPaths.length?pickedPaths.map(path=>path.join('.')).join('/'):'pen'}
+        label={pickedPaths.length>1?`所选 ${pickedPaths.length} 层`:n?'所选图层':'落笔默认色'}
+        value={n?layerColor:pen} apply={n?applyColor:applyPenColor} onPreview={n?previewColor:undefined}
+        disabled={busy||!!n&&transformLocked}/>}
       {context&&page==='06'&&<ContextMenu anchor={context.anchor}
         label={context.kind==='layer'?'图层操作':'画布操作'} close={closeContext}
         groups={context.kind==='picking'?[]:context.kind==='layer'?layerMenu:canvasMenu}
@@ -3653,26 +3869,61 @@ export function Editor() {
                     {nameError || revisionError || layerError || '名称须为 1–11 个 UTF-16 单元'}
                   </div>
                 )}
-                {doc?.source_kind === 'vinyl_library' && doc.binding?.slot && (
+                {doc && (
                   <div className="ctrl-card" style={{ display: 'grid', gap: 8, padding: '10px 12px' }}>
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                      <strong className="ctrl-label">保存到贴图库 / 游戏</strong>
-                      <span className="section-meta">
-                        原贴图：{doc.binding.name || doc.binding.slot}（{doc.binding.in_game ? '在游戏存档内' : '本地归档'}）
-                      </span>
+                      <strong className="ctrl-label">
+                        {doc.source_kind === 'vinyl_library' && doc.binding?.slot ? '保存到贴图库 / 游戏' : '直接存入贴图库'}
+                      </strong>
+                      {doc.source_kind === 'vinyl_library' && doc.binding?.slot && (
+                        <span className="section-meta">
+                          原贴图：{doc.binding.name || doc.binding.slot}（{doc.binding.in_game ? '在游戏存档内' : '本地归档'}）
+                        </span>
+                      )}
                     </div>
-                    {(['overwrite', 'save_as'] as const).map(mode => {
-                      const action = mode === 'overwrite' ? '覆盖原贴图' : '另存为新贴图'
-                      return <div key={mode} className="fl-ed-library-action">
-                        <button type="button" className={mode === 'overwrite' ? 'btn-primary' : 'btn-secondary'}
-                          disabled={deliveryDisabled} onClick={() => void saveToLibrary(mode)}>{action}</button>
-                        <label className="section-meta" title="写入前需先退出游戏">
-                          同步到游戏
-                          <Switch label={action + '时同步到游戏'} checked={librarySync[mode]} disabled={busy}
-                            onChange={checked => setLibrarySync(prev => ({...prev, [mode]: checked}))} />
-                        </label>
+                    {libraryFolders.length > 0 && (
+                      <label className="fl-ed-export-format">
+                        <span className="section-meta">存入文件夹</span>
+                        <SelectMenu
+                          aria-label="存入文件夹"
+                          value={saveFolderId}
+                          disabled={busy}
+                          onValueChange={(next) => {
+                            setSaveFolderId(next)
+                            persist('editor.lastFolderId', next)
+                          }}
+                        >
+                          <Choice value="">不归入文件夹（根目录）</Choice>
+                          {libraryFolders.map(f => <Choice key={f.id} value={f.id}>{f.name}</Choice>)}
+                        </SelectMenu>
+                      </label>
+                    )}
+                    {doc.source_kind === 'vinyl_library' && doc.binding?.slot ? (
+                      (['overwrite', 'save_as'] as const).map(mode => {
+                        const action = mode === 'overwrite' ? '覆盖原贴图' : '另存为新贴图'
+                        return <div key={mode} className="fl-ed-library-action">
+                          <button type="button" className={mode === 'overwrite' ? 'btn-primary' : 'btn-secondary'}
+                            disabled={deliveryDisabled} onClick={() => void saveToLibrary(mode)}>{action}</button>
+                          <label className="section-meta" title="写入前需先退出游戏">
+                            同步到游戏
+                            <Switch label={action + '时同步到游戏'} checked={librarySync[mode]} disabled={busy}
+                              onChange={checked => setLibrarySync(prev => ({...prev, [mode]: checked}))} />
+                          </label>
+                        </div>
+                      })
+                    ) : (
+                      <div className="fl-ed-library-action">
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          disabled={deliveryDisabled}
+                          onClick={() => void saveToLibrary('save_as')}
+                        >
+                          存入贴图库
+                        </button>
+                        <span className="section-meta">保存后可在贴图库统一管理或写入游戏</span>
                       </div>
-                    })}
+                    )}
                   </div>
                 )}
                 <div className="fl-ed-actions">

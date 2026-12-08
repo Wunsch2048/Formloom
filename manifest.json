@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "repo": "Wunsch2048/Formloom",
-  "updated_at": "2026-12-07T16:18:12+08:00",
-  "version": "1.7.2",
+  "updated_at": "2026-12-09T02:55:00+08:00",
+  "version": "1.10.1",
   "core_overrides": [
     "service/deps/dsh/_vinyl_gen/out/geometric-v2-20261128/execution-review/review.py",
     "service/deps/dsh/_vinyl_gen/out/module-c-arbitration-20261128/engine/FROZEN-V2.json"
@@ -52,38 +52,36 @@
     },
     "app-core": {
       "id": "app-core",
-      "version": "1.7.2",
+      "version": "1.10.1",
       "required": true,
       "archive_type": "zip",
       "target_path": ".",
-      "asset_name": "formloom-app-core-v1.7.2.zip",
-      "size_bytes": 36794200,
-      "sha256": "f92c4f16923a74d4c6b15bb6ff214bf7249098d52fcbabfa8aac36223d0f2cfc",
-      "unpacked_bytes": 56479193,
-      "file_count": 318,
-      "release_tag": "v1.7.2",
+      "asset_name": "formloom-app-core-v1.10.1.zip",
+      "size_bytes": 37356484,
+      "sha256": "4db15d9d195eba06628d39ea2ba18fa73c9c138e2ab239c011a50ebb93d5685b",
+      "unpacked_bytes": 58864383,
+      "file_count": 321,
+      "release_tag": "v1.10.1",
       "download_url": null,
+      "notes": "织形 1.10.1 全面升级 06 离线编辑器圆环选色器与 1400 图元中文化、重构 02 抠图 4 步工具坞与局部精修/GPU 加速、实现工程自动保存与编辑器/车标直存贴图库，并升级全站拖拽条与 Warm Tooltip 动效。",
       "changelog": [
-        "贴图库和 05 写入游戏会保留结果提示，列出重复贴图的名称与层数；在贴图库可选择导入副本。",
-        "从贴图库进入 06 后可覆盖原贴图或另存新槽。覆盖保留选层、缩放与撤销记录，另存默认只入本地库。图库卡片显示贴图名称。",
-        "06 支持自由拖动，按住 Shift 可吸附网格。新增图元落在当前视野中央，右键可聚焦所选图层；拖动手柄后也可撤销最多 100 步。",
-        "04 可将多次生成的图标加入候选列表，一次合并导出。合并与编辑器交付均按实际可见图元检查游戏的 3–3000 层限制。",
-        "03 导入疑似纯色车标时会提示切换工具。修复高清对照在部分窗口尺寸下无法重绘，以及车壳裁切选区的像素对齐。",
-        "设置页统一了社区入口的悬停提示。「在场记录」现有 22 张协作者铭牌、60 句原话，支持用键盘翻面和换句。"
-      ],
-      "notes": "织形 1.7.2 更新贴图库回写和图标合并，改进离线编辑与高清对照，并补全协作者铭牌。"
+        "06 离线编辑器新增按需钉住的圆环浮窗选色器（60fps 实时预览、单步撤销）、1400 个原生图元全面中文化与双语搜索、以及一键拉取车壳裁切分片作手绘参考底图。",
+        "02 抠图配色重构为 4 步递进流程，新增多候选浅/深底对比、全模式缩放平移、4 档零延迟预览底色切换、框选局部精修、边缘保护画笔、Windows GPU 加速，并修复透明 PNG 重抠与伪 .png 拖入报错。",
+        "工程改为自动保存并移除侧边栏软盘按钮；空白画布与 04 车标字标支持直接存入贴图库并选文件夹；贴图库顶部筛选瘦身并完整保留自定义动态文件夹与面包屑导航。",
+        "修复车壳拼接顶部裁切锯齿与 03 局部补画 CUDA DLL 校验闭环；全局拖拽条新增点睛色单线高亮与柔和缓退，全站悬停提示升级为带快捷键微胶囊的 Warm Tooltip。"
+      ]
     }
   },
   "upgrade_data": {
-    "version": "1.7.2",
-    "sha256": "04dfc4e4e633c4e7859f76704d26176bf56dde5b17e355c0b53e9a207437455c",
-    "size_bytes": 37354039
+    "version": "1.10.1",
+    "sha256": "d45ab381fca456d9dfaa6be305c536eabaa376caed1a389fa7060c8df024af6e",
+    "size_bytes": 62356679
   },
   "installer": {
-    "asset_name": "Formloom-v1.7.2-Windows-x64.zip",
-    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v1.7.2/Formloom-v1.7.2-Windows-x64.zip",
+    "asset_name": "Formloom-v1.10.1-Windows-x64.zip",
+    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v1.10.1/Formloom-v1.10.1-Windows-x64.zip",
     "release_page": "https://github.com/Wunsch2048/Formloom/releases/latest",
-    "sha256": "d5bf8e387132c1d0f14a530ba05d0fb9ee3ecbcd0dcfa2b8265d4b7104c05b25",
-    "size_bytes": 55658178
+    "sha256": "fb35a302e4bc564a242cd2c1600bbe35c65424c69cea35e22aa817cb559d8644",
+    "size_bytes": 80520432
   }
 }

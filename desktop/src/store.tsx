@@ -62,6 +62,9 @@ export const fullStartupPages: { value: StartPage; label: string }[] = [
   { value: 'library', label: '贴图库' },
 ]
 export const minimalStartupPages = fullStartupPages.filter(({ value }) => value === '03')
+export function pageAvailable(page: Page, simpleMode: boolean) {
+  return !simpleMode || page === '03' || page === '05' || page === 'projects' || page === 'settings'
+}
 
 function normalizeStartupPage(startPage: unknown, simpleMode: boolean): StartPage {
   const options = simpleMode ? minimalStartupPages : fullStartupPages
@@ -71,8 +74,11 @@ function normalizeStartupPage(startPage: unknown, simpleMode: boolean): StartPag
 function initialSettings(): Settings {
   const saved = recall<Partial<Settings>>('settings', {})
   const installMode = (window as Window & { __FORMLOOM_INSTALL_MODE__?: string }).__FORMLOOM_INSTALL_MODE__
-  const simpleMode = typeof saved.simpleMode === 'boolean' ? saved.simpleMode : installMode === 'minimal'
-  const result = { ...defaults, ...saved, simpleMode, startPage: normalizeStartupPage(saved.startPage, simpleMode) }
+  const simpleModePreference = saved.simpleModePreference ??
+    (typeof saved.simpleMode === 'boolean' && !(saved.simpleMode && installMode === 'minimal') ? 'manual' : 'automatic')
+  const simpleMode = simpleModePreference === 'manual' ? Boolean(saved.simpleMode) : installMode === 'minimal'
+  const result: Settings = { ...defaults, ...saved, simpleMode, simpleModePreference,
+    startPage: normalizeStartupPage(saved.startPage, simpleMode) }
   const mode = document.documentElement.dataset.themeMode
   if (mode === 'dark' || mode === 'light' || mode === 'system') result.theme = mode
   return result
@@ -114,22 +120,33 @@ function useAppState() {
   const setSettings = useCallback(
     (patch: Partial<Settings>) => writeSettings((previous) => {
       const next = { ...previous, ...patch }
+      if (typeof patch.simpleMode === 'boolean' && !patch.simpleModePreference) next.simpleModePreference = 'manual'
       return { ...next, startPage: normalizeStartupPage(next.startPage, next.simpleMode) }
     }),
     [],
   )
+  const applyInstallMode = useCallback((mode: string) => {
+    if (mode !== 'full' && mode !== 'minimal') return
+    writeSettings(previous => {
+      if (previous.simpleModePreference === 'manual') return previous
+      const simpleMode = mode === 'minimal'
+      if (previous.simpleMode === simpleMode) return previous
+      return { ...previous, simpleMode, startPage: normalizeStartupPage(previous.startPage, simpleMode) }
+    })
+  }, [])
   // Make the native decision available before legacy child effects can query
   // model readiness and change the first visible route.
   useLayoutEffect(() => persist('settings', settings), [settings])
   const [page, setPage] = useState<Page>(() => {
     const restored = recovery.page ?? restoreWorkspace.current?.page
-    if (restored && (!settings.simpleMode || ['03', '05', 'projects', 'settings'].includes(restored))) return restored
+    if (restored && pageAvailable(restored, settings.simpleMode)) return restored
     return settings.startPage
   })
   const [artworkCue, setArtworkCue] = useState(0)
   const cueArtwork = useCallback(() => setArtworkCue((n) => n + 1), [])
   const leaveArtwork = useRef<(() => void) | null>(null)
   const go = useCallback((next: Page) => {
+    if (!pageAvailable(next, settings.simpleMode)) return false
     if (page === '02' && next !== '02') leaveArtwork.current?.()
     if (next !== page) {
       setRestoringPortrait(false)
@@ -138,7 +155,8 @@ function useAppState() {
       void savePortraitRecovery()
     }
     setPage(next)
-  }, [page])
+    return true
+  }, [page, settings.simpleMode])
   const visibleMark = useRef('')
   const [upgradeDataTarget, setUpgradeDataTarget] = useState<string | null>(null)
   const upgradeTargetOffered = useRef(false)
@@ -463,8 +481,8 @@ function useAppState() {
     [items],
   )
   const openEditor = useCallback((source: Data) => {
+    if (!go('06')) return
     requestEditor((r) => ({ source, key: (r?.key ?? 0) + 1 }))
-    go('06')
   }, [go])
   const [libraryPicker, setLibraryPicker] = useState<'load'|'insert'|null>(null)
   const [librarySavedRequest, setLibrarySavedRequest] = useState(0)
@@ -483,8 +501,8 @@ function useAppState() {
   const closeLibraryPicker = useCallback((groups?: Data[]) => {
     setLibraryPicker(null)
     if(groups?.length && libraryPicker==='insert') {
+      if (!go('06')) return
       requestEditor(previous=>({source:{kind:'vinyl_library',groups},key:(previous?.key ?? 0)+1,insert:true}))
-      go('06')
     } else if (groups?.length) openEditor({ kind: 'vinyl_library', groups })
     else go('06')
   }, [libraryPicker,openEditor,go])
@@ -674,15 +692,14 @@ function useAppState() {
       recoveryLease.current = next as WorkspaceSlot
       setSide(old.side)
       setProject(candidate)
-      if (old.document) {
+      if (old.document && go('06')) {
         requestEditor(previous => ({
           source: { document: old.document },
           key: (previous?.key ?? 0) + 1,
           recoveryRevision: old.document_revision,
         }))
-        go('06')
       } else {
-        go(['01', '02', '03'].includes(old.page) ? old.page : '02')
+        if (!go(['01', '02', '03'].includes(old.page) ? old.page : '02')) go('03')
       }
     } else {
       try {
@@ -927,6 +944,7 @@ function useAppState() {
     models,
     settings,
     setSettings,
+    applyInstallMode,
     toast,
     notify,
     jobs,

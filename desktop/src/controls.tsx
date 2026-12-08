@@ -234,6 +234,7 @@ export function Range({
     const spread = spreadPx / rect.width
     const amp = Math.min(1.22, 0.78 + boost * 0.45)
     const denom = Math.max(1, tickCount - 1)
+    const focalIdx = Math.round(norm * denom)
     for (let i = 0; i < tickCount; i++) {
       const tick = tickRefs.current[i]
       if (!tick) continue
@@ -242,16 +243,19 @@ export function Range({
       const wave = Math.exp(-0.5 * dist * dist)
       tick.style.transform = `scaleY(${(1 + wave * amp).toFixed(3)})`
       tick.style.setProperty('--wake', wave.toFixed(3))
+      tick.classList.toggle('is-focal', i === focalIdx)
     }
   }
 
   const clearWake = () => {
     dragState.current.vel = 0
+    wrapRef.current?.classList.remove('is-dragging')
     for (let i = 0; i < tickCount; i++) {
       const tick = tickRefs.current[i]
       if (tick) {
         tick.style.transform = ''
         tick.style.removeProperty('--wake')
+        tick.classList.remove('is-focal')
       }
     }
   }
@@ -272,6 +276,7 @@ export function Range({
         dragState.current.pointerId = e.pointerId
         dragState.current.lastX = e.clientX
         dragState.current.lastT = performance.now()
+        wrapRef.current?.classList.add('is-dragging')
         try { e.currentTarget.setPointerCapture(e.pointerId) } catch { /* ignore */ }
         node.current?.focus({ preventScroll: true })
         onScrubStart?.()
@@ -293,8 +298,13 @@ export function Range({
       onPointerUp={e => {
         if (dragState.current.pointerId === e.pointerId) {
           dragState.current.pointerId = null
+          wrapRef.current?.classList.remove('is-dragging')
           try { e.currentTarget.releasePointerCapture(e.pointerId) } catch { /* ignore */ }
           onScrubEnd?.(false)
+          const rect = wrapRef.current?.getBoundingClientRect()
+          if (!rect || e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
+            clearWake()
+          }
         }
       }}
       onPointerLeave={() => { if (dragState.current.pointerId === null) clearWake() }}
@@ -337,17 +347,27 @@ export function Range({
   )
 }
 
+function splitTooltipShortcut(raw: string): { label: string; kbd?: string } {
+  const paren = raw.match(/^(.*?)\s*[（(]([A-Za-z0-9+/\-⌘⌥⇧⌃? ]{1,18})[）)]$/)
+  if (paren && paren[1].trim()) return { label: paren[1].trim(), kbd: paren[2].trim() }
+  const dot = raw.match(/^(.*?)\s*·\s*([A-Za-z0-9+/\-⌘⌥⇧⌃? ]{1,18})$/)
+  if (dot && dot[1].trim()) return { label: dot[1].trim(), kbd: dot[2].trim() }
+  return { label: raw }
+}
+
 export function TooltipLayer() {
   const tipId = useId()
   const [tip, setTip] = useState<{ element: HTMLElement; text: string; warm: boolean }>()
   const bubble = useRef<HTMLDivElement>(null)
   const warmUntil = useRef(0)
+  const mountedTip = useRef(false)
   useEffect(() => {
     let showTimer = 0, hideTimer = 0, target: HTMLElement | null = null
     const clearNow = () => {
       window.clearTimeout(showTimer)
       window.clearTimeout(hideTimer)
       target = null
+      mountedTip.current = false
       setTip(undefined)
     }
     const enter = (event: Event) => {
@@ -355,12 +375,13 @@ export function TooltipLayer() {
       if (!item?.dataset.tooltip || item === target) return
       window.clearTimeout(showTimer)
       window.clearTimeout(hideTimer)
-      const isWarm = performance.now() < warmUntil.current
+      const isWarm = mountedTip.current || performance.now() < warmUntil.current
       target = item
       const delay = isWarm ? 0 : 120
       const commit = () => {
         if (item.isConnected && target === item) {
-          warmUntil.current = performance.now() + 380
+          warmUntil.current = performance.now() + 450
+          mountedTip.current = true
           setTip({ element: item, text: item.dataset.tooltip!, warm: isWarm })
         }
       }
@@ -372,11 +393,14 @@ export function TooltipLayer() {
       if (next instanceof Node && target?.contains(next)) return
       if (target?.contains(event.target as Node)) {
         window.clearTimeout(showTimer)
-        warmUntil.current = performance.now() + 260
+        warmUntil.current = performance.now() + 360
         target = null
         hideTimer = window.setTimeout(() => {
-          if (!target) setTip(undefined)
-        }, 120)
+          if (!target) {
+            mountedTip.current = false
+            setTip(undefined)
+          }
+        }, 140)
       }
     }
     const key = (event: KeyboardEvent) => { if (event.key === 'Escape') clearNow() }
@@ -400,16 +424,53 @@ export function TooltipLayer() {
   }, [])
   useLayoutEffect(() => {
     if (!tip || !bubble.current) return
-    const rect = tip.element.getBoundingClientRect(), box = bubble.current.getBoundingClientRect()
-    const left = Math.min(innerWidth - box.width - 8, Math.max(8, rect.x + (rect.width - box.width) / 2))
-    const top = rect.top > box.height + 12 ? rect.top - box.height - 8 : Math.min(innerHeight - box.height - 8, rect.bottom + 8)
-    Object.assign(bubble.current.style, { left: left + 'px', top: top + 'px' })
-    const before = tip.element.getAttribute('aria-describedby')
-    tip.element.setAttribute('aria-describedby', [before, tipId].filter(Boolean).join(' '))
-    return () => before === null ? tip.element.removeAttribute('aria-describedby') : tip.element.setAttribute('aria-describedby', before)
+    const el = bubble.current
+    const rect = tip.element.getBoundingClientRect()
+    const { offsetWidth: width, offsetHeight: height } = el
+    const left = Math.max(8, Math.min(innerWidth - width - 8, rect.x + (rect.width - width) / 2))
+    let anchorTop = rect.top
+    if (tip.element.closest('.ed-dock')) {
+      const hotbar = tip.element.closest('.ed-canvas-wrap')?.querySelector('.ed-hotbar')?.getBoundingClientRect()
+      if (hotbar && left < hotbar.right && left + width > hotbar.left) anchorTop = Math.min(anchorTop, hotbar.top)
+    }
+    const placeAbove = anchorTop >= height + 18
+    const top = placeAbove
+      ? anchorTop - height - 10
+      : Math.max(8, Math.min(innerHeight - height - 8, rect.bottom + 10))
+    const arrowX = Math.max(12, Math.min(width - 12, rect.x + rect.width / 2 - left))
+    el.dataset.side = placeAbove ? 'top' : 'bottom'
+    el.style.left = left + 'px'
+    el.style.top = top + 'px'
+    el.style.setProperty('--tip-arrow-x', arrowX.toFixed(1) + 'px')
+    const described = document.activeElement && tip.element.contains(document.activeElement) ? document.activeElement : tip.element
+    const before = described.getAttribute('aria-describedby')
+    described.setAttribute('aria-describedby', [before, tipId].filter(Boolean).join(' '))
+    const watch = new MutationObserver(() => {
+      const text = tip.element.dataset.tooltip
+      setTip(current => current?.element === tip.element && text !== current.text ? (text ? { ...current, text } : undefined) : current)
+    })
+    watch.observe(tip.element, { attributes: true, attributeFilter: ['data-tooltip'] })
+    return () => {
+      watch.disconnect()
+      if (before === null) described.removeAttribute('aria-describedby')
+      else described.setAttribute('aria-describedby', before)
+    }
   }, [tip, tipId])
-  return tip ? createPortal(<div id={tipId} role="tooltip" className="fl-tooltip" ref={bubble}>{tip.text}</div>,
-    tip.element.closest('dialog[open]') || document.body) : null
+  if (!tip) return null
+  const parsed = splitTooltipShortcut(tip.text)
+  return createPortal(
+    <div
+      id={tipId}
+      role="tooltip"
+      className="fl-tooltip"
+      ref={bubble}
+      data-warm={tip.warm ? 'true' : undefined}
+    >
+      <span className="fl-tooltip-text">{parsed.label}</span>
+      {parsed.kbd && <kbd className="fl-tooltip-kbd">{parsed.kbd}</kbd>}
+    </div>,
+    tip.element.closest('dialog[open]') || document.body,
+  )
 }
 
 export function Info({ text }: { text: string }) {

@@ -260,6 +260,10 @@ export const SPLASH_QUOTES: readonly SplashQuote[] = [
     text: '你眼前一分钟落成的画，背后压着两百多次推倒重来。愿你也能把喜欢的东西，稳稳带进想去的风景里。',
     author: '蔚然',
   },
+  {
+    text: '她们大多只留了代号、行号或一对括号，但走过的弯路我都替她们记着。谢谢你打开织形，也祝你画出心里那张不肯将就的图。',
+    author: '蔚然',
+  },
 
   // Unsigned author quotes
   { text: '如果你分辨不出来图片好坏，你是怎么认可我的目视的？' },
