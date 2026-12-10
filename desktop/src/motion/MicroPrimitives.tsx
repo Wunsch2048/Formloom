@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 
 export type MicroStatus = 'idle' | 'queued' | 'running' | 'complete' | 'error'
 
@@ -393,6 +393,7 @@ export function FolderFloat({
   subtitle,
   active = false,
   dropActive = false,
+  dropSuccess = false,
   peeks = [],
   menuSlot,
   onClick,
@@ -405,6 +406,7 @@ export function FolderFloat({
   subtitle: string
   active?: boolean
   dropActive?: boolean
+  dropSuccess?: boolean
   peeks?: ReactNode[]
   menuSlot?: ReactNode
   onClick: () => void
@@ -420,6 +422,7 @@ export function FolderFloat({
         'rb-folder-wrap' +
         (active ? ' is-active' : '') +
         (dropActive ? ' is-drop-over' : '') +
+        (dropSuccess ? ' is-drop-bounce' : '') +
         (shownPeeks.length ? ' has-peeks' : '')
       }
       onContextMenu={onContextMenu}
@@ -457,6 +460,132 @@ export function FolderFloat({
         </span>
       </button>
       {menuSlot && <div className="rb-folder-actions">{menuSlot}</div>}
+    </div>
+  )
+}
+
+const DIGIT_REEL = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9']
+
+/**
+ * Mechanical odometer rolling counter — digits roll independently along Y
+ * without layout shift; snaps cleanly when reduced-motion or GPU-busy is active.
+ */
+export function RollingNumber({
+  value,
+  suffix = '',
+  className = '',
+}: {
+  value: number | string
+  suffix?: string
+  className?: string
+}) {
+  const chars = String(value).split('')
+  return (
+    <span className={'fl-odometer dot-num' + (className ? ' ' + className : '')} aria-label={String(value) + suffix}>
+      <span className="fl-odometer-track" aria-hidden="true">
+        {chars.map((ch, idx) => {
+          const code = ch.charCodeAt(0)
+          if (code >= 48 && code <= 57) {
+            const digit = code - 48
+            return (
+              <span key={chars.length - idx} className="fl-odo-col">
+                <span className="fl-odo-reel" style={{ transform: `translate3d(0, -${digit * 10}%, 0)` }}>
+                  {DIGIT_REEL.map((d) => (
+                    <span key={d} className="fl-odo-digit">{d}</span>
+                  ))}
+                </span>
+              </span>
+            )
+          }
+          return <span key={`sep-${idx}`} className="fl-odo-sep">{ch}</span>
+        })}
+        {suffix && <span className="fl-odo-sep">{suffix}</span>}
+      </span>
+    </span>
+  )
+}
+
+/**
+ * Hydraulic measured-height morph container for dock/panel resize transitions.
+ * Smoothly animates both expand (240ms) and collapse (210ms) with mid-flight reversal safety,
+ * releasing height back to auto when idle so window resizing stays fluid.
+ */
+export function MorphHeight({
+  children,
+  className = '',
+}: {
+  children: ReactNode
+  className?: string
+}) {
+  const outerRef = useRef<HTMLDivElement>(null)
+  const innerRef = useRef<HTMLDivElement>(null)
+  const prevHeight = useRef<number | null>(null)
+  const timerRef = useRef(0)
+
+  useLayoutEffect(() => {
+    const outer = outerRef.current
+    const inner = innerRef.current
+    if (!outer || !inner) return
+
+    const sync = () => {
+      const cs = getComputedStyle(outer)
+      const extra = cs.boxSizing === 'border-box'
+        ? (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0) +
+          (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0)
+        : 0
+      const next = Math.ceil(inner.getBoundingClientRect().height + extra)
+      if (prevHeight.current === null) {
+        prevHeight.current = next
+        return
+      }
+      const from = prevHeight.current
+      if (Math.abs(next - from) < 1) return
+      prevHeight.current = next
+
+      const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+      if (reduced) {
+        outer.style.transition = ''
+        outer.style.height = ''
+        outer.classList.remove('is-morphing')
+        return
+      }
+
+      window.clearTimeout(timerRef.current)
+      const startHeight = outer.classList.contains('is-morphing')
+        ? Math.ceil(outer.getBoundingClientRect().height)
+        : from
+      outer.style.transition = 'none'
+      outer.style.height = `${startHeight}px`
+      outer.classList.add('is-morphing')
+      void outer.offsetHeight
+
+      const gpuBusy = document.documentElement.dataset.gpuBusy === 'true'
+      const dur = gpuBusy ? 85 : next > from ? 240 : 210
+      outer.style.transition = `height ${dur}ms cubic-bezier(0.22, 1, 0.36, 1)`
+      outer.style.height = `${next}px`
+
+      timerRef.current = window.setTimeout(() => {
+        outer.style.transition = ''
+        outer.style.height = ''
+        outer.classList.remove('is-morphing')
+      }, dur + 30)
+    }
+
+    sync()
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(sync)
+    ro.observe(inner)
+    return () => {
+      ro.disconnect()
+      window.clearTimeout(timerRef.current)
+    }
+  }, [])
+
+  return (
+    <div ref={outerRef} className={'fl-morph-height' + (className ? ' ' + className : '')}>
+      <div ref={innerRef} className="fl-morph-height-inner">
+        {children}
+      </div>
     </div>
   )
 }

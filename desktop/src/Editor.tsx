@@ -8,6 +8,7 @@ import { api, bytes, blobUrl, inHost, pickGroupSource } from './api'
 import { invoke } from '@tauri-apps/api/core'
 import { persist, recall, useApp, type EditorSaveOptions } from './store'
 import { Icon, Seg, Switch } from './ui'
+import { RollingNumber } from './motion/MicroPrimitives'
 import { clamp, colorHex, ColorPanel, ContextMenu, EditorColorPicker, EditorDock, editorChord, keys, ShortcutHelp, imagePixels, KEY_SHAPES, paletteOf,
   referenceColors, relocateLayers, copyTransformTargets, rgbHex, samplePixel, snapGuides, ToolGlyph, tools, visibleSelection, visitLayers, MAX_CANVAS_ZOOM, MIN_CANVAS_ZOOM,
   useShapeVectors, VectorDefs, VectorLayers, VectorHover, FeatherDefs, wheelPixels, wheelSteps } from './editorTools'
@@ -149,6 +150,7 @@ function Button({
   title,
   'data-tooltip': tooltip,
   active,
+  className,
 }: {
   children: React.ReactNode
   onClick: () => void
@@ -156,11 +158,12 @@ function Button({
   title?: string
   'data-tooltip'?: string
   active?: boolean
+  className?: string
 }) {
   return (
     <button
       type="button"
-      className={'btn-secondary' + (active ? ' active' : '')}
+      className={'btn-secondary' + (active ? ' active' : '') + (className ? ' ' + className : '')}
       onClick={onClick}
       disabled={disabled}
       aria-pressed={active}
@@ -256,6 +259,16 @@ export function Editor() {
   const [tool,setTool]=useState<Tool>('select')
   const [blankDismissed, setBlankDismissed] = useState(false)
   const [librarySync, setLibrarySync] = useState({overwrite: false, save_as: false})
+  const [echoKey, setEchoKey] = useState('')
+  const echoTimer = useRef(0)
+  const pulseEcho = (key: string) => {
+    window.clearTimeout(echoTimer.current)
+    setEchoKey('')
+    requestAnimationFrame(() => {
+      setEchoKey(key)
+      echoTimer.current = window.setTimeout(() => setEchoKey(''), 210)
+    })
+  }
   const [libraryFolders, setLibraryFolders] = useState<{ id: string; name: string }[]>([])
   const [saveFolderId, setSaveFolderId] = useState<string>(() => recall<string>('editor.lastFolderId', ''))
   useEffect(() => {
@@ -581,6 +594,7 @@ export function Editor() {
   }
   function travel(undo: boolean) {
     if (actionLock.current) return
+    pulseEcho(undo ? 'undo' : 'redo')
     const from = undo ? past : future,
       to = undo ? future : past,
       previous = from.current.pop()
@@ -1350,6 +1364,7 @@ export function Editor() {
   }
   function chooseShape(type:number) {
     setWord(type)
+    pulseEcho('shape:' + type)
     if(tool==='select') add(type)
   }
   function replaceShape(type:number) {
@@ -1962,6 +1977,7 @@ export function Editor() {
   }
   function reflect(axis: 'x' | 'y') {
     if (!bound) return
+    pulseEcho(axis === 'x' ? 'flipH' : 'flipV')
     const base=frame.current, nodes=structuredClone(base.layers)
     const paths=independent(selections(base)).filter(path=>!lockedPath(nodes,path))
     if (!paths.length) return
@@ -2788,6 +2804,7 @@ export function Editor() {
   }
   function align(dir: string) {
     if (!canvas || !bound) return
+    pulseEcho('align:' + dir)
     const [l, b, r, t] = bound,
       cx = canvas.center_x,
       cy = canvas.center_y,
@@ -3246,8 +3263,8 @@ export function Editor() {
             >
               删除工程
             </Button>
-            <Button data-tooltip={"撤销 · "+shortcutLabel(keys.undo)} disabled={busy||!past.current.length} onClick={()=>travel(true)}>撤销</Button>
-            <Button data-tooltip={"重做 · "+shortcutLabel(keys.redo)} disabled={busy||!future.current.length} onClick={()=>travel(false)}>重做</Button>
+            <Button className={echoKey === 'undo' ? 'is-key-echo' : undefined} data-tooltip={"撤销 · "+shortcutLabel(keys.undo)} disabled={busy||!past.current.length} onClick={()=>travel(true)}>撤销</Button>
+            <Button className={echoKey === 'redo' ? 'is-key-echo' : undefined} data-tooltip={"重做 · "+shortcutLabel(keys.redo)} disabled={busy||!future.current.length} onClick={()=>travel(false)}>重做</Button>
           </div>
           <div className="fl-ed-actions">
             <span className="dot-num ed-layer-cap" aria-label="已用图层与上限">{count} / {limit}</span>
@@ -3292,7 +3309,7 @@ export function Editor() {
             <button type="button" ref={zoomButton} aria-label={'画布缩放 '+Math.round(view.zoom*100)+'%'}
               aria-haspopup="menu" aria-expanded={flyout==='zoom'} data-tooltip="画布缩放"
               onClick={()=>toggleFlyout('zoom')}>
-              {Math.round(view.zoom*100)}% <ToolGlyph path="m7 10 5 5 5-5"/>
+              <RollingNumber value={Math.round(view.zoom * 100)} suffix="%" /> <ToolGlyph path="m7 10 5 5 5-5"/>
             </button>
             {rendering&&<span role="status">回读中</span>}
           </div>}
@@ -3455,7 +3472,7 @@ export function Editor() {
                   <button
                     key={id}
                     type="button"
-                    className={'ed-hotbar-btn' + (isAct ? ' active' : '')}
+                    className={'ed-hotbar-btn' + (isAct ? ' active' : '') + (echoKey === 'shape:' + id ? ' is-key-echo' : '')}
                     disabled={busy}
                     aria-pressed={isAct}
                     aria-label={`${getShapeZhName(id)} (${idx + 1})`}
@@ -3606,11 +3623,11 @@ export function Editor() {
           <fieldset className="ctrl-card ed-compact-card" disabled={transformLocked||busy}>
             <span className="ctrl-label">对齐与镜像</span>
             <div className="ed-compact-align" aria-label="对齐与镜像">
-              {alignments.map(([dir,name,key,path])=><button type="button" className="ed-icon-action" key={dir}
+              {alignments.map(([dir,name,key,path])=><button type="button" className={'ed-icon-action'+(echoKey==='align:'+dir?' is-key-echo':'')} key={dir}
                 aria-label={name} data-tooltip={name+' · Alt+'+key.toUpperCase()} onClick={()=>align(dir)}><ToolGlyph path={path}/></button>)}
-                <button type="button" className="ed-icon-action" aria-label="水平翻转" data-tooltip={'水平翻转 · '+(bindings[keys.flipH]||keys.flipH)}
+                <button type="button" className={'ed-icon-action'+(echoKey==='flipH'?' is-key-echo':'')} aria-label="水平翻转" data-tooltip={'水平翻转 · '+(bindings[keys.flipH]||keys.flipH)}
                 onClick={()=>reflect('x')}><ToolGlyph path="M12 3v18M9 6l-6 12h6zm6 0 6 12h-6z"/></button>
-              <button type="button" className="ed-icon-action" aria-label="垂直翻转" data-tooltip={'垂直翻转 · '+(bindings[keys.flipV]||keys.flipV)}
+              <button type="button" className={'ed-icon-action'+(echoKey==='flipV'?' is-key-echo':'')} aria-label="垂直翻转" data-tooltip={'垂直翻转 · '+(bindings[keys.flipV]||keys.flipV)}
                 onClick={()=>reflect('y')}><ToolGlyph path="M3 12h18M6 9l12-6v6zm0 6 12 6v-6z"/></button>
               <button type="button" className="ed-icon-action" aria-label="镜像复制" data-tooltip={'镜像复制 · '+keys.mirror}
                 onClick={()=>duplicate(true)}><ToolGlyph path="M12 3v18M3 7h6v10H3zm12 0h6v10h-6z"/></button>

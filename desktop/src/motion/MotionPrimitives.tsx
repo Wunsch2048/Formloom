@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { CSSProperties, MouseEvent, PointerEvent, ReactNode } from 'react'
+import { RollingNumber } from './MicroPrimitives'
 
 const reducedMotion = () =>
   typeof window !== 'undefined' &&
@@ -46,7 +47,6 @@ export function CountUp({
   value,
   decimals = 0,
   suffix = '',
-  duration = 320,
   className = '',
 }: {
   value: number
@@ -55,41 +55,18 @@ export function CountUp({
   duration?: number
   className?: string
 }) {
-  const [shown, setShown] = useState(value)
-  const prevRef = useRef(value)
-
-  useEffect(() => {
-    const from = prevRef.current
-    const to = value
-    prevRef.current = to
-    if (!Number.isFinite(to) || from === to || reducedMotion()) {
-      setShown(to)
-      return
-    }
-    let raf = 0
-    const start = performance.now()
-    const tick = (now: number) => {
-      const t = Math.min(1, (now - start) / duration)
-      const eased = 1 - Math.pow(1 - t, 3)
-      setShown(from + (to - from) * eased)
-      if (t < 1) raf = requestAnimationFrame(tick)
-      else setShown(to)
-    }
-    raf = requestAnimationFrame(tick)
-    return () => cancelAnimationFrame(raf)
-  }, [value, duration])
-
-  const formatted = Number.isFinite(shown)
+  const formatted = Number.isFinite(value)
     ? decimals > 0
-      ? shown.toFixed(decimals)
-      : String(Math.round(shown))
+      ? value.toFixed(decimals)
+      : String(Math.round(value))
     : '0'
 
   return (
-    <span className={`rb-countup${className ? ` ${className}` : ''}`}>
-      {formatted}
-      {suffix}
-    </span>
+    <RollingNumber
+      value={formatted}
+      suffix={suffix}
+      className={`rb-countup${className ? ` ${className}` : ''}`}
+    />
   )
 }
 

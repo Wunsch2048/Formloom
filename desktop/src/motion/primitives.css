@@ -914,3 +914,84 @@
   color: var(--text-3);
   padding: 2px 6px 0;
 }
+
+/* ── Mechanical Rolling Odometer Digits ─────────────────────────────── */
+.fl-odometer {
+  display: inline-flex;
+  align-items: baseline;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.15;
+}
+.fl-odometer-track {
+  display: inline-flex;
+  align-items: baseline;
+}
+.fl-odo-col {
+  display: inline-block;
+  height: 1.15em;
+  overflow: hidden;
+  vertical-align: -0.14em;
+}
+.fl-odo-reel {
+  display: flex;
+  flex-direction: column;
+  will-change: transform;
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.fl-odo-digit {
+  display: block;
+  height: 1.15em;
+  line-height: 1.15em;
+  text-align: center;
+}
+.fl-odo-sep {
+  display: inline-block;
+  line-height: 1.15em;
+}
+[data-gpu-busy="true"] .fl-odo-reel {
+  transition-duration: 70ms;
+}
+
+/* ── Folder Drop-Bounce Completion Feedback ─────────────────────────── */
+.rb-folder-wrap.is-drop-bounce .rb-folder-stage {
+  animation: fl-folder-drop-bounce 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.rb-folder-wrap.is-drop-bounce .rb-folder-sub {
+  animation: fl-folder-sub-pop 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+@keyframes fl-folder-drop-bounce {
+  0% { transform: scale(1); }
+  28% { transform: scale(0.93, 0.9) translateY(3px); }
+  62% { transform: scale(1.04, 1.03) translateY(-2px); }
+  100% { transform: scale(1) translateY(0); }
+}
+@keyframes fl-folder-sub-pop {
+  0% { color: var(--nothing-red); transform: scale(1); }
+  40% { color: var(--nothing-red); transform: scale(1.22); }
+  100% { transform: scale(1); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .fl-odo-reel { transition: none !important; }
+  .rb-folder-wrap.is-drop-bounce .rb-folder-stage,
+  .rb-folder-wrap.is-drop-bounce .rb-folder-sub { animation: none !important; }
+}
+
+/* ── Unified Hydraulic Height Morph (Dock / Folder Shelf) ───────────── */
+.fl-morph-height {
+  width: 100%;
+  min-width: 0;
+  will-change: height;
+}
+.fl-morph-height.is-morphing {
+  overflow: hidden;
+}
+.fl-morph-height-inner {
+  display: flow-root;
+  width: 100%;
+  min-width: 0;
+}
+@media (prefers-reduced-motion: reduce) {
+  .fl-morph-height {
+    transition: none !important;
+  }
+}

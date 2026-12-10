@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom'
 import { api, fileToBase64, pickVinylImportSource } from './api'
 import { ArtImage, faces } from './artTools'
 import { Choice, Info, SelectMenu } from './controls'
-import { FolderFloat, LoadingIndicator } from './motion/MicroPrimitives'
+import { FolderFloat, LoadingIndicator, MorphHeight } from './motion/MicroPrimitives'
 import { useApp } from './store'
 import type { Data, Side } from './types'
 import { Icon, Seg } from './ui'
@@ -105,6 +105,11 @@ export function MarkLibrary() {
   const [checkedDrafts, setCheckedDrafts] = useState<string[]>([])
   const [confirmBatchDrafts, setConfirmBatchDrafts] = useState<Data[] | null>(null)
   const [dropFolderId, setDropFolderId] = useState('')
+  const [droppedFolderId, setDroppedFolderId] = useState('')
+  const pulseFolderDrop = (id: string) => {
+    setDroppedFolderId(id)
+    window.setTimeout(() => setDroppedFolderId(cur => (cur === id ? '' : cur)), 460)
+  }
   const [editorDocs, setEditorDocs] = useState<Data[]>([])
   const [draftTotal, setDraftTotal] = useState(0)
   const [draftCursors, setDraftCursors] = useState<number[]>([])
@@ -798,6 +803,7 @@ export function MarkLibrary() {
         </div>
       </div>
 
+      <MorphHeight>
       {activeFolder ? (
         <div className="fl-folder-crumb" role="navigation" aria-label="当前文件夹路径">
           <div className="fl-inline">
@@ -862,6 +868,7 @@ export function MarkLibrary() {
               subtitle={`${folderRows.length} 组`}
               active={scope === 'folder:' + folder.id}
               dropActive={dropFolderId === folder.id}
+              dropSuccess={droppedFolderId === folder.id}
               peeks={folderRows.slice(0, 3).map(row => <PeekThumb key={keyOf(row)} account={account} row={row} />)}
               onClick={() => setScope('folder:' + folder.id)}
               onContextMenu={!libraryPicker ? (e) => openFolderMenu(e, folder) : undefined}
@@ -898,6 +905,7 @@ export function MarkLibrary() {
                     const slots = JSON.parse(e.dataTransfer.getData(VINYL_DRAG_MIME) || '[]') as string[]
                     if (Array.isArray(slots) && slots.length) {
                       await modifyFolderItems(folder.id, folder.name, slots, 'add')
+                      pulseFolderDrop(folder.id)
                     }
                   } catch { /* ignore malformed drag payload */ }
                 } else if (e.dataTransfer.files?.[0] && !busy) {
@@ -908,6 +916,7 @@ export function MarkLibrary() {
                     filename: f.name,
                     folder_id: folder.id,
                   })
+                  pulseFolderDrop(folder.id)
                 }
               } : undefined}
             />
@@ -962,6 +971,7 @@ export function MarkLibrary() {
         )}
       </div>
       ) : null}
+      </MorphHeight>
 
       {importReceipt && (
         <div className={'fl-persistent-receipt ' + (importReceipt.tone === 'ok' ? 'is-ok' : 'is-warn')} role="status">

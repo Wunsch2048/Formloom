@@ -21,7 +21,7 @@ import { rememberBackingColor } from './backingColor'
 import { draftFaceEffects, flushFaceEffects } from './effectQueue'
 import { faceLimit, initialFaceBudget } from './faceBudget'
 import { useMatteZoom } from './useMatteZoom'
-import { StatusMark } from './motion/MicroPrimitives'
+import { MorphHeight, RollingNumber, StatusMark } from './motion/MicroPrimitives'
 import './artPages.css'
 
 const roles: Record<string, string> = {
@@ -41,6 +41,27 @@ type RegionMode = 'replace' | 'restore' | 'clean' | 'color'
 const blankLocal = (): LocalDraft => ({box: null, guides: []})
 
 type GuidedCandidate = { kind: 'original' | 'standard' | 'near'; artwork: Data }
+type WorkingCopyChoice = { scope: object; handle: string; current: string; candidate: string; conflict: boolean }
+
+function WorkingCopyConflict({conflict, onKeep, onLoad}: {
+  conflict: boolean; onKeep: () => void; onLoad: () => void
+}) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  useEffect(() => {
+    const node = dialog.current
+    if (node && !node.open) node.showModal()
+    return () => { if (node?.open) node.close() }
+  }, [])
+  return <dialog ref={dialog} className="panel fl-confirm" aria-labelledby="m02-ps-conflict"
+    onCancel={event => { event.preventDefault(); onKeep() }}>
+    <h2 id="m02-ps-conflict">{conflict ? '当前稿与外部副本都已修改' : '当前稿有未应用的修改'}</h2>
+    <p>载入外部副本会替换当前画面并清除未应用的笔迹。已应用的修改可用「撤销」找回。</p>
+    <div className="fl-inline">
+      <button type="button" className="btn-secondary" onClick={onKeep} autoFocus>保留当前稿</button>
+      <button type="button" className="btn-primary" onClick={onLoad}>载入外部副本</button>
+    </div>
+  </dialog>
+}
 
 function GuidedMatteChoice({items, onChoose, onDismiss}: {
   items: GuidedCandidate[]
@@ -661,6 +682,7 @@ export function Artwork() {
     [tool, setTool] = useState('remove'),
     [radius, setRadius] = useState(14)
   const [guidedChoices, setGuidedChoices] = useState<{parent:string; scope:string; items:GuidedCandidate[]} | null>(null)
+  const [workingChoice, setWorkingChoice] = useState<WorkingCopyChoice | null>(null)
   const [strokeMode, setStrokeMode] = useState<'pixel' | 'structured'>('pixel')
   const matteState = modelState(app.models, 'isnet')
   const pointState = modelState(app.models, 'sam2.1-tiny')
@@ -669,8 +691,9 @@ export function Artwork() {
   const operationScope = useRef<object | null>(null)
   useLayoutEffect(() => {
     operationScope.current = {}
+    setWorkingChoice(null)
     return () => { operationScope.current = null }
-  }, [project?.id, side, rev, app.bootAttempt])
+  }, [project?.id, side, face.asset_id, rev, app.page, app.bootAttempt])
   const [shrink, setShrink] = useState(0),
     [decon, setDecon] = useState(0),
     [parts, setParts] = useState<Data[]>([]),
@@ -823,18 +846,28 @@ export function Artwork() {
     }, project.id + '/' + targetSide)
     notify('已清空该槽位立绘')
   }
-  async function bind(row: Data) {
+  async function bind(row: Data, working?: WorkingCopyChoice & { replace: boolean }) {
     if (!project) return
     expected.current = row.id
-    await mutateProject(path + '/artwork', { artwork_revision: row.id })
+    const changed = await mutateProject(path + '/artwork', {
+      artwork_revision: row.id,
+      ...(working && {
+        working_copy: working.handle, expected_artwork: working.current, replace_current: working.replace,
+      }),
+    })
+    if (working && changed.faces?.[side]?.artwork_revision !== row.id) return false
     setFaceOptions({
       effectBase: row.id,
       effectResult: row.id,
       edge: 'none',
       style: 'color',
     })
-    if (face.backing)
-      await mutateProject(path + '/backing', face.backing.config)
+    if (face.backing) {
+      const refresh = mutateProject(path + '/backing', face.backing.config)
+      if (working) void refresh.catch(() => notify('已载入外部修改，底影刷新失败'))
+      else await refresh
+    }
+    return true
   }
   async function applyMatteRevision(row: Data) {
     if (!rev || row.id === rev) return
@@ -998,19 +1031,39 @@ export function Artwork() {
     notify(changed > 0 ? `已应用修改，${changed} 个形状已变化的碎点请重新勾选` : '已保存预处理修订')
   }
   async function external() {
+    const scope = operationScope.current
+    if (!scope || !rev) return
     if (checkout) {
-      const r = await api('/artwork/working/' + checkout.id + '/read', {})
-      await bind(r)
+      const result = await api(path + '/artwork/working/' + checkout.id, {})
+      if (scope !== operationScope.current || result.current !== rev) return
+      if (result.status === 'unchanged') {
+        notify('外部副本没有新修改，已保留当前稿')
+        return
+      }
+      const conflict = result.status === 'conflict'
+      const choice = {scope, handle: checkout.id, current: result.current, candidate: result.candidate, conflict}
+      if (conflict || marks.length || remove.length || shrink || decon || local.box) {
+        setWorkingChoice(choice)
+      } else await loadExternal(choice, false)
       return
     }
     const w = await api('/artwork/' + rev + '/working-copy', {})
+    if (scope !== operationScope.current) return
     setFaceOptions({ workingCopy: { ...w, source: face.asset_id } })
     const editor = isTauriEnv ? await workingCopyEditor() : null
+    if (scope !== operationScope.current) return
     if (editor) {
       await launchWorkingCopy(editor, w.id)
     } else {
       await navigator.clipboard.writeText(w.path)
       notify('已复制 PNG 工作副本路径')
+    }
+  }
+  async function loadExternal(choice: WorkingCopyChoice, replace: boolean) {
+    if (choice.scope !== operationScope.current || choice.current !== rev) return
+    if (await bind({id: choice.candidate}, {...choice, replace})) {
+      setUndoSteps(steps => [...steps.slice(-31), {scope: imageIdentity, from: choice.current, to: choice.candidate}])
+      notify('已载入外部修改，可撤销回载入前的画面')
     }
   }
   async function refineLocal() {
@@ -1147,7 +1200,7 @@ export function Artwork() {
     canApplySubject: !stale && (strokes.length > 0 || points.length > 0 || remove.length > 0),
     canApplyLocal: Boolean(local.box) && !stale && (regionMode === 'color' ? local.guides.some(p => p.type === 'negative') : pointState === 'available'),
     canApplyFx: !stale && (Boolean(shrink) || Boolean(decon) || remove.length > 0),
-    regionMode, guidedOpen: Boolean(guidedChoices),
+    regionMode, guidedOpen: Boolean(guidedChoices || workingChoice),
     undo: () => void run(undoMatte, '正在撤销上一步'),
     applyEdits: () => void run(edits, '正在应用画笔精修'),
     applyLocal: () => void run(refineLocal, regionMode === 'color' ? '正在按底色清理框内背景' : '正在执行框选修补'),
@@ -1158,7 +1211,7 @@ export function Artwork() {
     canApplySubject: !stale && (strokes.length > 0 || points.length > 0 || remove.length > 0),
     canApplyLocal: Boolean(local.box) && !stale && (regionMode === 'color' ? local.guides.some(p => p.type === 'negative') : pointState === 'available'),
     canApplyFx: !stale && (Boolean(shrink) || Boolean(decon) || remove.length > 0),
-    regionMode, guidedOpen: Boolean(guidedChoices),
+    regionMode, guidedOpen: Boolean(guidedChoices || workingChoice),
     undo: () => void run(undoMatte, '正在撤销上一步'),
     applyEdits: () => void run(edits, '正在应用画笔精修'),
     applyLocal: () => void run(refineLocal, regionMode === 'color' ? '正在按底色清理框内背景' : '正在执行框选修补'),
@@ -1356,7 +1409,7 @@ export function Artwork() {
           )}
           {url && canZoom && <button type="button" className="btn-secondary m02-zoom-reset"
             aria-label="恢复适应画布" data-tooltip="滚轮放大细节，空格/右键/中键/Alt 拖动平移；点击恢复全图"
-            onClick={zoom.reset}>{zoom.percent}%</button>}
+            onClick={zoom.reset}><RollingNumber value={zoom.percent} suffix="%" /></button>}
           {comparing && !sourceUrl && <span className="stage-corner tl artwork-face-note">正在载入原图…</span>}
           {url && boxes.length > 0 && !isDrawingMode && zoom.percent === 100 && (
             <span className="stage-corner tl artwork-face-note">人脸识别参考框 · 不裁剪</span>
@@ -1555,7 +1608,8 @@ export function Artwork() {
             </div>
           </fieldset>
 
-          <div className="m02-dock-body">
+          <MorphHeight className="m02-dock-body">
+            <div className="m02-dock-pane" key={mode}>
             {mode === 'bg' && (
               <>
                 <div className="m02-dock-desc">
@@ -1827,7 +1881,8 @@ export function Artwork() {
                 </div>
               </fieldset>
             )}
-          </div>
+            </div>
+          </MorphHeight>
           {chooser && (
             <div className="fl-parts">
               {parts.map((p) => (
@@ -1855,6 +1910,11 @@ export function Artwork() {
           )}
         </fieldset>
       </section>
+      {workingChoice &&
+        <WorkingCopyConflict conflict={workingChoice.conflict} onKeep={() => setWorkingChoice(null)} onLoad={() => {
+          setWorkingChoice(null)
+          void run(() => loadExternal(workingChoice, true), '正在载入外部精修图片')
+        }} />}
       {guidedChoices && guidedChoices.parent === rev && guidedChoices.scope === imageIdentity &&
         <GuidedMatteChoice items={guidedChoices.items}
           onDismiss={() => setGuidedChoices(null)}

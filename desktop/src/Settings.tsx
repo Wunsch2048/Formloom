@@ -5,6 +5,7 @@ import { ContributorPlaqueModal } from './ContributorPlaque'
 import { describeAiModelsInstall, fetchAiModelsStatus, runInstallAiModels, type AiModelsProgress, type AiModelsStatus } from './aiModels'
 import { StorageSettings } from './StorageSettings'
 import { useState, useEffect } from 'react'
+import { createPortal } from 'react-dom'
 import { fullStartupPages, minimalStartupPages, useApp } from './store'
 import { api, changeDeliveryLocation, clearWorkingCopyEditor, pickDirectory, pickFile, setPgsRoot, workingCopyEditor } from './api'
 import { Seg, Switch } from './ui'
@@ -62,6 +63,39 @@ function NumberSetting({
     />
   )
 }
+const CURRENT_RELEASE_NOTES: {
+  version: string
+  date: string
+  summary: string
+  sections: { title: string; items: string[] }[]
+} = {
+  version: '1.10.2',
+  date: '2026-12-11',
+  summary: '补齐 02 外部 PS 工作副本修订冲突保护与 06 覆盖图组自动刷新层数标签，新增设置页离线查看当前版本更新内容，并全面升级全站机械滚动数字、液压高度缓动、进退场过渡、文件夹落入回弹与编辑器快捷键回声动效。',
+  sections: [
+    {
+      title: '问题修复（核心稳定性）',
+      items: [
+        '02 抠图配色载入外部 PS 工作副本时新增双方修订冲突检测：未修改原文件不会覆盖后续画笔，发生冲突时支持保留当前稿或显式载入后单步撤销恢复原图。',
+        '06 离线编辑器覆盖保存贴图库图组时自动刷新新版系统层数标签，同时保留用户自定义备注，避免卡片角标与实际层数不一致。',
+      ],
+    },
+    {
+      title: '全站交互动效打磨',
+      items: [
+        '核心数值升级为机械滚轮数字过渡（RollingNumber），02 工具坞切换与 06 贴图库文件夹架折叠统一接入液压高度缓动（MorphHeight），画布缩放不再突兀跳变。',
+        '补齐弹窗与 Toast 退场过渡、05 导出成功回执单次微光扫过、贴图拖入自定义文件夹压合回弹动效，以及 06 离线编辑器快捷键按键回声。',
+      ],
+    },
+    {
+      title: '设置与更新体验',
+      items: [
+        '设置页「检查更新」旁新增「当前版本更新内容」入口，无需联网即可随时查阅当前版本亮点与引擎版本。',
+      ],
+    },
+  ],
+}
+
 export function Preferences({
   changeTheme,
   update, checkUpdate,
@@ -73,6 +107,7 @@ export function Preferences({
   const { settings, setSettings, project, caps, notify, refreshModels, applyInstallMode, page: useAppPage } = useApp(),
     [busy, setBusy] = useState(false)
   const [sources, setSources] = useState<{media_dir:string}[]>([])
+  const [notesOpen, setNotesOpen] = useState(false)
   const [localLibLoc, setLocalLibLoc] = useState<{ directory: string; default_directory: string; custom: boolean } | null>(null)
   const [libraryReadError, setLibraryReadError] = useState('')
   const [libraryRefresh, setLibraryRefresh] = useState(0)
@@ -497,30 +532,40 @@ export function Preferences({
           <div className="divider" />
           <div className="toggle-row">
             <span className="ctrl-label">检查软件更新</span>
-            <button
-              type="button"
-              className="btn-secondary btn-compact"
-              disabled={busy}
-              onClick={async () => {
-                setBusy(true)
-                try {
-                  const res = await checkUpdate()
-                  if (res.error) {
-                    notify('未能检查新版，请检查网络后重试。')
-                  } else if (res.state === 'manual') {
-                    notify(`发现新版本 v${res.latest_version}`)
-                  } else if (res.checked_at) {
-                    notify(`当前已是最新版本（软件 v${res?.current_version || appVer} · 引擎 ${engineVer}）`)
-                  } else {
-                    notify('正在检查版本，请稍候')
+            <div className="fl-inline">
+              <button
+                type="button"
+                className="btn-secondary btn-compact"
+                data-tooltip="查看当前已安装版本的更新亮点"
+                onClick={() => setNotesOpen(true)}
+              >
+                当前版本更新内容
+              </button>
+              <button
+                type="button"
+                className="btn-secondary btn-compact"
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true)
+                  try {
+                    const res = await checkUpdate()
+                    if (res.error) {
+                      notify('未能检查新版，请检查网络后重试。')
+                    } else if (res.state === 'manual') {
+                      notify(`发现新版本 v${res.latest_version}`)
+                    } else if (res.checked_at) {
+                      notify(`当前已是最新版本（软件 v${res?.current_version || appVer} · 引擎 ${engineVer}）`)
+                    } else {
+                      notify('正在检查版本，请稍候')
+                    }
+                  } finally {
+                    setBusy(false)
                   }
-                } finally {
-                  setBusy(false)
-                }
-              }}
-            >
-              检查更新
-            </button>
+                }}
+              >
+                检查更新
+              </button>
+            </div>
           </div>
           <div className="divider" />
           <div className="fl-about-section-label">创作者与社区</div>
@@ -831,6 +876,71 @@ export function Preferences({
         </div>
       </div>
       <StorageSettings active={useAppPage === 'settings'} />
+      {notesOpen && createPortal(
+        <div
+          className="fl-hard-alert-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`织形 v${appVer} 更新内容`}
+          onClick={() => setNotesOpen(false)}
+        >
+          <div
+            className="fl-hard-alert-card"
+            style={{ width: 'min(560px, calc(100vw - 32px))', maxHeight: 'calc(100vh - 48px)', overflowY: 'auto' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="fl-hard-alert-head" style={{ justifyContent: 'space-between' }}>
+              <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
+                <strong className="fl-hard-alert-title">织形 v{appVer} 更新内容</strong>
+                <span className="section-meta">{CURRENT_RELEASE_NOTES.date}</span>
+              </div>
+              <span className="section-meta">{engineVer} · {markEngineVer}</span>
+            </div>
+            <p className="fl-hard-alert-body" style={{ marginBottom: 4 }}>
+              {CURRENT_RELEASE_NOTES.summary}
+            </p>
+            <div style={{ display: 'grid', gap: 10 }}>
+              {CURRENT_RELEASE_NOTES.sections.map((sec) => (
+                <div
+                  key={sec.title}
+                  style={{
+                    padding: '9px 11px',
+                    borderRadius: 10,
+                    background: 'var(--surface-subtle)',
+                    border: '1px solid var(--border)',
+                    display: 'grid',
+                    gap: 5,
+                  }}
+                >
+                  <strong style={{ fontSize: 12.5, color: 'var(--text-1)' }}>{sec.title}</strong>
+                  <ul style={{ margin: 0, paddingLeft: 18, display: 'grid', gap: 4, fontSize: 12, color: 'var(--text-2)', lineHeight: 1.48 }}>
+                    {sec.items.map((item, idx) => (
+                      <li key={idx}>{item}</li>
+                    ))}
+                  </ul>
+                </div>
+              ))}
+            </div>
+            <div className="fl-hard-alert-actions">
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => void openExternal(`https://github.com/Wunsch2048/Formloom/releases/tag/v${appVer}`)}
+              >
+                在 GitHub 查看
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => setNotesOpen(false)}
+              >
+                我知道了
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body,
+      )}
     </div>
   )
 }
