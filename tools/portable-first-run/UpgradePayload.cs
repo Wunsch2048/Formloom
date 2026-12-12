@@ -75,8 +75,9 @@ namespace Formloom.Portable
             }
         }
 
-        internal PayloadWindow(string starter, string version)
+        internal PayloadWindow(string starter, UpgradeData requested, string local)
         {
+            string version = requested.Key;
             dark = UiDraw.IsDark();
             Color paper = dark ? Color.FromArgb(10, 10, 12) : Color.FromArgb(247, 248, 250);
             Color ink = dark ? Color.FromArgb(243, 244, 246) : Color.FromArgb(17, 19, 23);
@@ -205,7 +206,7 @@ namespace Formloom.Portable
                             note.Text = p.Display + "   " + percent + "%";
                         }
                     });
-                    await Task.Run(() => Prepare(starter, version, stop.Token, watch.Report));
+                    await Task.Run(() => Prepare(starter, requested, local, stop.Token, watch.Report));
                     finished = true;
                     DialogResult = DialogResult.OK;
                 }
@@ -262,18 +263,22 @@ namespace Formloom.Portable
             return length;
         }
 
-        public sealed class ChannelInfo
+        public sealed class ChannelInfo : BuildIdentity
         {
             public string repo { get; set; }
             public UpgradeData upgrade_data { get; set; }
         }
 
-        public sealed class UpgradeData
+        public sealed class UpgradeData : BuildIdentity
         {
-            public string version { get; set; }
             public string sha256 { get; set; }
             public long size_bytes { get; set; }
+            public string catalog_sha256 { get; set; }
+            public string core_sha256 { get; set; }
         }
+
+        internal static bool IsHash(string value) { return Regex.IsMatch(value ?? "", @"\A[0-9a-fA-F]{64}\z"); }
+        static bool Same(string a, string b) { return String.Equals(a, b, StringComparison.OrdinalIgnoreCase); }
 
         static T Decode<T>(byte[] payload)
         {
@@ -306,11 +311,12 @@ namespace Formloom.Portable
             throw new IOException("官方升级数据下载跳转次数过多。");
         }
 
-        static void Prepare(string starter, string version, CancellationToken user, Action<InstallProgress> progress)
+        static void Prepare(string starter, UpgradeData requested, string local, CancellationToken user, Action<InstallProgress> progress)
         {
             const string repo = "Wunsch2048/Formloom";
-            string tag = "v" + version;
-            string name = "formloom-upgrade-data-" + tag + ".zip";
+            string version = requested.Key;
+            string tag = "v" + requested.version;
+            string name = "formloom-upgrade-data-v" + version + ".zip";
             string temp = Path.Combine(starter, "upgrade-data-" + Guid.NewGuid().ToString("N") + ".tmp");
             using (var bounded = CancellationTokenSource.CreateLinkedTokenSource(user))
             using (var network = new HttpClient(new HttpClientHandler { UseDefaultCredentials = false, AllowAutoRedirect = false }))
@@ -324,18 +330,30 @@ namespace Formloom.Portable
                     ChannelInfo channel = null;
 #if FORMLOOM_UPGRADE_QA
                     string fixture = Environment.GetEnvironmentVariable("FORMLOOM_UPGRADE_QA_DATA");
-                    using (var file = File.OpenRead(Path.Combine(fixture, "manifest.json")))
-                        channel = Decode<ChannelInfo>(ReadSmall(file, 1024 * 1024, token));
-#else
-                    FromOfficial(network, Channel, "raw.githubusercontent.com", token,
-                        stream => channel = Decode<ChannelInfo>(ReadSmall(stream, 1024 * 1024, token)));
+                    if (String.IsNullOrEmpty(local) && !String.IsNullOrEmpty(fixture)) local = Path.Combine(fixture, "manifest.json");
 #endif
+                    if (!String.IsNullOrEmpty(local))
+                    {
+                        if (!Path.IsPathRooted(local)) throw new IOException("预览清单必须是绝对路径。");
+                        Installer.CheckAncestors(Path.GetDirectoryName(local));
+                        Installer.NoLink(local);
+                        using (var file = File.OpenRead(local))
+                            channel = Decode<ChannelInfo>(ReadSmall(file, 1024 * 1024, token));
+                    }
+                    else FromOfficial(network, Channel, "raw.githubusercontent.com", token,
+                        stream => channel = Decode<ChannelInfo>(ReadSmall(stream, 1024 * 1024, token)));
                     var asset = channel == null ? null : channel.upgrade_data;
-                    if (channel != null && channel.repo == repo && asset != null && asset.version != version)
+                    if (channel != null && asset != null && asset.Explicit &&
+                        (!channel.Explicit || channel.Compare(asset) != 0))
+                        throw new InvalidDataException("升级渠道外层与载荷身份不同。");
+                    if (channel != null && channel.repo == repo && asset != null &&
+                        (asset.Compare(requested) != 0 || requested.sha256 == null && asset.Explicit ||
+                         requested.sha256 != null && (!Same(requested.sha256, asset.sha256) ||
+                             !Same(requested.catalog_sha256, asset.catalog_sha256) || !Same(requested.core_sha256, asset.core_sha256))))
                         throw new InvalidDataException("桌面选择的版本与升级渠道暂不一致。原入口和数据未更改。请关闭向导后重新检查更新，或使用官方完整安装包。");
                     if (channel == null || channel.repo != repo || asset == null ||
                         asset.size_bytes <= 0 || asset.size_bytes > MaxPackage ||
-                        !Regex.IsMatch(asset.sha256 ?? "", @"\A[0-9a-fA-F]{64}\z"))
+                        !IsHash(asset.sha256) || asset.Explicit && (!IsHash(asset.catalog_sha256) || !IsHash(asset.core_sha256)))
                         throw new InvalidDataException("官方渠道没有与所选版本相符的升级数据。可使用 Windows 完整安装包。");
                     using (var output = new FileStream(temp, FileMode.CreateNew))
                     {
@@ -345,15 +363,17 @@ namespace Formloom.Portable
                             if (CopyBounded(input, output, asset.size_bytes, token, downloaded) != asset.size_bytes)
                                 throw new InvalidDataException("升级数据下载不完整。");
                         };
-#if FORMLOOM_UPGRADE_QA
-                        using (var input = File.OpenRead(Path.Combine(fixture, name))) copy(input);
-#else
-                        FromOfficial(network, "https://github.com/" + repo + "/releases/download/" + tag + "/" + name,
+                        if (!String.IsNullOrEmpty(local))
+                        {
+                            string payload = Path.Combine(Path.GetDirectoryName(local), name);
+                            Installer.NoLink(payload);
+                            using (var input = File.OpenRead(payload)) copy(input);
+                        }
+                        else FromOfficial(network, "https://github.com/" + repo + "/releases/download/" + tag + "/" + name,
                             "github.com", token, copy);
-#endif
                     }
                     Verify(temp, asset.sha256, progress, token);
-                    Unpack(temp, starter, version, token, progress);
+                    Unpack(temp, starter, asset, token, progress);
                 }
                 finally { if (File.Exists(temp)) File.Delete(temp); }
             }
@@ -366,11 +386,11 @@ namespace Formloom.Portable
                 throw new InvalidDataException("升级数据 SHA-256 校验失败。旧版程序和入口保持原样。");
         }
 
-        static void Unpack(string path, string starter, string version, CancellationToken token, Action<InstallProgress> progress)
+        static void Unpack(string path, string starter, UpgradeData asset, CancellationToken token, Action<InstallProgress> progress)
         {
             const string manifest = "manifest.json";
             const string catalog = "FILES.json";
-            string coreName = "formloom-app-core-v" + version + ".zip";
+            string coreName = "formloom-app-core-v" + asset.Key + ".zip";
             using (var zip = ZipFile.OpenRead(path))
             {
                 if (zip.Entries.Count != 3 || !new HashSet<string>(new[] { manifest, catalog, coreName },
@@ -379,12 +399,22 @@ namespace Formloom.Portable
                 var metadata = zip.GetEntry(manifest);
                 ReleaseManifest data;
                 using (var input = metadata.Open()) data = Decode<ReleaseManifest>(ReadSmall(input, 1024 * 1024, token));
-                ReleaseModule core;
-                if (data == null || data.repo != "Wunsch2048/Formloom" || data.modules == null ||
-                    !data.modules.TryGetValue("app-core", out core) || core == null || core.asset_name != coreName ||
-                    core.version == null || core.version.TrimStart('v') != version || core.size_bytes != zip.GetEntry(coreName).Length ||
-                    !Regex.IsMatch(core.sha256 ?? "", @"\A[0-9a-fA-F]{64}\z"))
+                var core = data == null ? null : data.Core();
+                if (core == null || data.repo != "Wunsch2048/Formloom" || core.Compare(asset) != 0 ||
+                    core.Explicit != asset.Explicit || core.size_bytes != zip.GetEntry(coreName).Length ||
+                    !IsHash(core.sha256) || (asset.Explicit && (!Same(core.sha256, asset.core_sha256) ||
+                        !Same(core.catalog_sha256, asset.catalog_sha256))))
                     throw new InvalidDataException("升级数据包核心组件清单有误。");
+                if (asset.Explicit)
+                {
+                    using (var input = zip.GetEntry(catalog).Open())
+                    using (var hash = System.Security.Cryptography.SHA256.Create())
+                    {
+                        byte[] bytes = ReadSmall(input, 12 * 1024 * 1024, token);
+                        if (!Same(BitConverter.ToString(hash.ComputeHash(bytes)).Replace("-", ""), asset.catalog_sha256))
+                            throw new InvalidDataException("升级数据包的文件清单指纹不一致。");
+                    }
+                }
                 foreach (string name in new[] { coreName, catalog, manifest })
                 {
                     string dest = Path.Combine(starter, name);

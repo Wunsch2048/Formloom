@@ -6,7 +6,7 @@ import { prepareArtwork, useImageDrop } from './imageDrop'
 import { activeJob, persist, recall, useApp } from './store'
 import { Seg } from './ui'
 import { CountUp, ShinyText, triggerClickSpark } from './motion/MotionPrimitives'
-import { FuseButton, LoadingIndicator, StatusMark, ThoughtLine, type MicroStatus } from './motion/MicroPrimitives'
+import { FuseButton, LoadingIndicator, RollingNumber, StatusMark, ThoughtLine, type MicroStatus } from './motion/MicroPrimitives'
 import type { Data, Side } from './types'
 import { Scene, useScene, sideNames } from './Scene'
 import { appearanceKey } from './Appearance'
@@ -14,10 +14,11 @@ import { ResourceImage, useImage } from './sceneAssets'
 import { useArtImage } from './artTools'
 import { EffectsPanel, useFaceEffects } from './Artwork'
 import { faceLimit, initialFaceBudget, recommendedFaceBudget } from './faceBudget'
+import { portraitDevice } from './computeCapabilities'
 import { flushFaceEffects } from './effectQueue'
 import { useReplay } from './useReplay'
 import { PortraitPatch } from './PortraitPatch'
-import { refreshSplitDelivery } from './studioTasks'
+import { refreshSplitDelivery, splitDeliveryState } from './studioTasks'
 import { fitArtworkWidth, placementFrame } from './studioPlacement'
 import './studio.css'
 export { Garage } from './Garage'
@@ -259,6 +260,25 @@ const recentPaintBudgets = (values: unknown[]) =>
   ))].slice(0, paintHistoryLimit)
 const clamp = (x: number, low: number, high: number) =>
   Math.max(low, Math.min(x, high))
+
+function SplitBudgetInput({ id, max, value, disabled, onCommit }: {
+  id: string; max: number; value: number; disabled: boolean; onCommit: (n: number) => void
+}) {
+  const [draft, setDraft] = useState<string | null>(null)
+  return <input id={id} className="num-input" type="number" min={3} max={max}
+    disabled={disabled} value={draft ?? value}
+    onChange={e => setDraft(e.currentTarget.value)}
+    onBlur={e => {
+      const current = e.currentTarget.valueAsNumber
+      if (draft !== null && Number.isFinite(current)) onCommit(clamp(Math.round(current), 3, max))
+      setDraft(null)
+    }}
+    onKeyDown={e => {
+      if (e.key === 'Enter') e.currentTarget.blur()
+      if (e.key === 'Escape') setDraft(null)
+    }}
+  />
+}
 
 async function looksLikeFlatIcon(source: Blob | string): Promise<boolean> {
   try {
@@ -597,7 +617,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
   const preflightKey = JSON.stringify([project?.id, side, project?.revision])
   const pre = preflight?.key === preflightKey ? preflight.face : {}
   const mode = 'quality',
-    gpuReady = !!(caps?.gpu ?? caps?.gpu_platform)?.available,
+    { ready: gpuReady, warning: gpuWarning } = portraitDevice(caps),
     hardware = Number(caps?.modes?.[mode]?.max_capacity || 0),
     limit = Math.min(settings.safeLimit, faceLimit(side)),
     backing = face.backing?.layers || 0
@@ -630,6 +650,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
   pose.current = place
   const [pickedJob, setPickedJob] = useState(''),
     [section, setSection] = useState('Right')
+  const [dismissed, setDismissed] = useState<Set<string>>(() => new Set())
   const setPlacement = (p: Placement) => {
     editCount.current++
     pose.current = p
@@ -644,13 +665,16 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
         j.row.studio?.side === side,
     )
     .sort((a, b) => Number(b.row.created || 0) - Number(a.row.created || 0))
-  const latest = faceTasks.find((j) => j.id === pickedJob) || faceTasks[0]
+  const head = faceTasks.find((j) => j.id === pickedJob) || faceTasks[0]
+  const isDismissed = (id: string) => dismissed.has(id) ||
+    faceTasks.some(j => j.id === id && j.row.deliveryState === 'dismissed')
+  const latest = head && !isDismissed(head.id) ? head : undefined
   const splitJobs = latest?.row.studio?.split
     ? faceTasks.filter((j) => j.row.studio.split === latest.row.studio.split)
     : []
   const job = splitJobs.find((j) => j.row.studio.section === section) || latest
   // A fresh WebView can see a verified project result before its local task context is restored.
-  const jobId = job?.id || pre.adoptable_job || face.accepted?.job,
+  const jobId = job?.id || [pre.adoptable_job, face.accepted?.job].find(id => id && !isDismissed(id)),
     jobState = job?.row.status || (jobId ? 'complete' : '')
   const [showRegions, setShowRegions] = useState(true)
   const patchPointer = face.accepted?.editor_artifact
@@ -677,7 +701,9 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
       nativeImg,
     livePreview = useLivePreview(jobId, jobState === 'running' && view !== '3d' && caps?.live_preview !== false),
     atLiveHead = jobState === 'running' && (replay.frames === 0 || replay.index >= replay.frames - 1),
+    finalFrameImg = patchImage || nativeImg || frameImg,
     displayFrameImg = atLiveHead && livePreview.url ? livePreview.url
+      : view === 'split' && jobState === 'complete' ? finalFrameImg
       : patchImage && replay.index >= replay.frames - 1 ? patchImage : frameImg,
     sourceImg = useImage(replay.original)
   const splitPlanPath = project?.id && job?.row.studio?.split
@@ -748,7 +774,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     setSection('Right')
   }, [identity, project?.vehicle?.ordinal])
   const restoredView = useRef<string | undefined>(undefined)
-  const recoveryTarget = faceTasks.find(j => j.id === app.restoringPortrait &&
+  const recoveryTarget = faceTasks.find(j => j.id === app.restoringPortrait && !isDismissed(j.id) &&
     (j.row.studio.vehicle == null || j.row.studio.vehicle === project?.vehicle?.ordinal))
   const recoveredId = recoveryTarget?.id, recoveredSection = recoveryTarget?.row.studio?.section
   useEffect(() => {
@@ -857,6 +883,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     return response
   }
   async function importFace(dropped?: File) {
+    if (window.__FORMLOOM_ARTWORK_DIRTY__) throw Error('请先回到 02 应用或清空修改，再更换立绘。')
     const prepared = await prepareArtwork(dropped)
     if (!prepared) return
     const { assetId, artwork: art, size } = prepared
@@ -898,6 +925,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
   }
   async function removeFace() {
     if (!project || !face.asset_id) return
+    if (window.__FORMLOOM_ARTWORK_DIRTY__) throw Error('请先回到 02 应用或清空修改，再移除立绘。')
     const faceUrl = '/projects/' + project.id + '/faces/' + side
     await mutateProject(faceUrl, {
       asset_id: null,
@@ -909,13 +937,14 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     setDirty(false)
     notify('已移除当前面原图')
   }
-  function prepareSplit(doc: Data, submittedBudget: number) {
+  function prepareSplit(doc: Data, submittedBudget: number, retryOf?: string) {
     if (!activeSplit?.available) throw Error('该车型与车面没有可用的原厂分区')
     const budgets: Data = { [bodySection]: { capacity: submittedBudget, mode } }
     if (glass) budgets[activeSplit.glass_section] = { capacity: glassBudget, mode }
     if (adjacentTop) budgets.Top = { capacity: topBudget, mode }
     return api('/projects/' + doc.id + '/vehicle-split', {
       revision: doc.revision, face: side, cross_window: crossBody, budgets,
+      ...(retryOf && { retry_of: retryOf }),
     })
   }
   async function sendSplitReference() {
@@ -955,7 +984,10 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     if (doc.vehicle?.ordinal !== project.vehicle?.ordinal || appearanceKey(doc.vehicle?.appearance) !== appearance)
       throw Error('车型或外观已更改，请刷新摆位后重新提交')
     if (crop) {
-      const plan = await prepareSplit(doc, submittedBudget)
+      // A failed split keeps its original job IDs forever. Only explicit retries need a new plan.
+      const retryOf = head?.row.studio?.split && (isDismissed(head.id) || splitState.issue)
+        ? head.row.studio.split : undefined
+      const plan = await prepareSplit(doc, submittedBudget, retryOf)
       const sections = referenceSections.map(s => s.id).filter(s => !plan.skipped_sections?.includes(s))
       if (!sections.length || !sections.every((s) => plan.generation_requests?.[s]))
         throw Error('当前摆位没有覆盖可用的生成范围，请调整摆位后重试')
@@ -968,11 +1000,12 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
         },
         studio: { ...ctx, split: plan.id, section: s, sections, primarySection: bodySection },
       })))
-      const body = rows[sections.indexOf(bodySection)]
+      const body = rows[sections.indexOf(bodySection)] || rows[0]
       if (body) {
         rememberBudget()
         setPickedJob(body.id)
       }
+      setSection(sections.includes(bodySection) ? bodySection : sections[0])
     } else {
       const row = await mutateProject(faceUrl + '/jobs', {
         mode,
@@ -982,9 +1015,9 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
       trackJob('portrait', { ...row, studio: ctx })
       rememberBudget()
       setPickedJob(row.id)
+      setSection(bodySection)
     }
     setView('result')
-    setSection(bodySection)
     notify('已加入生成队列')
   }
   const sourceEditor =
@@ -1010,15 +1043,54 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     ? job.row.deliveryState === 'ready' && app.items.some((item) =>
         item.project === project?.id && item.meta?.splitId === job.row.studio.split)
     : acceptedJob && pre.status === 'ready')
-  const deliveredLayers = completed
-    ? (patchVersion ? knownPatch?.layers ?? patchPointer?.layers : undefined)
-      ?? (acceptedJob ? face.accepted.layers : undefined) ?? replay.totalLayers
+  const splitState = splitDeliveryState(job?.row.studio, splitJobs)
+  const splitIssue = completed ? splitState.issue : undefined
+  const waitingOtherSections = completed && !splitState.ready && !splitIssue
+  const reviewDelivery = Boolean(completed && job?.row.deliveryState === 'review')
+  const verifyingDelivery = Boolean(
+    completed &&
+    !exportReady &&
+    !waitingOtherSections &&
+    !splitIssue &&
+    !reviewDelivery &&
+    job?.row.studio &&
+    !job.row.deliveryState,
+  )
+  const canCompare = Boolean(completed && sourceImg && finalFrameImg)
+  const rawDeliveredLayers = completed
+    ? (patchVersion
+        ? knownPatch?.layers ??
+          (patchPointer?.kind === 'portrait_patch' && patchPointer.id === patchVersion
+            ? patchPointer.layers
+            : undefined)
+        : (acceptedJob ? face.accepted.layers : undefined) ?? replay.totalLayers)
     : undefined
+  const deliveredLayers =
+    typeof rawDeliveredLayers === 'number' && Number.isFinite(rawDeliveredLayers) && rawDeliveredLayers > 0
+      ? rawDeliveredLayers
+      : undefined
   const stageLayers = completed
-    ? (deliveredLayers != null ? `成品 ${deliveredLayers} 层` : '读取成品层数…')
+    ? (deliveredLayers != null ? `成品 ${deliveredLayers} 层` : '正在读取层数')
     : `预算 ${job?.row.capacity ?? budget} 层`
-  const canAdopt = completed && !exportReady && (
+  function handleViewChange(nextView: string) {
+    if (nextView === 'split' && completed && (!replay.atEnd || replay.playing)) {
+      replay.snapToEnd()
+    }
+    setView(nextView)
+  }
+  const canAdopt = completed && !exportReady && splitState.ready && !verifyingDelivery && (
     jobId === pre.adoptable_job || Boolean(job && job.row.deliveryState !== 'ready'))
+  function dismissPreview() {
+    if (!jobId) return
+    const ids = splitJobs.length ? splitJobs.map(j => j.id) : [jobId]
+    setDismissed(previous => new Set([...previous, ...ids]))
+    for (const id of ids) {
+      if (faceTasks.some(j => j.id === id)) trackJob('portrait', { id, deliveryState: 'dismissed', deliveryIssue: null })
+    }
+    setPickedJob('')
+    setView('3d')
+    notify('已放弃当前预览成品')
+  }
   const latestOverlayIds = [...replay.sequence]
     .reverse()
     .find((event) => Array.isArray(event.overlay_ids) && event.overlay_ids.length > 0)?.overlay_ids as
@@ -1198,9 +1270,10 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
       event.currentTarget.releasePointerCapture(event.pointerId)
     }
   }
+  const in3dView = view === '3d'
   useEffect(() => {
     setResultPan([0, 0])
-  }, [project?.id, side, view, big])
+  }, [project?.id, side, in3dView, big])
   useEffect(() => {
     const cache = studioHdCacheRef.current
     return () => {
@@ -1433,7 +1506,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
         <div className="stage-toolbar">
           <Seg
             value={view}
-            onChange={setView}
+            onChange={handleViewChange}
             options={opts([
               ['3d', !hasShell ? '原图预览' : appearance && manualMode ? '二维摆位' : '3D 摆位'],
               ['result', '生成预览'],
@@ -1793,7 +1866,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
               {splitJobs.length > 0 && (
                 <div className="studio-section-select">
                   <Seg
-                    value={section}
+                    value={job?.row.studio?.section ?? section}
                     onChange={next => {
                       setSection(next)
                       if (latest?.row.studio?.split) app.rememberPortraitSection(latest.row.studio.split, next)
@@ -1812,7 +1885,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
         </div>
         <div className="stage-dock">
           {runningJob ? (
-            <span className="studio-live-indicator" title="正在实时求解" aria-hidden="true">
+            <span className="studio-live-indicator" data-tooltip="正在实时求解" aria-hidden="true">
               <i />
             </span>
           ) : (
@@ -1880,7 +1953,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                   value={Math.max(0, replay.index)}
                   disabled={replay.frames < 2}
                   onChange={e => {
-                    if (view === '3d') setView('result')
+                    if (view !== 'result') setView('result')
                     replay.seek(e.target.valueAsNumber)
                   }}
                 />
@@ -1921,11 +1994,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                   danger
                   fuseMs={2800}
                   disabled={busy}
-                  onConfirm={() => {
-                    setPickedJob('')
-                    setView('3d')
-                    notify('已放弃当前预览成品')
-                  }}
+                  onConfirm={dismissPreview}
                 />
                 <button
                   className="btn-primary rb-star-border rb-glare-hover"
@@ -1953,19 +2022,21 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                       ? ' is-disabled-hint'
                       : '')
                   }
-                  disabled={busy || runningJob}
+                  disabled={busy || runningJob || waitingOtherSections || verifyingDelivery}
                   aria-disabled={
                     !face.asset_id ||
                     !hardware || !gpuReady ||
                     busy ||
                     runningJob ||
+                    waitingOtherSections ||
+                    verifyingDelivery ||
                     !Number.isInteger(budget) ||
                     budget > max ||
                     budget < min
                   }
                   onClick={() => {
                     if (!gpuReady || !hardware) {
-                      notify('当前未检测到可用的 NVIDIA RTX 显卡，无法执行立绘生成')
+                      notify(!gpuReady ? gpuWarning : '立绘引擎未就绪，无法生图。')
                       return
                     }
                     if (!face.asset_id) {
@@ -1982,38 +2053,112 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                   {!runningJob && !completed && <span className="studio-rec-dot" aria-hidden="true" />}
                   <span>
                     {!gpuReady
-                      ? '生图需要 NVIDIA'
+                      ? '生图不可用'
                       : busy
                         ? '提交中…'
                         : runningJob
                           ? <ShinyText>{jobState === 'queued' ? '排队中…' : '生成中…'}</ShinyText>
-                          : completed ? '重新生成' : '开始生成'}
+                          : waitingOtherSections ? '分区生成中…'
+                          : verifyingDelivery ? '正在核验…'
+                          : completed || splitState.issue ? '重新生成' : '开始生成'}
                   </span>
                 </button>
-                {exportReady && (
-                  <button
-                    className="btn-primary"
-                    disabled={busy}
-                    onClick={() => go('05')}
-                  >
-                    已采用 · 去导出
-                  </button>
-                )}
               </>
             )}
           </div>
         </div>
-        {job?.row.deliveryState === 'review' && (
-          <div className="studio-bar studio-attention">
-            <span>{job.row.deliveryIssue}</span>
-            <button
-              className="btn-secondary"
-              onClick={() =>
-                trackJob('portrait', { id: job.id, deliveryState: null })
-              }
-            >
-              重新核验
-            </button>
+        {completed && (
+          <div
+            className={
+              'studio-bar studio-delivery-bar' +
+              (reviewDelivery || splitIssue
+                ? ' studio-attention is-review'
+                : exportReady
+                  ? ' is-ready'
+                  : ' is-pending')
+            }
+          >
+            <div className="studio-delivery-status">
+              <span className="studio-delivery-accent" aria-hidden="true" />
+              <span className="studio-delivery-text">
+                {exportReady ? (
+                  <>
+                    <strong>可导出</strong>
+                    <span className="studio-delivery-sep">·</span>
+                    {deliveredLayers != null ? (
+                      <span className="dot-num">
+                        <RollingNumber value={deliveredLayers} /> 层
+                      </span>
+                    ) : (
+                      <span className="muted">正在读取层数</span>
+                    )}
+                  </>
+                ) : splitIssue ? (
+                  <span role="status">{splitIssue}，请重新生成后再导出</span>
+                ) : reviewDelivery ? (
+                  <span>{job?.row.deliveryIssue || '导出图组核验未通过'}</span>
+                ) : waitingOtherSections ? (
+                  <>
+                    <strong>等待其余分区完成</strong>
+                    <span className="studio-delivery-sep">·</span>
+                    {deliveredLayers != null ? (
+                      <span className="dot-num">
+                        当前分区 <RollingNumber value={deliveredLayers} /> 层
+                      </span>
+                    ) : (
+                      <span className="muted">正在读取层数</span>
+                    )}
+                  </>
+                ) : verifyingDelivery ? (
+                  <span>已生成，正在检查导出图组…</span>
+                ) : (
+                  <>
+                    <span>当前预览</span>
+                    <span className="studio-delivery-sep">·</span>
+                    {deliveredLayers != null ? (
+                      <span className="dot-num">
+                        <RollingNumber value={deliveredLayers} /> 层
+                      </span>
+                    ) : (
+                      <span className="muted">正在读取层数</span>
+                    )}
+                  </>
+                )}
+              </span>
+            </div>
+            <div className="studio-delivery-actions">
+              {canCompare && (
+                <button
+                  type="button"
+                  className={'btn-secondary' + (view === 'split' ? ' is-active' : '')}
+                  aria-pressed={view === 'split'}
+                  onClick={() => handleViewChange(view === 'split' ? 'result' : 'split')}
+                >
+                  {view === 'split' ? '返回成品' : '与原图对照'}
+                </button>
+              )}
+              {exportReady && (
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={busy}
+                  onClick={() => go('05')}
+                >
+                  去导出
+                </button>
+              )}
+              {reviewDelivery && splitState.ready && job && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() =>
+                    trackJob('portrait', { id: job.id, deliveryState: null })
+                  }
+                >
+                  重新核验
+                </button>
+              )}
+            </div>
           </div>
         )}
       </section>
@@ -2065,8 +2210,22 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                 },
                 {
                   label: '独立回读校验',
-                  detail: isDone ? (job?.row.deliveryState === 'review' ? '待复核' : '0px 偏差') : undefined,
-                  status: job?.row.deliveryState === 'review' ? 'error' : isDone ? 'complete' : 'idle',
+                  detail: splitIssue ? splitIssue : reviewDelivery
+                    ? '待复核'
+                    : exportReady
+                      ? '导出图组已重新读取，校验通过'
+                      : waitingOtherSections
+                        ? '等待其余分区完成'
+                        : verifyingDelivery
+                          ? '正在检查导出图组…'
+                          : undefined,
+                  status: splitIssue || reviewDelivery
+                    ? 'error'
+                    : exportReady
+                      ? 'complete'
+                      : verifyingDelivery
+                        ? 'running'
+                        : 'idle',
                 },
               ]
               const etaText = formatLiveEta(livePreview.meta?.eta_sec)
@@ -2077,7 +2236,17 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                     runningJob
                       ? `${engineTag} · ${inTail ? '硬形定型精修中' : '正在结构求解'}`
                       : isDone
-                        ? `${engineTag} · ${job?.row.deliveryState === 'review' ? '交付待复核' : '已完成求解与回读'}`
+                        ? `${engineTag} · ${
+                            splitIssue || (reviewDelivery
+                              ? '交付待复核'
+                              : exportReady
+                                ? '已完成求解与核验'
+                                : waitingOtherSections
+                                  ? '当前分区已完成'
+                                  : verifyingDelivery
+                                    ? '正在检查导出图组'
+                                    : '已完成求解')
+                          }`
                         : `${engineTag} · ${states[jobState] || '任务记录'}`
                   }
                   running={runningJob}
@@ -2088,14 +2257,17 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
             })()}
             <div className="ctrl-card">
               <div className="slider-top">
-                <label className="ctrl-label" htmlFor="studio-budget">
-                  {hasShell ? '车漆层数预算' : '贴纸层数预算'}
-                </label>
-                <span className="section-meta dot-num">
-                  上限 {max} / {faceLimit(side)}
-                </span>
+                <div className="studio-budget-caption">
+                  <label className="ctrl-label" htmlFor="studio-budget">
+                    {hasShell ? '车漆层数预算' : '贴纸层数预算'}
+                  </label>
+                  <span className="section-meta dot-num" id="studio-budget-limit">
+                    上限 {max} / {faceLimit(side)}
+                  </span>
+                </div>
                 <input
                   id="studio-budget"
+                  aria-describedby="studio-budget-limit"
                   className="num-input"
                   type="number"
                   min={min}
@@ -2169,19 +2341,9 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                       <div className="slider-top">
                         <label htmlFor="studio-glass-budget">车窗延伸层数 (≤{glassMax})</label>
                         <span className="fl-slider-val-wrap">
-                          <input
-                            id="studio-glass-budget"
-                            className="num-input"
-                            type="number"
-                            min={3}
-                            max={glassMax}
-                            disabled={runningJob}
-                            value={glassBudget}
-                            onChange={(e) => {
-                              if (!Number.isFinite(e.target.valueAsNumber)) return
-                              setFaceOptions({ glassBudget: clamp(Math.round(e.target.valueAsNumber), 3, glassMax) })
-                            }}
-                          />
+                          <SplitBudgetInput key={identity} id="studio-glass-budget"
+                            max={glassMax} disabled={runningJob || busy} value={glassBudget}
+                            onCommit={glassBudget => setFaceOptions({ glassBudget })} />
                           <SliderReset
                             dirty={glassBudget !== glassDefault}
                             disabled={runningJob}
@@ -2207,19 +2369,9 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                         <label htmlFor="studio-top-budget">共享顶部层数</label>
                         <span className="fl-slider-val-wrap">
                           <span className="section-meta dot-num">/ {topMax}</span>
-                          <input
-                            id="studio-top-budget"
-                            className="num-input"
-                            type="number"
-                            min={3}
-                            max={topMax}
-                            disabled={runningJob}
-                            value={topBudget}
-                            onChange={(e) => {
-                              if (!Number.isFinite(e.target.valueAsNumber)) return
-                              setFaceOptions({ topBudget: clamp(Math.round(e.target.valueAsNumber), 3, topMax) })
-                            }}
-                          />
+                          <SplitBudgetInput key={identity} id="studio-top-budget"
+                            max={topMax} disabled={runningJob || busy} value={topBudget}
+                            onCommit={topBudget => setFaceOptions({ topBudget })} />
                           <SliderReset
                             dirty={topBudget !== topDefault}
                             disabled={runningJob}

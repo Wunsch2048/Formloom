@@ -171,7 +171,11 @@ fn pgs_directory(data: &Path) -> Result<Option<PathBuf>, Box<dyn Error>> {
         return Ok(Some(isolated));
     }
     let settings = read_settings(data)?;
-    Ok(settings.pgs_root.filter(|path| path.is_absolute() && path.is_dir()))
+    // A missing volume must stay selected. Dropping this value activates a different save.
+    if settings.pgs_root.as_ref().is_some_and(|path| !path.is_absolute()) {
+        return Err("指定的游戏存档目录不是绝对路径，已停止连接存档".into());
+    }
+    Ok(settings.pgs_root)
 }
 
 #[cfg(test)]
@@ -188,6 +192,21 @@ mod tests {
         drop(service_stderr(data).unwrap());
         assert_eq!(std::fs::read(data.join("desktop-service-stderr.prev.log")).unwrap(), b"second crash");
         assert_eq!(std::fs::metadata(data.join("desktop-service-stderr.log")).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn missing_save_directory_never_enables_auto_discovery() {
+        if std::env::var_os("FORMLOOM_DESKTOP_ISOLATE_PGS").is_some() { return; }
+        let fixture = tempfile::tempdir().unwrap();
+        let data = fixture.path();
+        let missing = data.join("disconnected-pgs");
+        update_settings(data, |settings| settings.pgs_root = Some(missing.clone())).unwrap();
+        assert_eq!(pgs_directory(data).unwrap(), Some(missing.clone()));
+        assert!(!missing.exists());
+        update_settings(data, |settings| settings.pgs_root = Some(PathBuf::from("relative"))).unwrap();
+        assert!(pgs_directory(data).is_err());
+        update_settings(data, |settings| settings.pgs_root = None).unwrap();
+        assert_eq!(pgs_directory(data).unwrap(), None);
     }
 
     #[test]
@@ -394,9 +413,17 @@ fn start_service() -> Result<Session, Box<dyn Error>> {
     } else {
         service.env("FORMLOOM_HOST_DATA_LOCATOR", crate::data_location::locator()?);
     }
+    // A driver change never changes the installed package. The service probes each module at startup.
+    if portable.is_file() {
+        let engine = crate::engine_profile::installed(&install)?;
+        if std::env::var("FORMLOOM_ENGINE").as_deref() != Ok("none") {
+            service.env("FORMLOOM_ENGINE", engine.name());
+        }
+    }
     let mut child = service
         .env_remove("FORMLOOM_SESSION_TOKEN")
         .env("FORMLOOM_DESKTOP_PID", std::process::id().to_string())
+        .env("FORMLOOM_RUNNING_EXE", std::env::current_exe()?)
         .env("FORMLOOM_DATA_ROOT", &data_dir)
         .current_dir(&install)
         .stdin(Stdio::piped())

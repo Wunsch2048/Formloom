@@ -169,7 +169,7 @@ function useAppState() {
   const [project, assign] = useState<Data | null>(null),
     proj = useRef<Data | null>(null)
   const [projectEpoch, epoch] = useState(0),
-    [side, setSide] = useState<Side>(() => restoreWorkspace.current?.side ?? 'left')
+    [side, assignSide] = useState<Side>(() => restoreWorkspace.current?.side ?? 'left')
   const [caps, setCaps] = useState<Data | null>(null),
     [models, setModels] = useState<Data | null>(null),
     [bootError, setBootError] = useState('')
@@ -181,6 +181,14 @@ function useAppState() {
     (message: string) => setToast((t) => ({ id: t.id + 1, text: message })),
     [],
   )
+  const setSide = useCallback((next: Side) => {
+    if (next !== side && (window as Data).__FORMLOOM_ARTWORK_DIRTY__) {
+      notify('请先到 02 应用或清空当前车面的修改')
+      return false
+    }
+    assignSide(next)
+    return true
+  }, [side, notify])
   const [jobs, setJobs] = useState<JobRef[]>([]),
     jobsRef = useRef(jobs),
     queueCutoff = useRef(recovery.cutoff ?? Date.now() / 1000)
@@ -250,6 +258,8 @@ function useAppState() {
     }
   }, [cancelProjectRestore])
   const createProject = useCallback(async (selection: Data) => {
+    if (proj.current && (window as Data).__FORMLOOM_ARTWORK_DIRTY__)
+      throw Error('请先到 02 应用或清空修改，再新建工程')
     const fresh = await api('/projects', { ...selection, temporary: true, workspace_session: recoverySession })
     recoveryLease.current = fresh.recovery
     setProject(fresh)
@@ -267,6 +277,8 @@ function useAppState() {
   }, [createProject])
   const openProject = useCallback(
     async (id: string) => {
+      if (proj.current?.id !== id && (window as Data).__FORMLOOM_ARTWORK_DIRTY__)
+        throw Error('请先到 02 应用或清空修改，再切换工程')
       const ticket = ++openSequence.current
       cancelProjectRestore()
       const claim = await api<WorkspaceSlot>('/workspace-recovery/claim', { project: id, session: recoverySession })
@@ -276,7 +288,7 @@ function useAppState() {
       setRestoringPortrait(false)
       if (proj.current?.id !== id) {
         const saved = recall<{ side?: Side }>('workspace.' + id, {})
-        setSide(saved.side ?? 'left')
+        assignSide(saved.side ?? 'left')
       }
       setProject(p)
       return p
@@ -664,7 +676,7 @@ function useAppState() {
       if (current()) {
         recoveryLease.current = slot
         restoreWorkspace.current = undefined
-        setSide(ws.side)
+        assignSide(ws.side)
         setProject(project)
         setProjectRestoring(false)
       }
@@ -690,7 +702,7 @@ function useAppState() {
     if (action === 'recover') {
       const candidate = await api('/projects/' + old.project)
       recoveryLease.current = next as WorkspaceSlot
-      setSide(old.side)
+      assignSide(old.side)
       setProject(candidate)
       if (old.document && go('06')) {
         requestEditor(previous => ({

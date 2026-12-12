@@ -20,6 +20,11 @@
   color: var(--accent);
   border-color: currentColor;
 }
+.studio-budget-caption {
+  display: grid;
+  gap: 2px;
+  white-space: nowrap;
+}
 .studio-inline.studio-budget-presets {
   display: flex;
   flex-wrap: wrap;
@@ -622,6 +627,58 @@
 .studio-attention {
   padding: 8px 12px;
   font-size: 12px;
+}
+.studio-delivery-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  font-size: 12.5px;
+}
+.studio-delivery-status {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+.studio-delivery-accent {
+  width: 3px;
+  height: 16px;
+  border-radius: 2px;
+  flex-shrink: 0;
+  background: var(--text-3);
+}
+.studio-delivery-bar.is-ready .studio-delivery-accent {
+  background: var(--accent, #22c55e);
+}
+.studio-delivery-bar.is-review .studio-delivery-accent {
+  background: var(--danger, #e5484d);
+}
+.studio-delivery-bar.is-pending .studio-delivery-accent {
+  background: var(--text-2);
+  opacity: 0.65;
+}
+.studio-delivery-text {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  color: var(--text-1);
+}
+.studio-delivery-sep {
+  opacity: 0.45;
+}
+.studio-delivery-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.studio-delivery-actions .btn-secondary.is-active {
+  border-color: var(--accent);
+  color: var(--text-1);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
 }
 .studio-grid.studio-immersive {
   position: fixed;

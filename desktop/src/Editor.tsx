@@ -2,6 +2,7 @@ import { Choice, Info, Range, SelectMenu, SliderReset } from './controls'
 import { EXPORT_FORMAT_LABELS, saveFormattedBundle, useExportFormat } from './exportFormat'
 import { droppedImage, useImageDrop } from './imageDrop'
 import { useModalFocus } from './useModalFocus'
+import { useLibraryTarget } from './libraryTargets'
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { api, bytes, blobUrl, inHost, pickGroupSource } from './api'
@@ -269,38 +270,45 @@ export function Editor() {
       echoTimer.current = window.setTimeout(() => setEchoKey(''), 210)
     })
   }
-  const [libraryFolders, setLibraryFolders] = useState<{ id: string; name: string }[]>([])
-  const [saveFolderId, setSaveFolderId] = useState<string>(() => recall<string>('editor.lastFolderId', ''))
+  const boundAccount = doc?.source_kind === 'vinyl_library' ? doc.binding?.account || '' : ''
+  const library = useLibraryTarget(publish, doc?.id || '', boundAccount)
+  const saveAccount = library.target?.account
+  const [folderList, setFolderList] = useState<{
+    account: string; folders: { id: string; name: string }[]; error?: string
+  }>()
+  const folderState = folderList?.account === saveAccount ? folderList : undefined
+  const libraryFolders = folderState?.folders || []
+  const [saveFolderId, setSaveFolderId] = useState('')
+  const folderKey = 'editor.lastFolderId.' + saveAccount
+  const libraryReady = !!saveAccount && !!folderState && !folderState.error
   useEffect(() => {
     const onSaveShortcut = () => {
-      if (doc && !busy) setPublish(true)
+      if (doc && !busy) openDelivery()
     }
     window.addEventListener('formloom:editor-save', onSaveShortcut)
     return () => window.removeEventListener('formloom:editor-save', onSaveShortcut)
   }, [doc, busy])
   useEffect(() => {
-    if (!publish) return
+    setFolderList(undefined)
+    setSaveFolderId('')
+    if (!publish || !saveAccount) return
     let live = true
     void (async () => {
       try {
-        let acct = (doc?.binding?.account as string | undefined) || ''
-        if (!acct) {
-          const accts = await api<Data[]>('/vinyl-library/accounts')
-          acct = String(accts[0]?.account || '0'.repeat(64))
-        }
         const res = await api<{ folders: { id: string; name: string }[] }>(
-          '/vinyl-library/' + encodeURIComponent(acct) + '/folders',
+          '/vinyl-library/' + encodeURIComponent(saveAccount) + '/folders',
         )
         if (!live) return
         const list = res.folders || []
-        setLibraryFolders(list)
-        setSaveFolderId(cur => (cur && !list.some(f => f.id === cur) ? '' : cur))
-      } catch {
-        if (live) setLibraryFolders([])
+        const last = recall<string>(folderKey, recall<string>('editor.lastFolderId', ''))
+        setSaveFolderId(list.some(f => f.id === last) ? last : '')
+        setFolderList({ account: saveAccount, folders: list })
+      } catch (error) {
+        if (live) setFolderList({ account: saveAccount, folders: [], error: message(error) })
       }
     })()
     return () => { live = false }
-  }, [publish, doc?.binding?.account])
+  }, [publish, saveAccount, folderKey])
   const [splitPieces, setSplitPieces] = useState<{
     project: string
     side: string
@@ -2830,7 +2838,7 @@ export function Editor() {
   function openDelivery() {
     const binding = docRef.current?.binding
     if (docRef.current?.source_kind === 'vinyl_library' && binding?.name) setName(binding.name)
-    setLibrarySync({overwrite: Boolean(binding?.in_game), save_as: false})
+    setLibrarySync({overwrite: false, save_as: false})
     setRevisionError('')
     setNameError('')
     setPublish(true)
@@ -2897,6 +2905,7 @@ export function Editor() {
     })
   }
   async function saveToLibrary(mode: 'overwrite' | 'save_as') {
+    if (!libraryReady || !saveAccount) return
     if (!validName(name)) {
       setNameError('须为 1–11 个 UTF-16 单元')
       return
@@ -2907,12 +2916,13 @@ export function Editor() {
         revision: saved.revision,
         name: name.trim(),
         mode,
+        account: saveAccount,
         write_to_game: doc?.source_kind === 'vinyl_library' ? librarySync[mode] : false,
         folder_id: saveFolderId || null,
       })
       await refreshAfterWrite(saved.id)
       const actionLabel = doc?.source_kind === 'vinyl_library' && mode === 'overwrite' ? '已覆盖原贴图' : '已存入贴图库'
-      const gameLabel = res.in_game ? '（已同步写入游戏存档）' : '（已保存到本地贴图库）'
+      const gameLabel = res.in_game ? '（已同步写入游戏存档）' : '（' + library.target?.label + '，仅本地）'
       notify(`${actionLabel}「${res.name || name.trim()}」· ${res.layers ?? deliveryCount} 层${gameLabel}`)
     })
   }
@@ -3898,6 +3908,23 @@ export function Editor() {
                         </span>
                       )}
                     </div>
+                    {!boundAccount && library.accounts.length > 1 ? (
+                      <label className="fl-ed-export-format">
+                        <span className="section-meta">贴图库</span>
+                        <SelectMenu aria-label="保存到贴图库账号" value={saveAccount || ''} disabled={busy} onValueChange={library.select}>
+                          <Choice value="" disabled>请选择贴图库</Choice>
+                          {library.accounts.map(item => <Choice key={item.account} value={item.account}>{item.label}</Choice>)}
+                        </SelectMenu>
+                      </label>
+                    ) : library.target && (
+                      <span className="section-meta">保存位置　{library.target.label}</span>
+                    )}
+                    {(library.error || folderState?.error) && (
+                      <div className="fl-ed-library-action" role="alert">
+                        <span className="section-meta">{library.error || folderState?.error}</span>
+                        <button type="button" className="btn-secondary" disabled={busy} onClick={library.retry}>重试</button>
+                      </div>
+                    )}
                     {libraryFolders.length > 0 && (
                       <label className="fl-ed-export-format">
                         <span className="section-meta">存入文件夹</span>
@@ -3907,7 +3934,7 @@ export function Editor() {
                           disabled={busy}
                           onValueChange={(next) => {
                             setSaveFolderId(next)
-                            persist('editor.lastFolderId', next)
+                            persist(folderKey, next)
                           }}
                         >
                           <Choice value="">不归入文件夹（根目录）</Choice>
@@ -3920,10 +3947,10 @@ export function Editor() {
                         const action = mode === 'overwrite' ? '覆盖原贴图' : '另存为新贴图'
                         return <div key={mode} className="fl-ed-library-action">
                           <button type="button" className={mode === 'overwrite' ? 'btn-primary' : 'btn-secondary'}
-                            disabled={deliveryDisabled} onClick={() => void saveToLibrary(mode)}>{action}</button>
-                          <label className="section-meta" title="写入前需先退出游戏">
+                            disabled={deliveryDisabled || !libraryReady} onClick={() => void saveToLibrary(mode)}>{action}</button>
+                          <label className="section-meta" title={library.target?.local_available ? '写入前需先退出游戏' : '未连接该账号的游戏存档'}>
                             同步到游戏
-                            <Switch label={action + '时同步到游戏'} checked={librarySync[mode]} disabled={busy}
+                            <Switch label={action + '时同步到游戏'} checked={librarySync[mode]} disabled={busy || !library.target?.local_available}
                               onChange={checked => setLibrarySync(prev => ({...prev, [mode]: checked}))} />
                           </label>
                         </div>
@@ -3933,7 +3960,7 @@ export function Editor() {
                         <button
                           type="button"
                           className="btn-primary"
-                          disabled={deliveryDisabled}
+                          disabled={deliveryDisabled || !libraryReady}
                           onClick={() => void saveToLibrary('save_as')}
                         >
                           存入贴图库

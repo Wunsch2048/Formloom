@@ -71,6 +71,7 @@ namespace Formloom.Portable
         [STAThread]
         static int Main(string[] args)
         {
+            if (args.Length == 2 && args[0] == "--probe-engine") return EngineProbe.RunChild(args[1]);
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             try
@@ -93,6 +94,11 @@ namespace Formloom.Portable
                     }
                     var installer = new Installer(BundleRoot);
                     string app = InitialFolder();
+                    if (installer.HasEngineChoices)
+                    {
+                        var installed = installer.InstalledEngine(app);
+                        if (installed != null) installer.SelectEngine(installed);
+                    }
                     bool ready = false;
                     if (LooksLikeProduct(app) && HasWebView())
                     {

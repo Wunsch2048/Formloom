@@ -1,4 +1,5 @@
 import { version as appVersion } from '../package.json'
+import release from '../../docs/release-1.11.0.json'
 import { Choice, Info, Range, SelectMenu, SliderReset } from './controls'
 import { DiagnosticButton } from './DiagnosticButton'
 import { ContributorPlaqueModal } from './ContributorPlaque'
@@ -6,21 +7,81 @@ import { describeAiModelsInstall, fetchAiModelsStatus, runInstallAiModels, type 
 import { StorageSettings } from './StorageSettings'
 import { useState, useEffect } from 'react'
 import { createPortal } from 'react-dom'
+import { installedEngine, markRoutes, portraitDevice } from './computeCapabilities'
 import { fullStartupPages, minimalStartupPages, useApp } from './store'
 import { api, changeDeliveryLocation, clearWorkingCopyEditor, pickDirectory, pickFile, setPgsRoot, workingCopyEditor } from './api'
 import { Seg, Switch } from './ui'
 import type { Settings, ThemeMode } from './types'
 type Relocation = { kind: 'delivery' | 'library'; directory: string }
+export type UpdateIdentity = {
+  version: string
+  channel?: 'stable' | 'preview' | null
+  build?: number | null
+  catalog_sha256?: string | null
+  exe_sha256?: string | null
+}
 export type UpdateInfo = {
   state: 'idle' | 'manual'
   checked_at?: number
   current_version?: string
   latest_version?: string
+  current_identity?: UpdateIdentity | null
+  latest_identity?: UpdateIdentity | null
   release_page?: string
   native_upgrade?: boolean
   notes?: string
   changelog?: string[]
   error?: string
+}
+export function formatBuildNo(build?: number | null): string {
+  if (typeof build !== 'number' || !Number.isInteger(build) || build <= 0) return ''
+  return String(build).padStart(2, '0')
+}
+export function formatIdentityShort(
+  identity?: UpdateIdentity | null,
+  fallbackVersion?: string,
+  opts?: { explicitStable?: boolean; prefixV?: boolean },
+): string {
+  const ver = identity?.version || fallbackVersion || ''
+  if (!ver) return ''
+  if (identity?.channel === 'preview' && typeof identity.build === 'number' && identity.build > 0) {
+    return `${ver} 预览 ${formatBuildNo(identity.build)}`
+  }
+  if (identity && identity.channel === null && identity.build === null) {
+    return `${opts?.prefixV ? 'v' : ''}${ver}（身份异常）`
+  }
+  if (opts?.explicitStable) {
+    return `${ver} 正式版`
+  }
+  return `${opts?.prefixV ? 'v' : ''}${ver}`
+}
+export function formatUpgradeSummary(info: UpdateInfo, fallbackCurrent: string): {
+  currentLabel: string
+  latestLabel: string
+  pairLabel: string
+  isSameVersionUpgrade: boolean
+} {
+  const curId = info.current_identity
+  const latId = info.latest_identity
+  const curVer = curId?.version || info.current_version || fallbackCurrent
+  const latVer = latId?.version || info.latest_version || curVer
+  const sameVer = Boolean(curVer && latVer && curVer === latVer)
+  const explicitStable = Boolean(
+    sameVer && curId?.channel === 'preview' && (latId?.channel === 'stable' || !latId?.channel),
+  )
+  const currentLabel = formatIdentityShort(curId, curVer, {
+    prefixV: !sameVer && curId?.channel !== 'preview',
+  })
+  const latestLabel = formatIdentityShort(latId, latVer, {
+    explicitStable,
+    prefixV: !sameVer && latId?.channel !== 'preview',
+  })
+  return {
+    currentLabel,
+    latestLabel,
+    pairLabel: `${currentLabel} → ${latestLabel}`,
+    isSameVersionUpgrade: sameVer,
+  }
 }
 function NumberSetting({
   value,
@@ -63,38 +124,42 @@ function NumberSetting({
     />
   )
 }
-const CURRENT_RELEASE_NOTES: {
-  version: string
-  date: string
-  summary: string
-  sections: { title: string; items: string[] }[]
-} = {
-  version: '1.10.2',
-  date: '2026-12-11',
-  summary: '补齐 02 外部 PS 工作副本修订冲突保护与 06 覆盖图组自动刷新层数标签，新增设置页离线查看当前版本更新内容，并全面升级全站机械滚动数字、液压高度缓动、进退场过渡、文件夹落入回弹与编辑器快捷键回声动效。',
+const CURRENT_RELEASE_NOTES = {
+  version: release.version,
+  date: release.date,
+  summary: release.notes,
   sections: [
-    {
-      title: '问题修复（核心稳定性）',
-      items: [
-        '02 抠图配色载入外部 PS 工作副本时新增双方修订冲突检测：未修改原文件不会覆盖后续画笔，发生冲突时支持保留当前稿或显式载入后单步撤销恢复原图。',
-        '06 离线编辑器覆盖保存贴图库图组时自动刷新新版系统层数标签，同时保留用户自定义备注，避免卡片角标与实际层数不一致。',
-      ],
-    },
-    {
-      title: '全站交互动效打磨',
-      items: [
-        '核心数值升级为机械滚轮数字过渡（RollingNumber），02 工具坞切换与 06 贴图库文件夹架折叠统一接入液压高度缓动（MorphHeight），画布缩放不再突兀跳变。',
-        '补齐弹窗与 Toast 退场过渡、05 导出成功回执单次微光扫过、贴图拖入自定义文件夹压合回弹动效，以及 06 离线编辑器快捷键按键回声。',
-      ],
-    },
-    {
-      title: '设置与更新体验',
-      items: [
-        '设置页「检查更新」旁新增「当前版本更新内容」入口，无需联网即可随时查阅当前版本亮点与引擎版本。',
-      ],
-    },
+    { title: '首次安装与运行环境', items: release.changelog.slice(0, 2) },
+    { title: '制作与保存', items: release.changelog.slice(2) },
   ],
 }
+
+const AFDIAN_URL = 'https://ifdian.net/a/Wunsch2048'
+
+const PREVIEW_NOTES: Record<number, typeof CURRENT_RELEASE_NOTES> = {
+  20: CURRENT_RELEASE_NOTES,
+  14: {
+    version: '1.11.0', date: '2026-12-12',
+    summary: '抠图时可以一次圈选多处，车标字标支持直接使用游戏字形。',
+    sections: [
+      { title: '02 抠图', items: ['可圈选多个区域后一起处理。松开画笔后先预览变化，再决定是否应用。'] },
+      { title: '04 车标字标', items: ['键盘打字优先用游戏原生字形。自选字体或字库缺字时使用拟合，上传图片仍按原图处理。'] },
+    ],
+  },
+  16: {
+    version: '1.11.0', date: '2026-12-12',
+    summary: '修正游戏账号、存档目录和图库保存位置容易混淆的问题，补充操作结果和失败提示。',
+    sections: [
+      { title: '01 选车与存档', items: ['同步失败时保留原账号并提示重试。收藏页标明游戏收藏，书签只改织形收藏。', '可在设置核对当前存档目录。指定目录失效时保留原路径，避免误用其它存档。'] },
+      { title: '02 抠图与 03 生图', items: ['修正圈选时的键盘操作和重复点选，保护尚未应用的调整。', '改进分区任务失败后的放弃与重试，修正层数输入，把可用上限放在预算标题下方。'] },
+      { title: '04 车标字标与贴图库', items: ['保护已编辑的图库版本，显示自动入库的结果。'] },
+      { title: '05 导出与 06 编辑', items: ['写入前显示目标账号。修正独立文档的图库保存位置，默认只保存到本机，需要时可勾选同步到游戏。'] },
+      { title: '设置与首次使用', items: ['补充本地车库、更新检查和诊断包的说明，按预览构建号显示更新内容。'] },
+    ],
+  },
+}
+
+type PgsLocation = { path: string; configured: boolean; available: boolean; next_path?: string | null }
 
 export function Preferences({
   changeTheme,
@@ -118,6 +183,24 @@ export function Preferences({
   const [pathMessage, setPathMessage] = useState<{ kind: Relocation['kind']; text: string; error?: boolean } | null>(null)
   const [plaqueOpen, setPlaqueOpen] = useState(false)
   const [editorPath, setEditorPath] = useState('')
+  const [pgs, setPgs] = useState<PgsLocation | null>(null)
+  const [pgsError, setPgsError] = useState(false)
+  const [pgsRead, setPgsRead] = useState(0)
+  useEffect(() => {
+    if (useAppPage !== 'settings') return
+    let live = true
+    const read = () => {
+      void api<PgsLocation>('/vehicles/player-garage/location').then(current => {
+        if (live) { setPgs(current); setPgsError(false) }
+      }).catch(() => { if (live) { setPgs(null); setPgsError(true) } })
+    }
+    read()
+    window.addEventListener('focus', read)
+    return () => { live = false; window.removeEventListener('focus', read) }
+  }, [useAppPage, pgsRead, caps?.api_version])
+  const nextPgs = pgs?.next_path ?? settings.pgsPath
+  const pgsPending = pgs && (pgs.configured !== !!nextPgs ||
+    (pgs.configured && pgs.path.toLowerCase() !== nextPgs.toLowerCase()))
   useEffect(() => {
     if (useAppPage !== 'settings') return
     let alive = true
@@ -158,16 +241,29 @@ export function Preferences({
       setModelsProg(null)
     }
   }
-  const appVer = update.current_version || appVersion
-  const updateAvailable = !update.error && update.state === 'manual' && !!update.latest_version
-  const updateSummary = update.error ? '未能确认版本' : updateAvailable ? `可更新至 v${update.latest_version}` :
-    update.checked_at ? '已是最新' : '尚未检查'
-  const engineVer = (() => {
-    const raw = String(caps?.engine_id || '')
-    const m = raw.match(/(\d+\.\d+)/)
-    return m ? `Formloom ${m[1]}` : 'Formloom 1.2'
-  })()
-  const markEngineVer = String(caps?.module_c?.engine_version || 'Mark 2.0')
+  const currentIdentity = update.current_identity
+  const appVer = currentIdentity?.version || update.current_version || appVersion
+  const previewBuildBadge =
+    currentIdentity?.channel === 'preview' && typeof currentIdentity.build === 'number' && currentIdentity.build > 0
+      ? `预览 · 构建 ${formatBuildNo(currentIdentity.build)}`
+      : null
+  const identityBroken = Boolean(currentIdentity && currentIdentity.channel === null && currentIdentity.build === null)
+  const latestTargetVer = update.latest_identity?.version || update.latest_version
+  const updateAvailable = !update.error && update.state === 'manual' && !!latestTargetVer
+  const upgradeLabels = formatUpgradeSummary(update, appVer)
+  const updateSummary = update.error
+    ? (identityBroken ? '软件身份异常' : '未能确认版本')
+    : updateAvailable
+      ? `可更新至 ${upgradeLabels.latestLabel}`
+      : update.checked_at
+        ? '已是最新'
+        : '尚未检查'
+  // engine_id identifies build content. Both compute backends ship the same algorithms.
+  const engineVer = 'Formloom 1.2'
+  const markEngineVer = 'Mark 2.0'
+  const enginePkg = installedEngine(caps)
+  const portrait = portraitDevice(caps)
+  const markRouteInfo = markRoutes(caps)
   async function openExternal(url: string) {
     try {
       await api('/system/open-url', { url })
@@ -267,6 +363,8 @@ export function Preferences({
     try {
       await setPgsRoot(value)
       setSettings({ pgsPath: value })
+      setPgs(current => current && { ...current, next_path: value })
+      setPgsRead(n => n + 1)
       notify('存档目录将在下次启动时生效')
     } catch (e) {
       notify(String(e))
@@ -282,7 +380,7 @@ export function Preferences({
       'pgsPath',
       'FH6 存档目录（PGS）',
       '自动检测（C:\\XboxGames\\GameSave\\pgs）',
-      '用于读取游戏内贴图库与执行存档直写。默认自动识别本机 Xbox PGS 存档目录，通常无需手动指定。',
+      '用于车库同步、贴图库与写入游戏。进入选车页后自动检查存档，读取器就绪且账号确定时会把车辆和游戏收藏同步到本机。更改目录后须重启。',
     ],
     [
       'mediaPath',
@@ -495,43 +593,89 @@ export function Preferences({
           <span className="section-title">关于织形 · 版本与更新</span>
         </div>
         <div className="ctrl-card fl-about-card">
+          {caps && (
+            <div className="fl-about-engine-bar">
+              <span className="fl-about-engine-label">当前已装引擎</span>
+              <strong className="fl-about-engine-name">{enginePkg.label}</strong>
+              {enginePkg.deviceName && (
+                <span className="section-meta fl-about-engine-dev" data-tooltip={enginePkg.deviceName}>
+                  {enginePkg.deviceName}
+                </span>
+              )}
+            </div>
+          )}
           <div className="fl-about-versions">
             <div className="fl-about-ver-tile">
               <span className="fl-about-ver-label">软件版本</span>
               <div className="fl-about-ver-row">
                 <strong className="dot-num fl-about-ver-val">v{appVer}</strong>
-                {updateSummary && (
-                  !updateAvailable ? (
-                    <span role="status" className={updateSummary === '已是最新' ? 'fl-about-ver-pill' : 'section-meta'}>{updateSummary}</span>
-                  ) : (
-                    <button
-                      type="button"
-                      className="fl-about-ver-pill is-action"
-                      onClick={() => window.dispatchEvent(new CustomEvent('formloom:open-update-modal'))}
-                      title="点击查看更新内容"
-                    >
-                      {updateSummary} · 查看
-                    </button>
-                  )
-                )}
               </div>
+              {(previewBuildBadge || updateSummary) && (
+                <div className="fl-about-ver-pills">
+                  {previewBuildBadge && (
+                    <span className="fl-about-ver-pill" data-tooltip="当前为本机预览构建">
+                      {previewBuildBadge}
+                    </span>
+                  )}
+                  {updateSummary && (
+                    !updateAvailable ? (
+                      <span
+                        role="status"
+                        className={updateSummary === '已是最新' ? 'fl-about-ver-pill' : 'section-meta'}
+                        data-tooltip={update.error || undefined}
+                      >
+                        {updateSummary}
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        className="fl-about-ver-pill is-action"
+                        onClick={() => window.dispatchEvent(new CustomEvent('formloom:open-update-modal'))}
+                        data-tooltip="点击查看更新内容"
+                      >
+                        {updateSummary} · 查看
+                      </button>
+                    )
+                  )}
+                </div>
+              )}
             </div>
             <div className="fl-about-ver-tile">
-              <span className="fl-about-ver-label">立绘引擎</span>
+              <span className="fl-about-ver-label">立绘引擎（03）</span>
               <div className="fl-about-ver-row">
                 <strong className="dot-num fl-about-ver-val">{engineVer}</strong>
               </div>
+              {caps && (
+                <div className="fl-about-ver-pills">
+                  <span
+                    className={'fl-about-ver-pill' + (!portrait.ready ? ' is-warn' : '')}
+                    data-tooltip={portrait.ready ? portrait.name : portrait.warning}
+                  >
+                    {portrait.badge}
+                  </span>
+                </div>
+              )}
             </div>
             <div className="fl-about-ver-tile">
-              <span className="fl-about-ver-label">图标引擎</span>
+              <span className="fl-about-ver-label">图标引擎（04）</span>
               <div className="fl-about-ver-row">
                 <strong className="dot-num fl-about-ver-val">{markEngineVer}</strong>
               </div>
+              {caps && (
+                <div className="fl-about-ver-pills">
+                  <span
+                    className={'fl-about-ver-pill' + (!markRouteInfo.imageWorkerAvailable ? ' is-warn' : '')}
+                    data-tooltip={markRouteInfo.gpuAvailable && markRouteInfo.deviceName ? `${markRouteInfo.deviceName} · ${markRouteInfo.help}` : markRouteInfo.help}
+                  >
+                    {markRouteInfo.badge}
+                  </span>
+                </div>
+              )}
             </div>
           </div>
           <div className="divider" />
           <div className="toggle-row">
-            <span className="ctrl-label">检查软件更新</span>
+            <span className="ctrl-label">检查软件更新 <Info text="同意使用约定后，启动时会自动从 GitHub 读取版本清单。检查更新无需上传账号、素材或存档。" /></span>
             <div className="fl-inline">
               <button
                 type="button"
@@ -549,12 +693,13 @@ export function Preferences({
                   setBusy(true)
                   try {
                     const res = await checkUpdate()
+                    const labels = formatUpgradeSummary(res, appVer)
                     if (res.error) {
-                      notify('未能检查新版，请检查网络后重试。')
+                      notify(res.error.includes('身份') ? res.error : '未能检查新版，请检查网络后重试。')
                     } else if (res.state === 'manual') {
-                      notify(`发现新版本 v${res.latest_version}`)
+                      notify(`发现新版本 ${labels.latestLabel}`)
                     } else if (res.checked_at) {
-                      notify(`当前已是最新版本（软件 v${res?.current_version || appVer} · 引擎 ${engineVer}）`)
+                      notify(`当前已是最新版本（软件 ${labels.currentLabel} · 引擎 ${engineVer}）`)
                     } else {
                       notify('正在检查版本，请稍候')
                     }
@@ -607,6 +752,59 @@ export function Preferences({
               <span>小黑盒</span>
               <span className="fl-about-link-sub">红棱镜RedPrism · 43957618</span>
             </button>
+            <button
+              type="button"
+              className="fl-about-link-pill"
+              onClick={() => void openExternal(AFDIAN_URL)}
+              data-tooltip="打开爱发电主页支持作者开发"
+            >
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M13 2 4.5 13.5H12L11 22l8.5-11.5H12L13 2Z" />
+              </svg>
+              <span>爱发电</span>
+              <span className="fl-about-link-sub">Wunsch2048</span>
+            </button>
+          </div>
+          <div className="fl-sponsor-card">
+            <div className="fl-sponsor-copy">
+              <div className="fl-sponsor-head">
+                <span className="fl-sponsor-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
+                    <path d="M13.2 2 4 13.8h6.9L9.8 22 20 10.2h-6.9L13.2 2Z" />
+                  </svg>
+                </span>
+                <strong className="fl-sponsor-title">支持织形持续开发</strong>
+                <span className="fl-about-ver-pill">开源免费 · 无广告</span>
+              </div>
+              <p className="fl-sponsor-desc">
+                织形始终开源免费。如果它帮你省下了痛车时间，欢迎在爱发电请作者喝杯快乐水（满 ¥30 可在软件内留名，满 ¥50 可附一句寄语）。
+              </p>
+            </div>
+            <div className="fl-sponsor-actions">
+              <button
+                type="button"
+                className="btn-primary btn-compact"
+                onClick={() => void openExternal(AFDIAN_URL)}
+                data-tooltip="在浏览器中打开爱发电主页"
+              >
+                前往爱发电赞助
+              </button>
+              <button
+                type="button"
+                className="btn-secondary btn-compact"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(AFDIAN_URL)
+                    notify('已复制爱发电主页链接')
+                  } catch {
+                    notify('爱发电主页：' + AFDIAN_URL)
+                  }
+                }}
+                data-tooltip="复制爱发电主页链接，方便在手机端打开"
+              >
+                复制链接
+              </button>
+            </div>
           </div>
           <div className="fl-about-foot">
             <button
@@ -716,7 +914,8 @@ export function Preferences({
                   aria-label={label}
                   placeholder={placeholder}
                   readOnly
-                  value={field === 'psPath' ? editorPath : settings[field]}
+                  value={field === 'psPath' ? editorPath : field === 'pgsPath' ? nextPgs : settings[field]}
+                  title={field === 'pgsPath' ? nextPgs || '自动检测' : undefined}
                 />
                 <button
                   type="button"
@@ -746,7 +945,7 @@ export function Preferences({
                     type="button"
                     className="btn-secondary"
                     disabled={busy || !deliveryReady}
-                    title="将已有导出文件复制到新目录并切换"
+                    data-tooltip="将已有导出文件复制到新目录并切换"
                     onClick={() => void chooseLocation('delivery', true)}
                   >
                     迁移
@@ -759,7 +958,7 @@ export function Preferences({
                     try { await clearWorkingCopyEditor(); setEditorPath('') }
                     catch (e) { notify(String(e)) }
                   }}>清除</button>}
-                {field === 'pgsPath' && settings.pgsPath && (
+                {field === 'pgsPath' && nextPgs && (
                   <button
                     className="btn-secondary btn-compact"
                     type="button"
@@ -769,6 +968,20 @@ export function Preferences({
                   </button>
                 )}
               </span>
+              {field === 'pgsPath' && (
+                <div className="fl-storage-actions">
+                  <span className={pgsError || (pgs && !pgs.available) ? 'fl-warn' : 'section-meta'}
+                    style={{minWidth: 0, overflowWrap: 'anywhere'}} role="status">
+                    {pgsError ? '无法确认当前存档目录，请先核对再写入' : !pgs ? '正在核对存档目录…' :
+                      (pgs.available ? '当前使用 ' : '当前目录不可用 ') + pgs.path +
+                      (!pgs.available && pgs.configured ? '。请接回原磁盘或重新指定目录' : '') +
+                      (pgs.next_path === null ? '。无法核对下次启动的目录设置' :
+                        pgsPending ? '。上方的目录设置将在重启后生效' : '')}
+                  </span>
+                  {(pgsError || (pgs && (!pgs.available || pgs.next_path === null))) &&
+                    <button type="button" className="btn-secondary btn-compact" onClick={() => setPgsRead(n => n + 1)}>重新检测</button>}
+                </div>
+              )}
               {field === 'mediaPath' && sources.length > 1 && (
                 <SelectMenu className="text-input" aria-label="切换已检测的游戏目录"
                   disabled={busy} value={sources.some(s => s.media_dir === settings.mediaPath) ? settings.mediaPath : ''}
@@ -809,7 +1022,7 @@ export function Preferences({
                 type="button"
                 className="btn-secondary"
                 disabled={busy || !localLibLoc}
-                title="复制当前贴图备份并切换到目标目录"
+                data-tooltip="复制当前贴图备份并切换到目标目录"
                 onClick={() => void chooseLocation('library', true)}
               >
                 迁移
@@ -876,71 +1089,93 @@ export function Preferences({
         </div>
       </div>
       <StorageSettings active={useAppPage === 'settings'} />
-      {notesOpen && createPortal(
-        <div
-          className="fl-hard-alert-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label={`织形 v${appVer} 更新内容`}
-          onClick={() => setNotesOpen(false)}
-        >
+      {notesOpen && (() => {
+        const isPreviewBuild = currentIdentity?.channel === 'preview'
+        const notes = isPreviewBuild ? PREVIEW_NOTES[currentIdentity?.build ?? 0] : CURRENT_RELEASE_NOTES
+        const hasMatchedNotes = notes?.version === appVer && !identityBroken
+        const modalTitle = previewBuildBadge
+          ? `织形 ${appVer} ${previewBuildBadge} 更新内容`
+          : `织形 v${appVer} 更新内容`
+        return createPortal(
           <div
-            className="fl-hard-alert-card"
-            style={{ width: 'min(560px, calc(100vw - 32px))', maxHeight: 'calc(100vh - 48px)', overflowY: 'auto' }}
-            onClick={(e) => e.stopPropagation()}
+            className="fl-hard-alert-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label={modalTitle}
+            onClick={() => setNotesOpen(false)}
           >
-            <div className="fl-hard-alert-head" style={{ justifyContent: 'space-between' }}>
-              <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
-                <strong className="fl-hard-alert-title">织形 v{appVer} 更新内容</strong>
-                <span className="section-meta">{CURRENT_RELEASE_NOTES.date}</span>
-              </div>
-              <span className="section-meta">{engineVer} · {markEngineVer}</span>
-            </div>
-            <p className="fl-hard-alert-body" style={{ marginBottom: 4 }}>
-              {CURRENT_RELEASE_NOTES.summary}
-            </p>
-            <div style={{ display: 'grid', gap: 10 }}>
-              {CURRENT_RELEASE_NOTES.sections.map((sec) => (
-                <div
-                  key={sec.title}
-                  style={{
-                    padding: '9px 11px',
-                    borderRadius: 10,
-                    background: 'var(--surface-subtle)',
-                    border: '1px solid var(--border)',
-                    display: 'grid',
-                    gap: 5,
-                  }}
-                >
-                  <strong style={{ fontSize: 12.5, color: 'var(--text-1)' }}>{sec.title}</strong>
-                  <ul style={{ margin: 0, paddingLeft: 18, display: 'grid', gap: 4, fontSize: 12, color: 'var(--text-2)', lineHeight: 1.48 }}>
-                    {sec.items.map((item, idx) => (
-                      <li key={idx}>{item}</li>
-                    ))}
-                  </ul>
+            <div
+              className="fl-hard-alert-card"
+              style={{ width: 'min(560px, calc(100vw - 32px))', maxHeight: 'calc(100vh - 48px)', overflowY: 'auto' }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="fl-hard-alert-head" style={{ justifyContent: 'space-between' }}>
+                <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
+                  <strong className="fl-hard-alert-title">{modalTitle}</strong>
+                  {hasMatchedNotes && <span className="section-meta">{notes.date}</span>}
                 </div>
-              ))}
+                <span className="section-meta">{engineVer} · {markEngineVer}</span>
+              </div>
+              {hasMatchedNotes ? (
+                <>
+                  <p className="fl-hard-alert-body" style={{ marginBottom: 4 }}>
+                    {notes.summary}
+                  </p>
+                  <div style={{ display: 'grid', gap: 10 }}>
+                    {notes.sections.map((sec) => (
+                      <div
+                        key={sec.title}
+                        style={{
+                          padding: '9px 11px',
+                          borderRadius: 10,
+                          background: 'var(--surface-subtle)',
+                          border: '1px solid var(--border)',
+                          display: 'grid',
+                          gap: 5,
+                        }}
+                      >
+                        <strong style={{ fontSize: 12.5, color: 'var(--text-1)' }}>{sec.title}</strong>
+                        <ul style={{ margin: 0, paddingLeft: 18, display: 'grid', gap: 4, fontSize: 12, color: 'var(--text-2)', lineHeight: 1.48 }}>
+                          {sec.items.map((item, idx) => (
+                            <li key={idx}>{item}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              ) : (
+                <p className="fl-hard-alert-body" style={{ marginBottom: 4 }}>
+                  {identityBroken
+                    ? '无法确认当前构建的更新说明。'
+                    : isPreviewBuild
+                      ? '此预览构建暂无单独说明。'
+                      : `当前版本（v${appVer}）暂无单独说明。`}
+                </p>
+              )}
+              <div className="fl-hard-alert-actions">
+                {hasMatchedNotes && !isPreviewBuild && (
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => void openExternal(`https://github.com/Wunsch2048/Formloom/releases/tag/v${appVer}`)}
+                  >
+                    在 GitHub 查看
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={() => setNotesOpen(false)}
+                >
+                  我知道了
+                </button>
+              </div>
             </div>
-            <div className="fl-hard-alert-actions">
-              <button
-                type="button"
-                className="btn-secondary"
-                onClick={() => void openExternal(`https://github.com/Wunsch2048/Formloom/releases/tag/v${appVer}`)}
-              >
-                在 GitHub 查看
-              </button>
-              <button
-                type="button"
-                className="btn-primary"
-                onClick={() => setNotesOpen(false)}
-              >
-                我知道了
-              </button>
-            </div>
-          </div>
-        </div>,
-        document.body,
-      )}
+          </div>,
+          document.body,
+        )
+      })()}
     </div>
   )
 }

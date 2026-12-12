@@ -5,6 +5,7 @@ mod exports;
 mod process;
 mod screen_color;
 mod native_upgrade;
+mod engine_profile;
 #[cfg(windows)]
 mod runtime_repair;
 #[cfg(windows)]

@@ -24,8 +24,12 @@
   flex: 1 1 0;
   min-width: 0;
 }
-.fl-exp-label > strong,
 .fl-exp-label > .section-meta {
+  display: block;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+}
+.fl-exp-label > strong {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -168,7 +172,7 @@
 .fl-exp-history-list li:first-child { padding-top: 0; }
 .fl-exp-history-list li:last-child { border-bottom: 0; }
 .fl-exp-history-list strong { font-size: 12px; font-weight: 600; }
-.fl-exp-history-meta { font-size: 11px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.fl-exp-history-meta { font-size: 12px; color: var(--text-2); font-variant-numeric: tabular-nums; }
 .fl-exp-history-actions { display: flex; gap: 12px; }
 .fl-exp-history-actions button {
   padding: 3px 0;

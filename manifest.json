@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "repo": "Wunsch2048/Formloom",
-  "updated_at": "2026-12-11T02:09:59+08:00",
-  "version": "1.10.2",
+  "updated_at": "2026-12-12T10:40:23+00:00",
+  "version": "1.11.0",
   "core_overrides": [
     "service/deps/dsh/_vinyl_gen/out/geometric-v2-20261128/execution-review/review.py",
     "service/deps/dsh/_vinyl_gen/out/module-c-arbitration-20261128/engine/FROZEN-V2.json",
@@ -374,36 +374,83 @@
     },
     "app-core": {
       "id": "app-core",
-      "version": "1.10.2",
+      "version": "1.11.0",
+      "channel": "stable",
+      "build": 0,
       "required": true,
       "archive_type": "zip",
       "target_path": ".",
-      "asset_name": "formloom-app-core-v1.10.2.zip",
-      "size_bytes": 62255536,
-      "sha256": "330557e2262614e9bd2d72bd6c06a3e975987282e205191e232c13eb7667bd00",
-      "unpacked_bytes": 127599333,
-      "file_count": 647,
-      "release_tag": null,
+      "asset_name": "formloom-app-core-v1.11.0.zip",
+      "size_bytes": 61980691,
+      "sha256": "286607f9ac3d4d015d20f14f11e961cd77e4e510daca3accc30ff68bd488689b",
+      "catalog_sha256": "6b9e0d610e5ee3a0e1c538c70383553be611bdab4a39b57cc6c525325250d75b",
+      "unpacked_bytes": 127074508,
+      "file_count": 648,
+      "release_tag": "v1.11.0",
       "download_url": null,
-      "notes": "织形 1.10.2 补齐 02 外部 PS 工作副本修订冲突保护与 06 覆盖图组自动刷新层数标签，新增设置页离线查看当前版本更新内容，并全面升级全站机械滚动数字、液压高度缓动、进退场过渡、文件夹落入回弹与编辑器快捷键回声动效。",
+      "notes": "首次安装可按显卡选择引擎。立绘仍用 Formloom 1.2，图标仍用 Mark 2.0。",
       "changelog": [
-        "02 抠图配色载入外部 PS 工作副本时新增双方修订冲突检测，支持保留当前稿或显式载入后单步撤销恢复原图。",
-        "06 离线编辑器覆盖保存贴图库图组时自动刷新新版系统层数标签，同时保留用户自定义备注。",
-        "设置页「检查更新」旁新增「当前版本更新内容」按钮，支持完全离线查看当前版本亮点与引擎信息。",
-        "全站动效精细化升级：新增机械滚动数字（RollingNumber）、02 工具坞与贴图库文件夹架统一液压高度缓动（MorphHeight）、弹窗与 Toast 退场过渡、成功回执微光扫过、文件夹落入压合回弹与 06 快捷键按键回声。"
+        "可用的 RTX 独显默认选择标准引擎（CUDA · 推荐）。兼容 Vulkan 1.2 的其他显卡可试用通用引擎（Vulkan · 实验性）。向导只下载所选运行库。",
+        "设置分别显示 03 立绘和 04 图标的显卡状态。无法使用显卡时，04 图片可以改用 CPU。",
+        "04 键盘打字优先使用游戏原生字形。图片组件不可用时，已确认支持的原生文字仍能生成。图片任务完成后可查看实际使用的引擎和回退原因。",
+        "02 支持一次圈选多处，应用前可预览画笔和选区改动。03 修正层数输入及分区失败后的重试。",
+        "01 同步失败时保留原账号，05 写入前显示目标账号。06 独立文档默认保存到本机，可按需同步到游戏。"
       ]
     }
   },
+  "channel": "stable",
+  "build": 0,
+  "engine": "cuda",
+  "engine_variants": {
+    "vulkan": {
+      "manifest_sha256": "67822bca32e6c1aa238be646f813de27c196f67eaa2eea20f7af26882ba881c4",
+      "catalog_sha256": "17aa8c9bf46df18a12e18859fbbece884b31c3a0fc3cba76ac2021be7e7087d6",
+      "runtime": {
+        "id": "runtime-base",
+        "archive_type": "zip",
+        "target_path": ".",
+        "asset_name": "formloom-runtime-vulkan-h2.zip",
+        "size_bytes": 250397300,
+        "unpacked_bytes": 622870197,
+        "file_count": 7760,
+        "sha256": "907da691f6a6a21f83037b1f1cdd55414bd6d67f136a33e60ff4026f52c1d94a",
+        "release_tag": "assets-runtime-vulkan-h2",
+        "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/assets-runtime-vulkan-h2/formloom-runtime-vulkan-h2.zip"
+      }
+    }
+  },
   "upgrade_data": {
-    "version": "1.10.2",
-    "sha256": "df612617f86245778d06acfc4b1c7c19d47dbe9def181f05cd88e355a7ca6b15",
-    "size_bytes": 62513369
+    "version": "1.11.0",
+    "channel": "stable",
+    "build": 0,
+    "asset_name": "formloom-upgrade-data-v1.11.0.zip",
+    "sha256": "4264cb4da307844c159055a4ec3f102158b53f3af16aa523c0f3deb663d4e4a9",
+    "size_bytes": 64216419,
+    "catalog_sha256": "6b9e0d610e5ee3a0e1c538c70383553be611bdab4a39b57cc6c525325250d75b",
+    "core_sha256": "286607f9ac3d4d015d20f14f11e961cd77e4e510daca3accc30ff68bd488689b",
+    "release_tag": "v1.11.0",
+    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v1.11.0/formloom-upgrade-data-v1.11.0.zip"
   },
   "installer": {
-    "asset_name": "Formloom-v1.10.2-Windows-x64.zip",
-    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v1.10.2/Formloom-v1.10.2-Windows-x64.zip",
-    "release_page": "https://github.com/Wunsch2048/Formloom/releases/latest",
-    "sha256": "004fe16aa448db305e67ac51c0413bba57e45d75b926a707aa90b85870604d78",
-    "size_bytes": 80863561
+    "asset_name": "Formloom-v1.11.0-Windows-x64.zip",
+    "sha256": "8495c8471d6c7671f1418634e61028f8b0124c92e757bde0444aacad31fe8402",
+    "size_bytes": 118588436,
+    "release_tag": "v1.11.0",
+    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v1.11.0/Formloom-v1.11.0-Windows-x64.zip",
+    "release_page": "https://github.com/Wunsch2048/Formloom/releases/latest"
+  },
+  "installer_alias": {
+    "asset_name": "Formloom-Windows-x64.zip",
+    "sha256": "8495c8471d6c7671f1418634e61028f8b0124c92e757bde0444aacad31fe8402",
+    "size_bytes": 118588436,
+    "release_tag": "v1.11.0",
+    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v1.11.0/Formloom-Windows-x64.zip"
+  },
+  "standalone_upgrade": {
+    "asset_name": "Formloom-Upgrade-v1.11.0-Windows-x64.exe",
+    "sha256": "595e903a3ba8c95f13833ee79ed72ec7a6a6db7fada44a7121c1a11a6f02dd3c",
+    "size_bytes": 64498176,
+    "release_tag": "v1.11.0",
+    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v1.11.0/Formloom-Upgrade-v1.11.0-Windows-x64.exe"
   }
 }

@@ -5,6 +5,8 @@ import { createPortal } from 'react-dom'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { listen } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
+import { describeMarkStage } from './useMarkPlayback'
+import { portraitDevice, stripLeadingPortraitNotice } from './computeCapabilities'
 import { useApp, activeJob, finishedJob, jobState, persist, recall } from './store'
 import { api, saveHostTheme } from './api'
 import { editorProjectsRemovedEvent } from './editorModel'
@@ -22,7 +24,7 @@ import { Delivery } from './Export'
 import { Editor } from './Editor'
 import { Preferences } from './Settings'
 import { markFailure } from './errorMessages'
-import type { UpdateInfo } from './Settings'
+import { formatUpgradeSummary, type UpdateInfo } from './Settings'
 import { DiagnosticButton } from './DiagnosticButton'
 import { useModalFocus } from './useModalFocus'
 import { BootBackdrop } from './BootBackdrop'
@@ -362,7 +364,7 @@ function ProjectNameField({ value, disabled, change, label = '工程名称' }: {
 }
 
 function Projects({ resume }: { resume: () => void }) {
-  const { page, project, openProject, setProject, notify, go, projectSwitchStatus, discardCurrentWorkspace,
+  const { page, project, settings, openProject, setProject, notify, go, projectSwitchStatus, discardCurrentWorkspace,
     saveWorkspace, createProject, editorWorkspace, saveEditor, discardStandaloneEditor } = useApp(),
     [rows, setRows] = useState<Data[] | null>(null),
     [err, error] = useState(''),
@@ -467,7 +469,7 @@ function Projects({ resume }: { resume: () => void }) {
     if (target) await openProject(target.id)
     else await createProject({ name: '二维立绘', ordinal: 0, source: 'standalone' })
     setChange(null)
-    go('02')
+    go(settings.simpleMode ? '03' : '02')
   }
   const confirmTargetExists = async (target: Data | null) => {
     if (target) await api('/projects/' + encodeURIComponent(target.id))
@@ -476,6 +478,10 @@ function Projects({ resume }: { resume: () => void }) {
     if (opening) return
     if (target && target.id === project?.id) {
       resume()
+      return
+    }
+    if ((window as Data).__FORMLOOM_ARTWORK_DIRTY__) {
+      notify('请先到 02 应用或清空修改，再切换工程')
       return
     }
     setOpening(true)
@@ -658,16 +664,57 @@ function Projects({ resume }: { resume: () => void }) {
           >
             + 新建二维工程
           </button>
+          {!batch && (() => {
+            const emptyRows = (rows ?? []).filter(
+              (row) => row.id !== project?.id && !row.asset_count && !row.adopted_count && !row.mark_count,
+            )
+            if (!emptyRows.length) return null
+            return (
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={deleting}
+                data-tooltip="一键清理没有导入任何图片的空历史工程"
+                onClick={() => { setMenu(null); setConfirmDel(emptyRows) }}
+              >
+                清理空工程（{emptyRows.length}）
+              </button>
+            )
+          })()}
           <button type="button" className="btn-secondary" disabled={!rows || deleting}
             onClick={() => { setMenu(null); setSelected(new Set()); setBatch(!batch) }}>
             {batch ? '退出选择' : '批量删除'}
           </button>
-          {batch && (
-            <button type="button" className="btn-secondary fl-menu-danger" disabled={!selected.size || deleting}
-              onClick={() => setConfirmDel(rows?.filter((row) => selected.has(row.id) && row.id !== project?.id) ?? [])}>
-              删除所选（{selected.size}）
-            </button>
-          )}
+          {batch && (() => {
+            const selectableIds = filtered.filter((row) => row.id !== project?.id).map((row) => row.id)
+            const allSelected = selectableIds.length > 0 && selectableIds.every((id) => selected.has(id))
+            return (
+              <>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={!selectableIds.length || deleting}
+                  onClick={() => setSelected(allSelected ? new Set() : new Set(selectableIds))}
+                >
+                  {allSelected ? '取消全选' : '全选'}
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={!selectableIds.length || deleting}
+                  onClick={() =>
+                    setSelected(new Set(selectableIds.filter((id) => !selected.has(id))))
+                  }
+                >
+                  反选
+                </button>
+                <button type="button" className="btn-secondary fl-menu-danger" disabled={!selected.size || deleting}
+                  onClick={() => setConfirmDel(rows?.filter((row) => selected.has(row.id) && row.id !== project?.id) ?? [])}>
+                  删除所选（{selected.size}）
+                </button>
+              </>
+            )
+          })()}
         </div>
       </div>
 
@@ -965,6 +1012,15 @@ function Queue({
     return (car ? car + ' · ' : '') + sLabel
   }
   const queueThumb = (j: JobRef) => {
+    if (j.kind === 'mark') {
+      if (j.row.package_status === 'exported') return '/module-c/jobs/' + j.id + '/readback-96.png'
+      if (j.row.progress?.live_seq) {
+        return '/module-c/jobs/' + j.id + '/live-preview.png?seq=' + j.row.progress.live_seq
+      }
+      if (j.row.uiRevision) return '/artwork/' + j.row.uiRevision + '/image'
+      if (j.row.result?.native_font) return '/module-c/jobs/' + j.id + '/versions/0/flat.png'
+      return undefined
+    }
     if (j.kind !== 'portrait') return undefined
     const s = j.row.studio?.side as string | undefined
     if (s && j.row.studio?.project === project?.id) {
@@ -996,15 +1052,28 @@ function Queue({
           const thumb = queueThumb(j)
           const st = jobState(j.row)
           const markStatus: MicroStatus =
-            st === 'running' ? 'running'
-              : st === 'queued' ? 'queued'
+            st === 'running' || (activeJob(st) && st !== 'queued' && st !== 'waiting') ? 'running'
+              : st === 'queued' || st === 'waiting' ? 'queued'
               : st === 'complete' ? 'complete'
               : ['failed', 'cancelled', 'interrupted'].includes(st) ? 'error'
               : 'idle'
-          const cap = j.row.capacity ? j.row.capacity + ' 层' : ''
+          const markLayers = j.kind === 'mark' ? (j.row.result?.layers ?? j.row.budget) : undefined
+          const cap = j.kind === 'mark'
+            ? (Number.isFinite(markLayers) ? markLayers + ' 层' : '')
+            : (j.row.capacity ? j.row.capacity + ' 层' : '')
+          const markStep = j.kind === 'mark' && activeJob(st) && j.row.progress?.total_steps
+            ? Math.min(100, Math.round(((j.row.progress.step ?? 0) / Math.max(1, j.row.progress.total_steps)) * 100)) + '%'
+            : ''
+          const statusText = j.kind === 'mark' && activeJob(st) && j.row.progress?.stage
+            ? describeMarkStage(j.row.progress.stage, st, j.row.progress.route)
+            : (stateLabels[st] || st)
           const openSide = () => {
             if (j.kind === 'portrait' && j.row.studio?.side) {
-              setSide(j.row.studio.side)
+              if (j.row.studio.project && j.row.studio.project !== project?.id) {
+                notify('此任务属于其他工程，请先打开原工程')
+                return
+              }
+              if (!setSide(j.row.studio.side)) return
               go('03')
               close()
             } else if (j.kind === 'mark') {
@@ -1046,8 +1115,8 @@ function Queue({
               actions={swipeActions}
             >
               <div
-                className={`fl-job rb-animated-item${st === 'running' ? ' rb-star-border' : ''}`}
-                style={{ ...staggerStyle(idx), gap: 10, cursor: j.kind === 'portrait' && j.row.studio?.side ? 'pointer' : undefined }}
+                className={`fl-job rb-animated-item${markStatus === 'running' ? ' rb-star-border' : ''}`}
+                style={{ ...staggerStyle(idx), gap: 10, cursor: (j.kind === 'portrait' && j.row.studio?.side) || j.kind === 'mark' ? 'pointer' : undefined }}
                 onClick={openSide}
               >
                 {thumb && (
@@ -1071,7 +1140,7 @@ function Queue({
                     {queueLabel(j)}
                   </strong>
                   <span>
-                    {[stateLabels[st] || st, cap].filter(Boolean).join(' · ')}
+                    {[statusText, markStep, cap].filter(Boolean).join(' · ')}
                   </span>
                   {j.kind === 'mark' && st === 'failed' && <span className="section-meta" style={{display:'block'}}>
                     {markFailure(j.row.error)}
@@ -1137,6 +1206,9 @@ export default function App() {
     }
     if ((window as Data).__FORMLOOM_PATCH_RUNNING__) {
       risks.push('当前有局部补画任务正在运行，直接退出将中断补画进度')
+    }
+    if ((window as Data).__FORMLOOM_ARTWORK_DIRTY__) {
+      risks.push('02 还有未应用的修改，保存工程不会保留这些草稿。请取消退出并返回 02 应用修改。')
     }
     if ((window as Data).__FORMLOOM_PATCH_DIRTY__) {
       risks.push('局部精修工作台尚有未提交的圈选区域，直接退出将丢失本次选区')
@@ -1318,12 +1390,21 @@ export default function App() {
 
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo>({ state: 'idle' })
   const [markSelection, setMarkSelection] = useState<{ id: string; scope: string } | null>(null)
+  const [termsChecked, setTermsChecked] = useState(() => recall<boolean>('termsAcceptedV2', false))
+  const [acceptedForUpdates, setAcceptedForUpdates] = useState(termsChecked)
   const pendingCheck = useRef<Promise<UpdateInfo> | null>(null)
   const checkUpdate = useCallback(() => {
     if (pendingCheck.current) return pendingCheck.current
     const request = api<UpdateInfo>('/update/check', {})
       .catch((): UpdateInfo => ({ state: 'idle', error: '无法获取更新状态' }))
-      .then(result => { setUpdateInfo(result); return result })
+      .then(result => {
+        setUpdateInfo(prev => (
+          result.error && !result.current_identity && prev.current_identity
+            ? { ...prev, ...result, current_identity: prev.current_identity, current_version: prev.current_version }
+            : result
+        ))
+        return result
+      })
       .finally(() => { pendingCheck.current = null })
     pendingCheck.current = request
     return request
@@ -1331,17 +1412,19 @@ export default function App() {
   const [updateModalOpen, setUpdateModalOpen] = useState(false)
   const [localUpgradeAvailable, setLocalUpgradeAvailable] = useState(false)
   const [launchingUpgrade, setLaunchingUpgrade] = useState(false)
+  const updateLabels = formatUpgradeSummary(updateInfo, appVersion)
   useEffect(() => {
     if (isTauriEnv()) void invoke<boolean>('available').then(setLocalUpgradeAvailable).catch(() => {})
   }, [])
   const startNativeUpgrade = async () => {
-    if (!updateInfo.latest_version || launchingUpgrade) return
+    const targetVersion = updateInfo.latest_identity?.version || updateInfo.latest_version
+    if (!updateInfo.native_upgrade || !targetVersion || launchingUpgrade) return
     setLaunchingUpgrade(true)
     try {
       const work = await getExitWork()
       if (collectExitRisks().length || work.projects || work.documents || work.controls)
         throw Error('请先保存未完成的编辑并结束生成任务，再更新织形。')
-      await invoke('launch_versioned_upgrade', { version: updateInfo.latest_version })
+      await invoke('launch_versioned_upgrade', { version: targetVersion })
       void requestCloseWindow()
     } catch (error) {
       notify(String(error))
@@ -1361,8 +1444,30 @@ export default function App() {
     }
   }
   useEffect(() => {
-    if (app.capabilityReady) void checkUpdate()
-  }, [app.capabilityReady, checkUpdate])
+    if (!app.capabilityReady) return
+    let active = true
+    void api<UpdateInfo>('/update/status')
+      .then((status) => {
+        if (!active) return
+        setUpdateInfo((prev) => {
+          if (prev.checked_at) return prev
+          if (prev.error) {
+            return {
+              ...prev,
+              current_version: status.current_version || prev.current_version,
+              current_identity: status.current_identity ?? prev.current_identity,
+              latest_version: prev.latest_version || status.latest_version,
+              latest_identity: prev.latest_identity ?? status.latest_identity,
+              release_page: prev.release_page || status.release_page,
+            }
+          }
+          return status
+        })
+      })
+      .catch(() => {})
+    if (acceptedForUpdates) void checkUpdate()
+    return () => { active = false }
+  }, [app.capabilityReady, checkUpdate, acceptedForUpdates])
   const toggleRail = useCallback(() => {
     setRailOpen((prev) => {
       const next = !prev
@@ -1442,7 +1547,6 @@ export default function App() {
     return () => window.clearTimeout(timer)
   }, [app.bootAttempt, settings.splash, reduceMotion, bootDismissed])
   const [onboardingOpen, setOnboardingOpen] = useState(false)
-  const [termsChecked, setTermsChecked] = useState(() => recall<boolean>('termsAcceptedV2', false))
   const [termsOpen, setTermsOpen] = useState(false)
   const motion = settings.splash && !reduceMotion
   const elapsed = !motion || elapsedAttempt === app.bootAttempt
@@ -1473,6 +1577,7 @@ export default function App() {
         if (!alive) return
         if (res?.accepted) {
           persist('termsAcceptedV2', true)
+          setAcceptedForUpdates(true)
           setOnboardingOpen(false)
         } else {
           setOnboardingOpen(true)
@@ -1480,7 +1585,7 @@ export default function App() {
         setTermsChecked(true)
       })
       .catch(() => {
-        if (alive) setTermsChecked(true)
+        if (alive) { setOnboardingOpen(true); setTermsChecked(true) }
       })
     return () => { alive = false }
   }, [app.capabilityReady])
@@ -1488,6 +1593,7 @@ export default function App() {
     try {
       await api('/legal/terms/accept', {})
       persist('termsAcceptedV2', true)
+      setAcceptedForUpdates(true)
       return true
     } catch (err) {
       notify('保存确认状态失败：' + String(err))
@@ -1516,6 +1622,7 @@ export default function App() {
     document.documentElement.dataset.glow = settings.ambientGlow || 'soft'
   }, [settings.accentColor, settings.ambientGlow])
   const [gpuNoticeDismissed, setGpuNoticeDismissed] = useState(false)
+  const portrait = portraitDevice(caps)
   const [showToast, toggleToast] = useState(false)
   const [visited, setVisited] = useState<Page[]>(() => [page])
   const previous = useRef<Page>(page === 'settings' ? '01' : page)
@@ -1572,10 +1679,14 @@ export default function App() {
   const live = jobs.filter((j) => activeJob(jobState(j.row))),
     current = live.find(
       (j) => j.kind === 'portrait' && jobState(j.row) === 'running',
-    )
+    ),
+    hasRunning = live.some((j) => {
+      const st = jobState(j.row)
+      return st !== 'queued' && st !== 'waiting'
+    })
   useEffect(() => {
-    document.documentElement.dataset.gpuBusy = current ? 'true' : 'false'
-  }, [current])
+    document.documentElement.dataset.gpuBusy = hasRunning ? 'true' : 'false'
+  }, [hasRunning])
   const body: Record<Page, ReactNode> = {
     '01': <Garage />,
     '02': <Artwork />,
@@ -1584,21 +1695,44 @@ export default function App() {
     '05': <Delivery />,
     library: <MarkLibrary />,
     '06': <Editor />,
-    projects: <Projects resume={() => go(previousWorkspace.current)} />,
+    projects: <Projects resume={() => go(settings.simpleMode ? '03' : previousWorkspace.current)} />,
     settings: <Preferences changeTheme={changeTheme} update={updateInfo} checkUpdate={checkUpdate} />,
   }
-  const requestSave = useCallback(() => {
+  const quickSaving = useRef(false)
+  const requestSave = useCallback(async () => {
     if (page === '06') {
       window.dispatchEvent(new CustomEvent('formloom:editor-save'))
       return
     }
-    if (project) notify('工程已自动保存')
-  }, [page, project, notify])
+    if ((window as Data).__FORMLOOM_ARTWORK_DIRTY__) {
+      notify('02 的修改尚未应用，请先应用或清空')
+      return
+    }
+    if ((window as Data).__FORMLOOM_PATCH_DIRTY__ || (window as Data).__FORMLOOM_PATCH_RUNNING__) {
+      notify('局部精修还未提交，请先完成精修')
+      return
+    }
+    if (!project) { notify('尚未打开工程'); return }
+    if (quickSaving.current) return
+    quickSaving.current = true
+    notify('正在保存工程…')
+    try {
+      const saved = await app.saveWorkspace({ id: project.id, revision: project.revision, name: project.name })
+      const status = await app.projectSwitchStatus(saved.id)
+      notify(status.dirty || status.revision !== saved.revision
+        ? '工程有新的修改，请再次保存'
+        : '工程「' + saved.name + '」已保存' + (app.editorWorkspace?.dirty ? '，06 的图层仍需单独保存' : ''))
+    } catch (error) {
+      notify('工程保存未完成，' + String(error))
+    } finally {
+      quickSaving.current = false
+    }
+  }, [page, project, notify, app.saveWorkspace, app.projectSwitchStatus, app.editorWorkspace?.dirty])
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
       if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== 's') return
       event.preventDefault()
-      if (!event.repeat && !document.querySelector('[aria-modal=true]')) requestSave()
+      if (!event.repeat && !document.querySelector('[aria-modal=true], dialog[open]')) void requestSave()
     }
     window.addEventListener('keydown', key, true)
     return () => window.removeEventListener('keydown', key, true)
@@ -1707,11 +1841,11 @@ export default function App() {
               <button
                 className={'queue-stop' + (current ? ' running' : ' is-disabled-hint')}
                 aria-label="中止当前任务"
-                data-tooltip={current ? '中止当前任务' : '当前无运行中任务'}
+                data-tooltip={current ? '中止当前任务' : hasRunning ? '图标求解暂不支持中途中止' : '当前无运行中任务'}
                 aria-disabled={!current}
                 onClick={() => {
                   if (!current) {
-                    notify('当前没有正在运行中的生图任务')
+                    notify(hasRunning ? '图标求解暂不支持中途中止，请等待当前任务完成' : '当前没有正在运行中的生图任务')
                     return
                   }
                   action(current, 'cancel')
@@ -1838,8 +1972,8 @@ export default function App() {
                 <button
                   type="button"
                   className="fl-rail-update-btn is-available"
-                  aria-label={`查看新版本 v${updateInfo.latest_version}`}
-                  data-tooltip={`新版本 v${updateInfo.latest_version}`}
+                  aria-label={`查看新版本 ${updateLabels.latestLabel}`}
+                  data-tooltip={`新版本 ${updateLabels.latestLabel}`}
                   onClick={() => setUpdateModalOpen(true)}
                 >
                   <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -1917,10 +2051,9 @@ export default function App() {
                 </div>}
               </aside>
             )}
-            {caps && !caps.gpu?.available && !gpuNoticeDismissed && (
+            {caps && !portrait.ready && !gpuNoticeDismissed && (
               <aside className="fl-gpu-notice" role="status">
-                <span><strong>显卡兼容提示</strong>　{caps.gpu?.message || '需要兼容的 NVIDIA RTX 显卡及驱动。'}
-                  {' '}03 车壳生图与 04 CUDA 不可用。01、02、04 CPU、05、06 仍可使用。</span>
+                <span><strong>03 立绘生图不可用</strong>　{stripLeadingPortraitNotice(portrait.warning)}</span>
                 <button type="button" className="btn-secondary" onClick={() => setGpuNoticeDismissed(true)}>收起</button>
               </aside>
             )}
@@ -2003,11 +2136,11 @@ export default function App() {
                 </svg>
               </span>
               <strong className="fl-hard-alert-title">
-                发现新版本 v{updateInfo.latest_version}
+                发现新版本 {updateLabels.latestLabel}
               </strong>
             </div>
             <div className="fl-update-meta">
-              <span className="dot-num">v{updateInfo.current_version || appVersion} → v{updateInfo.latest_version}</span>
+              <span className="dot-num">{updateLabels.pairLabel}</span>
             </div>
             <ul className="fl-hard-alert-list fl-update-changelog">
               {(updateInfo.changelog && updateInfo.changelog.length > 0

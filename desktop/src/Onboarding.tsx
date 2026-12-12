@@ -3,6 +3,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { api, pickDirectory, setPgsRoot } from './api'
 import { fetchAiModelsStatus } from './aiModels'
 import { useApp } from './store'
+import { installedEngine, portraitDevice } from './computeCapabilities'
 import { Icon } from './ui'
 import type { Data, ThemeMode } from './types'
 
@@ -21,7 +22,7 @@ interface OnboardingProps {
 const WORKFLOW_STEPS = [
   { num: '01', title: '选车排雷', desc: '绑定 3D 车壳，提前标出高畸变区域' },
   { num: '02', title: '抠图配色', desc: '快速粗抠与手动修补，整理主色与轮廓' },
-  { num: '03', title: '立绘生图', desc: 'CUDA 拟合高精度矢量，控制层数上限' },
+  { num: '03', title: '立绘生图', desc: '拟合高精度矢量，控制层数上限' },
   { num: '04', title: '离线精修', desc: '在编辑器中逐层微调或自由手绘' },
   { num: '05', title: '写入游戏', desc: '打包导出并安全写入 FH6 本地存档' },
 ]
@@ -124,9 +125,8 @@ export function Onboarding({
   }
 
   const mediaDir = settings.mediaPath || sources[0]?.media_dir || ''
-  const gpuInfo = caps?.gpu ?? caps?.gpu_platform
-  const gpuOk = Boolean(gpuInfo?.available)
-  const gpuName = gpuInfo?.name || gpuInfo?.device || (gpuOk ? 'NVIDIA CUDA 已就绪' : '未检测到兼容的 NVIDIA RTX 显卡')
+  const portrait = portraitDevice(caps)
+  const engine = installedEngine(caps)
 
   return (
     <div
@@ -234,7 +234,7 @@ export function Onboarding({
               <h2>使用约定与风险提示</h2>
               <p>首次使用前请阅读并确认以下约定，后续常规更新不会重复弹出。</p>
             </div>
-            <ul className="fl-onboard-terms">
+            <ul className="fl-onboard-terms" style={{maxHeight: 'max(150px, calc(100dvh - 340px))', overflowY: 'auto'}}>
               <li>
                 <strong>非商业使用与手绘例外</strong>
                 <span>
@@ -245,6 +245,12 @@ export function Onboarding({
                 <strong>运行方式与账号风险</strong>
                 <span>
                   织形不挂载、不注入游戏进程，不修改内存也不模拟键鼠，导出环节仅读写本地存档文件。但修改本地存档仍属第三方非官方操作，无法完全排除存档损坏、云同步冲突或风控风险，请务必提前备份并自行承担使用风险。
+                </span>
+              </li>
+              <li>
+                <strong>本机读取与更新</strong>
+                <span>
+                  选车时自动检查存档。读取器就绪且账号确定后，车辆与收藏会同步到本机。贴图库和导出页会读取本机账号与作品信息。同意约定后，织形会联网检查更新，检查时无需上传存档或作品。
                 </span>
               </li>
               <li>
@@ -316,7 +322,7 @@ export function Onboarding({
                     </span>
                   </div>
                   <div className="fl-onboard-env-path">
-                    {settings.pgsPath || '导出时将自动扫描本机 Xbox / Steam 存档目录，无需手动配置。'}
+                    {settings.pgsPath ? '重启后使用 ' + settings.pgsPath : '自动查找本机 Xbox PGS 目录，用于车库同步、贴图库和写入游戏。'}
                   </div>
                 </div>
                 <button
@@ -332,13 +338,13 @@ export function Onboarding({
               <div className="fl-onboard-env-row">
                 <div className="fl-onboard-env-info">
                   <div className="fl-onboard-env-title">
-                    <span>NVIDIA CUDA 加速</span>
-                    <span className={'fl-onboard-pill ' + (gpuOk ? 'is-ok' : 'is-warn')}>
-                      {gpuOk ? '已就绪' : '仅 CPU 模式'}
+                    <span>立绘加速（{engine.shortLabel}）</span>
+                    <span className={'fl-onboard-pill ' + (portrait.ready ? 'is-ok' : 'is-warn')}>
+                      {portrait.ready ? '已就绪' : '03 不可用'}
                     </span>
                   </div>
                   <div className="fl-onboard-env-path">
-                    {gpuOk ? gpuName : (gpuInfo?.message || '03 车壳立绘生图不可用；01、02、04 CPU、05、06 仍可正常使用。')}
+                    {portrait.ready ? portrait.name : portrait.warning}
                   </div>
                 </div>
               </div>
@@ -368,7 +374,7 @@ export function Onboarding({
             <div className={'fl-onboard-flow' + (simpleChoice ? ' is-simple' : '')}>
               {(simpleChoice
                 ? [
-                    { num: '03', title: '立绘生图', desc: '直接拖入图片，本地 CUDA 拟合高精度矢量图层' },
+                    { num: '03', title: '立绘生图', desc: '直接拖入图片，本地拟合高精度矢量图层' },
                     { num: '05', title: '写入游戏', desc: '一键打包导出或安全写入 FH6 本地存档' },
                   ]
                 : WORKFLOW_STEPS

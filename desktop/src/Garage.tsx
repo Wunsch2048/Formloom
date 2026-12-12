@@ -459,9 +459,20 @@ export function Garage() {
   const [tele, setTele] = useState<Data>({})
   const [guideDismissed, dismissGuide] = useState(false)
   const [player, setPlayer] = useState<Data | null>(null),
-    [playerAccount, setPlayerAccount] = useState(''),
     [playerSyncing, setPlayerSyncing] = useState(false),
-    [playerError, setPlayerError] = useState('')
+    [playerError, setPlayerError] = useState(''),
+    [playerStatusError, setPlayerStatusError] = useState(false)
+  const playerAccount = String(player?.selected || '')
+  const playerName = player?.accounts?.find((a: Data) => a.key === playerAccount)?.label
+  const garageRequest = useRef(0)
+  const syncingGarage = useRef(false)
+  const failedAccount = useRef('')
+  const playerScope = scope === 'owned' || scope === 'fav'
+  const listAccount = playerScope ? playerAccount : ''
+  const playerWarning = playerStatusError ? '暂时无法核对游戏车库状态' : playerError ||
+    (playerScope && player?.location?.configured && !player.location.available
+      ? '指定的存档目录不可用，请接回原磁盘或到设置更改'
+      : playerScope && player?.stale ? '游戏存档已变动或不可读，当前显示上次同步的车库' : '')
   const needsPlayerSave = scope === 'owned' && !player?.synced
   const ready = !!caps && Object.keys(caps).length > 0
   const { inventory, needsLocation, syncing, sync } = useVehicleInventory(ready, page === '01', settings.mediaPath,
@@ -481,23 +492,24 @@ export function Garage() {
     setChosen(null)
   }, [project?.id])
   useEffect(() => {
-    if (!ready) return
+    if (!ready || page !== '01') return
     let live = true, pending = false, attempted = ''
     const check = async () => {
-      if (!live || pending || playerSyncing) return
+      if (!live || pending || syncingGarage.current || document.hidden) return
       pending = true
+      const ticket = ++garageRequest.current
       try {
         const result = await api('/vehicles/player-garage')
-        if (!live) return
+        if (!live || ticket !== garageRequest.current) return
+        setPlayerStatusError(false)
         setPlayer(result)
-        setPlayerAccount(current => current || result.selected || '')
         const version = result.selected + ':' + result.source_version
         if (result.available && result.selected && (!result.synced || result.stale) && result.source_version && version !== attempted) {
           attempted = version
-          await syncPlayerGarage(result.selected, () => live)
+          await syncPlayerGarage(result.selected)
         }
       } catch {
-        // Keep the last view, including its stale status, and leave manual sync available.
+        if (live && ticket === garageRequest.current) setPlayerStatusError(true)
       } finally {
         pending = false
       }
@@ -512,7 +524,7 @@ export function Garage() {
       window.removeEventListener('focus', check)
       document.removeEventListener('visibilitychange', check)
     }
-  }, [ready])
+  }, [ready, page])
   useEffect(() => {
     const t = window.setTimeout(() => setQ(term.trim()), 180)
     return () => window.clearTimeout(t)
@@ -537,7 +549,7 @@ export function Garage() {
     let offset = 0, limit = Infinity, pending = false
     let yearMatches: Data[] | undefined
     setMessage('')
-    if (needsPlayerSave) {
+    if (needsPlayerSave || (scope === 'fav' && !player && !playerStatusError)) {
       setCars([])
       setTotal(0)
       setCarsLoading(false)
@@ -545,9 +557,14 @@ export function Garage() {
       return
     }
     setCarsLoading(true)
+    if (playerScope) {
+      setCars([])
+      setTotal(0)
+    }
     async function fetchCars() {
       const filters = (query: string) => new URLSearchParams({q: query, brand: activeBrand,
         player_scope: scope === 'owned' ? 'owned' : scope === 'fav' ? 'combined_favorites' : 'all',
+        ...(playerScope ? {player_account: listAccount} : {}),
         recent: String(scope === 'recent'), wall_order:'true'})
       async function allPages(query: string) {
         const url = '/vehicles?' + filters(query) + '&limit=200'
@@ -638,7 +655,8 @@ export function Garage() {
     return () => {
       live = false
     }
-  }, [ready, indexReady, q, activeBrand, scope, sortBy, refresh, indexVersion, indexMedia, needsPlayerSave, inventory?.brands])
+  }, [ready, indexReady, q, activeBrand, scope, sortBy, refresh, indexVersion, indexMedia, needsPlayerSave,
+    inventory?.brands, listAccount, playerScope, !!player, playerStatusError])
   useEffect(() => {
     const root = garageGrid.current, tail = garageTail.current
     if (!root || !tail || cars.length >= total || message) return
@@ -705,10 +723,30 @@ export function Garage() {
           source,
           kit: 'stock',
         }
-        if (project)
-          await mutateProject('/projects/' + project.id + '/vehicle', choice)
-        else
-          await createProject({...choice, name: carName(vehicle)})
+        const projectHasContent = Boolean(
+          project &&
+            (Object.values(project.faces || {}) as Data[]).some(
+              (f) => f?.asset_id || f?.artwork_revision || f?.accepted || (Array.isArray(f?.marks) && f.marks.length > 0),
+            ),
+        )
+        let reused = false
+        if (!projectHasContent) {
+          const existingList = await api<Data[]>('/projects').catch(() => [])
+          const match = existingList.find(
+            (row) => row.id !== project?.id && row.vehicle?.ordinal === ordinal,
+          )
+          if (match) {
+            await openProject(match.id)
+            notify(`已续接已有工程：${match.name || carName(vehicle)}`)
+            reused = true
+          }
+        }
+        if (!reused) {
+          if (project)
+            await mutateProject('/projects/' + project.id + '/vehicle', choice)
+          else
+            await createProject({...choice, name: carName(vehicle)})
+        }
         setChosen(vehicle)
         if (car) cueArtwork()
       }
@@ -722,7 +760,7 @@ export function Garage() {
   }
   async function favorite(car: Data) {
     const nextFav = !car.favorite
-    const removeFromFavTab = scope === 'fav' && !nextFav
+    const removeFromFavTab = scope === 'fav' && !nextFav && !car.game_favorite
     setCars((prev) =>
       removeFromFavTab
         ? prev.filter((item) => item.ordinal !== car.ordinal)
@@ -738,6 +776,7 @@ export function Garage() {
       await api('/vehicles/' + car.ordinal + '/favorite', {
         enabled: nextFav,
       })
+      if (!nextFav && car.game_favorite) notify('已取消织形收藏，游戏收藏仍保留')
     } catch (e) {
       setCars((prev) =>
         removeFromFavTab
@@ -750,21 +789,25 @@ export function Garage() {
       notify(String(e))
     }
   }
-  async function syncPlayerGarage(account: string, live = () => true) {
-    if (playerSyncing) return
+  async function syncPlayerGarage(account: string) {
+    if (!account || syncingGarage.current) return
+    syncingGarage.current = true
+    ++garageRequest.current
     setPlayerSyncing(true)
     setPlayerError('')
     try {
       const result = await api('/vehicles/player-garage/sync', {account})
-      if (live()) {
-        setPlayer(result)
-        setPlayerAccount(result.selected)
-        setRefresh(n => n + 1)
-      }
+      if (result.selected !== account || !result.synced) throw Error('游戏账号已变化，请重新选择')
+      failedAccount.current = ''
+      setPlayerStatusError(false)
+      setPlayer(result)
+      setRefresh(n => n + 1)
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error)
-      setPlayerError(detail)
+      failedAccount.current = account
+      setPlayerError('车库同步失败，' + detail)
     } finally {
+      syncingGarage.current = false
       setPlayerSyncing(false)
     }
   }
@@ -840,11 +883,11 @@ export function Garage() {
           </button>
 
           {player && player.accounts?.length > 1 && (
-            <div className="m01-account-slot">
+            <div className="m01-account-slot" title={playerName || '选择游戏账号'}>
               <SelectMenu className="text-input"
                 aria-label="本机游戏账号" value={playerAccount} disabled={playerSyncing}
-                onValueChange={value => { setPlayerAccount(value); if (value) void syncPlayerGarage(value) }}>
-                <Choice value="">选择游戏账号</Choice>
+                onValueChange={value => void syncPlayerGarage(value)}>
+                <Choice value="" disabled>选择游戏账号</Choice>
                 {player.accounts.map((account: Data) =>
                   <Choice key={account.key} value={account.key}>{account.label}</Choice>)}
               </SelectMenu>
@@ -887,8 +930,19 @@ export function Garage() {
           <button className="btn-secondary" onClick={() => { dismissGuide(true); go('02') }}>跳过选车，去导入立绘</button>
         </> : <span className="m01-status-text" role="status">
           {syncing ? '正在索引车辆…' : !indexReady ? '正在读取车库…' : selected?.ordinal ? carName(selected) : '未选择车辆'}
+          {playerScope && playerName ? '　游戏账号 ' + playerName : ''}
         </span>}
+        {playerSyncing && <span className="section-meta" role="status">正在同步游戏车库…</span>}
+        {playerScope && <Info text="进入选车后自动检查本机存档。读取器就绪且账号确定时，车辆和游戏收藏会同步到本机。收藏页同时显示游戏收藏和织形收藏，书签只修改织形收藏。" />}
       </div>
+      {playerWarning && <div className="studio-inline" role="alert">
+        <span className="fl-warn" style={{flex: 1, overflowWrap: 'anywhere'}}>{playerWarning}
+          {playerError && player?.synced && playerName ? '。当前仍显示 ' + playerName + ' 的上次同步结果' : ''}
+        </span>
+        {(failedAccount.current || playerAccount) && player?.available &&
+          <button type="button" className="btn-secondary btn-compact" disabled={playerSyncing}
+            onClick={() => void syncPlayerGarage(failedAccount.current || playerAccount)}>重试同步</button>}
+      </div>}
       {mode === 'wall' ? (
         <div className="m01-view active">
           <div className="panel car-wall-box">
@@ -938,7 +992,9 @@ export function Garage() {
             <div className="m01-wall-content" aria-busy={!needsPlayerSave && carsLoading}>
             {needsPlayerSave ? (
               <div className="studio-player-save">
-                {playerSyncing || !player ? (
+                {playerStatusError && !player ? (
+                  <span role="status">未能读取车库状态，稍后将自动重试</span>
+                ) : playerSyncing || !player ? (
                   <LoadingIndicator label="正在读取游戏车库…" size={16} showBar />
                 ) : !player.available ? (
                   <div className="fl-garage-guide">
@@ -993,8 +1049,10 @@ export function Garage() {
                           try {
                             const next = await api('/vehicles/player-garage')
                             setPlayer(next)
-                            if (next?.available && (playerAccount || next.selected)) {
-                              await syncPlayerGarage(playerAccount || next.selected)
+                            if (next?.available && (failedAccount.current || next.selected)) {
+                              await syncPlayerGarage(failedAccount.current || next.selected)
+                            } else if (next?.available) {
+                              notify(next.accounts?.length ? '请先选择本机游戏账号' : '未找到本机游戏存档')
                             } else {
                               notify('尚未检测到完整的 .NET 8 或离线读取组件')
                             }
@@ -1008,9 +1066,9 @@ export function Garage() {
                     </div>
                   </div>
                 ) : (
-                  <span role="status">{player.accounts?.length > 1 && !playerAccount ? '请选择本机游戏账号' : '暂无已同步的游戏车库'}</span>
+                  <span role="status">{!player.accounts?.length ? '未找到游戏存档，请核对设置中的存档目录' :
+                    !playerAccount ? '请选择本机游戏账号' : '暂无已同步的游戏车库'}</span>
                 )}
-                {player?.available && playerError && <span className="fl-warn" role="alert">{playerError}</span>}
               </div>
             ) : <div
               className={
@@ -1059,14 +1117,15 @@ export function Garage() {
                     >
                       <strong>{carName(c)}</strong>
                       <small className="section-meta">
-                        {[c.year, c.short_en || c.model_en]
+                        {[c.game_favorite && '游戏收藏', c.year, c.short_en || c.model_en]
                           .filter(Boolean)
                           .join(' · ')}
                       </small>
                     </button>
                     <button
                       className={'car-fav-btn' + (c.favorite ? ' fav' : '')}
-                      aria-label={c.favorite ? '取消收藏' : '收藏车辆'}
+                      aria-label={c.favorite ? '取消织形收藏' : '添加到织形收藏'}
+                      data-tooltip={c.favorite ? '取消织形收藏' : '添加到织形收藏'}
                       aria-pressed={!!c.favorite}
                       onClick={(e) => {
                         if (!c.favorite) triggerClickSpark(e)

@@ -32,10 +32,25 @@ namespace Formloom.Portable
                     Program.SelectedInstallMode = Program.ParseInstallMode(args[args.Length - 1]);
                     if (Program.SelectedInstallMode != null) args = args.Take(args.Length - 1).ToArray();
                 }
-                bool downloaded = args.Length == 2 && ValidVersion(args[0]) && Path.IsPathRooted(args[1]);
+                bool downloaded = (args.Length == 2 || args.Length == 7) &&
+                    BuildIdentity.ValidVersion(args[0]) && Path.IsPathRooted(args[1]);
                 if (args.Length != 0 && !downloaded) throw new ArgumentException("升级版本参数无效。");
                 ReleaseModule core = downloaded ? null : EmbeddedCore();
-                Version = downloaded ? args[0] : core.version.TrimStart('v');
+                var target = downloaded ? new PayloadWindow.UpgradeData { version = args[0] } : null;
+                if (args.Length == 7)
+                {
+                    int build;
+                    if (!Int32.TryParse(args[3], out build) || !PayloadWindow.IsHash(args[4]) ||
+                        (args[5] == "-") != (args[6] == "-") ||
+                        (args[5] != "-" && (!PayloadWindow.IsHash(args[5]) || !PayloadWindow.IsHash(args[6]))))
+                        throw new ArgumentException("升级包指纹或构建号无效。");
+                    target.channel = args[2]; target.build = build; target.sha256 = args[4];
+                    target.catalog_sha256 = args[5] == "-" ? null : args[5];
+                    target.core_sha256 = args[6] == "-" ? null : args[6];
+                }
+                BuildIdentity selected = downloaded ? (BuildIdentity)target : core;
+                selected.Check();
+                Version = selected.Key;
                 string profile = Environment.GetEnvironmentVariable("LOCALAPPDATA") ??
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
                 string roaming = Environment.GetEnvironmentVariable("APPDATA") ??
@@ -48,6 +63,11 @@ namespace Formloom.Portable
                     if (!first) throw new IOException("织形升级向导已经打开。");
                     string old = downloaded ? Installed(args[1]) : ChooseSource(sharedData, launcher);
                     if (old == null) return 0;
+                    RequireStandardSource(old);
+                    var installed = BuildIdentity.ReadApp(old);
+                    if (installed != null && (selected.Compare(installed) < 0 ||
+                        (installed.Channel == "stable" && selected.Channel == "preview")))
+                        throw new IOException("目标构建低于当前安装，或正式版不接收预览构建。");
                     string home = Path.Combine(profile, "FormloomHost", "Versions");
                     string versionFolder = Path.Combine(home, Version);
                     Program.BundleRoot = Path.Combine(profile, "FormloomHost", "UpgradePayload", Version);
@@ -66,7 +86,11 @@ namespace Formloom.Portable
                     Directory.CreateDirectory(starter);
                     if (downloaded)
                     {
-                        using (var loader = new PayloadWindow(starter, Version))
+                        string local = installed != null && installed.Channel == "preview"
+                            ? Environment.GetEnvironmentVariable("FORMLOOM_PREVIEW_MANIFEST") : null;
+                        if (selected.Channel == "preview" && String.IsNullOrWhiteSpace(local))
+                            throw new IOException("预览升级只接受显式配置的本地预览清单。");
+                        using (var loader = new PayloadWindow(starter, target, local))
                             if (loader.ShowDialog() != DialogResult.OK) return 0;
                     }
                     else
@@ -75,6 +99,7 @@ namespace Formloom.Portable
                             CopyResource(name, Path.Combine(starter, name));
                     }
                     var installer = new Installer(Program.BundleRoot, old);
+                    installer.CheckUpgrade(old, CancellationToken.None);
                     if (Program.HasWebView() && installer.AlreadyVerified(old, CancellationToken.None) &&
                         (Program.SelectedInstallMode == null ||
                             Program.SelectedInstallMode == Program.InstallMode(sharedData)))
@@ -99,9 +124,15 @@ namespace Formloom.Portable
             }
         }
 
-        static bool ValidVersion(string version)
+        // Current upgrade payloads carry one CUDA catalog. Never turn a Vulkan
+        // installation into a CUDA-only installation via the legacy shortcut.
+        internal static void RequireStandardSource(string app)
         {
-            return System.Text.RegularExpressions.Regex.IsMatch(version ?? "", @"\A\d{1,5}\.\d{1,5}\.\d{1,5}\z");
+            string marker = Path.Combine(app, "engine-profile.json");
+            Installer.NoLink(marker);
+            if (File.Exists(marker) || Directory.Exists(Path.Combine(app, "service", "unified", "portrait-vulkan")) ||
+                Directory.Exists(Path.Combine(app, "service", "unified", "mark-vulkan")))
+                throw new InvalidDataException("当前使用通用引擎，请用新版双引擎安装向导升级并选择通用引擎。");
         }
 
         static ReleaseModule EmbeddedCore()
@@ -110,13 +141,9 @@ namespace Formloom.Portable
             using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("manifest.json"))
             using (var reader = new StreamReader(stream))
                 metadata = new JavaScriptSerializer().Deserialize<ReleaseManifest>(reader.ReadToEnd());
-            ReleaseModule core;
-            if (metadata == null || metadata.modules == null || !metadata.modules.TryGetValue("app-core", out core) ||
-                core == null || core.version == null ||
-                !ValidVersion(core.version.TrimStart('v')) ||
-                core.asset_name != "formloom-app-core-v" + core.version.TrimStart('v') + ".zip")
+            if (metadata == null)
                 throw new InvalidDataException("升级器内的版本信息不完整。");
-            return core;
+            return metadata.Core();
         }
 
         static bool Contains(string parent, string child)
@@ -243,6 +270,7 @@ namespace Formloom.Portable
                 throw new IOException("新版组件未通过校验。请回到向导重新准备。");
             string prior = ReadShortcut(launcher);
             string exe = Path.Combine(app, "Formloom.exe");
+            string readyHash = Installer.HashFile(exe, CancellationToken.None);
             if (prior != null && !prior.Equals(exe, StringComparison.OrdinalIgnoreCase) &&
                 (!Path.IsPathRooted(prior) || !String.Equals(Installed(Path.GetDirectoryName(prior)), old,
                     StringComparison.OrdinalIgnoreCase)))
@@ -259,6 +287,9 @@ namespace Formloom.Portable
                 link.WorkingDirectory = app;
                 link.Save();
                 WaitForStartup(exe, moveTo);
+                if (!String.Equals(readyHash, Installer.HashFile(exe, CancellationToken.None), StringComparison.Ordinal) ||
+                    !installer.TryReady(app, false, CancellationToken.None))
+                    throw new IOException("启动过程中程序身份或文件已变化，未切换开始菜单入口。");
                 if (!String.Equals(prior, ReadShortcut(launcher), StringComparison.OrdinalIgnoreCase))
                     throw new IOException("开始菜单入口在升级期间被修改，未切换入口。新版已打开。");
                 if (File.Exists(launcher)) File.Replace(temporary, launcher, backup);

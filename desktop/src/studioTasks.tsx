@@ -3,9 +3,32 @@ import { api, ApiError } from './api'
 import { useApp } from './store'
 import { applyBackingColor } from './backingColor'
 import { sideNames } from './Scene'
-import type { Data, DeliveryItem, Side } from './types'
+import type { Data, DeliveryItem, JobRef, Side } from './types'
 
 const finishing = new Set<string>()
+
+// The status shown in 03 and the decision to hand off to 05 must agree.
+export function splitDeliveryState(context: Data | undefined, records: JobRef[]) {
+  if (!context?.split) return { ready: true }
+  const sections: string[] = Array.isArray(context.sections) ? context.sections : []
+  const pending = sections.filter(section => !records.some(j =>
+    j.row.studio?.section === section && j.row.status === 'complete'))
+  for (const section of pending) {
+    const state = records.find(j => j.row.studio?.section === section)?.row.status
+    const failure = state === 'failed' ? '生成失败'
+      : state === 'cancelled' || state === 'canceled' ? '已中止'
+      : state === 'interrupted' ? '生成中断' : ''
+    if (failure) {
+      const label = section.startsWith('Glass_') ? '车窗'
+        : section === 'Top' && context.primarySection !== 'Top' ? '共享顶部' : '车漆'
+      return { ready: false, issue: label + failure }
+    }
+  }
+  if (!sections.length || pending.some(s => !records.some(j => j.row.studio?.section === s))) {
+    return { ready: false, issue: '缺少分区记录' }
+  }
+  return { ready: pending.length === 0 }
+}
 
 export async function refreshSplitDelivery(pid: string, side: Side, split: string,
   jobs: Record<string,string>, addItem: (item: DeliveryItem) => void) {
@@ -51,15 +74,7 @@ export function StudioTasks() {
       const records = context.split
         ? app.jobs.filter((j) => j.row.studio?.split === context.split)
         : [work]
-      if (
-        context.split &&
-        !context.sections.every((s: string) =>
-          records.some(
-            (j) => j.row.studio?.section === s && j.row.status === 'complete',
-          ),
-        )
-      )
-        continue
+      if (!splitDeliveryState(context, records).ready) continue
       finishing.add(key)
       ;(async () => {
         const root = '/projects/' + pid,

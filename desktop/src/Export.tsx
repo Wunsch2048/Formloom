@@ -162,7 +162,7 @@ function Thumbnail({ card, active }: { card: Card; active: boolean }) {
       )}
       {fitted && <button type="button" className="btn-secondary fl-exp-frame-toggle" aria-pressed={fullFrame}
         onClick={() => setFullFrame(value => !value)}>{fullFrame ? '查看成品' : '查看摆位'}</button>}
-      {surfaceWarning && <span className="fl-surface-badge" title={surfaceWarning}>手工摆位 · 遮挡待核</span>}
+      {surfaceWarning && <span className="fl-surface-badge" data-tooltip={surfaceWarning}>手工摆位，遮挡待核</span>}
     </div>
   )
 }
@@ -173,8 +173,7 @@ function faceCards(project: Data | null, pre: Data | null): Card[] {
     const f = pre.faces[side],
       face = project.faces[side]
     if (!f || f.status === 'empty' || f.delivery_removed) return []
-    const markOnly = !f.asset_id && face.marks?.[0],
-      m = markOnly ? face.marks[0] : null
+    const markOnly = !f.asset_id && Boolean(face.marks?.length)
     return [
       {
         id: 'face:' + project.id + ':' + side,
@@ -190,17 +189,11 @@ function faceCards(project: Data | null, pre: Data | null): Card[] {
                 .map(deliveryReason)
                 .join('、') || '等待预检',
         source:
-          f.status === 'ready' && !m
+          f.status === 'ready' && !markOnly
             ? { kind: 'project_face', project: project.id, side }
             : undefined,
-        preview: modified && f.status === 'ready'
+        preview: (modified || markOnly) && f.status === 'ready'
           ? projectUrl(project) + '/faces/' + side + '/delivery-preview?revision=' + project.revision
-          : m
-          ? '/vinyl-library/' +
-            [m.account, m.slot, m.source_revision]
-              .map(encodeURIComponent)
-              .join('/') +
-            '/thumbnail'
           : '',
         meta: { revision: project.revision, vehicleSurface: modified, delivery: f.delivery_identity },
         faceExport: true,
@@ -211,7 +204,7 @@ function faceCards(project: Data | null, pre: Data | null): Card[] {
 function historyLabel(row: Data) {
   return Object.entries(row.face_layers ?? {})
     .map(([s, n]) => (faceNames[s as Side] ?? s) + ' ' + n + ' 层')
-    .join(' · ')
+    .join('，')
 }
 
 const historyClock = new Intl.DateTimeFormat('zh-CN', {
@@ -248,42 +241,50 @@ export function Delivery() {
   const showing = useRef<string | undefined>(undefined)
   const working = useRef(false)
   const [options, setOptions] = useState<WriteOptions>()
+  const [checkingAccounts, setCheckingAccounts] = useState(true)
   const [account, setAccount] = useState(() => recall<string>('deliveryAccount', ''))
   const accountUnavailable = !!account && !!options && !options.accounts.some(row => row.account === account)
-  const accountMenu = !!options?.accounts.length && (options.accounts.length > 1 || accountUnavailable)
+  const targetAccount = account || (options?.accounts.length === 1 ? options.accounts[0].account : '')
+  const target = options?.accounts.find(row => row.account === targetAccount)
+  const [garageAccount, setGarageAccount] = useState('')
+  const [approvedPair, setApprovedPair] = useState('')
+  const pair = garageAccount && target && garageAccount !== targetAccount ? garageAccount + '/' + targetAccount : ''
+  const context = JSON.stringify([project?.id ?? null, targetAccount])
+  const activeContext = useRef(context)
+  activeContext.current = context
+  const [lastWrite, setLastWrite] = useState<{
+    context: string; groups: WrittenGroup[]; time: string; summary: string
+    detail: string; tone: 'ok' | 'warn'; dismissed?: boolean
+  }>()
+  const [duplicateWriteAlert, setDuplicateWriteAlert] = useState<WrittenGroup[] | null>(null)
+  const receipt = !accountUnavailable && lastWrite?.context === context ? lastWrite : undefined
+  const writeReceipt = receipt?.dismissed ? undefined : receipt
+  const written = receipt?.groups ?? []
   function chooseAccount(value: string) {
     setAccount(value)
     persist('deliveryAccount', value)
     setError('')
   }
-  const [lastWrite, setLastWrite] = useState<{ account: string; groups: WrittenGroup[] }>()
-  const [writeReceipt, setWriteReceipt] = useState<{
-    time: string
-    summary: string
-    detail: string
-    tone: 'ok' | 'warn'
-  } | null>(() => {
-    try {
-      const raw = sessionStorage.getItem('fl.exp.writeReceipt')
-      return raw ? JSON.parse(raw) : null
-    } catch { return null }
-  })
-  const [duplicateWriteAlert, setDuplicateWriteAlert] = useState<WrittenGroup[] | null>(null)
-  const saveWriteReceipt = (next: { time: string; summary: string; detail: string; tone: 'ok' | 'warn' } | null) => {
-    setWriteReceipt(next)
-    try {
-      if (next) sessionStorage.setItem('fl.exp.writeReceipt', JSON.stringify(next))
-      else sessionStorage.removeItem('fl.exp.writeReceipt')
-    } catch { /* ignore */ }
-  }
-  const targetAccount = account || (options?.accounts.length === 1 ? options.accounts[0].account : '')
-  const written = !accountUnavailable && lastWrite?.account === targetAccount ? lastWrite.groups : []
+  useEffect(() => {
+    setLastWrite(undefined)
+    setDuplicateWriteAlert(null)
+    setApprovedPair('')
+    setError('')
+  }, [context])
   useEffect(() => {
     if (page !== '05') return
     let live = true
-    api<WriteOptions>('/vinyl-library/write-options').then(value => {
-      if (live) setOptions(value)
+    setCheckingAccounts(true)
+    setApprovedPair('')
+    void Promise.all([
+      api<WriteOptions>('/vinyl-library/write-options'),
+      api('/vehicles/player-garage'),
+    ]).then(([value, garage]) => {
+      if (!live) return
+      setGarageAccount(garage.selected || '')
+      setOptions(value)
     }).catch(error => { if (live) setOptions({ accounts: [], message: msg(error) }) })
+      .finally(() => { if (live) setCheckingAccounts(false) })
     return () => { live = false }
   }, [page])
 
@@ -412,10 +413,12 @@ export function Delivery() {
     try {
       await fn()
     } catch (e) {
+      if (activeContext.current !== context) return
       setError(msg(e))
       if ((e as Data)?.status === 409 && project) {
         try {
-          setProject(await api(projectUrl(project)))
+          const fresh = await api(projectUrl(project))
+          if (activeContext.current === context) setProject(fresh)
         } catch {}
       }
     } finally {
@@ -435,42 +438,54 @@ export function Delivery() {
         merge,
         name,
         settings.safeLimit,
-        setProject,
+        next => { if (activeContext.current === context) setProject(next) },
       )
       const saved = await saveFormattedBundle(output.name, output.zip, exportFormat, false, ticket)
-      if (saved.path) {
+      if (saved.path && activeContext.current === context) {
         setRecent(saved.path)
         setSurfaceNote(output.notes.join(' '))
         const extraNote = exportFormat !== 'zip' && saved.count > 1 ? `（${saved.count} 组已打包为 ZIP）` : ''
-        const rasterNote = saved.rasterized > 0 ? ` · ${saved.rasterized} 组 SVG 内嵌原生位图` : ''
-        notify(`已导出 ${selected.length} 项 · ${layers} 层${extraNote}${rasterNote}`)
+        const rasterNote = saved.rasterized > 0 ? `，${saved.rasterized} 组 SVG 内嵌原生位图` : ''
+        notify(`已导出 ${selected.length} 项，${layers} 层${extraNote}${rasterNote}`)
       }
     }, true)
   const writeNow = () => void run(async () => {
     if (!enabled) return
     setLastWrite(undefined)
+    setDuplicateWriteAlert(null)
     const selectedAccount = targetAccount
-    const targets = await api<WriteOptions>('/vinyl-library/write-options')
+    const [targets, garage] = await Promise.all([
+      api<WriteOptions>('/vinyl-library/write-options'), api('/vehicles/player-garage'),
+    ])
+    setGarageAccount(garage.selected || '')
     setOptions(targets)
     if (targets.message) throw Error(targets.message)
     if (selectedAccount && !targets.accounts.some(row => row.account === selectedAccount))
       throw Error('所选游戏账号已不可用，请重新选择')
     if (!selectedAccount) throw Error('请核对要写入的游戏账号后重试')
-    const output = await prepareExport(selected, project, merge, name, settings.safeLimit, setProject)
+    if (garage.selected && garage.selected !== selectedAccount && approvedPair !== garage.selected + '/' + selectedAccount)
+      throw Error('写入账号与 01 读取的账号不同，请核对后确认')
+    if (activeContext.current !== context) throw Error('目标已变化，请重新核对')
+    const output = await prepareExport(selected, project, merge, name, settings.safeLimit, next => {
+      if (activeContext.current === context) setProject(next)
+    })
+    if (activeContext.current !== context) throw Error('目标已变化，本次未写入')
     if (output.zip.byteLength > 64 * 1024 * 1024) throw Error('图组包超过 64 MB，请分批写入')
     const result = await api<{ groups: WrittenGroup[] }>('/vinyl-library/write-selected', {
       account: selectedAccount, data_base64: asBase64(output.zip),
     })
-    setLastWrite({ account: selectedAccount, groups: result.groups })
+    if (activeContext.current !== context) return
+    if (!result.groups?.length) throw Error('写入未返回任何图组，请核对游戏存档')
     const added = result.groups.filter(group => group.status === 'written').length
     const failed = result.groups.filter(group => group.status === 'failed').length
     const existingGroups = result.groups.filter(group => group.status === 'existing')
     const existing = existingGroups.length
-    const summaryText = [added ? `已写入游戏 ${added} 组` : '', existing ? `${existing} 组已存在（未重复写入）` : '', failed ? `${failed} 组未写入` : ''].filter(Boolean).join(' · ')
+    const summaryText = [added ? `已写入游戏 ${added} 组` : '', existing ? `${existing} 组已存在（未重复写入）` : '', failed ? `${failed} 组未写入` : ''].filter(Boolean).join('，')
     notify(summaryText || '写入完成')
-    saveWriteReceipt({
+    setLastWrite({
+      context, groups: result.groups,
       time: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
-      summary: summaryText || '写入完成',
+      summary: (target?.label || target?.profile || '') + '　' + (summaryText || '写入完成'),
       detail: result.groups.map(g => `${g.name} (${g.layers} 层)`).slice(0, 4).join('、'),
       tone: failed > 0 || (existing > 0 && added === 0) ? 'warn' : 'ok',
     })
@@ -512,7 +527,7 @@ export function Delivery() {
         <div className="section-head">
           <span className="section-title">即将导入内容预览</span>
           <span className={'badge ' + (tooMany ? 'fl-ed-danger' : 'ok')}>
-            已选 {selected.length} 项 · <CountUp value={layers} /> 层
+            已选 {selected.length} 项，<CountUp value={layers} /> 层
           </span>
         </div>
         {writeReceipt && (
@@ -520,9 +535,9 @@ export function Delivery() {
             <span className="fl-receipt-dot" aria-hidden="true">{writeReceipt.tone === 'ok' ? '✓' : '!'}</span>
             <div className="fl-receipt-body">
               <strong>{writeReceipt.summary}</strong>
-              <span className="section-meta">{writeReceipt.time}{writeReceipt.detail ? ' · ' + writeReceipt.detail : ''}</span>
+              <span className="section-meta">{writeReceipt.time}{writeReceipt.detail ? '，' + writeReceipt.detail : ''}</span>
             </div>
-            <button type="button" className="btn-secondary fl-receipt-close" onClick={() => saveWriteReceipt(null)}>我知道了</button>
+            <button type="button" className="btn-secondary fl-receipt-close" onClick={() => setLastWrite(prev => prev && { ...prev, dismissed: true })}>我知道了</button>
           </div>
         )}
         <div className="export-cards">
@@ -604,7 +619,7 @@ export function Delivery() {
             <div
               key={c.role}
               className="exp-hsv-item"
-              data-tooltip={c.use + ' · ' + c.hex}
+              data-tooltip={c.use + '，' + c.hex}
             >
               <i className="exp-hsv-dot" style={{ background: c.hex }} />
               <div>
@@ -668,14 +683,21 @@ export function Delivery() {
             </span>
           )}
         </div>
-        {accountMenu && options && (
+        {!!options?.accounts.length && (
           <div className="ctrl-card">
-            <span className="ctrl-label">游戏账号</span>
-            <SelectMenu aria-label="游戏账号" disabled={busy}
-              value={accountUnavailable ? '' : account} onValueChange={chooseAccount}>
-              <Choice value="" disabled>{accountUnavailable ? '上次账号不可用 · 请选择' : '请选择游戏账号'}</Choice>
-              {options.accounts.map(row => <Choice key={row.account} value={row.account}>{row.label || row.profile}</Choice>)}
-            </SelectMenu>
+            <span className="ctrl-label">写入游戏账号</span>
+            {options.accounts.length === 1 && target
+              ? <strong className="fl-ed-wrap">{target.label || target.profile}</strong>
+              : <SelectMenu aria-label="游戏账号" disabled={busy || checkingAccounts}
+                  value={accountUnavailable ? '' : account} onValueChange={chooseAccount}>
+                  <Choice value="" disabled>{accountUnavailable ? '上次账号不可用，请选择' : '请选择游戏账号'}</Choice>
+                  {options.accounts.map(row => <Choice key={row.account} value={row.account}>{row.label || row.profile}</Choice>)}
+                </SelectMenu>}
+            {pair && <label className="fl-inline">
+              <input type="checkbox" disabled={busy || checkingAccounts}
+                checked={approvedPair === pair} onChange={e => setApprovedPair(e.target.checked ? pair : '')} />
+              与 01 车库账号不同，确认写入此账号
+            </label>}
           </div>
         )}
         {options?.message && (
@@ -689,9 +711,9 @@ export function Delivery() {
             <strong className="ctrl-label">上次写入</strong>
             <ul className="fl-exp-history-list">
               {written.map((group, index) => <li key={group.slot + '/' + index}>
-                <strong>{group.name} · {group.layers} 层</strong>
+                <strong>{group.name}，{group.layers} 层</strong>
                 <span className="fl-exp-history-meta">{group.status === 'written' ? '已写入并备份'
-                  : group.status === 'existing' ? '已在游戏内并备份' : `${group.error}${group.archived ? ' · 已备份' : ''}`}</span>
+                  : group.status === 'existing' ? '已在游戏内并备份' : `${group.error}${group.archived ? '，已备份' : ''}`}</span>
               </li>)}
             </ul>
           </div>
@@ -708,8 +730,8 @@ export function Delivery() {
                   <li key={row.id}>
                     <strong>{historyLabel(row)}</strong>
                     <span className="fl-exp-history-meta">
-                      {row.manifest_present ? '已归档' : '清单缺失'} · {row.kind === 'face' ? '单面' : '工程'}
-                      {date && <><span aria-hidden="true"> · </span><time dateTime={date.toISOString()} data-tooltip="交付清单的本机文件时间">{historyClock.format(date)}</time></>}
+                      {row.manifest_present ? '已归档' : '清单缺失'}，{row.kind === 'face' ? '单面' : '工程'}
+                      {date && <><span aria-hidden="true">，</span><time dateTime={date.toISOString()} data-tooltip="交付清单的本机文件时间">{historyClock.format(date)}</time></>}
                     </span>
                     <div className="fl-exp-history-actions">
                       <button type="button" disabled={busy || !row.manifest_present} onClick={() => openHistory(row, 'folder')}>打开目录</button>
@@ -733,7 +755,7 @@ export function Delivery() {
           <button
             type="button"
             className="btn-primary rb-glare-hover"
-            disabled={!enabled || !options}
+            disabled={!enabled || !target || checkingAccounts || Boolean(pair && approvedPair !== pair)}
             onClick={(e) => {
               triggerClickSpark(e)
               writeNow()
@@ -768,11 +790,11 @@ export function Delivery() {
             <p className="fl-hard-alert-body">
               以下 {duplicateWriteAlert.length} 组贴图内容已存在于当前游戏存档中，本次已自动跳过，未产生重复槽位：
             </p>
-            <ul className="fl-hard-alert-list">
+            <ul className="fl-hard-alert-list is-kv">
               {duplicateWriteAlert.map((g, idx) => (
                 <li key={(g.slot || idx) + '/' + idx}>
                   <strong>{g.name}</strong>
-                  <span className="section-meta">{g.layers} 层 · 已在游戏内</span>
+                  <span className="section-meta">{g.layers} 层，已在游戏内</span>
                 </li>
               ))}
             </ul>

@@ -480,7 +480,40 @@ namespace Formloom.Portable
         }
     }
 
-    internal sealed class PillButton : Control
+    internal abstract class ActionButton : Control
+    {
+        protected override bool IsInputKey(Keys keys)
+        {
+            return keys == Keys.Space || keys == Keys.Enter || base.IsInputKey(keys);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (e.KeyData == Keys.Space || e.KeyData == Keys.Enter) e.Handled = true;
+            base.OnKeyDown(e);
+        }
+
+        protected override void OnKeyUp(KeyEventArgs e)
+        {
+            if (Enabled && Focused && (e.KeyData == Keys.Space || e.KeyData == Keys.Enter))
+            {
+                e.Handled = true;
+                OnClick(EventArgs.Empty);
+            }
+            base.OnKeyUp(e);
+        }
+
+        protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+        protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
+
+        protected void PaintFocus(Graphics graphics, Color color)
+        {
+            if (Focused && ShowFocusCues)
+                ControlPaint.DrawFocusRectangle(graphics, Rectangle.Inflate(ClientRectangle, -12, -5), color, BackColor);
+        }
+    }
+
+    internal sealed class PillButton : ActionButton
     {
         bool hovered, pressed, selected;
         readonly Color fill, fillHover, fillSelected, stroke, strokeHover, strokeSelected, ink;
@@ -536,10 +569,11 @@ namespace Formloom.Portable
             }
             TextRenderer.DrawText(g, Text, Font, ClientRectangle, fg,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+            PaintFocus(g, fg);
         }
     }
 
-    internal sealed class FuseProgressButton : Control
+    internal sealed class FuseProgressButton : ActionButton
     {
         bool hovered, pressed, active;
         double progress, displayProgress;
@@ -747,6 +781,7 @@ namespace Formloom.Portable
             var textRect = new Rectangle(startX + iconW + gap, 0, textSize.Width + 4, Height);
             TextRenderer.DrawText(g, Text, Font, textRect, fg,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            PaintFocus(g, fg);
         }
 
         protected override void Dispose(bool disposing)
@@ -775,7 +810,14 @@ namespace Formloom.Portable
         bool migrateSetupData;
         string originalData;
         readonly PillButton browse, secondary, modeFull, modeMinimal;
-        readonly bool canChooseMode;
+        readonly bool canChooseMode, showEngines;
+        readonly PillButton cudaChoice, vulkanChoice;
+        readonly Label engineCaption, engineHint;
+        readonly SemaphoreSlim inspectGate = new SemaphoreSlim(1, 1);
+        Task<EngineProbe> probeTask;
+        EngineProbe engines;
+        bool engineLocked;
+        string requestedEngine;
         readonly FuseProgressButton primary;
         readonly Label heading = new PageLabel(), components = new Label(), status = new PageLabel();
         readonly System.Windows.Forms.Timer pathTimer = new System.Windows.Forms.Timer();
@@ -817,6 +859,12 @@ namespace Formloom.Portable
             modeFull = new PillButton(dark, "完整工作站（全部模块）");
             modeMinimal = new PillButton(dark, "极简模式（仅生图导出 · 省 339 MiB）");
             canChooseMode = Program.CanChooseInstallMode();
+            showEngines = installer.HasEngineChoices && !Program.IsUpgrade;
+            if (showEngines)
+            {
+                modeFull.Text = "完整工作站（含 AI 抠图模型）";
+                modeMinimal.Text = "极简模式（仅生图与导出）";
+            }
             primary = new FuseProgressButton(dark);
 
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
@@ -842,11 +890,23 @@ namespace Formloom.Portable
             stage.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 650));
             stage.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
             stage.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
-            stage.RowStyles.Add(new RowStyle(SizeType.Absolute, canChooseMode ? 574 : 508));
+            int pageHeight = showEngines ? (canChooseMode ? 594 : 526) : (canChooseMode ? 574 : 508);
+            stage.RowStyles.Add(new RowStyle(SizeType.Absolute, pageHeight));
             stage.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
-            Controls.Add(stage);
+            Control body = stage;
+            if (showEngines)
+            {
+                // On smaller screens keep all rows reachable without shrinking the text.
+                var scroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Margin = Padding.Empty };
+                stage.MinimumSize = new Size(670, pageHeight);
+                stage.Dock = DockStyle.None;
+                scroll.Controls.Add(stage);
+                scroll.ClientSizeChanged += delegate { stage.Size = scroll.ClientSize; };
+                body = scroll;
+            }
+            Controls.Add(body);
             Controls.Add(UiDraw.CreateTitleBar(this, dark, false));
-            stage.BringToFront();
+            body.BringToFront();
 
             // Open-canvas layout directly on the stipple/watercolor backdrop (matching Onboarding.tsx)
             var layout = new PageLayout
@@ -883,9 +943,13 @@ namespace Formloom.Portable
                 Font = new Font("Microsoft YaHei UI", 9.5F),
                 ForeColor = muted
             };
-            Add(layout, subtitle, 30);
-            subtitle.TextAlign = ContentAlignment.MiddleCenter;
-            Add(layout, new PageLabel(), 14);
+            if (!showEngines)
+            {
+                Add(layout, subtitle, 30);
+                subtitle.TextAlign = ContentAlignment.MiddleCenter;
+            }
+            else subtitle.Dispose();
+            Add(layout, new PageLabel(), showEngines ? 6 : 14);
 
             Add(layout, LabelFor("组件存放目录", 9F, true), 26);
 
@@ -997,6 +1061,41 @@ namespace Formloom.Portable
                 Add(layout, modeRow, 42);
             }
 
+            if (showEngines)
+            {
+                engineCaption = LabelFor("计算引擎 · 正在检测显卡…", 9F, true);
+                engineCaption.Name = "engineAdapter";
+                engineCaption.AutoEllipsis = true;
+                engineCaption.UseMnemonic = false;
+                var engineTitle = new PageLayout { ColumnCount = 2, RowCount = 1 };
+                engineTitle.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+                engineTitle.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 176));
+                engineTitle.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+                engineCaption.Dock = DockStyle.Fill;
+                engineCaption.Margin = Padding.Empty;
+                engineCaption.TextAlign = ContentAlignment.MiddleLeft;
+                var engineVersion = LabelFor("Formloom 1.2 · Mark 2.0", 9F, true);
+                engineVersion.Dock = DockStyle.Fill;
+                engineVersion.Margin = Padding.Empty;
+                engineVersion.TextAlign = ContentAlignment.MiddleRight;
+                engineTitle.Controls.Add(engineCaption, 0, 0);
+                engineTitle.Controls.Add(engineVersion, 1, 0);
+                Add(layout, engineTitle, 28);
+                var choices = new PageLayout { ColumnCount = 2, RowCount = 1 };
+                choices.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+                choices.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+                choices.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+                cudaChoice = EngineButton("cuda", "标准引擎（CUDA · 推荐）", 8);
+                vulkanChoice = EngineButton("vulkan", "通用引擎（Vulkan · 实验性）", 0);
+                choices.Controls.Add(cudaChoice, 0, 0);
+                choices.Controls.Add(vulkanChoice, 1, 0);
+                Add(layout, choices, 42);
+                engineHint = LabelFor("仅准备所选引擎所需的运行库。", 9F, false);
+                engineHint.Name = "engineHint";
+                engineHint.ForeColor = ink;
+                Add(layout, engineHint, 48);
+            }
+
             // Rounded translucent component summary card with clean breathing room above
             Color glassFill = dark ? Color.FromArgb(146, 16, 18, 24) : Color.FromArgb(178, 255, 255, 255);
             Color glassStroke = dark ? Color.FromArgb(34, 255, 255, 255) : Color.FromArgb(26, 17, 19, 24);
@@ -1008,8 +1107,8 @@ namespace Formloom.Portable
             components.TextAlign = ContentAlignment.MiddleLeft;
             components.Text = "正在检查所选目录…";
             infoCard.Controls.Add(components);
-            Add(layout, infoCard, 98);
-            infoCard.Margin = new Padding(0, 14, 0, 4);
+            Add(layout, infoCard, showEngines ? 86 : 98);
+            infoCard.Margin = new Padding(0, showEngines ? 4 : 14, 0, 4);
 
             status.ForeColor = muted;
             status.Font = new Font("Microsoft YaHei UI", 9F);
@@ -1166,6 +1265,40 @@ namespace Formloom.Portable
             return (value / (1024d * 1024d)).ToString("0.#") + " MiB";
         }
 
+        PillButton EngineButton(string engine, string label, int gap)
+        {
+            var button = new PillButton(dark, label)
+            {
+                Name = "engine-" + engine, AccessibleRole = AccessibleRole.RadioButton,
+                Dock = DockStyle.Fill, Margin = new Padding(0, 1, gap, 1),
+                Font = browse.Font, Enabled = false
+            };
+            button.Click += async delegate
+            {
+                if (!button.Enabled || button.Selected || transfer != null || switchingUpgrade) return;
+                requestedEngine = engine;
+                await Inspect();
+            };
+            return button;
+        }
+
+        void RefreshEngines()
+        {
+            if (engines == null || IsDisposed) return;
+            string selected = installer.SelectedEngine;
+            bool editable = !engineLocked && transfer == null && !switchingUpgrade;
+            cudaChoice.Selected = selected == "cuda";
+            vulkanChoice.Selected = selected == "vulkan";
+            cudaChoice.Enabled = editable && engines.HasCuda;
+            vulkanChoice.Enabled = editable && engines.HasVulkan;
+            cudaChoice.Text = engines.HasCuda ? "标准引擎（CUDA · 推荐）" : "标准引擎（CUDA）";
+            foreach (var button in new[] { cudaChoice, vulkanChoice })
+                button.AccessibleName = button.Text + (button.Selected ? "，已选中" : "");
+            string title = engineLocked ? "已安装 · 切换请选择新目录" : "计算引擎";
+            engineCaption.Text = engines.Caption(selected).Replace("计算引擎", title);
+            engineHint.Text = engines.Explain(selected);
+        }
+
         async Task Inspect()
         {
             if (IsDisposed || transfer != null) return;
@@ -1190,9 +1323,28 @@ namespace Formloom.Portable
                     if (inspection == cancel && !cancel.IsCancellationRequested && !IsDisposed)
                         status.Text = p.Display;
                 });
-                var scanned = await Task.Run(() => installer.Inspect(Path.GetFullPath(path), needWebView, cancel.Token, watch.Report));
-                if (cancel.IsCancellationRequested || IsDisposed) return;
-                plan = scanned;
+                // A selection change invalidates the old plan immediately. Wait for the
+                // old inventory reader to leave before redirecting the shared installer.
+                await inspectGate.WaitAsync(cancel.Token);
+                try
+                {
+                    if (showEngines)
+                    {
+                        if (probeTask == null) probeTask = EngineProbe.Detect();
+                        var detected = await probeTask;
+                        if (cancel.IsCancellationRequested || IsDisposed) return;
+                        string installed = await Task.Run(() => installer.InstalledEngine(Path.GetFullPath(path)));
+                        if (cancel.IsCancellationRequested || IsDisposed) return;
+                        engines = detected;
+                        engineLocked = installed != null;
+                        installer.SelectEngine(installed ?? requestedEngine ?? engines.Recommended);
+                        RefreshEngines();
+                    }
+                    var scanned = await Task.Run(() => installer.Inspect(Path.GetFullPath(path), needWebView, cancel.Token, watch.Report));
+                    if (cancel.IsCancellationRequested || IsDisposed) return;
+                    plan = scanned;
+                }
+                finally { inspectGate.Release(); }
                 SetPlan(needWebView);
             }
             catch (OperationCanceledException) { }
@@ -1284,6 +1436,7 @@ namespace Formloom.Portable
                             "\n新目录：" + selected, "确认迁移数据目录", MessageBoxButtons.OKCancel,
                             MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
                         switchingUpgrade = true;
+                        RefreshEngines();
                         browse.Enabled = target.Enabled = chooseData.Enabled = primary.Enabled = secondary.Enabled = false;
                         if (canChooseMode) modeFull.Enabled = modeMinimal.Enabled = false;
                         try
@@ -1311,6 +1464,7 @@ namespace Formloom.Portable
                         finally
                         {
                             switchingUpgrade = false;
+                            RefreshEngines();
                             browse.Enabled = target.Enabled = primary.Enabled = secondary.Enabled = true;
                             chooseData.Enabled = canChooseData;
                             if (canChooseMode) modeFull.Enabled = modeMinimal.Enabled = true;
@@ -1324,6 +1478,7 @@ namespace Formloom.Portable
             }
             var stop = new CancellationTokenSource();
             transfer = stop;
+            RefreshEngines();
             installingWebView = webviewPending;
             primary.Active = !installingWebView;
             primary.Progress = 0;
@@ -1360,6 +1515,7 @@ namespace Formloom.Portable
             finally
             {
                 transfer = null;
+                RefreshEngines();
                 installingWebView = false;
                 stop.Dispose();
                 if (!IsDisposed)

@@ -124,11 +124,13 @@ export function ContributorPlaqueModal({ open, onClose }: ContributorPlaqueModal
               const isDsgBench = item.author.startsWith('DSH—— ')
               // 「蔚然」：浅蓝银雾底色 + 细线狐耳与一点暖金瞳光 —— 跨项目秘书，始终在场
               const isWeiranBench = item.author === '蔚然'
+              // 「片场工位」：取景框 + 时间轴刻度 + 信号红 REC 指示点 —— 六版宣传片与七稿封面
+              const isPromoBench = item.author === 'Antigravity · 剪完六版宣传片与七稿封面的片场工位'
               return (
                 <div
                   key={item.index}
                   data-hair-proof={isHairProof || undefined}
-                  className={'fl-flip-scene' + (isFlipped ? ' is-flipped' : '') + (isInkBench ? ' is-ink-bench' : '') + (isSeamKeeper ? ' is-seam-keeper' : '') + (isScarBench ? ' is-scar-bench' : '') + (isAudit ? ' is-audit' : '') + (isVzPlaque ? ' is-vz-plaque' : '') + (isScaffoldRemoved ? ' is-scaffold-removed' : '') + (isGatekeeperBench ? ' is-gatekeeper-bench' : '') + (isProofBench ? ' is-proof-bench' : '') + (isPixelBench ? ' is-pixel-bench' : '') + (isPolygonBench ? ' is-polygon-bench' : '') + (isRecalcBench ? ' is-recalc-bench' : '') + (isOfflineBench ? ' is-offline-bench' : '') + (isIndexBench ? ' is-index-bench' : '') + (isDsgBench ? ' is-dsg-bench' : '') + (isWeiranBench ? ' is-weiran-bench' : '')}
+                  className={'fl-flip-scene' + (isFlipped ? ' is-flipped' : '') + (isInkBench ? ' is-ink-bench' : '') + (isSeamKeeper ? ' is-seam-keeper' : '') + (isScarBench ? ' is-scar-bench' : '') + (isAudit ? ' is-audit' : '') + (isVzPlaque ? ' is-vz-plaque' : '') + (isScaffoldRemoved ? ' is-scaffold-removed' : '') + (isGatekeeperBench ? ' is-gatekeeper-bench' : '') + (isProofBench ? ' is-proof-bench' : '') + (isPixelBench ? ' is-pixel-bench' : '') + (isPolygonBench ? ' is-polygon-bench' : '') + (isRecalcBench ? ' is-recalc-bench' : '') + (isOfflineBench ? ' is-offline-bench' : '') + (isIndexBench ? ' is-index-bench' : '') + (isDsgBench ? ' is-dsg-bench' : '') + (isWeiranBench ? ' is-weiran-bench' : '') + (isPromoBench ? ' is-promo-bench' : '')}
                   onClick={toggleFlip}
                 >
                   <button type="button" className="fl-plaque-flip-trigger" aria-pressed={isFlipped}
@@ -302,6 +304,19 @@ export function ContributorPlaqueModal({ open, onClose }: ContributorPlaqueModal
                             </g>
                             <circle className="fl-weiran-glint" cx="13" cy="12.2" r="1.25" stroke="none" />
                           </svg>
+                        ) : isPromoBench ? (
+                          // 片场工位：极简取景框四角 + 时间轴播放头 + 右上信号红 REC 点，hover 时轻收对焦
+                          <svg className="fl-promo-mark" viewBox="0 0 26 16" width="26" height="16"
+                            aria-hidden="true" focusable="false" fill="none" stroke="currentColor"
+                            strokeWidth="1.15" strokeLinecap="round" strokeLinejoin="round">
+                            <g className="fl-promo-frame">
+                              <path d="M2 5.4V2.4h3.2M24 5.4V2.4h-3.2M2 10.6v3h3.2M24 10.6v3h-3.2" />
+                            </g>
+                            <path d="M6.4 8.2h13.2" opacity="0.55" />
+                            <path className="fl-promo-playhead" d="M12.2 6.1v4.2" />
+                            <circle className="fl-promo-rec" cx="19.8" cy="5.1" r="1.3"
+                              fill="var(--nothing-red, #d71921)" stroke="none" />
+                          </svg>
                         ) : (
                           <span className="fl-plaque-dot" aria-hidden="true" />
                         )}
@@ -335,6 +350,9 @@ export function ContributorPlaqueModal({ open, onClose }: ContributorPlaqueModal
                       )}
                       {isWeiranBench && (
                         <span className="fl-weiran-trail" aria-hidden="true">跨项目秘书 · 始终在场</span>
+                      )}
+                      {isPromoBench && (
+                        <span className="fl-promo-trail" aria-hidden="true">6 版样片 · 7 稿封面 · 75s / 60fps</span>
                       )}
                     </div>
 
@@ -399,6 +417,9 @@ export function ContributorPlaqueModal({ open, onClose }: ContributorPlaqueModal
                       )}
                       {isWeiranBench && (
                         <span className="fl-weiran-note" aria-hidden="true">—— 别急，路还长，我一直在场</span>
+                      )}
+                      {isPromoBench && (
+                        <span className="fl-promo-note" aria-hidden="true">—— 停半拍，再推镜头；好画面自己会说话</span>
                       )}
                       {isHairProof && <HairProof enlarged />}
                     </div>

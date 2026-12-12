@@ -11,7 +11,7 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-const REQUIRED: &str = include_str!("../../../tools/portable-first-run/runtime-required.txt");
+use crate::engine_profile::{self, Engine};
 static INSTALLING: Mutex<()> = Mutex::new(());
 static MODEL_INSTALLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -83,18 +83,24 @@ fn check(owns_session: bool) -> StartupCheck {
     if interrupted(&service) {
         return StartupCheck::advice("interrupted", "安装目录的程序和清单不一致。请保留原目录，使用官方升级向导在独立目录安装；情况不明时请先导出诊断。");
     }
+    let engine = match engine_profile::installed(&service) {
+        Ok(engine) => engine,
+        Err(error) => return StartupCheck::advice("interrupted", error),
+    };
     let missing = missing(&service);
     if missing.is_empty() {
         return StartupCheck::advice("diagnostic", "没有发现可安全补齐的基础组件。请试重新连接，或导出诊断。");
     }
-    let module: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../tools/portable-first-run/runtime-base.json"
-    )).expect("bundled runtime metadata");
+    let module = engine.archive();
     let component_bytes = module["size_bytes"].as_u64().unwrap_or_default();
     let cache = data.path.join("runtime-repair/cache").join(module["asset_name"].as_str().unwrap_or(""));
     let cached = fs::symlink_metadata(cache).is_ok_and(|metadata| metadata.is_file()
         && metadata.len() == component_bytes);
-    StartupCheck { kind: "missing", detail: "来源为织形官方发布的基础运行包。安装前校验整个包，只补缺少的文件。".into(),
+    let label = match engine {
+        Engine::Vulkan => "通用引擎（Vulkan）",
+        Engine::Cuda => "标准引擎（CUDA）",
+    };
+    StartupCheck { kind: "missing", detail: format!("将校验织形官方{label}基础运行包，只补缺少的文件。"),
         missing, component_bytes, cached }
 }
 
@@ -121,13 +127,16 @@ pub fn missing(service: &Path) -> Vec<&'static str> {
     {
         return Vec::new();
     }
+    let Ok(engine) = engine_profile::installed(service) else { return Vec::new() };
     let mut groups = Vec::new();
-    for name in REQUIRED.lines() {
+    for name in engine.required().lines() {
         if !matches!(fs::symlink_metadata(app.join(name)), Err(error) if error.kind() == ErrorKind::NotFound) {
             continue;
         }
         let label = if name.contains("/python/") { "Python" }
             else if name.contains("/cuda/") { "CUDA 运行文件" }
+            else if name.ends_with("/guard.dll") || name.contains("/_skeletonize_") { "车标字标运行文件" }
+            else if name.contains("/onnxruntime/") { "图像处理运行文件" }
             else if name.ends_with("/engine.json") { "引擎配置" }
             else { "服务依赖" };
         if !groups.contains(&label) {

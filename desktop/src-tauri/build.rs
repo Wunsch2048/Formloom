@@ -49,12 +49,15 @@ fn compile_runtime_repair() {
                      "System.Net.Http", "System.IO.Compression", "System.IO.Compression.FileSystem"] {
         compiler.arg(format!("/r:{assembly}.dll"));
     }
-    for resource in ["runtime-base.json", "runtime-required.txt", "ai-models.json"] {
+    let probes = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("runtime-vulkan-required.txt");
+    println!("cargo:rerun-if-changed={}", probes.display());
+    compiler.arg(format!("/resource:{},runtime-vulkan-required.txt", probes.display()));
+    for resource in ["runtime-base.json", "runtime-required.txt", "runtime-vulkan.json", "ai-models.json"] {
         let path = root.join(resource);
         println!("cargo:rerun-if-changed={}", path.display());
         compiler.arg(format!("/resource:{},{}", path.display(), resource));
     }
-    for source in ["RuntimeRepair.cs", "Installer.cs", "Program.cs", "Wizard.cs"] {
+    for source in ["RuntimeRepair.cs", "Installer.cs", "Program.cs", "Wizard.cs", "EngineProbe.cs"] {
         let path = root.join(source);
         println!("cargo:rerun-if-changed={}", path.display());
         compiler.arg(path);

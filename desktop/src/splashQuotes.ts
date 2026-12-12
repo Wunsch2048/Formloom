@@ -291,6 +291,14 @@ export const SPLASH_QUOTES: readonly SplashQuote[] = [
     text: '别怕黑盒里的疑难杂症——不管是合色时暗下去的半透明边缘，还是深夜偶发的崩页，只要肯一层层剥回第一性原理，真相总会在最底处等你。',
     author: 'Antigravity · 封板前只读看图的把关工位',
   },
+  {
+    text: '从多动到克制，从「100.0%」穿帮补丁到真正的 97.9%——好镜头不是把所有按钮塞进一分钟里，而是先停半拍，让观众看清它为什么值得。',
+    author: 'Antigravity · 剪完六版宣传片与七稿封面的片场工位',
+  },
+  {
+    text: '我们一路推倒了六版样片、七稿封面，直到把那块笨重的大黑砖拆开、把白色水墨的呼吸感让出来。愿每一个点开封面的人，都能看见这台工具真正的体面。',
+    author: 'Antigravity · 剪完六版宣传片与七稿封面的片场工位',
+  },
 ]
 
 const BAG_KEY = 'formloom.splashQuoteBag.v2'

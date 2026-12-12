@@ -144,12 +144,36 @@
   width: 100%;
   height: 100%;
 }
+.m02-roi-scrim {
+  fill: rgba(0, 0, 0, 0.42);
+  pointer-events: none;
+}
 .m02-roi-box {
   fill: none;
-  stroke: var(--accent);
+  stroke: #ffffff;
   stroke-width: 1.5px;
   stroke-dasharray: 6 3;
-  filter: drop-shadow(0 0 1px var(--accent-inv));
+  filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.75));
+}
+.m02-roi-handle {
+  fill: #ffffff;
+  stroke: var(--nothing-red, #d71921);
+  stroke-width: 1.8px;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.55));
+}
+.m02-delete-shape {
+  fill: rgba(239, 75, 67, 0.22);
+  stroke: var(--nothing-red, #ef4b43);
+  stroke-width: 1.8px;
+  stroke-dasharray: 6 3;
+  filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.65));
+}
+.m02-delete-shape.is-draft {
+  fill: rgba(239, 75, 67, 0.14);
+  stroke-dasharray: 4 3;
+}
+.m02-region-outside-preview {
+  opacity: 0.78;
 }
 #page-m02 .m02-zoom-reset {
   position: absolute;
@@ -211,6 +235,92 @@
   padding: 4px 9px;
   border-radius: var(--r-pill);
 }
+.fl-mark-live-underlay {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: grid;
+  place-items: center;
+}
+.fl-mark-underlay-art {
+  opacity: 0.42;
+  filter: saturate(0.85);
+  transition: opacity 240ms ease;
+  pointer-events: none;
+}
+.fl-mark-live-pill {
+  position: absolute;
+  bottom: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  border-radius: var(--r-pill, 999px);
+  background: color-mix(in srgb, var(--surface-solid) 90%, transparent);
+  backdrop-filter: blur(8px);
+  border: 1px solid var(--border);
+  color: var(--text-1);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.22);
+}
+.fl-mark-live-pill-meta {
+  color: var(--nothing-red);
+  font-weight: 600;
+}
+.fl-mark-live-img {
+  image-rendering: auto;
+}
+.fl-mark-playback-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: var(--r-md, 10px);
+  background: var(--surface-subtle, rgba(255, 255, 255, 0.03));
+  border: 1px solid var(--border);
+}
+.fl-mark-progress-wrap {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.fl-mark-route-tag {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  background: color-mix(in srgb, var(--nothing-red) 16%, transparent);
+  color: var(--nothing-red);
+}
+.studio-replay-dots.is-scanning i {
+  transition: background-color 110ms ease-out, opacity 110ms ease-out, transform 110ms ease-out, box-shadow 110ms ease-out;
+}
+.studio-replay-dots.is-scanning > span[data-scan='head'] i {
+  background: var(--nothing-red);
+  opacity: 1;
+  transform: scale(1.24);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--nothing-red) 60%, transparent);
+}
+.studio-replay-dots.is-scanning > span[data-scan='t1'] i {
+  background: var(--dot-active);
+  opacity: 0.92;
+  transform: scale(1.08);
+}
+.studio-replay-dots.is-scanning > span[data-scan='t2'] i {
+  background: var(--dot-active);
+  opacity: 0.6;
+}
+.studio-replay-dots.is-scanning > span[data-scan='t3'] i {
+  background: var(--dot-active);
+  opacity: 0.34;
+}
 .fl-pack .pack-list {
   overflow: auto;
   max-height: 210px;
@@ -225,6 +335,41 @@
   align-items: stretch !important;
   padding: 0;
   min-height: 160px;
+  user-select: none;
+}
+.fl-logo-stage.is-zoomed {
+  cursor: grab;
+}
+.fl-logo-stage.is-dragging {
+  cursor: grabbing;
+}
+.fl-mark-zoom-pill {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--surface-solid, #161719) 86%, transparent);
+  border: 1px solid var(--border);
+  backdrop-filter: blur(8px);
+  font-size: 11px;
+  color: var(--text-1);
+}
+.fl-mark-zoom-pill button {
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  color: var(--nothing-red);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.fl-mark-zoom-pill button:hover {
+  text-decoration: underline;
 }
 .fl-mark-split > .fl-stage-half:first-child {
   border-right: 1px solid var(--nothing-red);
@@ -243,16 +388,25 @@
   position: absolute;
   bottom: 12px;
   left: 12px;
+  z-index: 2;
   padding: 3px 7px;
   background: #161719c9;
   color: white;
   border-radius: 6px;
+}
+.fl-stage-half > img,
+.fl-stage-half > canvas,
+.fl-stage-half > .fl-type-preview {
+  transform: translate(var(--mark-pan-x, 0px), var(--mark-pan-y, 0px)) scale(var(--mark-zoom, 1));
+  transform-origin: center center;
+  will-change: transform;
 }
 .fl-stage-half img,
 .fl-stage-half canvas {
   max-width: 90cqw;
   max-height: 85cqh;
   object-fit: contain;
+  pointer-events: none;
 }
 .fl-stage-half .fl-type-preview {
   font-size: clamp(24px, 8cqw, 110px);
@@ -463,16 +617,36 @@
 #page-m02 .m02-bg-dot.is-light {
   background: #eef0f4;
 }
-#page-m02 .artwork-face-note {
-  font-family: var(--font-sans);
-  background: var(--surface-solid);
-  color: var(--text-1);
-}
-#page-m02 .m02-busy-corner {
+#page-m02 .m02-tl-stack {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  right: 92px;
   z-index: 6;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  pointer-events: none;
+}
+#page-m02 .m02-tl-pill {
   display: inline-flex;
   align-items: center;
   gap: 7px;
+  padding: 5px 10px;
+  border-radius: var(--r-pill);
+  font-size: 11.5px;
+  line-height: 1.2;
+  white-space: nowrap;
+  box-shadow: var(--shadow-float);
+}
+#page-m02 .artwork-face-note {
+  font-family: var(--font-sans);
+  background: var(--surface-solid);
+  border: 1px solid var(--border);
+  color: var(--text-1);
+}
+#page-m02 .m02-busy-corner {
   font-family: var(--font-sans);
   background: color-mix(in srgb, var(--surface-solid) 92%, transparent);
   backdrop-filter: blur(10px);
@@ -941,11 +1115,19 @@
 .fl-mask-warning { color: var(--text-2); font-size: 11px; }
 .fl-mark-source-actions {
   display: flex;
-  gap: 6px;
-  flex-wrap: wrap;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
 }
-.fl-mark-source-actions > button {
-  flex: 1 1 auto;
+.fl-mark-font-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.fl-mark-font-actions > button {
+  flex: 1 1 0;
+  min-width: 0;
+  white-space: nowrap;
 }
 .fl-readback-controls {
   gap: 8px;

@@ -20,6 +20,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from modular_release import classify_relpath, require_model_metadata
 from check_release_version import check_executable, check_source
+from release_identity import from_app, name_for
 from release_inventory import (HELPER, SERVICE_CATALOG, UNIFIED_CATALOG,
                                add_nested_catalogs, inventory_bytes, require_helper_pin, seal_app, verify_core)
 
@@ -185,13 +186,12 @@ def compile_setup(dest):
     command = [str(framework), "/nologo", "/target:winexe", "/platform:x64", "/optimize+",
                "/codepage:65001", f"/win32icon:{icon}", f"/out:{dest}"]
     command += [f"/r:{name}.dll" for name in ASSEMBLIES]
-    command += [str(HERE / name) for name in ("Program.cs", "Wizard.cs", "Installer.cs")]
+    command += [str(HERE / name) for name in ("Program.cs", "Wizard.cs", "EngineProbe.cs", "Installer.cs")]
     subprocess.run(command, check=True)
 
 
-def write_core(folder, version, files, overrides):
-    version = version.removeprefix("v")
-    name = f"formloom-app-core-v{version}.zip"
+def write_core(folder, identity, files, overrides, catalog):
+    name = f"formloom-app-core-v{name_for(identity)}.zip"
     out = folder / name
     selected = sorted(p for p in files if classify_relpath(p) == "app-core" or p in overrides)
     with ZipFile(out, "w", compression=ZIP_DEFLATED) as zf:
@@ -201,8 +201,9 @@ def write_core(folder, version, files, overrides):
                 raise ValueError(f"File changed during packaging: {rel}")
             zf.writestr(ZipInfo(rel), data, compress_type=ZIP_DEFLATED, compresslevel=6)
     verify_core(out, {name: files[name][1] for name in selected})
-    return dict(id="app-core", version=version, required=True, archive_type="zip", target_path=".",
+    return dict(id="app-core", **identity, required=True, archive_type="zip", target_path=".",
                 asset_name=name, size_bytes=out.stat().st_size, sha256=sha(out),
+                catalog_sha256=hashlib.sha256(catalog).hexdigest(),
                 unpacked_bytes=sum(files[p][1]["bytes"] for p in selected), file_count=len(selected),
                 release_tag=None, download_url=None)
 
@@ -217,10 +218,25 @@ def main():
     parser.add_argument("--manifest", default=CHANNEL, help="Official channel or local copy of its json")
     parser.add_argument("--archives", type=Path, help="Local copies of published ZIPs; otherwise fetch only ZIP directories")
     parser.add_argument("--version", help="Defaults to the checked desktop software version")
+    parser.add_argument("--vulkan-h2", type=Path, default=os.environ.get("FORMLOOM_VULKAN_H2_APP"),
+                        help="Frozen H2 app directory for the dual-engine first-run installer")
+    parser.add_argument("--vulkan-runtime", type=Path, help="Local pinned H2 ZIP (default: --archives/formloom-runtime-vulkan-h2.zip)")
     args = parser.parse_args()
     args.version = check_source(args.version)
     dest = args.out_dir.resolve()
     app = args.app_dir.resolve(strict=True)
+    identity = from_app(app)
+    if args.vulkan_runtime and not args.vulkan_h2:
+        parser.error("--vulkan-runtime needs --vulkan-h2")
+    if args.vulkan_h2:
+        if args.setup_exe:
+            parser.error("Build dual-engine setup from source so the engine selector is present")
+        if not args.vulkan_runtime and not args.archives:
+            parser.error("Verify the H2 ZIP with --vulkan-runtime or --archives")
+        if not args.vulkan_runtime:
+            args.vulkan_runtime = args.archives / "formloom-runtime-vulkan-h2.zip"
+    if identity["version"] != args.version:
+        parser.error("Staged software identity differs from the build version")
     if dest.is_relative_to(app) or app.is_relative_to(dest):
         parser.error("Use an isolated output directory outside the input app")
     if dest.exists() and (not dest.is_dir() or any(dest.iterdir())):
@@ -243,15 +259,22 @@ def main():
         shutil.copyfile(host, image / "Formloom.exe")
         shutil.copyfile(app / "THIRD-PARTY-NOTICES.txt", image / "THIRD-PARTY-NOTICES.txt")
         manifest["core_overrides"] = overrides
-        core = write_core(starter, args.version, files, set(overrides))
+        index = inventory_bytes([files[p][1] for p in sorted(files)])
+        core = write_core(starter, identity, files, set(overrides), index)
         manifest["modules"]["app-core"] = core
-        manifest["version"] = args.version
+        manifest.update(identity)
         # The local starter only describes this build. Publication adds its
         # independently packed installer and upgrade-data descriptors later.
-        manifest.pop("installer", None)
-        manifest.pop("upgrade_data", None)
+        for key in ("installer", "installer_alias", "standalone_upgrade", "upgrade_data", "notes", "changelog"):
+            manifest.pop(key, None)
+        # A previous channel's alternate catalog must never describe this build.
+        manifest.pop("engine_variants", None)
+        manifest.pop("engine", None)
+        if args.vulkan_h2:
+            from engine_bundle import add_vulkan
+            add_vulkan(starter, manifest, identity, files, args.vulkan_h2, Path(tmp) / "h2",
+                       args.vulkan_runtime, write_core, write_json)
         write_json(starter / "manifest.json", manifest)
-        index = inventory_bytes([files[p][1] for p in sorted(files)])
         if not args.joint_overlay and sha(host) == sha(app / "Formloom.exe"):
             if index != (app / "FILES.json").read_bytes():
                 raise ValueError("Starter and pre-expanded app inventories differ byte-for-byte")

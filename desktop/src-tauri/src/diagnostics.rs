@@ -312,6 +312,7 @@ fn create_bundle(
     };
     let env = json!({
         "schema": 1, "app_version": version, "created_at": Local::now().to_rfc3339(),
+        "app_identity": crate::native_upgrade::diagnostic_identity(exe, version),
         "page": page, "os": os_info(), "installation": install_info(exe, install),
         "capabilities": snapshot.capabilities, "fh6": snapshot.fh6,
         "data_directory_available": data.is_some_and(Path::is_dir),

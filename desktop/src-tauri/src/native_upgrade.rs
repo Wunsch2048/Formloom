@@ -1,5 +1,5 @@
 use sha2::{Digest, Sha256};
-use std::{io::Read, path::PathBuf};
+use std::{io::Read, path::{Path, PathBuf}};
 
 const HELPER_PIN: Option<&str> = option_env!("FORMLOOM_UPGRADE_HELPER_PIN");
 
@@ -7,9 +7,52 @@ fn helper_sha() -> Option<&'static str> {
     HELPER_PIN?.strip_prefix("formloom-upgrade-helper-sha256:")
 }
 
+pub(crate) fn diagnostic_identity(exe: Option<&Path>, version: &str) -> serde_json::Value {
+    let marker = exe.and_then(Path::parent).map(|parent| parent.join("release-identity.json"));
+    let mut identity = serde_json::json!({"version":version,"channel":"stable","build":0});
+    if let Some(path) = marker {
+        match std::fs::File::open(path) {
+            Ok(file) => {
+                let mut bytes = Vec::new();
+                let known = file.take(4097).read_to_end(&mut bytes).ok()
+                    .filter(|&count| count <= 4096)
+                    .and_then(|_| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+                identity = match known {
+                    Some(value) if value["version"] == version && (
+                        value["channel"] == "stable" && value["build"].as_u64() == Some(0) ||
+                        value["channel"] == "preview" && value["build"].as_u64().is_some_and(|n| n > 0 && n <= i32::MAX as u64)
+                    ) => serde_json::json!({"version":version,"channel":value["channel"],"build":value["build"]}),
+                    _ => serde_json::json!({"version":version,"channel":null,"build":null,"error":"release_identity_invalid"}),
+                };
+            }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                identity = serde_json::json!({"version":version,"channel":null,"build":null,"error":"release_identity_unreadable"});
+            }
+            Err(_) => {}
+        }
+    }
+    identity["exe_sha256"] = serde_json::json!(exe.and_then(|path| {
+        let mut file = std::fs::File::open(path).ok()?;
+        let mut hash = Sha256::new();
+        let mut buffer = [0u8; 65536];
+        loop {
+            let n = file.read(&mut buffer).ok()?;
+            if n == 0 { break }
+            hash.update(&buffer[..n]);
+        }
+        Some(format!("{:x}", hash.finalize()))
+    }));
+    identity
+}
+
 fn installed_helper() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let path = exe.parent()?.join("service").join("native").join("Formloom.Upgrade.exe");
+    let service = exe.parent()?.join("service");
+    // Legacy upgrade payloads contain only the CUDA catalog and core.
+    if crate::engine_profile::installed(&service).ok()? != crate::engine_profile::Engine::Cuda {
+        return None;
+    }
+    let path = service.join("native").join("Formloom.Upgrade.exe");
     helper_sha().filter(|_| path.is_file()).map(|_| path)
 }
 
@@ -28,19 +71,22 @@ pub fn available() -> bool {
 }
 
 #[tauri::command]
-pub async fn launch_versioned_upgrade(version: String) -> Result<(), String> {
-    let safe = |value: &str| {
-        let parts = value.split('.').collect::<Vec<_>>();
-        parts.len() == 3 && parts.iter().all(|part| {
-            !part.is_empty() && part.len() <= 5 && part.bytes().all(|byte| byte.is_ascii_digit())
-        })
-    };
-    if !safe(&version) {
-        return Err("升级版本无效".into());
+pub async fn launch_versioned_upgrade(version: String, host: tauri::State<'_, crate::bridge::Host>) -> Result<(), String> {
+    let reply = crate::bridge::http_json(host, "GET".into(), "/update/status".into(), None).await?;
+    let target = &reply.body["upgrade_target"];
+    let digest = |key: &str| target[key].as_str()
+        .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit())).map(str::to_owned);
+    if reply.status != 200 || target["version"].as_str() != Some(&version) {
+        return Err("目标版本已变化，请重新检查更新".into());
     }
-    let number = |value: &str| value.split('.').filter_map(|part| part.parse::<u32>().ok()).collect::<Vec<_>>();
-    if number(&version) <= number(env!("CARGO_PKG_VERSION")) {
-        return Err("目标版本未高于当前版本".into());
+    let payload = digest("payload_sha256").ok_or("升级数据缺少可信指纹")?;
+    let catalog = digest("catalog_sha256").unwrap_or("-".into());
+    let core = digest("core_sha256").unwrap_or("-".into());
+    let channel = target["channel"].as_str().filter(|s| matches!(*s, "stable" | "preview"))
+        .ok_or("升级渠道无效")?.to_owned();
+    let build = target["build"].as_u64().ok_or("升级构建号无效")?;
+    if channel == "preview" && reply.body["current_identity"]["channel"] != "preview" {
+        return Err("正式版不接收预览构建".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
         let path = installed_helper().ok_or("缺少受信的本地升级向导")?;
@@ -65,6 +111,7 @@ pub async fn launch_versioned_upgrade(version: String) -> Result<(), String> {
         let directory = std::env::current_exe().map_err(|e| e.to_string())?;
         let app = directory.parent().ok_or("本机程序目录不可用")?;
         std::process::Command::new(&path).arg(version).arg(app)
+            .args([channel, build.to_string(), payload, catalog, core])
             .spawn().map(|_| ()).map_err(|e| e.to_string())
     }).await.map_err(|e| e.to_string())?
 }

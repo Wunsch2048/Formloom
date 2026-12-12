@@ -29,6 +29,7 @@ namespace Formloom.Portable
         public List<ModuleItem> Missing { get; internal set; }
         public long DownloadBytes { get { return Missing.Sum(m => m.DownloadBytes); } }
         internal bool NeedWebView;
+        internal string CatalogHash;
         internal string Mode;
     }
 
@@ -75,10 +76,63 @@ namespace Formloom.Portable
     }
 
     // Serialized names follow tools/modular_release.py and the sealed FILES.json.
-    internal sealed class ReleaseModule
+    public class BuildIdentity
+    {
+        internal const string FileName = "release-identity.json";
+        public string version { get; set; }
+        public string channel { get; set; }
+        public int? build { get; set; }
+        internal bool Explicit { get { return channel != null || build.HasValue; } }
+        internal string Channel { get { return channel ?? "stable"; } }
+        internal int Build { get { return build ?? 0; } }
+        internal string Key { get { return version + (Channel == "preview" ? "-preview-" + Build : ""); } }
+        internal static bool ValidVersion(string value)
+        {
+            return Regex.IsMatch(value ?? "", @"\A(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\z");
+        }
+        internal void Check()
+        {
+            if (!ValidVersion(version) || (channel != null) != build.HasValue ||
+                !(Channel == "stable" && Build == 0 || Channel == "preview" && Build > 0))
+                throw new InvalidDataException("软件版本、渠道或构建号无效。");
+        }
+        internal int Compare(BuildIdentity other)
+        {
+            Check(); other.Check();
+            int versionOrder = new Version(version).CompareTo(new Version(other.version));
+            if (versionOrder != 0) return versionOrder;
+            int channelOrder = (Channel == "stable").CompareTo(other.Channel == "stable");
+            return channelOrder != 0 ? channelOrder : Build.CompareTo(other.Build);
+        }
+        internal static BuildIdentity ReadApp(string folder)
+        {
+            string marker = Path.Combine(folder, FileName);
+            Installer.NoLink(marker);
+            BuildIdentity result;
+            if (File.Exists(marker))
+            {
+                if (new FileInfo(marker).Length > 4096) throw new InvalidDataException("软件身份文件过大。");
+                try { result = new JavaScriptSerializer().Deserialize<BuildIdentity>(File.ReadAllText(marker)); }
+                catch (ArgumentException) { throw new InvalidDataException("软件身份文件无效。"); }
+                catch (InvalidOperationException) { throw new InvalidDataException("软件身份文件无效。"); }
+                if (result == null || !result.Explicit) throw new InvalidDataException("软件身份文件无效。");
+            }
+            else
+            {
+                string exe = Path.Combine(folder, "Formloom.exe");
+                Installer.NoLink(exe);
+                if (!File.Exists(exe)) return null;
+                result = new BuildIdentity { version = System.Diagnostics.FileVersionInfo.GetVersionInfo(exe).ProductVersion };
+            }
+            result.Check();
+            return result;
+        }
+    }
+
+    internal sealed class ReleaseModule : BuildIdentity
     {
         public string id { get; set; }
-        public string version { get; set; }
+        public string catalog_sha256 { get; set; }
         public string asset_name { get; set; }
         public string archive_type { get; set; }
         public string target_path { get; set; }
@@ -89,12 +143,35 @@ namespace Formloom.Portable
         public int file_count { get; set; }
         public string[] members { get; set; }
     }
-    internal sealed class ReleaseManifest
+    internal sealed class EngineVariant
+    {
+        public string manifest_sha256 { get; set; }
+        public string catalog_sha256 { get; set; }
+    }
+    internal sealed class ReleaseManifest : BuildIdentity
     {
         public int schema_version { get; set; }
         public string repo { get; set; }
         public Dictionary<string, ReleaseModule> modules { get; set; }
         public string[] core_overrides { get; set; }
+        public Dictionary<string, EngineVariant> engine_variants { get; set; }
+        public string engine { get; set; }
+        internal ReleaseModule Core()
+        {
+            ReleaseModule core;
+            if (modules == null || !modules.TryGetValue("app-core", out core) || core == null)
+                throw new InvalidDataException("缺少核心程序清单。");
+            if (!core.Explicit && core.version != null) core.version = core.version.TrimStart('v');
+            core.Check();
+            if (core.Explicit || Explicit || version != null)
+            {
+                if (Explicit != core.Explicit || Compare(core) != 0)
+                    throw new InvalidDataException("外层清单与核心程序身份不同。");
+            }
+            if (core.asset_name != "formloom-app-core-v" + core.Key + ".zip")
+                throw new InvalidDataException("核心程序文件名与版本身份不一致。");
+            return core;
+        }
     }
     internal sealed class InventoryEntry
     {
@@ -120,9 +197,41 @@ namespace Formloom.Portable
         };
         static readonly Regex Digest = new Regex("^[0-9a-fA-F]{64}$");
         static readonly Regex Device = new Regex(@"^(CON|NUL|PRN|AUX|COM[1-9]|LPT[1-9])(\.|$)", RegexOptions.IgnoreCase);
-        readonly string starter, inventoryPath;
+        readonly string starter, inventoryPath, baseStarter;
+        readonly Installer vulkan;
+        readonly bool isVulkan;
+        volatile string selected = "cuda";
+        Installer Active { get { return selected == "cuda" ? this : vulkan; } }
+        public bool HasEngineChoices { get { return vulkan != null; } }
+        public string SelectedEngine { get { return selected; } }
+
+        public void SelectEngine(string engine)
+        {
+            if (engine != "cuda" && (vulkan == null || (engine != "vulkan" && engine != "none")))
+                throw new ArgumentException("当前安装包不支持所选引擎。");
+            // No GPU still uses the CUDA-free distribution. Reprobe on each
+            // launch so installing a working display driver restores compute.
+            selected = engine;
+        }
+
+        public string InstalledEngine(string folder)
+        {
+            if (String.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder)) return null;
+            CheckAncestors(folder);
+            string catalog = Destination(folder, "FILES.json");
+            NoLink(catalog);
+            if (!File.Exists(catalog)) return null;
+            string fingerprint = HashFile(catalog, CancellationToken.None);
+            if (SameHash(fingerprint, catalogHash)) return isVulkan ? "vulkan" : "cuda";
+            if (vulkan != null && SameHash(fingerprint, vulkan.catalogHash)) return "vulkan";
+            // Older installations cannot be overwritten. Preserve their choice
+            // when showing the instruction to use a new directory.
+            return File.Exists(Destination(folder, "engine-profile.json")) ||
+                Directory.Exists(Destination(folder, "service/unified/portrait-vulkan")) ? "vulkan" : "cuda";
+        }
         readonly ReleaseManifest manifest;
         readonly string catalogHash;
+        readonly ReleaseModule core;
         readonly string reuseRoot;
         readonly Dictionary<string, List<InventoryEntry>> files =
             ModuleOrder.ToDictionary(id => id, id => new List<InventoryEntry>());
@@ -131,17 +240,29 @@ namespace Formloom.Portable
 
         public Installer(string bundleRoot) : this(bundleRoot, null) { }
 
-        internal Installer(string bundleRoot, string reuseRoot)
+        internal Installer(string bundleRoot, string reuseRoot) : this(bundleRoot, reuseRoot, null) { }
+
+        Installer(string bundleRoot, string reuseRoot, EngineVariant variant)
         {
             this.reuseRoot = reuseRoot == null ? null : Path.GetFullPath(reuseRoot);
-            starter = Path.Combine(Path.GetFullPath(bundleRoot), "starter");
+            baseStarter = Path.Combine(Path.GetFullPath(bundleRoot), "starter");
+            isVulkan = variant != null;
+            starter = isVulkan ? Path.Combine(baseStarter, "vulkan") : baseStarter;
+            CheckAncestors(starter);
+            string manifestPath = Path.Combine(starter, "manifest.json");
+            NoLink(manifestPath);
+            if (isVulkan && (!ValidHash(variant.manifest_sha256) ||
+                !SameHash(HashFile(manifestPath, CancellationToken.None), variant.manifest_sha256)))
+                throw new InvalidDataException("通用引擎清单校验失败，请重新解压完整安装包。");
             inventoryPath = Path.Combine(starter, "FILES.json");
+            NoLink(inventoryPath);
             var json = new JavaScriptSerializer { MaxJsonLength = 32 * 1024 * 1024 };
-            manifest = json.Deserialize<ReleaseManifest>(File.ReadAllText(Path.Combine(starter, "manifest.json")));
+            manifest = json.Deserialize<ReleaseManifest>(File.ReadAllText(manifestPath));
             var catalog = json.Deserialize<Inventory>(File.ReadAllText(inventoryPath));
             if (manifest == null || manifest.schema_version != 1 || manifest.repo != "Wunsch2048/Formloom"
                 || manifest.modules == null || catalog == null || catalog.schema != 1 || catalog.files == null)
                 throw new InvalidDataException("便携版组件清单不完整，请重新解压首包。");
+            core = manifest.Core();
             var overrides = new HashSet<string>(manifest.core_overrides ?? new string[0], StringComparer.Ordinal);
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var entry in catalog.files)
@@ -185,6 +306,50 @@ namespace Formloom.Portable
             }
             scratchFiles.Add("inventory");
             catalogHash = HashFile(inventoryPath, CancellationToken.None);
+            if (core.Explicit && (!SameHash(catalogHash, core.catalog_sha256) || !seen.Contains(BuildIdentity.FileName)))
+                throw new InvalidDataException("软件身份或文件清单指纹不一致。");
+            if (isVulkan)
+            {
+                if (manifest.engine != "vulkan" || manifest.engine_variants != null || !core.Explicit ||
+                    !ValidHash(variant.catalog_sha256) || !SameHash(variant.catalog_sha256, catalogHash) ||
+                    !seen.Contains("engine-profile.json") || !seen.Contains("service/unified/service/probe_vulkan.py") ||
+                    !seen.Any(n => n.StartsWith("service/unified/portrait-vulkan/")) ||
+                    !seen.Any(n => n.StartsWith("service/unified/mark-vulkan/")) ||
+                    seen.Any(n => n.StartsWith("service/deps/cuda/", StringComparison.OrdinalIgnoreCase)) ||
+                    manifest.modules["runtime-base"].asset_name != "formloom-runtime-vulkan-h2.zip")
+                    throw new InvalidDataException("通用引擎缺少运行组件或混入其他引擎。");
+            }
+            else if (manifest.engine != null && manifest.engine != "cuda")
+                throw new InvalidDataException("不支持此默认引擎。");
+            else if (manifest.engine_variants != null && reuseRoot == null)
+            {
+                EngineVariant alternate;
+                if (!core.Explicit || manifest.engine_variants.Count != 1 ||
+                    !manifest.engine_variants.TryGetValue("vulkan", out alternate) || alternate == null ||
+                    !seen.Any(n => n.StartsWith("service/deps/cuda/")) || seen.Contains("engine-profile.json"))
+                    throw new InvalidDataException("双引擎安装清单无效。");
+                vulkan = new Installer(bundleRoot, null, alternate);
+                if (core.Compare(vulkan.core) != 0 || SameHash(catalogHash, vulkan.catalogHash) ||
+                    !SameHash(HostHash(), vulkan.HostHash()) ||
+                    SameHash(manifest.modules["runtime-base"].sha256, vulkan.manifest.modules["runtime-base"].sha256) ||
+                    new[] { "ai-models", "prereq-webview2" }.Any(id =>
+                        !SameHash(manifest.modules[id].sha256, vulkan.manifest.modules[id].sha256)))
+                    throw new InvalidDataException("两种引擎的版本、入口或共用组件不匹配。");
+            }
+        }
+
+        string HostHash() { return files["app-core"].Single(f => f.path == "Formloom.exe").sha256; }
+
+        internal ReleaseModule Target { get { return core; } }
+
+        internal void CheckUpgrade(string folder, CancellationToken token)
+        {
+            var installed = BuildIdentity.ReadApp(folder);
+            if (installed == null) return;
+            if (installed.Channel == "stable" && core.Channel == "preview" || core.Compare(installed) < 0)
+                throw new IOException("目标构建低于当前安装，或正式版不接收预览构建。");
+            if (core.Compare(installed) == 0 && File.Exists(Path.Combine(folder, "FILES.json")) && !MatchesCatalog(folder, token))
+                throw new IOException("版本身份相同，但文件清单指纹不同。");
         }
 
         internal static string Classify(string path)
@@ -305,9 +470,50 @@ namespace Formloom.Portable
             for (var p = new DirectoryInfo(dir); p != null && seen.Add(p.FullName); p = p.Parent) NoLink(p.FullName);
         }
 
-        static bool Critical(string path)
+        void CheckProfile(string root)
         {
-            return path == "Formloom.exe" || path == "service/start_service.py" || path == "service/deps/python/python.exe";
+            if (!isVulkan && vulkan == null) return;
+            string[] incompatible = isVulkan ? new[] {
+                "service/deps/cuda", "service/unified/service/portrait_patch_cuda.dll",
+                "service/unified/service/portrait_patch_tile16.dll", "service/unified/runtime/multi-hard.dll",
+                "service/unified/runtime/multi-hard_forward.dll", "service/unified/service/editor_resources/hard_dynamic.dll",
+                "service/unified/service/editor_resources/cudart64_12.dll",
+                "service/unified/portrait-7bcce9797000/backend/backend_1_2.dll",
+                "service/deps/dsh/_vinyl_gen/out/module-c-dual-20261127/cuda/build/hard.dll",
+                "service/deps/dsh/_vinyl_gen/out/whole-air-curls-20261128/engine/perf/hard_forward.dll"
+            } : new[] { "engine-profile.json", "service/unified/portrait-vulkan", "service/unified/mark-vulkan" };
+            foreach (string rel in incompatible)
+            {
+                string path = Destination(root, rel);
+                CheckAncestors(Path.GetDirectoryName(path));
+                NoLink(path);
+                if (File.Exists(path) || Directory.Exists(path))
+                    throw new InvalidDataException("这里已有另一种引擎的组件，请选择新目录。原有文件已保留。");
+            }
+        }
+
+        string ArchivePath(ReleaseModule item)
+        {
+            // Weights and the optional WebView installer are shared. Engine
+            // archives may have the same filename but never share a directory.
+            return Path.Combine(item.id == "ai-models" || item.id == "prereq-webview2" ? baseStarter : starter,
+                                item.asset_name);
+        }
+
+        bool Critical(string path)
+        {
+            if (isVulkan && (path == "engine-profile.json" ||
+                path == "service/unified/installation-files.json" ||
+                path == "service/unified/service/service-files.json" ||
+                path.StartsWith("service/unified/portrait-vulkan/", StringComparison.Ordinal) ||
+                path.StartsWith("service/unified/mark-vulkan/", StringComparison.Ordinal) ||
+                path.StartsWith("service/unified/runtime/", StringComparison.Ordinal) ||
+                path.StartsWith("service/deps/subject-ort/", StringComparison.Ordinal) ||
+                path.StartsWith("service/deps/dsh/", StringComparison.Ordinal) ||
+                path.StartsWith("service/unified/service/", StringComparison.Ordinal) && path.EndsWith(".py")))
+                return true;
+            return path == "Formloom.exe" || path == BuildIdentity.FileName ||
+                path == "service/start_service.py" || path == "service/deps/python/python.exe";
         }
 
         internal string Mode { get { return Program.SelectedInstallMode ?? Program.InstallMode(Program.DataRoot()); } }
@@ -351,7 +557,7 @@ namespace Formloom.Portable
         // Metadata is a local cache of a previous full check. Shortcuts never install a file.
         public bool TryReady(string appFolder, bool needWebView, CancellationToken token)
         {
-            return TryReady(appFolder, needWebView, Mode, token);
+            return Active.TryReady(appFolder, needWebView, Mode, token);
         }
 
         bool TryReady(string appFolder, bool needWebView, string mode, CancellationToken token)
@@ -359,6 +565,7 @@ namespace Formloom.Portable
             string root = Path.GetFullPath(appFolder).TrimEnd('\\', '/');
             try
             {
+                CheckProfile(root);
                 string receipt = ReadyReceipt(root, mode);
                 var info = new FileInfo(receipt);
                 if (!info.Exists || info.Length > 256 + 8L * files.Values.Sum(list => list.Count)) return false;
@@ -366,6 +573,8 @@ namespace Formloom.Portable
                 string catalog = Path.Combine(root, "FILES.json");
                 NoLink(catalog);
                 if (!File.Exists(catalog) || !SameHash(HashFile(catalog, token), catalogHash)) return false;
+                if (core.Explicit && (!File.Exists(Path.Combine(root, BuildIdentity.FileName)) ||
+                    BuildIdentity.ReadApp(root).Compare(core) != 0)) return false;
                 using (var reader = new BinaryReader(File.OpenRead(receipt)))
                 {
                     if (reader.ReadInt32() != 1 || reader.ReadString() != catalogHash) return false;
@@ -397,6 +606,7 @@ namespace Formloom.Portable
             catch (IOException) { return false; }
             catch (UnauthorizedAccessException) { return false; }
             catch (FormatException) { return false; }
+            catch (InvalidDataException) { return false; }
         }
 
         void RememberVerified(string root, bool needWebView, string mode, List<long> stamps)
@@ -428,7 +638,7 @@ namespace Formloom.Portable
 
         internal InstallPlan Inspect(string appFolder, bool needWebView, CancellationToken token, Action<InstallProgress> progress)
         {
-            return Inspect(appFolder, needWebView, Mode, token, progress);
+            return Active.Inspect(appFolder, needWebView, Mode, token, progress);
         }
 
         internal bool MatchesCatalog(string appFolder, CancellationToken token)
@@ -461,17 +671,21 @@ namespace Formloom.Portable
             try { root = Path.GetFullPath(appFolder).TrimEnd('\\', '/'); }
             catch (PathTooLongException) { throw LocationTooLong(appFolder); }
             if (root.Length <= Path.GetPathRoot(Path.GetFullPath(appFolder)).Length
-                || root.Equals(starter, StringComparison.OrdinalIgnoreCase)
-                || root.StartsWith(starter + "\\", StringComparison.OrdinalIgnoreCase))
+                || root.Equals(baseStarter, StringComparison.OrdinalIgnoreCase)
+                || root.StartsWith(baseStarter + "\\", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("请为织形组件选择独立文件夹。");
             CheckPathBudget(root, needWebView, mode);
+            CheckProfile(root);
             CheckAncestors(root);
             var receipt = Destination(root, "FILES.json");
             NoLink(receipt);
             if (File.Exists(receipt) && !SameHash(HashFile(receipt, token), catalogHash))
+            {
+                CheckUpgrade(root, token);
                 throw new InvalidDataException("这个目录包含另一版织形，请另外选择一个组件目录。");
+            }
             var dirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var result = new InstallPlan { AppFolder = root, NeedWebView = needWebView, Mode = mode, Missing = new List<ModuleItem>(),
+            var result = new InstallPlan { AppFolder = root, NeedWebView = needWebView, Mode = mode, CatalogHash = catalogHash, Missing = new List<ModuleItem>(),
                 WebViewInstaller = Destination(root, files["prereq-webview2"][0].path) };
             if (!verifyAll && TryReady(root, needWebView, mode, token)) return result;
             var stamps = new List<long>();
@@ -497,12 +711,14 @@ namespace Formloom.Portable
                         }
                     }
                     var m = manifest.modules[id];
-                    string archive = Path.Combine(starter, m.asset_name);
+                    string archive = ArchivePath(m);
                     bool cached = ValidArchive(m, archive, token);
                     if (!cached && id == "app-core")
                         throw new InvalidDataException("自带织形程序包缺失或损坏。请重新获取并解压完整 Windows 安装包。");
                     bool reused = !cached && CanReuse(id, token, progress);
-                    result.Missing.Add(new ModuleItem { Id = id, Name = Names[id],
+                    string displayName = id == "runtime-base" && (isVulkan || vulkan != null)
+                        ? (isVulkan ? "通用运行库（Vulkan）" : "标准运行库（CUDA）") : Names[id];
+                    result.Missing.Add(new ModuleItem { Id = id, Name = displayName,
                         DownloadBytes = cached || reused ? 0 : m.size_bytes, UseBundled = cached, ReuseInstalled = reused });
                     break;
                 }
@@ -750,6 +966,10 @@ namespace Formloom.Portable
 
         public void Apply(InstallPlan plan, Action<InstallProgress> progress, CancellationToken token)
         {
+            var chosen = Active;
+            if (plan == null || !SameHash(plan.CatalogHash, chosen.catalogHash))
+                throw new InvalidDataException("计算引擎已调整，请重新检查组件。");
+            if (chosen != this) { chosen.Apply(plan, progress, token); return; }
             string root = plan.AppFolder;
             string key;
             using (var hash = SHA256.Create()) key = Hex(hash.ComputeHash(Encoding.UTF8.GetBytes(root.ToUpperInvariant())));
@@ -807,7 +1027,7 @@ namespace Formloom.Portable
                 {
                     token.ThrowIfCancellationRequested();
                     ReleaseModule module = manifest.modules[item.Id];
-                    string local = Path.Combine(starter, module.asset_name);
+                    string local = ArchivePath(module);
                     bool bundled = item.UseBundled;
                     bool reused = item.ReuseInstalled;
                     long need = checked(files[item.Id].Sum(e => e.bytes) + (bundled || reused ? 0 : module.size_bytes));

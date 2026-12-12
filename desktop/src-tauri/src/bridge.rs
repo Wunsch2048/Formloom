@@ -293,8 +293,8 @@ fn acknowledge_upgrade(info: &mut Value, host: &Host) {
 
 #[derive(Serialize)]
 pub struct JsonReply {
-    status: u16,
-    body: Value,
+    pub(crate) status: u16,
+    pub(crate) body: Value,
 }
 
 #[tauri::command]

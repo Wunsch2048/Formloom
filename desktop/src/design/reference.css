@@ -241,8 +241,8 @@ button:disabled{ opacity: 0.42; cursor: not-allowed; }
   .btn-primary, .btn-secondary, .preset-chip, .sys-icon-btn, .car-fav-btn, .car-card, .art-slot, .face-item, .exp-card, .lib-card, .toast{ transition: none !important; }
 }
 .section-head{ display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 2px; }
-.section-title{ font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-3); }
-.section-meta{ font-size: 11px; color: var(--text-2); }
+.section-title{ font-size: 12px; font-weight: 600; letter-spacing: 0.02em; color: var(--text-1); }
+.section-meta{ font-size: 12px; color: var(--text-2); }
 .divider{ height: 1px; background: var(--border); margin: 2px 0; }
 .ctrl-card{ padding: 11px 12px; border-radius: var(--r-lg); background: var(--surface-subtle); border: 1px solid var(--border); display: flex; flex-direction: column; gap: 9px; }
 .ctrl-head{ display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -276,7 +276,7 @@ input[type="range"]::-webkit-slider-thumb{ -webkit-appearance: none; appearance:
 .switch[aria-checked="true"]{ background: var(--accent); }
 .switch[aria-checked="true"]::after{ transform: translateX(14px); background: var(--accent-inv); }
 
-.badge{ display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: var(--r-pill); font-size: 10.5px; font-weight: 600; background: var(--surface-solid); border: 1px solid var(--border); color: var(--text-2); }
+.badge{ display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: var(--r-pill); font-size: 12px; font-weight: 600; background: var(--surface-solid); border: 1px solid var(--border); color: var(--text-2); }
 .badge.ok{ color: var(--ok); border-color: color-mix(in srgb, var(--ok) 35%, transparent); }
 .badge.warn{ color: var(--warn); border-color: color-mix(in srgb, var(--warn) 35%, transparent); }
 .badge.red{ color: var(--nothing-red); border-color: color-mix(in srgb, var(--nothing-red) 35%, transparent); }
@@ -399,7 +399,7 @@ input[type="range"]::-webkit-slider-thumb{ -webkit-appearance: none; appearance:
 .face-info{ min-width: 0; }
 .face-name{ font-size: 12px; font-weight: 600; display: flex; align-items: center; gap: 5px; }
 .win-pill{ font-size: 9.5px; padding: 1px 5px; border-radius: 999px; background: color-mix(in srgb, var(--sky) 18%, transparent); color: var(--sky); font-weight: 600; }
-.face-sub{ font-size: 10.5px; color: var(--text-3); margin-top: 2px; }
+.face-sub{ font-size: 12px; color: var(--text-2); margin-top: 2px; }
 .face-mini-bar{ height: 3px; width: 100%; border-radius: 2px; background: var(--dot-idle); margin-top: 4px; overflow: hidden; }
 .face-mini-bar span{ display: block; height: 100%; border-radius: 2px; background: var(--text-1); }
 .face-status-dot{ width: 7px; height: 7px; border-radius: 50%; background: var(--ok); flex-shrink: 0; }
@@ -476,7 +476,7 @@ input[type="range"]::-webkit-slider-thumb{ -webkit-appearance: none; appearance:
 .dial-pointer{ position: absolute; left: 50%; top: 4px; width: 8px; height: 8px; margin-left: -4px; border-radius: 50%; background: var(--nothing-red); transform-origin: 50% 47px; box-shadow: 0 0 0 3px var(--surface-solid); }
 .dial-readout{ text-align: center; pointer-events: none; }
 .dial-deg{ font-size: 18px; line-height: 1; }
-.dial-sub{ font-size: 9.5px; color: var(--text-3); margin-top: 2px; }
+.dial-sub{ font-size: 12px; color: var(--text-2); margin-top: 2px; }
 
 .color-dots{ display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .color-dot{ width: 19px; height: 19px; border-radius: 50%; border: 1.5px solid var(--border-strong); display: grid; place-items: center; }
@@ -486,7 +486,7 @@ input[type="range"]::-webkit-slider-thumb{ -webkit-appearance: none; appearance:
 .metric-strip{ margin-top: auto; display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
 .metric-cell{ padding: 8px 6px; border-radius: var(--r-md); background: var(--surface-subtle); border: 1px solid var(--border); text-align: center; }
 .metric-cell .v{ font-size: 14.5px; line-height: 1.1; }
-.metric-cell .k{ font-size: 10px; color: var(--text-3); margin-top: 3px; }
+.metric-cell .k{ font-size: 12px; color: var(--text-2); margin-top: 3px; }
 
 /* ===== Custom Color Picker Popover (02/03 Palette + Custom + EyeDropper) ===== */
 .color-popover{
