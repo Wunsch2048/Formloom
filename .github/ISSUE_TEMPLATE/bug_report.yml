@@ -14,7 +14,7 @@ body:
     attributes:
       label: 织形版本号
       description: 可在软件「设置 → 关于」或标题栏查看
-      placeholder: 例如：v1.3.0
+      placeholder: 例如：v1.12.0
     validations:
       required: true
 
@@ -24,13 +24,13 @@ body:
       label: 所属功能模块
       options:
         - 启动 / 首次引导 / 自动更新
-        - 01 选车排雷（3D 车壳 / 套件）
-        - 02 抠图配色
-        - 03 立绘生图（含 3D 反向裁切 / 跨车身裁切）
-        - 04 车标字标
-        - 05 打包导出 / 存档直写
+        - 选车排雷（3D 车壳 / 套件）
+        - 抠图配色
+        - 立绘生图（含 3D 反向裁切 / 跨车身裁切）
+        - 车标字标
+        - 打包导出 / 存档直写
         - 贴图库管理
-        - 06 离线逐层编辑器
+        - 离线编辑器
         - 设置 / 主题 / 其他界面问题
     validations:
       required: true
@@ -39,7 +39,7 @@ body:
     id: env
     attributes:
       label: 系统环境与硬件信息
-      description: 涉及 03 生图、3D 预览或界面排版问题时必填
+      description: 涉及立绘生图、3D 预览或界面排版问题时必填
       placeholder: 例如：Win11 24H2 / 1920x1080 125% 缩放 / RTX 3060 Laptop 驱动 572.xx
     validations:
       required: true
