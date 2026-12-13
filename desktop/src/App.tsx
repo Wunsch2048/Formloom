@@ -7,7 +7,7 @@ import { listen } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
 import { describeMarkStage } from './useMarkPlayback'
 import { portraitDevice, stripLeadingPortraitNotice } from './computeCapabilities'
-import { useApp, activeJob, finishedJob, jobState, persist, recall } from './store'
+import { useApp, activeJob, finishedJob, jobState, pageAvailable, persist, recall } from './store'
 import { api, saveHostTheme } from './api'
 import { editorProjectsRemovedEvent } from './editorModel'
 import type { Data, Page, ThemeMode, JobRef } from './types'
@@ -1074,7 +1074,10 @@ function Queue({
                 return
               }
               if (!setSide(j.row.studio.side)) return
-              go('03')
+              if (!go('03')) {
+                notify('当前工作区模式未开启立绘生图，请在「设置」切回完整工作站或极简模式')
+                return
+              }
               close()
             } else if (j.kind === 'mark') {
               const scope = j.row.uiProject || ''
@@ -1083,7 +1086,7 @@ function Queue({
                 return
               }
               if (!go('04')) {
-                notify('极简模式下请在设置中开启完整界面后查看车标字标')
+                notify('当前工作区模式未开启车标字标，请在「设置」切回完整工作站或极简模式')
                 return
               }
               onMark(j.id, scope)
@@ -1428,8 +1431,13 @@ export default function App() {
     return request
   }, [])
   const [updateModalOpen, setUpdateModalOpen] = useState(false)
+  const updateDialogRef = useRef<HTMLDivElement>(null)
+  const termsDialogRef = useRef<HTMLDivElement>(null)
   const [localUpgradeAvailable, setLocalUpgradeAvailable] = useState(false)
   const [launchingUpgrade, setLaunchingUpgrade] = useState(false)
+  useModalFocus(updateDialogRef, updateModalOpen && updateInfo.state === 'manual', () => {
+    if (!launchingUpgrade) setUpdateModalOpen(false)
+  })
   const updateLabels = formatUpgradeSummary(updateInfo, appVersion)
   useEffect(() => {
     if (isTauriEnv()) void invoke<boolean>('available').then(setLocalUpgradeAvailable).catch(() => {})
@@ -1443,7 +1451,8 @@ export default function App() {
       if (collectExitRisks().length || work.projects || work.documents || work.controls)
         throw Error('请先保存未完成的编辑并结束生成任务，再更新织形。')
       await invoke('launch_versioned_upgrade', { version: targetVersion })
-      void requestCloseWindow()
+      await requestCloseWindow()
+      if (!forceExitRef.current) setLaunchingUpgrade(false)
     } catch (error) {
       notify(String(error))
       setLaunchingUpgrade(false)
@@ -1566,6 +1575,7 @@ export default function App() {
   }, [app.bootAttempt, settings.splash, reduceMotion, bootDismissed])
   const [onboardingOpen, setOnboardingOpen] = useState(false)
   const [termsOpen, setTermsOpen] = useState(false)
+  useModalFocus(termsDialogRef, termsOpen, () => setTermsOpen(false))
   const motion = settings.splash && !reduceMotion
   const elapsed = !motion || elapsedAttempt === app.bootAttempt
   const bootDone = elapsed && app.capabilityReady && !!caps && !app.bootError && termsChecked
@@ -2105,7 +2115,7 @@ export default function App() {
                 <button type="button" className="btn-secondary" onClick={() => setGpuNoticeDismissed(true)}>收起</button>
               </aside>
             )}
-            {!onboardingOpen && termsChecked && visited.concat(visited.includes(page) ? [] : [page]).map((id) => (
+            {!onboardingOpen && termsChecked && visited.concat(visited.includes(page) ? [] : [page]).filter((id) => pageAvailable(id, workspaceMode)).map((id) => (
               <section
                 key={id}
                 id={id === 'settings' ? 'page-settings' : 'page-m' + id}
@@ -2174,9 +2184,9 @@ export default function App() {
           role="dialog"
           aria-modal="true"
           aria-label="软件更新详情"
-          onClick={() => setUpdateModalOpen(false)}
+          onClick={() => { if (!launchingUpgrade) setUpdateModalOpen(false) }}
         >
-          <div className="fl-hard-alert-card" style={{ width: 'min(480px, 92vw)' }} onClick={(e) => e.stopPropagation()}>
+          <div ref={updateDialogRef} className="fl-hard-alert-card" style={{ width: 'min(480px, 92vw)' }} onClick={(e) => e.stopPropagation()}>
             <div className="fl-hard-alert-head">
               <span className="fl-hard-alert-icon" aria-hidden="true">
                 <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -2204,7 +2214,7 @@ export default function App() {
               ? '织形将关闭当前窗口并打开升级向导。新版校验并能打开原工程后，才切换开始菜单入口。'
               : '请保存并关闭旧版，再将 Windows 安装包解压到新目录。原数据目录可以继续使用。'}</p>
             <div className="fl-hard-alert-actions">
-              <button type="button" className="btn-secondary" onClick={() => setUpdateModalOpen(false)}>稍后再说</button>
+              <button type="button" className="btn-secondary" disabled={launchingUpgrade} onClick={() => setUpdateModalOpen(false)}>稍后再说</button>
               {updateInfo.native_upgrade && localUpgradeAvailable ? <>
                 <button type="button" className="btn-secondary" onClick={() => void openReleasePage()}>官方下载页</button>
                 <button type="button" className="btn-primary" disabled={launchingUpgrade}
@@ -2252,7 +2262,7 @@ export default function App() {
           aria-label="使用约定与免责声明"
           onClick={() => setTermsOpen(false)}
         >
-          <div className="fl-hard-alert-card" style={{ width: 'min(540px, 92vw)' }} onClick={(e) => e.stopPropagation()}>
+          <div ref={termsDialogRef} className="fl-hard-alert-card" style={{ width: 'min(540px, 92vw)' }} onClick={(e) => e.stopPropagation()}>
             <div className="fl-hard-alert-head">
               <span className="fl-hard-alert-icon" aria-hidden="true">
                 <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">

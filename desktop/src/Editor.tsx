@@ -3303,7 +3303,11 @@ export function Editor() {
     })
     setLoupe({at:{x:event.clientX,y:event.clientY},rgb,pixels})
   }
-  const drop = useImageDrop(page === '06', pickReference)
+  const drop = useImageDrop(
+    page === '06' && !!doc,
+    pickReference,
+    (name) => notify(`不支持的图片格式：${name}（支持 PNG / JPG / WEBP / BMP / SVG）`),
+  )
   useEffect(()=>{closeContext();setFlyout(null)},[doc?.id,doc?.revision,page])
   const limit = caps?.offline_editor?.max_layers ?? 3000,
     sourceLabels: Record<string, string> = {

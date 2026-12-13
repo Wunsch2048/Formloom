@@ -95,7 +95,9 @@ impl ExportGrant {
         } else {
             data.join("project-exports").join(project).join(export_id)
         };
-        if folder != folder_expected { return Err("工程导出目录超出本机会话".into()); }
+        if folder != folder_expected && fs::canonicalize(&folder).ok() != fs::canonicalize(&folder_expected).ok() {
+            return Err("工程导出目录超出本机会话".into());
+        }
         let data = fs::canonicalize(data).map_err(|_| "无法核对工程数据目录")?;
         let relative = if let Some(side) = side {
             PathBuf::from("face-exports").join(project).join(side).join(export_id)

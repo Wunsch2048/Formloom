@@ -50,7 +50,7 @@ const defaults: Settings = {
   notifications: true,
   lab: false,
   safeLimit: 3000,
-  udpPort: 5300,
+  udpPort: 5500,
   pgsPath: '',
   deliveryPath: '',
   mediaPath: '',
@@ -531,9 +531,12 @@ function useAppState() {
     [items],
   )
   const openEditor = useCallback((source: Data) => {
-    if (!go('06')) return
+    if (!go('06')) {
+      notify('当前工作区模式未开启离线编辑器，请在「设置」切换为完整工作站或纯手绘模式')
+      return
+    }
     requestEditor((r) => ({ source, key: (r?.key ?? 0) + 1 }))
-  }, [go])
+  }, [go, notify])
   const [libraryPicker, setLibraryPicker] = useState<'load'|'insert'|null>(null)
   const [librarySavedRequest, setLibrarySavedRequest] = useState(0)
   const openLibrarySaves = useCallback(() => {
@@ -749,7 +752,9 @@ function useAppState() {
           recoveryRevision: old.document_revision,
         }))
       } else {
-        if (!go(['01', '02', '03'].includes(old.page) ? old.page : '02')) go('03')
+        if (!go(['01', '02', '03'].includes(old.page) ? old.page : '02')) {
+          if (!go('03')) go('06')
+        }
       }
     } else {
       try {

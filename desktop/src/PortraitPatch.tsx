@@ -148,13 +148,16 @@ export function PortraitPatch({
     setOpen(false)
   }, [requesting, running, maskPct])
 
-  useModalFocus(workspaceRef, open, () => {
-    if (leaveConfirm) {
-      setLeaveConfirm(null)
-      return
-    }
+  const leaveDialogRef = useRef<HTMLDivElement>(null)
+  const hdSessionRef = useRef(0)
+  const renderOverlayRef = useRef<() => void>(() => {})
+  const wipeCleanupRef = useRef<(() => void) | null>(null)
+  useEffect(() => () => { wipeCleanupRef.current?.() }, [])
+
+  useModalFocus(workspaceRef, open && !leaveConfirm, () => {
     requestExit()
   })
+  useModalFocus(leaveDialogRef, Boolean(open && leaveConfirm), () => setLeaveConfirm(null))
 
   useEffect(() => {
     ;(window as Data).__FORMLOOM_PATCH_DIRTY__ = open && maskPct > 0 && !running
@@ -199,7 +202,10 @@ export function PortraitPatch({
 
   // Load 1:1 aligned reference.png when workspace opens
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      setRefUrl('')
+      return
+    }
     let live = true
     let owned = ''
     const q = new URLSearchParams({ base_job: baseJob })
@@ -218,6 +224,7 @@ export function PortraitPatch({
       })
     return () => {
       live = false
+      setRefUrl('')
       if (owned) URL.revokeObjectURL(owned)
     }
   }, [open, path, baseJob, split, section])
@@ -272,10 +279,19 @@ export function PortraitPatch({
     }
     const cache = hdCacheRef.current
     return () => {
+      hdSessionRef.current += 1
       for (const u of cache.values()) URL.revokeObjectURL(u)
       cache.clear()
     }
   }, [open, path, baseJob, split, section])
+
+  // Clear stale HD overlays immediately when view mode or active version changes
+  useEffect(() => {
+    setHdMain(null)
+    setHdBefore(null)
+    hdPendingRef.current = null
+    hdLatestTokenRef.current = ''
+  }, [viewMode, activeVersion])
 
   // Request crisp HD zoomed viewport tile whenever zoom > 1.25 settles
   useEffect(() => {
@@ -364,10 +380,20 @@ export function PortraitPatch({
             params.set('section', section)
           }
           const png = await bytes(`${path}/viewport.png?${params}`)
+          const sessionAtStart = hdSessionRef.current
           const url = blobUrl(png)
           const img = new Image()
           img.src = url
-          await img.decode()
+          try {
+            await img.decode()
+          } catch (decodeErr) {
+            URL.revokeObjectURL(url)
+            throw decodeErr
+          }
+          if (hdSessionRef.current !== sessionAtStart) {
+            URL.revokeObjectURL(url)
+            return { key: k, url: '' }
+          }
           const cache = hdCacheRef.current
           cache.delete(k)
           cache.set(k, url)
@@ -381,10 +407,10 @@ export function PortraitPatch({
           return { key: k, url }
         }
         const results = await Promise.all(job.kinds.map(fetchOne))
-        if (hdLatestTokenRef.current === job.token) {
+        if (hdLatestTokenRef.current === job.token && results[0]?.url) {
           setHdMain({ url: results[0].url, x0: job.x0, y0: job.y0, x1: job.x1, y1: job.y1, key: results[0].key })
           setHdBefore(
-            results[1]
+            results[1]?.url
               ? { url: results[1].url, x0: job.x0, y0: job.y0, x1: job.x1, y1: job.y1, key: results[1].key }
               : null,
           )
@@ -411,7 +437,10 @@ export function PortraitPatch({
   // Compute client-side 1:1 error heatmap when heatmap mode is active
   const currentResultSrc = afterUrl || image || ''
   useEffect(() => {
-    if (!open || viewMode !== 'heatmap' || !refUrl || !currentResultSrc) return
+    if (!open || viewMode !== 'heatmap' || !refUrl || !currentResultSrc) {
+      setHeatmapUrl('')
+      return
+    }
     let live = true
     let owned = ''
     Promise.all([loadImg(refUrl), loadImg(currentResultSrc)])
@@ -466,6 +495,7 @@ export function PortraitPatch({
       .catch(() => {})
     return () => {
       live = false
+      setHeatmapUrl('')
       if (owned) URL.revokeObjectURL(owned)
     }
   }, [open, viewMode, refUrl, currentResultSrc])
@@ -592,15 +622,39 @@ export function PortraitPatch({
     renderOverlay()
   }, [open, ensureMaskCanvas, renderOverlay, viewMode])
 
+  renderOverlayRef.current = renderOverlay
+
   // Keyboard shortcuts inside workspace: Space to pan, Ctrl+Z to undo stroke
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      setSpaceHeld(false)
+      return
+    }
+    const isInteractiveTarget = (el: EventTarget | null) => {
+      if (!(el instanceof HTMLElement)) return false
+      return Boolean(
+        el.closest('input, textarea, select, button, a, [role="slider"], [role="button"], [contenteditable="true"]'),
+      )
+    }
+    const isEditableTarget = (el: EventTarget | null) => {
+      if (!(el instanceof HTMLElement)) return false
+      return Boolean(el.closest('input, textarea, select, [contenteditable="true"]'))
+    }
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code === 'Space' && !(e.target instanceof HTMLInputElement)) {
+      if (leaveConfirm) return
+      if (e.code === 'Space' && !isInteractiveTarget(e.target)) {
         e.preventDefault()
         setSpaceHeld(true)
       }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !running) {
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.shiftKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === 'z' &&
+        !running &&
+        viewMode !== 'compare' &&
+        !isEditableTarget(e.target)
+      ) {
         e.preventDefault()
         undoMaskStroke()
       }
@@ -608,13 +662,17 @@ export function PortraitPatch({
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.code === 'Space') setSpaceHeld(false)
     }
+    const onBlur = () => setSpaceHeld(false)
     window.addEventListener('keydown', onKeyDown)
     window.addEventListener('keyup', onKeyUp)
+    window.addEventListener('blur', onBlur)
     return () => {
+      setSpaceHeld(false)
       window.removeEventListener('keydown', onKeyDown)
       window.removeEventListener('keyup', onKeyUp)
+      window.removeEventListener('blur', onBlur)
     }
-  }, [open, running, undoMaskStroke])
+  }, [open, running, viewMode, leaveConfirm, undoMaskStroke])
 
   // Poll running patch job
   const jobId = job?.id
@@ -622,6 +680,7 @@ export function PortraitPatch({
     if (!jobId || completedRef.current === jobId) return
     let live = true
     let timer: number | undefined
+    let failCount = 0
     async function read() {
       try {
         const [row, events] = await Promise.all([
@@ -629,9 +688,12 @@ export function PortraitPatch({
           api<Progress[]>('/jobs/' + jobId + '/events'),
         ])
         if (!live) return
+        failCount = 0
         setJob(row)
         setProgress([...events].reverse().find((e) => e.stage_progress))
         if (!activeJob(row)) {
+          if (completedRef.current === jobId) return
+          completedRef.current = jobId
           if (row.status === 'complete') {
             const [project, freshLimits] = await Promise.all([
               api(path.split('/faces/')[0]),
@@ -650,11 +712,10 @@ export function PortraitPatch({
               undoStackRef.current = []
               setCanUndoStroke(false)
               setMaskPct(0)
-              renderOverlay()
+              renderOverlayRef.current()
             }
             setViewMode('compare')
             setWipePct(50)
-            completedRef.current = jobId
             await callbacks.current
               .onChanged()
               .then(() => notify('局部补画完成，已切至补画前后对比'))
@@ -662,11 +723,18 @@ export function PortraitPatch({
           } else if (row.status === 'failed') {
             notify(row.error || '补画失败')
           }
-          completedRef.current = jobId
           return
         }
-      } catch {
+      } catch (err) {
         if (!live) return
+        const status = (err as { status?: number })?.status
+        failCount += 1
+        if (status === 404 || failCount >= 8) {
+          completedRef.current = jobId
+          setJob(undefined)
+          notify('补画任务状态已失效或服务中断，已停止轮询')
+          return
+        }
       }
       if (live) timer = window.setTimeout(read, 650)
     }
@@ -675,7 +743,7 @@ export function PortraitPatch({
       live = false
       window.clearTimeout(timer)
     }
-  }, [jobId, path, notify, setProject, refreshLimits, renderOverlay])
+  }, [jobId, path, notify, setProject, refreshLimits])
 
   if ((!visible && !running && !open) || (!limits?.available && !limits?.version && !running && !open)) {
     return null
@@ -808,22 +876,36 @@ export function PortraitPatch({
   function onWipePointerDown(e: PointerEvent<HTMLDivElement>) {
     if (e.button !== 0) return
     e.stopPropagation()
-    e.currentTarget.setPointerCapture(e.pointerId)
+    wipeCleanupRef.current?.()
+    const target = e.currentTarget
+    const pointerId = e.pointerId
+    target.setPointerCapture(pointerId)
     const update = (cx: number) => {
       const rect = frameRef.current?.getBoundingClientRect()
       if (!rect || !rect.width) return
       setWipePct(Math.round(clamp((cx - rect.left) / rect.width) * 100))
     }
     update(e.clientX)
-    const onMove = (ev: globalThis.PointerEvent) => update(ev.clientX)
-    const onUp = () => {
+    const onMove = (ev: globalThis.PointerEvent) => {
+      if (ev.pointerId !== pointerId) return
+      update(ev.clientX)
+    }
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
       window.removeEventListener('pointercancel', onUp)
+      target.removeEventListener('lostpointercapture', cleanup)
+      if (wipeCleanupRef.current === cleanup) wipeCleanupRef.current = null
     }
+    const onUp = (ev: globalThis.PointerEvent) => {
+      if (ev.pointerId !== pointerId) return
+      cleanup()
+    }
+    wipeCleanupRef.current = cleanup
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', onUp)
     window.addEventListener('pointercancel', onUp)
+    target.addEventListener('lostpointercapture', cleanup)
   }
 
   async function act(action: () => Promise<unknown>) {
@@ -1319,7 +1401,7 @@ export function PortraitPatch({
                 aria-label="退出局部精修确认"
                 onClick={() => setLeaveConfirm(null)}
               >
-                <div className="fl-hard-alert" onClick={(e) => e.stopPropagation()}>
+                <div ref={leaveDialogRef} className="fl-hard-alert" onClick={(e) => e.stopPropagation()}>
                   <h3>{leaveConfirm === 'running' ? '局部补画正在运行中' : '当前有未提交的圈选区域'}</h3>
                   <p className="fl-hard-alert-desc">
                     {leaveConfirm === 'running'
@@ -1338,6 +1420,14 @@ export function PortraitPatch({
                       type="button"
                       className="btn-secondary"
                       onClick={() => {
+                        if (leaveConfirm !== 'running') {
+                          const mask = maskCanvasRef.current
+                          if (mask) mask.getContext('2d')?.clearRect(0, 0, mask.width, mask.height)
+                          undoStackRef.current = []
+                          setCanUndoStroke(false)
+                          setMaskPct(0)
+                          renderOverlay()
+                        }
                         setLeaveConfirm(null)
                         setOpen(false)
                       }}

@@ -97,7 +97,7 @@ impl Host {
             let starter = self.starter.clone();
             std::thread::spawn(move || {
                 if let Some(session) = old {
-                    session.stop();
+                    let _ = session.stop_and_wait();
                 }
                 let _ = starter.send(Some(crate::process::start().map(Arc::new)));
             });
@@ -328,7 +328,11 @@ pub async fn http_json(host: State<'_, Host>, method: String, path: String, body
             }
             let expected = session.data_dir.join("artwork/working").join(id).join("artwork.png");
             let reported = body.get("path").and_then(Value::as_str).map(Path::new);
-            if reported != Some(expected.as_path()) { return Err("工作副本路径无效".into()); }
+            let matched = reported.is_some_and(|rep| {
+                rep == expected.as_path()
+                    || std::fs::canonicalize(rep).ok() == std::fs::canonicalize(&expected).ok()
+            });
+            if !matched { return Err("工作副本路径无效".into()); }
             check_work_copy(&session.data_dir, &expected)?;
             host.work_copies.lock().map_err(|_| "无法登记工作副本")?.insert(id.into(), expected);
         }
@@ -366,8 +370,8 @@ pub async fn choose_data_location(host: State<'_, Host>) -> Result<Option<String
         rfd::FileDialog::new().set_title("选择织形数据目录").set_directory(location.path).pick_folder()
     }).await.map_err(|_| "选择窗口无法打开")?;
     let Some(path) = path else { return Ok(None) };
-    let text = path.to_str().ok_or("目录名含无效字符")?;
-    let text = text.strip_prefix(r"\\?\").unwrap_or(text).to_owned();
+    let _ = path.to_str().ok_or("目录名含无效字符")?;
+    let text = crate::process::display_windows_path(&path);
     host.data_targets.lock().map_err(|_| "无法登记数据目录")?.insert(PathBuf::from(&text));
     Ok(Some(text))
 }
@@ -521,12 +525,24 @@ pub async fn choose_path(host: State<'_, Host>, kind: PickKind) -> Result<Option
         if directory {
             host.directories.lock().map_err(|_| "无法登记所选目录")?.insert(path.clone());
         }
-        // Normal Windows paths are understood by both the GUI and Python.
-        let display = path.to_string_lossy();
-        Ok(Some(display.strip_prefix(r"\\?\").unwrap_or(&display).to_owned()))
+        // Normal Windows paths (including UNC shares) are understood by both the GUI and Python.
+        Ok(Some(crate::process::display_windows_path(&path)))
     } else {
         Ok(None)
     }
+}
+
+fn path_starts_with_ci(child: &Path, ancestor: &Path) -> bool {
+    let mut c_iter = child.components();
+    for a_comp in ancestor.components() {
+        let Some(c_comp) = c_iter.next() else {
+            return false;
+        };
+        if !c_comp.as_os_str().to_string_lossy().eq_ignore_ascii_case(&a_comp.as_os_str().to_string_lossy()) {
+            return false;
+        }
+    }
+    true
 }
 
 #[tauri::command]
@@ -538,7 +554,18 @@ pub fn set_pgs_root(host: State<'_, Host>, path: Option<String>) -> Result<Value
         if !path.is_dir() || !host.directories.lock().map_err(|_| "无法核对所选目录")?.contains(&path) {
             return Err("请通过本次会话的文件夹对话框选择 PGS 目录".into());
         }
-        Some(path)
+        let clean = crate::process::strip_windows_verbatim(&path);
+        if clean.parent().is_none() {
+            return Err("PGS 存档目录不能设为磁盘根目录，请选择具体存档文件夹".into());
+        }
+        let data_dir = crate::process::data_directory()?;
+        let data_clean = std::fs::canonicalize(&data_dir)
+            .map(|p| crate::process::strip_windows_verbatim(&p))
+            .unwrap_or_else(|_| crate::process::strip_windows_verbatim(&data_dir));
+        if path_starts_with_ci(&data_clean, &clean) {
+            return Err("PGS 存档目录不能包含织形数据目录，请选择单独的游戏存档文件夹".into());
+        }
+        Some(clean)
     } else {
         None
     };
@@ -590,7 +617,11 @@ pub async fn launch_working_copy(host: State<'_, Host>, program: String, handle:
             return Err("请通过设置里的原生文件对话框重新选择程序".into());
         }
         check_work_copy(&session.data_dir, &copy)?;
-        let mut child = std::process::Command::new(program_path).arg(copy)
+        let launch_program = {
+            let stripped = crate::process::strip_windows_verbatim(&program_path);
+            if stripped.as_os_str().len() < 260 { stripped } else { program_path }
+        };
+        let mut child = std::process::Command::new(launch_program).arg(copy)
             .spawn().map_err(|_| "无法打开所选程序")?;
         let pid = child.id();
         std::thread::spawn(move || { let _ = child.wait(); });
@@ -667,7 +698,14 @@ async fn pick_delivery_file(app: &AppHandle, session: &Session, name: String, di
     let chosen = setting["directory"].as_str().map(str::to_owned).or(directory);
     let initial = chosen.filter(|s| !s.is_empty()).map(PathBuf::from).or_else(|| app.path().download_dir().ok());
     tauri::async_runtime::spawn_blocking(move || {
+        let ext = Path::new(&name).extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
         let mut dialog = rfd::FileDialog::new().set_file_name(name);
+        match ext.as_deref() {
+            Some("zip") => { dialog = dialog.add_filter("织形原生包 / 压缩包 (*.zip)", &["zip"]); }
+            Some("json") => { dialog = dialog.add_filter("JSON 文件 (*.json)", &["json"]); }
+            Some("svg") => { dialog = dialog.add_filter("SVG 矢量图 (*.svg)", &["svg"]); }
+            _ => {}
+        }
         if let Some(directory) = initial.filter(|p| p.is_absolute() && p.is_dir()) {
             dialog = dialog.set_directory(directory);
         }

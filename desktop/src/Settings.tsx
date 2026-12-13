@@ -1,12 +1,13 @@
 import { version as appVersion } from '../package.json'
-import release from '../../docs/release-1.12.0.json'
+import release from '../../docs/release-1.12.1.json'
 import { Choice, Info, Range, SelectMenu, SliderReset } from './controls'
 import { DiagnosticButton } from './DiagnosticButton'
 import { ContributorPlaqueModal } from './ContributorPlaque'
 import { describeAiModelsInstall, fetchAiModelsStatus, runInstallAiModels, type AiModelsProgress, type AiModelsStatus } from './aiModels'
 import { StorageSettings } from './StorageSettings'
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { createPortal } from 'react-dom'
+import { useModalFocus } from './useModalFocus'
 import { installedEngine, markRoutes, portraitDevice } from './computeCapabilities'
 import { fullStartupPages, handdrawStartupPages, minimalStartupPages, resolveWorkspaceMode, useApp } from './store'
 import { api, changeDeliveryLocation, clearWorkingCopyEditor, pickDirectory, pickFile, setPgsRoot, workingCopyEditor } from './api'
@@ -129,8 +130,8 @@ const CURRENT_RELEASE_NOTES = {
   date: release.date,
   summary: release.notes,
   sections: [
-    { title: '跨代兼容与直写命名', items: release.changelog.slice(0, 2) },
-    { title: '贴图库、离线编辑与界面打磨', items: release.changelog.slice(2) },
+    { title: '安装权限与 FH6 遥测修复', items: release.changelog.slice(0, 2) },
+    { title: '图像、底影、补画与全端稳定加固', items: release.changelog.slice(2) },
   ],
 }
 
@@ -196,6 +197,8 @@ export function Preferences({
     [busy, setBusy] = useState(false)
   const [sources, setSources] = useState<{media_dir:string}[]>([])
   const [notesOpen, setNotesOpen] = useState(false)
+  const notesDialogRef = useRef<HTMLDivElement>(null)
+  useModalFocus(notesDialogRef, notesOpen, () => setNotesOpen(false))
   const [localLibLoc, setLocalLibLoc] = useState<{ directory: string; default_directory: string; custom: boolean } | null>(null)
   const [libraryReadError, setLibraryReadError] = useState('')
   const [libraryRefresh, setLibraryRefresh] = useState(0)
@@ -252,11 +255,13 @@ export function Preferences({
     try {
       const next = await runInstallAiModels((p) => setModelsProg(p))
       setModelsStatus(next)
+      const prevMode = resolveWorkspaceMode(settings)
+      const keepManual = prevMode !== 'full' && settings.simpleModePreference === 'manual'
       applyInstallMode(next.mode)
       await refreshModels()
-      notify(resolveWorkspaceMode(settings) !== 'full' && settings.simpleModePreference === 'manual'
-        ? '本地 AI 抠图模型已补装，可在设置中切回完整工作站使用 02 抠图配色'
-        : '本地 AI 抠图模型已补装完成，02 抠图配色现已可用')
+      notify(keepManual
+        ? '本地 AI 抠图模型已补装，可在设置中切回完整工作站使用抠图配色'
+        : '本地 AI 抠图模型已补装完成，抠图配色现已可用')
     } catch (err) {
       notify('补装本地 AI 模型失败：' + String(err))
     } finally {
@@ -1094,8 +1099,22 @@ export function Preferences({
               />
             </div>
             <p className="fl-setting-hint">
-              可选：在 FH6「设置 → HUD 和游戏性 → 数据输出」开启，IP 填 <code className="fl-selectable">127.0.0.1</code>，端口填 <code className="fl-selectable">{settings.udpPort}</code>，换车时即可自动识别当前车型。
+              可选：在 FH6「设置 → HUD 和游戏性 → 数据输出」开启，Steam 版 IP 填 <code className="fl-selectable">127.0.0.1</code>（Xbox / 微软商店版若收不到，请改填选车页「UDP 遥测」显示的本机局域网 IP），端口填 <code className="fl-selectable">{settings.udpPort}</code>，换车后开出车库上路行驶即可自动识别当前车型。
             </p>
+            {settings.udpPort >= 5200 && settings.udpPort <= 5300 && (
+              <div className="fl-storage-actions">
+                <span role="alert" className="fl-storage-status">
+                  端口 {settings.udpPort} 位于 Forza 官方保留区间（5200–5300），容易收不到 Data Out，建议改用 5500。
+                </span>
+                <button
+                  type="button"
+                  className="btn-secondary btn-mini"
+                  onClick={() => setSettings({ udpPort: 5500 })}
+                >
+                  改为 5500
+                </button>
+              </div>
+            )}
           </div>
         </div>
         <div className="section-head">
@@ -1140,6 +1159,7 @@ export function Preferences({
             onClick={() => setNotesOpen(false)}
           >
             <div
+              ref={notesDialogRef}
               className="fl-hard-alert-card"
               style={{ width: 'min(560px, calc(100vw - 32px))', maxHeight: 'calc(100vh - 48px)', overflowY: 'auto' }}
               onClick={(e) => e.stopPropagation()}

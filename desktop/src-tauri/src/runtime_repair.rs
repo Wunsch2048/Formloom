@@ -200,20 +200,39 @@ fn install(app: &AppHandle) -> Result<(), String> {
 }
 
 fn run_helper(app: &AppHandle, root: &Path, data: &Path, models: bool) -> Result<(), String> {
-    let work = tempfile::tempdir().map_err(|error| format!("无法创建补装临时目录。{error}"))?;
+    let work = tempfile::tempdir().map_err(|_| "无法创建补装临时目录，请检查临时文件夹写入权限。".to_string())?;
     let helper = work.path().join("Formloom.RuntimeRepair.exe");
     fs::write(&helper, include_bytes!(concat!(env!("OUT_DIR"), "/Formloom.RuntimeRepair.exe")))
-        .map_err(|error| format!("无法准备组件安装程序。{error}"))?;
-    let mut command = Command::new(helper);
-    command.args([root, data]);
-    if models { command.arg("ai-models"); }
-    let mut child = command
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn().map_err(|error| format!("无法启动组件安装程序。{error}"))?;
+        .map_err(|_| "无法写入组件安装程序，请检查安全软件是否拦截或磁盘空间是否充足。".to_string())?;
+    let delays = [100u64, 160, 240, 350];
+    let mut child = None;
+    for attempt in 0..=delays.len() {
+        let mut command = Command::new(&helper);
+        command.args([root, data]);
+        if models { command.arg("ai-models"); }
+        match command
+            .current_dir(root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+        {
+            Ok(spawned) => { child = Some(spawned); break; }
+            Err(error) if attempt < delays.len() && matches!(error.raw_os_error(), Some(32) | Some(5)) => {
+                std::thread::sleep(std::time::Duration::from_millis(delays[attempt]));
+            }
+            Err(error) => {
+                let hint = if matches!(error.raw_os_error(), Some(5) | Some(32)) {
+                    "文件被安全软件拦截或正在扫描占用，请检查杀毒软件拦截记录后重试。"
+                } else {
+                    "请重试或导出诊断包查看详情。"
+                };
+                return Err(format!("无法启动组件安装程序：{hint}"));
+            }
+        }
+    }
+    let mut child = child.ok_or_else(|| "无法启动组件安装程序，请稍后重试。".to_string())?;
     let reader = BufReader::new(child.stdout.take().expect("runtime installer stdout"));
     let mut error = None;
     for line in reader.lines().map_while(Result::ok) {

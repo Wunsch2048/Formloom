@@ -61,9 +61,7 @@ namespace Formloom.Portable
             try
             {
                 File.WriteAllText(temp, mode + "\n", new UTF8Encoding(false));
-                Installer.NoLink(flag);
-                if (File.Exists(flag)) File.Replace(temp, flag, null);
-                else File.Move(temp, flag);
+                Installer.PromoteFile(temp, flag);
             }
             finally { if (File.Exists(temp)) File.Delete(temp); }
         }
@@ -115,7 +113,7 @@ namespace Formloom.Portable
             }
             catch (Exception ex)
             {
-                MessageBox.Show(ex.GetBaseException().Message, Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(Installer.FailureMessage(ex), Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return 1;
             }
         }
@@ -232,7 +230,9 @@ namespace Formloom.Portable
             if (!CanChooseInitialData())
                 throw new IOException("已有织形数据。请重新打开向导并确认迁移。");
             ValidateDataTarget(selected, app, current);
+            Installer.EnsureWritableDirectory(selected, "数据目录");
             string pointerDir = Path.GetDirectoryName(Locator);
+            Installer.EnsureWritableDirectory(pointerDir, "配置目录");
             Directory.CreateDirectory(pointerDir);
             string lockPath = Path.Combine(pointerDir, "data-root.lock");
             if (File.Exists(lockPath) && (File.GetAttributes(lockPath) & FileAttributes.ReparsePoint) != 0)
@@ -249,7 +249,7 @@ namespace Formloom.Portable
                 try
                 {
                     File.WriteAllText(tmp, selected + "\n", new UTF8Encoding(false));
-                    File.Move(tmp, Locator);
+                    Installer.PromoteFile(tmp, Locator);
                 }
                 catch (PathTooLongException)
                 {
@@ -267,6 +267,7 @@ namespace Formloom.Portable
                 throw new IOException("数据目录已在其他窗口更改。请重新打开向导。");
             var selected = LocalAbsolute(requested);
             ValidateDataTarget(selected, app, original);
+            Installer.EnsureWritableDirectory(selected, "数据目录");
             string service = Path.Combine(app, "service");
             string python = Path.Combine(service, "deps", "python", "python.exe");
             string helper = Path.Combine(service, "unified", "service", "data_migration.py");
@@ -326,8 +327,7 @@ namespace Formloom.Portable
             try
             {
                 File.WriteAllText(tmp, Path.GetFullPath(app), new UTF8Encoding(false));
-                if (File.Exists(settingsFile)) File.Replace(tmp, settingsFile, null);
-                else File.Move(tmp, settingsFile);
+                Installer.PromoteFile(tmp, settingsFile);
             }
             finally { if (File.Exists(tmp)) File.Delete(tmp); }
         }

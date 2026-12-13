@@ -20,6 +20,12 @@ use tauri::{webview::NewWindowResponse, AppHandle, Emitter, Manager, RunEvent, W
 
 struct CloseGuard(AtomicBool);
 
+pub(crate) fn disarm_close_guard(app: &AppHandle) {
+    if let Some(guard) = app.try_state::<CloseGuard>() {
+        guard.0.store(false, Ordering::Relaxed);
+    }
+}
+
 #[tauri::command]
 fn arm_close_guard(guard: tauri::State<'_, CloseGuard>, armed: bool) {
     guard.0.store(armed, Ordering::Relaxed);

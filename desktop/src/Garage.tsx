@@ -62,7 +62,7 @@ function HazardView({ project }: { project: Data | null }) {
   const [riskAttempt, setRiskAttempt] = useState(0)
   const [selectedRisk, setSelectedRisk] = useState<RiskFocus | null>(null)
   const [trySquare, setTrySquare] = useState(false),
-    [squareSize, setSquareSize] = useState(8),
+    [squareSize, setSquareSize] = useState(10),
     [squareStatus, setSquareStatus] = useState<'atlas' | 'surface' | 'unavailable' | null>(null)
   const [regions, setRegions] = useState(false)
   const regionColors = Object.entries((info.scene?.livery_regions || {}) as Record<string, string>)
@@ -165,7 +165,7 @@ function HazardView({ project }: { project: Data | null }) {
                 className={'btn-secondary ' + (on ? 'on' : '')}
                 aria-pressed={Boolean(on)}
                 onClick={() => { setSelectedRisk(null); (set as (a: boolean) => void)(!on) }}
-                disabled={!info.catalog}
+                disabled={!info.catalog && !info.scene?.model_url}
               >
                 {String(label)}
               </button>
@@ -179,7 +179,7 @@ function HazardView({ project }: { project: Data | null }) {
               type="button"
               className={'btn-secondary ' + (trySquare ? 'on' : '')}
               aria-pressed={trySquare}
-              disabled={!info.catalog || !info.scene?.model_url}
+              disabled={!info.scene?.model_url}
               onClick={() => {
                 setTrySquare(!trySquare)
                 setSquareStatus(null)
@@ -396,7 +396,7 @@ function useVehicleInventory(ready: boolean, active: boolean, mediaPath: string,
           const detected = await api('/vehicles/sources')
           if (run !== state.generation) return
           if (detected.sources.length === 1) path = detected.sources[0].media_dir
-          setNeedsLocation(!detected.sources.length)
+          setNeedsLocation(detected.sources.length !== 1)
         }
         if (path) await sync(path, index)
         else commit(index)
@@ -457,6 +457,8 @@ export function Garage() {
     [message, setMessage] = useState(''),
     [recent, setRecent] = useState<Data | null>(null)
   const [tele, setTele] = useState<Data>({})
+  const [autoFollowTele, setAutoFollowTele] = useState(true)
+  const lastTeleOrdinal = useRef<number | null>(null)
   const [guideDismissed, dismissGuide] = useState(false)
   const [player, setPlayer] = useState<Data | null>(null),
     [playerSyncing, setPlayerSyncing] = useState(false),
@@ -690,7 +692,7 @@ export function Garage() {
       } catch (e) {
         if (live) setMessage(String(e))
       }
-      if (live) timer = setTimeout(poll, 1500)
+      if (live) timer = setTimeout(poll, 1000)
     }
     poll()
     return () => {
@@ -698,6 +700,32 @@ export function Garage() {
       clearTimeout(timer)
     }
   }, [ready, access])
+  const teleVehicle = tele.ordinal
+    ? (tele.vehicle || cars.find((c) => c.ordinal === tele.ordinal) || { ordinal: tele.ordinal })
+    : null
+  const activeUdpPort = Number(tele.port || settings.udpPort || 5500)
+  const udpPortRisk = Boolean(tele.port_conflict_risk) || (activeUdpPort >= 5200 && activeUdpPort <= 5300)
+  const primaryLanIp = Array.isArray(tele.lan_ips) && tele.lan_ips.length > 0 ? String(tele.lan_ips[0]) : ''
+  useEffect(() => {
+    if (access !== 'udp' || !autoFollowTele || !tele.port || !tele.ordinal) return
+    const ord = Number(tele.ordinal)
+    if (!ord || lastTeleOrdinal.current === ord) return
+    lastTeleOrdinal.current = ord
+    const detected = tele.vehicle || cars.find((c) => c.ordinal === ord) || { ordinal: ord }
+    setChosen(detected)
+    if (project?.vehicle?.ordinal === ord) return
+    const projectHasContent = Boolean(
+      project &&
+        (Object.values(project.faces || {}) as Data[]).some(
+          (f) => f?.asset_id || f?.artwork_revision || f?.accepted || (Array.isArray(f?.marks) && f.marks.length > 0),
+        ),
+    )
+    if (!projectHasContent) {
+      void selectProject('stay')
+    } else {
+      notify(`检测到 FH6 驾驶车型：${carName(detected)}（当前工程已有涂装，点「使用当前车型」确认切换）`)
+    }
+  }, [access, autoFollowTele, tele.port, tele.ordinal])
   const selected = chosen || project?.vehicle
   const showLocationGuide = needsLocation && !indexMedia && !settings.mediaPath && !guideDismissed
   async function selectProject(next: 'stay' | '3d', car?: Data) {
@@ -716,7 +744,7 @@ export function Garage() {
         project.vehicle.ordinal !== ordinal ||
         (source === 'udp' && project.vehicle.source !== 'udp')
       ) {
-        const vehicle = car || cars.find((c) => c.ordinal === ordinal) ||
+        const vehicle = car || (source === 'udp' ? tele.vehicle : null) || cars.find((c) => c.ordinal === ordinal) ||
           chosen || { ordinal }
         const choice = {
           ordinal,
@@ -863,7 +891,7 @@ export function Garage() {
               { value: 'udp', label: 'UDP 遥测' },
             ]}
           />
-          <Info text="从游戏接收当前驾驶车型。请在 FH6 启用 Data Out，将目标 IP 设为 127.0.0.1，端口与织形设置中的 UDP 遥测端口一致。" />
+          <Info text="从游戏接收当前驾驶车型。Steam 版在 FH6 Data Out 将 IP 设为 127.0.0.1；Xbox / 微软商店版若因系统回环隔离收不到，请改填下方显示的本机局域网 IP。端口请避开 5200–5300，换车后需把车开出车库上路行驶才会发包。" />
         </div>
         <div className="studio-inline m01-toolbar-filters">
           <input
@@ -898,14 +926,52 @@ export function Garage() {
       <div className="panel studio-tele m01-status">
         {access === 'udp' ? <>
           <span className="m01-status-text" role="status">
-            UDP · 127.0.0.1:{tele.port || settings.udpPort} ·{' '}
-            {status[tele.state] || '读取中'}{' '}
-            {tele.ordinal ? ' · ' + tele.ordinal : ''}
+            UDP · 127.0.0.1:{activeUdpPort}
+            {primaryLanIp ? ` / 局域网 ${primaryLanIp}:${activeUdpPort}` : ''}
+            {' · '}
+            {tele.state === 'waiting' && Number(tele.packets || 0) > 0
+              ? `已收 ${tele.packets} 包（${tele.last_packet_len}B），请驶入道路`
+              : (status[tele.state] || '读取中')}
+            {teleVehicle ? ' · ' + carName(teleVehicle) : ''}
           </span>
+          {udpPortRisk && (
+            <button
+              type="button"
+              className="btn-secondary btn-compact"
+              data-tooltip="Forza 保留 5200–5300 端口段，易导致收不到 Data Out，点此一键切换至 5500"
+              onClick={async () => {
+                try {
+                  const wasListening = Boolean(tele.port)
+                  if (wasListening) await api('/vehicles/telemetry/stop', {})
+                  setSettings({ udpPort: 5500 })
+                  if (wasListening) {
+                    lastTeleOrdinal.current = null
+                    setTele(await api('/vehicles/telemetry/listen', { port: 5500 }))
+                  } else {
+                    setTele((prev) => ({ ...prev, port_conflict_risk: false }))
+                  }
+                  notify('已将 UDP 遥测端口切换至 5500，请同步修改 FH6 游戏内端口')
+                } catch (e) {
+                  notify(String(e))
+                }
+              }}
+            >
+              端口冲突 · 改用 5500
+            </button>
+          )}
           <button
-            className="btn-secondary"
+            type="button"
+            className={autoFollowTele ? 'btn-primary btn-compact' : 'btn-secondary btn-compact'}
+            data-tooltip={autoFollowTele ? '开启中：换车上路后自动定位并同步无涂装工程' : '已关闭：仅显示识别车型，需手动点「使用当前车型」'}
+            onClick={() => setAutoFollowTele((v) => !v)}
+          >
+            {autoFollowTele ? '自动跟随：开' : '自动跟随：关'}
+          </button>
+          <button
+            className="btn-secondary btn-compact"
             onClick={async () => {
               try {
+                if (!tele.port) lastTeleOrdinal.current = null
                 setTele(
                   await api(
                     '/vehicles/telemetry/' + (tele.port ? 'stop' : 'listen'),
@@ -919,8 +985,8 @@ export function Garage() {
           >
             {tele.port ? '停止监听' : '开始监听'}
           </button>
-          {tele.state === 'driving' && !!tele.ordinal && (
-            <button type="button" className="btn-secondary" disabled={busy}
+          {(tele.state === 'driving' || tele.state === 'last_driven') && !!tele.ordinal && (
+            <button type="button" className="btn-primary btn-compact" disabled={busy}
               onClick={() => void selectProject('stay')}>使用当前车型</button>
           )}
         </> : showLocationGuide ? <>
@@ -981,7 +1047,14 @@ export function Garage() {
                   <button
                     className="btn-secondary m01-recent-btn"
                     data-tooltip={recent.name}
-                    onClick={() => openProject(recent.id)}
+                    disabled={busy}
+                    onClick={() => {
+                      if (busy) return
+                      setBusy(true)
+                      void openProject(recent.id)
+                        .catch((e) => notify(String(e)))
+                        .finally(() => setBusy(false))
+                    }}
                   >
                     恢复上次工程
                   </button>

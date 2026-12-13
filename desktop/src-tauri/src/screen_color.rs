@@ -37,10 +37,11 @@ fn platform_pick() -> Result<Option<[u8; 3]>, String> {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, GetSystemMetrics, PeekMessageW, SetWindowsHookExW,
-        UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_REMOVE,
-        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-        WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_SYSKEYDOWN,
+        CallNextHookEx, DispatchMessageW, GetSystemMetrics, MsgWaitForMultipleObjects, PeekMessageW,
+        SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT,
+        PM_REMOVE, QS_ALLINPUT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_SYSKEYDOWN,
     };
 
     thread_local! {
@@ -83,10 +84,6 @@ fn platform_pick() -> Result<Option<[u8; 3]>, String> {
         dc: HDC,
         bitmap: HBITMAP,
         previous: HGDIOBJ,
-        left: i32,
-        top: i32,
-        width: i32,
-        height: i32,
     }
     impl Drop for DesktopPixels {
         fn drop(&mut self) {
@@ -104,49 +101,44 @@ fn platform_pick() -> Result<Option<[u8; 3]>, String> {
         }
     }
     impl DesktopPixels {
-        fn capture() -> Result<Self, String> {
-            // Read the desktop at activation so a hardware or software cursor
-            // moving to the sample point cannot alter the sampled pixel.
+        fn pick_live(x: i32, y: i32) -> Result<[u8; 3], String> {
+            // Capture the 1x1 live pixel at click time so Alt+Tab to a reference window works.
+            // Windows GDI BitBlt does not paint the hardware mouse cursor into the captured pixel.
             unsafe {
                 let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
                 let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
                 let width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
                 let height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-                if width <= 0 || height <= 0 || i64::from(width) * i64::from(height) > 64_000_000 {
-                    return Err("屏幕尺寸超出吸管范围".into());
+                if width <= 0 || height <= 0 || x < left || x >= left + width || y < top || y >= top + height {
+                    return Err("所选位置超出屏幕".into());
                 }
                 let screen = GetDC(null_mut());
                 if screen.is_null() {
                     return Err("无法读取屏幕".into());
                 }
                 let dc = CreateCompatibleDC(screen);
-                let bitmap = CreateCompatibleBitmap(screen, width, height);
-                let mut desktop = Self { dc, bitmap, previous: null_mut(), left, top, width, height };
+                let bitmap = CreateCompatibleBitmap(screen, 1, 1);
+                let mut pixel_surface = Self { dc, bitmap, previous: null_mut() };
                 let copied = if !dc.is_null() && !bitmap.is_null() {
-                    desktop.previous = SelectObject(dc, bitmap);
-                    !desktop.previous.is_null() &&
-                        BitBlt(dc, 0, 0, width, height, screen, left, top, SRCCOPY | CAPTUREBLT) != 0
+                    pixel_surface.previous = SelectObject(dc, bitmap);
+                    !pixel_surface.previous.is_null()
+                        && BitBlt(dc, 0, 0, 1, 1, screen, x, y, SRCCOPY | CAPTUREBLT) != 0
                 } else {
                     false
                 };
                 ReleaseDC(null_mut(), screen);
-                if copied { Ok(desktop) } else { Err("无法读取屏幕".into()) }
+                if !copied {
+                    return Err("无法读取屏幕".into());
+                }
+                let color = GetPixel(pixel_surface.dc, 0, 0);
+                if color == u32::MAX {
+                    return Err("无法读取所选屏幕像素".into());
+                }
+                Ok([color as u8, (color >> 8) as u8, (color >> 16) as u8])
             }
-        }
-        fn pick(&self, x: i32, y: i32) -> Result<[u8; 3], String> {
-            let (x, y) = (x - self.left, y - self.top);
-            if !(0..self.width).contains(&x) || !(0..self.height).contains(&y) {
-                return Err("所选位置超出屏幕".into());
-            }
-            let color = unsafe { GetPixel(self.dc, x, y) };
-            if color == u32::MAX {
-                return Err("无法读取所选屏幕像素".into());
-            }
-            Ok([color as u8, (color >> 8) as u8, (color >> 16) as u8])
         }
     }
 
-    let desktop = DesktopPixels::capture()?;
     let module = unsafe { GetModuleHandleW(null_mut()) };
     let mouse = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(click), module, 0) };
     if mouse.is_null() {
@@ -171,10 +163,10 @@ fn platform_pick() -> Result<Option<[u8; 3]>, String> {
                 return Ok(None);
             }
             if let Some((x, y)) = POINT.take() {
-                return desktop.pick(x, y).map(Some);
+                return DesktopPixels::pick_live(x, y).map(Some);
             }
+            MsgWaitForMultipleObjects(0, null_mut(), 0, 30, QS_ALLINPUT);
         }
-        std::thread::sleep(Duration::from_millis(8));
     }
     Ok(None)
 }

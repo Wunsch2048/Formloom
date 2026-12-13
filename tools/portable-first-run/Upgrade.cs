@@ -83,6 +83,7 @@ namespace Formloom.Portable
                     };
                     string starter = Path.Combine(Program.BundleRoot, "starter");
                     CheckPath(starter);
+                    Installer.EnsureWritableDirectory(starter, "升级缓存目录");
                     Directory.CreateDirectory(starter);
                     if (downloaded)
                     {
@@ -119,7 +120,7 @@ namespace Formloom.Portable
             }
             catch (Exception error)
             {
-                MessageBox.Show(error.GetBaseException().Message, Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(Installer.FailureMessage(error), Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return 1;
             }
         }
@@ -264,6 +265,7 @@ namespace Formloom.Portable
                         throw new IOException("请在程序目录和原数据目录之外选择独立的空文件夹。");
                 if (Directory.Exists(selectedData) && Directory.EnumerateFileSystemEntries(selectedData).Any())
                     throw new IOException("所选数据目录已有内容，请选择空文件夹。");
+                Installer.EnsureWritableDirectory(selectedData, "数据目录");
                 moveTo = selectedData;
             }
             if (!Program.HasWebView() || !installer.TryReady(app, false, CancellationToken.None))
@@ -277,6 +279,7 @@ namespace Formloom.Portable
                 throw new IOException("「织形」开始菜单入口指向另一个程序。请先从开始菜单确认对应版本。");
             string menu = Path.GetDirectoryName(launcher);
             CheckPath(menu);
+            Installer.EnsureWritableDirectory(menu, "开始菜单目录");
             Directory.CreateDirectory(menu);
             string temporary = Path.Combine(menu, "Formloom-" + Guid.NewGuid().ToString("N") + ".lnk");
             string backup = Path.Combine(menu, "织形（上一版本）.lnk");
@@ -292,8 +295,7 @@ namespace Formloom.Portable
                     throw new IOException("启动过程中程序身份或文件已变化，未切换开始菜单入口。");
                 if (!String.Equals(prior, ReadShortcut(launcher), StringComparison.OrdinalIgnoreCase))
                     throw new IOException("开始菜单入口在升级期间被修改，未切换入口。新版已打开。");
-                if (File.Exists(launcher)) File.Replace(temporary, launcher, backup);
-                else File.Move(temporary, launcher);
+                Installer.PromoteFile(temporary, launcher, File.Exists(launcher) ? backup : null);
                 try
                 {
                     if (Program.SelectedInstallMode != null)
@@ -377,8 +379,7 @@ namespace Formloom.Portable
                 using (var input = Assembly.GetExecutingAssembly().GetManifestResourceStream(name))
                 using (var output = new FileStream(temp, FileMode.CreateNew))
                     input.CopyTo(output);
-                if (File.Exists(destination)) File.Replace(temp, destination, null);
-                else File.Move(temp, destination);
+                Installer.PromoteFile(temp, destination);
             }
             finally { if (File.Exists(temp)) File.Delete(temp); }
         }

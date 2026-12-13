@@ -4,6 +4,13 @@ import { api, importPng, pickFile } from './api'
 import { rasterizeSvg } from './markMedia'
 
 const extension = /\.(png|jpe?g|webp|bmp|svg)$/i
+const supportedMime = /^image\/(png|jpeg|webp|bmp|svg\+xml)$/i
+
+function isSupportedImageFile(file: File) {
+  if (extension.test(file.name)) return true
+  const hasExt = /\.[a-z0-9]{1,8}$/i.test(file.name)
+  return !hasExt && supportedMime.test(file.type)
+}
 
 function hasPngSignature(bytes: Uint8Array) {
   return (
@@ -20,8 +27,8 @@ function hasPngSignature(bytes: Uint8Array) {
 }
 
 export async function droppedImage(file: File) {
-  if (!extension.test(file.name)) throw Error('请选择 PNG、JPG、WEBP 或 SVG 图片')
-  if (/\.svg$/i.test(file.name))
+  if (!isSupportedImageFile(file)) throw Error('请选择 PNG、JPG、WEBP、BMP 或 SVG 图片')
+  if (/\.svg$/i.test(file.name) || file.type === 'image/svg+xml')
     return rasterizeSvg(new Uint8Array(await file.arrayBuffer()))
   const bitmap = await createImageBitmap(file).catch(() => {
     throw Error(`无法读取「${file.name}」，请重新保存为 PNG 或 JPG 后再试`)
@@ -85,7 +92,7 @@ export function useImageDrop(active: boolean, load: (file: File) => void, onReje
         event.preventDefault()
         setOver(false)
         const dropped = [...event.dataTransfer.files]
-        const file = dropped.find(f => extension.test(f.name) || f.type.startsWith('image/'))
+        const file = dropped.find(isSupportedImageFile)
         if (file) load(file)
         else if (dropped[0] && onReject) onReject(dropped[0].name)
       },

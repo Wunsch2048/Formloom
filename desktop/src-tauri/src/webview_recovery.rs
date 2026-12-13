@@ -67,15 +67,26 @@ fn report(details: &str) {
 }
 
 fn rebuild(app: AppHandle, label: String, browser_pid: u32) {
+    crate::disarm_close_guard(&app);
     let Some(window) = app.get_webview_window(&label) else { return };
     if !app.state::<Recovery>().browser_begin() {
         report(&format!("BrowserProcessExited PID {browser_pid}; automatic recovery limited"));
         let _ = window.set_title("织形 Formloom · 页面恢复已暂停，请重新打开");
+        let app_exit = app.clone();
+        std::thread::spawn(move || {
+            rfd::MessageDialog::new()
+                .set_title("织形 Formloom")
+                .set_description("界面组件连续异常，自动恢复已暂停。你可以直接关闭窗口并重新打开织形。")
+                .set_level(rfd::MessageLevel::Error)
+                .show();
+            let _ = app_exit;
+        });
         return;
     }
-    let position = window.outer_position().ok();
-    let size = window.inner_size().ok();
+    let minimized = window.is_minimized().unwrap_or(false);
     let maximized = window.is_maximized().unwrap_or(false);
+    let position = if minimized || maximized { None } else { window.outer_position().ok() };
+    let size = if minimized || maximized { None } else { window.inner_size().ok() };
     app.state::<crate::bridge::Host>().disconnect_streams();
     report(&format!("BrowserProcessExited PID {browser_pid}; recreating window and keeping sidecar"));
     if let Err(error) = window.destroy() {
@@ -148,6 +159,7 @@ pub fn watch(window: &WebviewWindow) -> tauri::Result<()> {
                     let handle = render_app.clone();
                     let label = render_label.clone();
                     let _ = render_app.run_on_main_thread(move || {
+                        crate::disarm_close_guard(&handle);
                         if let Some(window) = handle.get_webview_window(&label) {
                             if handle.state::<Recovery>().renderer_begin() {
                                 handle.state::<crate::bridge::Host>().disconnect_streams();
@@ -157,6 +169,13 @@ pub fn watch(window: &WebviewWindow) -> tauri::Result<()> {
                                 }
                             } else {
                                 report("RenderProcessExited; automatic recovery limited");
+                                std::thread::spawn(move || {
+                                    rfd::MessageDialog::new()
+                                        .set_title("织形 Formloom")
+                                        .set_description("界面渲染进程连续异常，自动恢复已暂停。请关闭窗口并重新打开织形。")
+                                        .set_level(rfd::MessageLevel::Error)
+                                        .show();
+                                });
                             }
                         }
                     });

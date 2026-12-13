@@ -97,21 +97,30 @@ pub async fn launch_versioned_upgrade(version: String, host: tauri::State<'_, cr
             use std::os::windows::fs::OpenOptionsExt;
             options.share_mode(1);
         }
-        let mut helper = options.open(&path).map_err(|e| e.to_string())?;
-        let files = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        let mut helper = options.open(&path)
+            .map_err(|_| "无法读取本地升级向导，可能被安全软件拦截或被其他进程占用".to_string())?;
+        let files = std::fs::symlink_metadata(&path)
+            .map_err(|_| "无法核验本地升级向导文件状态".to_string())?;
         if !files.is_file() || files.file_type().is_symlink() || files.len() > 2 * 1024 * 1024 {
             return Err("本地升级向导格式无效".into());
         }
         let mut data = Vec::new();
-        (&mut helper).take(2 * 1024 * 1024 + 1).read_to_end(&mut data).map_err(|e| e.to_string())?;
+        (&mut helper).take(2 * 1024 * 1024 + 1).read_to_end(&mut data)
+            .map_err(|_| "读取本地升级向导失败，请重试".to_string())?;
         let digest = format!("{:x}", Sha256::digest(data));
         if Some(digest.as_str()) != helper_sha() {
             return Err("本地升级向导校验失败，请使用官方完整包".into());
         }
-        let directory = std::env::current_exe().map_err(|e| e.to_string())?;
+        let directory = std::env::current_exe().map_err(|_| "无法定位当前程序路径".to_string())?;
         let app = directory.parent().ok_or("本机程序目录不可用")?;
         std::process::Command::new(&path).arg(version).arg(app)
             .args([channel, build.to_string(), payload, catalog, core])
-            .spawn().map(|_| ()).map_err(|e| e.to_string())
-    }).await.map_err(|e| e.to_string())?
+            .spawn().map(|_| ()).map_err(|e| {
+                if matches!(e.raw_os_error(), Some(5) | Some(32)) {
+                    "无法启动本地升级向导：文件可能被安全软件拦截或占用，请检查杀毒软件后重试".to_string()
+                } else {
+                    "无法启动本地升级向导，请稍后重试或下载独立升级器".to_string()
+                }
+            })
+    }).await.map_err(|_| "启动本地升级向导中断，请重试".to_string())?
 }

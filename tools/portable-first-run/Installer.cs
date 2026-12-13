@@ -725,16 +725,143 @@ namespace Formloom.Portable
                 }
             }
             if (result.Missing.Count == 0 && File.Exists(receipt)) RememberVerified(root, needWebView, mode, stamps);
+            if (result.Missing.Count > 0 || !File.Exists(receipt)) EnsureWritableDirectory(root, "组件目录");
             return result;
+        }
+
+        internal static void ClearReadOnly(string path)
+        {
+            if (String.IsNullOrEmpty(path)) return;
+            try
+            {
+                if (!File.Exists(path)) return;
+                var attrs = File.GetAttributes(path);
+                if ((attrs & FileAttributes.ReparsePoint) != 0) return;
+                if ((attrs & FileAttributes.ReadOnly) != 0)
+                    File.SetAttributes(path, attrs & ~FileAttributes.ReadOnly);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
+        static readonly int[] PromoteRetryDelaysMs = { 80, 200, 450 };
+
+        internal static void PromoteFile(string staged, string dest, string backup = null)
+        {
+            string parent = Path.GetDirectoryName(dest);
+            CheckAncestors(parent);
+            if (!String.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+            for (int attempt = 0; ; attempt++)
+            {
+                NoLink(dest);
+                if (backup != null) NoLink(backup);
+                ClearReadOnly(staged);
+                ClearReadOnly(dest);
+                if (backup != null) ClearReadOnly(backup);
+                try
+                {
+                    if (File.Exists(dest)) File.Replace(staged, dest, backup);
+                    else File.Move(staged, dest);
+                    return;
+                }
+                catch (UnauthorizedAccessException error)
+                {
+                    if (attempt < PromoteRetryDelaysMs.Length)
+                    {
+                        Thread.Sleep(PromoteRetryDelaysMs[attempt]);
+                        continue;
+                    }
+                    throw new AccessDeniedProblem(dest, "目标文件", error);
+                }
+                catch (IOException)
+                {
+                    if (attempt < PromoteRetryDelaysMs.Length)
+                    {
+                        Thread.Sleep(PromoteRetryDelaysMs[attempt]);
+                        continue;
+                    }
+                    throw;
+                }
+            }
         }
 
         static void Publish(string staged, string dest)
         {
-            CheckAncestors(Path.GetDirectoryName(dest));
-            Directory.CreateDirectory(Path.GetDirectoryName(dest));
-            NoLink(dest);
-            if (File.Exists(dest)) File.Replace(staged, dest, null);
-            else File.Move(staged, dest);
+            PromoteFile(staged, dest);
+        }
+
+        internal static void EnsureWritableDirectory(string folder, string role = "目录")
+        {
+            if (String.IsNullOrWhiteSpace(folder)) return;
+            string full;
+            try { full = Path.GetFullPath(folder); }
+            catch (PathTooLongException) { throw LocationTooLong(folder); }
+            string rootPrefix = Path.GetPathRoot(full);
+            if (!String.IsNullOrEmpty(rootPrefix) && full.Length > rootPrefix.Length)
+                full = full.TrimEnd('\\', '/');
+            CheckAncestors(full);
+            if (File.Exists(full))
+                throw new IOException(role + "位置已被同名文件占用：" + full);
+            var existing = new DirectoryInfo(full);
+            bool targetExists = existing.Exists;
+            while (existing != null && !existing.Exists)
+            {
+                if (File.Exists(existing.FullName))
+                    throw new IOException(role + "上级路径已被同名文件占用：" + existing.FullName);
+                existing = existing.Parent;
+            }
+            if (existing == null)
+                throw new IOException(role + "所在磁盘不可用：" + full);
+            NoLink(existing.FullName);
+            string suffix = Guid.NewGuid().ToString("N").Substring(0, 12);
+            string probeDir = null;
+            string probeFile = null;
+            try
+            {
+                if (targetExists)
+                {
+                    probeFile = Path.Combine(existing.FullName, ".formloom-write-probe-" + suffix + ".tmp");
+                    using (var s = new FileStream(probeFile, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                        s.WriteByte(0);
+                }
+                else
+                {
+                    // Probe via a temporary subdirectory so Windows drive roots (e.g. C:\)
+                    // with Create-Folders (AD) but not Create-Files (WD) behave accurately.
+                    probeDir = Path.Combine(existing.FullName, ".formloom-write-probe-" + suffix);
+                    Directory.CreateDirectory(probeDir);
+                    probeFile = Path.Combine(probeDir, "probe.tmp");
+                    using (var s = new FileStream(probeFile, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                        s.WriteByte(0);
+                }
+            }
+            catch (UnauthorizedAccessException error)
+            {
+                throw new AccessDeniedProblem(full, role, error);
+            }
+            catch (System.Security.SecurityException error)
+            {
+                throw new AccessDeniedProblem(full, role, error);
+            }
+            catch (PathTooLongException)
+            {
+                throw LocationTooLong(full);
+            }
+            finally
+            {
+                if (probeFile != null)
+                {
+                    try { if (File.Exists(probeFile)) File.Delete(probeFile); }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
+                if (probeDir != null)
+                {
+                    try { if (Directory.Exists(probeDir)) Directory.Delete(probeDir, true); }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
+            }
         }
 
         static Uri DownloadUri(ReleaseModule m)
@@ -754,11 +881,54 @@ namespace Formloom.Portable
                 : base("下载「" + name + "」中断，请检查网络后点重试。", cause) { }
         }
 
+        internal sealed class AccessDeniedProblem : UnauthorizedAccessException
+        {
+            internal AccessDeniedProblem(string path, string role, Exception cause)
+                : base(FormatAccessDenied(path, role, cause != null ? cause.Message : null), cause) { }
+        }
+
+        static string ExtractDeniedPath(string rawMessage)
+        {
+            if (String.IsNullOrWhiteSpace(rawMessage)) return null;
+            char[,] pairs = { { '“', '”' }, { '\'', '\'' }, { '"', '"' } };
+            for (int i = 0; i < pairs.GetLength(0); i++)
+            {
+                int start = rawMessage.IndexOf(pairs[i, 0]);
+                if (start < 0) continue;
+                int end = rawMessage.IndexOf(pairs[i, 1], start + 1);
+                if (end > start + 1)
+                {
+                    string candidate = rawMessage.Substring(start + 1, end - start - 1).Trim();
+                    if (candidate.Length > 0) return candidate;
+                }
+            }
+            return null;
+        }
+
+        internal static string FormatAccessDenied(string explicitPath, string role, string rawMessage)
+        {
+            string path = !String.IsNullOrWhiteSpace(explicitPath) ? explicitPath : ExtractDeniedPath(rawMessage);
+            string target = String.IsNullOrWhiteSpace(role) ? "路径" : role;
+            string location = !String.IsNullOrWhiteSpace(path)
+                ? "（" + path + "）"
+                : (!String.IsNullOrWhiteSpace(rawMessage) ? "（" + rawMessage.Trim() + "）" : "");
+            return "无法写入" + target + location
+                + "：权限不足、文件被占用或被安全软件拦截。请改选普通文件夹（如 D:\\Formloom，避开 Program Files、受控桌面/文档目录及压缩包预览窗口），彻底关闭旧版织形，并检查安全软件是否拦截后重试。";
+        }
+
         internal static string FailureMessage(Exception error)
         {
+            if (error == null) return "发生未知错误，请重试。";
             for (var cause = error; cause != null; cause = cause.InnerException)
+            {
                 if (cause is DownloadProblem) return cause.Message;
-            return error.GetBaseException().Message;
+                if (cause is AccessDeniedProblem) return cause.Message;
+                if (cause is PathTooLongException) return "目录路径太深，请选择离盘符更近的文件夹（例如 D:\\Formloom）。";
+            }
+            var root = error.GetBaseException();
+            if (root is UnauthorizedAccessException || root is System.Security.SecurityException)
+                return FormatAccessDenied(null, "路径", root.Message);
+            return root.Message;
         }
 
         static void CopyLimited(Stream input, Stream output, long expected, Action<long> advanced, CancellationToken token, string downloadName = null)
@@ -1011,6 +1181,7 @@ namespace Formloom.Portable
                 }
             }
             CheckAncestors(root);
+            EnsureWritableDirectory(root, "组件目录");
             Directory.CreateDirectory(root);
             Reclaim(root);
             string scratch = Path.Combine(root, ScratchPrefix + Guid.NewGuid().ToString("N"));

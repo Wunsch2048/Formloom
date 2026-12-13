@@ -509,8 +509,12 @@ export function Delivery() {
       const exportStem = !merge && selected.length === 1 && resolvedGameNames[selected[0].id]
         ? resolvedGameNames[selected[0].id]
         : (name.trim() || 'Formloom')
-      const ticket = await selectDeliveryDestination(fileName(exportStem) + (exportFormat === 'zip' ? '.zip' : ''))
-      if (ticket == null) return
+      let ticket: number | undefined
+      if (exportFormat === 'zip') {
+        const picked = await selectDeliveryDestination(fileName(exportStem) + '.zip')
+        if (picked == null) return
+        ticket = picked
+      }
       const output = await prepareExport(
         selected,
         project,

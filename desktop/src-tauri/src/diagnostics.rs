@@ -307,7 +307,7 @@ fn create_bundle(
         true
     });
     let page = match snapshot.page.as_str() {
-        "01" | "02" | "03" | "04" | "05" | "06" | "settings" => snapshot.page.as_str(),
+        "01" | "02" | "03" | "04" | "05" | "06" | "settings" | "library" | "projects" | "recovery" => snapshot.page.as_str(),
         _ => "startup",
     };
     let env = json!({
@@ -354,8 +354,15 @@ pub async fn export_diagnostic_bundle(
         let name = format!("formloom-diagnostic-{}.zip", Local::now().format("%Y%m%d-%H%M%S"));
         let Some(mut destination) = rfd::FileDialog::new().set_title("导出诊断包").add_filter("ZIP", &["zip"])
             .set_file_name(name).save_file() else { return Ok(false) };
+        let mut renamed = false;
         if !destination.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip")) {
-            destination.set_extension("zip");
+            let mut filename = destination.file_name().ok_or("保存文件名无效")?.to_os_string();
+            filename.push(".zip");
+            destination = destination.with_file_name(filename);
+            renamed = true;
+        }
+        if renamed && destination.exists() {
+            return Err("已有同名诊断包文件，请选择新的文件名".to_string());
         }
         create_bundle(&destination, process::data_directory_location().ok().as_deref(),
             std::env::current_exe().ok().as_deref(), process::service_directory().ok().as_deref(),

@@ -18,7 +18,7 @@ import {
   isArtImageReady,
 } from './artTools'
 import { rememberBackingColor } from './backingColor'
-import { draftFaceEffects, flushFaceEffects } from './effectQueue'
+import { clearFaceEffects, draftFaceEffects, flushFaceEffects } from './effectQueue'
 import { faceLimit, initialFaceBudget } from './faceBudget'
 import { useMatteZoom } from './useMatteZoom'
 import { MorphHeight, RollingNumber, StatusMark } from './motion/MicroPrimitives'
@@ -1132,6 +1132,7 @@ export function Artwork() {
       settings.safeLimit, caps?.modes?.quality?.max_capacity || 2500,
     )
     if (max < 3) throw Error('当前车面不足 3 层，请先空出一些车面预算')
+    clearFaceEffects(current.id + '/' + targetSide)
     await mutateProject(path, {
       asset_id: assetId,
       occupied_layers: face.occupied_layers || 0,
@@ -1672,7 +1673,11 @@ export function Artwork() {
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [app.page])
-  const drop = useImageDrop(app.page === '02', file => run(() => importArt(file)))
+  const drop = useImageDrop(
+    app.page === '02',
+    file => run(() => importArt(file)),
+    name => notify(`不支持的图片格式：${name}（支持 PNG / JPG / WEBP / BMP / SVG）`),
+  )
   return (
     <div className={'m02-grid fl-file-drop' + drop.className} {...drop.events}>
       <aside className="panel m02-left">

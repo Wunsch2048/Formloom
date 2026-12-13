@@ -17,7 +17,10 @@ from release_inventory import (
 HERE = Path(__file__).resolve().parent
 H2_CATALOG = "3b8f67bf5ccabda901b47d81f5aecf2250e6a82af40e8f8aa9e492b212a5bf0c"
 SERVICE = "service/unified/service/"
-H2_OVERLAYS = ("service.py", "editor.py", "probe_vulkan.py", "probe_mark_vulkan.py", "marks_vulkan_api.py")
+H2_OVERLAYS = (
+    "service.py", "editor.py", "portrait_patch_api.py",
+    "probe_vulkan.py", "probe_mark_vulkan.py", "marks_vulkan_api.py",
+)
 PROFILE = "engine-profile.json"
 
 
@@ -68,7 +71,16 @@ def add_vulkan(starter, manifest, identity, standard, h2_app, staging, runtime, 
     # H2's module_c.py, editor, portrait workers and native code are profile-specific.
     for name in ("Formloom.exe", "release-identity.json", HELPER, "使用说明.txt", "THIRD-PARTY-NOTICES.txt",
                  SERVICE + "gpu_platform.py", SERVICE + "app_updater.py",
-                 SERVICE + "unified_runtime.py", SERVICE + "vinyl_library.py", SERVICE + "fp_export.py"):
+                 SERVICE + "unified_runtime.py", SERVICE + "vinyl_library.py", SERVICE + "fp_export.py",
+                 SERVICE + "vehicles.py", SERVICE + "vehicle_sources.py", SERVICE + "projects.py",
+                 SERVICE + "player_garage.py", SERVICE + "data_migration.py", SERVICE + "delivery_location.py",
+                 SERVICE + "library_location.py", SERVICE + "slot_rehearsal.py",
+                 SERVICE + "artifacts.py", SERVICE + "artwork.py", SERVICE + "marks.py", SERVICE + "mark_fonts.py",
+                 SERVICE + "face_delivery.py", SERVICE + "backing.py", SERVICE + "project_slots.py",
+                 SERVICE + "project_assets.py", SERVICE + "store.py", SERVICE + "storage.py",
+                 SERVICE + "art_effect_cache.py", SERVICE + "oneclick_tint.py",
+                 SERVICE + "module_c_routing.py", SERVICE + "module_c_small_pixels.py",
+                 SERVICE + "module_c_extract.py", SERVICE + "portrait_patch.py"):
         files[name] = standard[name]
     for mod in ("ai-models", "prereq-webview2"):
         wanted = {n: rec for n, (_, rec) in standard.items() if classify_relpath(n) == mod}
@@ -77,7 +89,15 @@ def add_vulkan(starter, manifest, identity, standard, h2_app, staging, runtime, 
             raise ValueError(f"H2 cannot share a different {mod} archive")
     backend = HERE.parents[1] / "backend"
     for name in ("service.py", "module_c.py", "editor.py", "fp_export.py",
-                 "app_updater.py", "gpu_platform.py", "unified_runtime.py", "vinyl_library.py"):
+                 "app_updater.py", "gpu_platform.py", "unified_runtime.py", "vinyl_library.py",
+                 "vehicles.py", "vehicle_sources.py", "projects.py", "player_garage.py",
+                 "data_migration.py", "delivery_location.py", "library_location.py", "slot_rehearsal.py",
+                 "artifacts.py", "artwork.py", "marks.py", "mark_fonts.py",
+                 "face_delivery.py", "backing.py", "project_slots.py",
+                 "project_assets.py", "store.py", "storage.py",
+                 "art_effect_cache.py", "oneclick_tint.py",
+                 "module_c_routing.py", "module_c_small_pixels.py", "module_c_extract.py",
+                 "portrait_patch.py", "portrait_patch_api.py"):
         if standard[SERVICE + name][1]["sha256"] != sha256_file(backend / name):
             raise ValueError(f"Re-stage the standard engine with the current {name}")
     for name in H2_OVERLAYS:

@@ -15,7 +15,7 @@ import { useArtImage } from './artTools'
 import { EffectsPanel, useFaceEffects } from './Artwork'
 import { faceLimit, initialFaceBudget, recommendedFaceBudget } from './faceBudget'
 import { portraitDevice } from './computeCapabilities'
-import { flushFaceEffects } from './effectQueue'
+import { clearFaceEffects, flushFaceEffects } from './effectQueue'
 import { useReplay } from './useReplay'
 import { PortraitPatch } from './PortraitPatch'
 import { refreshSplitDelivery, splitDeliveryState } from './studioTasks'
@@ -905,6 +905,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
         width: fitArtworkWidth(side, size),
       }
     }
+    clearFaceEffects(current.id + '/' + side)
     await mutateProject(faceUrl, {
       asset_id: assetId,
       budget: clamp(dirty ? budget : initialFaceBudget(side, target, importMax), min, importMax),
@@ -926,6 +927,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
   async function removeFace() {
     if (!project || !face.asset_id) return
     if (window.__FORMLOOM_ARTWORK_DIRTY__) throw Error('请先回到 02 应用或清空修改，再移除立绘。')
+    clearFaceEffects(project.id + '/' + side)
     const faceUrl = '/projects/' + project.id + '/faces/' + side
     await mutateProject(faceUrl, {
       asset_id: null,
@@ -1405,7 +1407,11 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     }
   }, [view, zoom, resultPan, compare, completed, runningJob, replay.atEnd, project?.id, side, jobId, patchPath, patchVersion, patchSplit, patchSection, big])
 
-  const drop = useImageDrop(app.page === '03', file => operation(() => importFace(file)))
+  const drop = useImageDrop(
+    app.page === '03',
+    file => operation(() => importFace(file)),
+    name => notify(`不支持的图片格式：${name}（支持 PNG / JPG / WEBP / BMP / SVG）`),
+  )
   const hasShell = Boolean(project?.vehicle?.ordinal)
   return (
     <div className={'studio-grid fl-file-drop' + (!hasShell ? ' studio-no-shell' : '') +

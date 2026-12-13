@@ -230,6 +230,7 @@ namespace Formloom.Portable
             var stage = weights + ".stage-" + suffix;
             var backup = weights + ".previous-" + suffix;
             Installer.CheckAncestors(weights);
+            Installer.EnsureWritableDirectory(Path.GetDirectoryName(weights), "本地 AI 模型目录");
             Directory.CreateDirectory(stage);
             try
             {
@@ -387,6 +388,7 @@ namespace Formloom.Portable
             if (seen.Count != module.file_count || total != module.unpacked_bytes || !required.IsSubsetOf(seen))
                 throw new InvalidDataException("运行包内容与官方清单不一致。");
             CheckSpace(root, missing.Sum(entry => entry.Length), "基础运行环境");
+            Installer.EnsureWritableDirectory(root, "组件目录");
             var stage = Path.Combine(root, ".runtime-" + Guid.NewGuid().ToString("N").Substring(0, 10));
             Directory.CreateDirectory(stage);
             try
@@ -408,7 +410,7 @@ namespace Formloom.Portable
                     Directory.CreateDirectory(Path.GetDirectoryName(target));
                     Installer.NoLink(target);
                     if (!File.Exists(target))
-                        File.Move(Installer.Destination(stage, entry.FullName), target);
+                        Installer.PromoteFile(Installer.Destination(stage, entry.FullName), target);
                 }
             }
             finally

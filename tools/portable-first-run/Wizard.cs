@@ -1016,6 +1016,15 @@ namespace Formloom.Portable
                     if (Directory.Exists(dataTarget.Text)) picker.SelectedPath = dataTarget.Text;
                     if (picker.ShowDialog(this) == DialogResult.OK)
                     {
+                        try
+                        {
+                            Installer.EnsureWritableDirectory(picker.SelectedPath, "数据目录");
+                        }
+                        catch (Exception ex)
+                        {
+                            MessageBox.Show(this, Installer.FailureMessage(ex), Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                            return;
+                        }
                         dataTarget.Text = picker.SelectedPath;
                         bool changed = !String.Equals(dataTarget.Text, originalData, StringComparison.OrdinalIgnoreCase);
                         dataLabel.Text = changed && Program.IsUpgrade ? "数据存放目录（新版打开后确认迁移，旧目录保留）" :
@@ -1373,7 +1382,7 @@ namespace Formloom.Portable
                 {
                     components.Text = "暂时无法检查组件";
                     var cause = ex.GetBaseException();
-                    status.Text = cause is PathTooLongException ? Installer.LocationTooLong(target.Text.Trim()).Message : cause.Message;
+                    status.Text = cause is PathTooLongException ? Installer.LocationTooLong(target.Text.Trim()).Message : Installer.FailureMessage(ex);
                     inspectRetry = true;
                     primary.Text = "重新检查";
                     primary.Enabled = true;
@@ -1492,7 +1501,7 @@ namespace Formloom.Portable
                     Close();
                 }
                 catch (PathTooLongException) { status.Text = "目录太深，请选择离盘符更近的文件夹。"; primary.Enabled = true; }
-                catch (Exception ex) { status.Text = ex.GetBaseException().Message; primary.Enabled = true; }
+                catch (Exception ex) { status.Text = Installer.FailureMessage(ex); primary.Enabled = true; }
                 return;
             }
             var stop = new CancellationTokenSource();

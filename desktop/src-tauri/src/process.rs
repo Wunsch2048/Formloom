@@ -47,6 +47,21 @@ struct Editor {
     sha256: String,
 }
 
+pub fn display_windows_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(local) = text.strip_prefix(r"\\?\") {
+        local.to_owned()
+    } else {
+        text.into_owned()
+    }
+}
+
+pub fn strip_windows_verbatim(path: &Path) -> PathBuf {
+    PathBuf::from(display_windows_path(path))
+}
+
 pub fn data_directory_location() -> Result<PathBuf, String> {
     Ok(crate::data_location::location()?.path)
 }
@@ -61,12 +76,11 @@ pub fn data_directory() -> Result<PathBuf, String> {
 
 fn service_stderr(data: &Path) -> io::Result<File> {
     let current = data.join("desktop-service-stderr.log");
-    match std::fs::rename(&current, data.join("desktop-service-stderr.prev.log")) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
+    let _ = std::fs::rename(&current, data.join("desktop-service-stderr.prev.log"));
+    match File::create(&current) {
+        Ok(file) => Ok(file),
+        Err(_) => File::create(data.join(format!("desktop-service-stderr-{}.log", std::process::id()))),
     }
-    File::create(current)
 }
 
 fn read_settings(data: &Path) -> Result<HostSettings, String> {
@@ -90,7 +104,8 @@ fn update_settings(data: &Path, update: impl FnOnce(&mut HostSettings)) -> Resul
 }
 
 pub fn set_pgs_root(path: Option<PathBuf>) -> Result<(), String> {
-    update_settings(&data_directory()?, |settings| settings.pgs_root = path)
+    let clean = path.map(|p| strip_windows_verbatim(&p));
+    update_settings(&data_directory()?, |settings| settings.pgs_root = clean)
 }
 
 pub fn save_theme(theme: String) -> Result<(), String> {
@@ -156,8 +171,7 @@ pub fn working_copy_editor(data: &Path) -> Result<Option<String>, String> {
     if !editor_is_authorized(data, &saved.path)? {
         return Ok(None);
     }
-    let path = saved.path.to_str().ok_or("程序路径含无效字符")?;
-    Ok(Some(path.strip_prefix(r"\\?\").unwrap_or(path).to_owned()))
+    Ok(Some(display_windows_path(&saved.path)))
 }
 
 pub fn clear_working_copy_editor(data: &Path) -> Result<(), String> {
@@ -172,10 +186,11 @@ fn pgs_directory(data: &Path) -> Result<Option<PathBuf>, Box<dyn Error>> {
     }
     let settings = read_settings(data)?;
     // A missing volume must stay selected. Dropping this value activates a different save.
-    if settings.pgs_root.as_ref().is_some_and(|path| !path.is_absolute()) {
+    let pgs = settings.pgs_root.map(|p| strip_windows_verbatim(&p));
+    if pgs.as_ref().is_some_and(|path| !path.is_absolute()) {
         return Err("指定的游戏存档目录不是绝对路径，已停止连接存档".into());
     }
-    Ok(settings.pgs_root)
+    Ok(pgs)
 }
 
 #[cfg(test)]
@@ -374,6 +389,9 @@ fn start_service() -> Result<Session, Box<dyn Error>> {
     if data.source != "configured" {
         std::fs::create_dir_all(&data_dir)?;
     }
+    let data_dir = std::fs::canonicalize(&data_dir)
+        .map(|p| strip_windows_verbatim(&p))
+        .unwrap_or(data_dir);
     let pgs = pgs_directory(&data_dir)?;
 
     // Both entry points wait until the host has assigned them to its job object.

@@ -92,7 +92,7 @@ export function PhotoExtract({ input, cancel, keepOriginal, commit }: {
     setQuad([])
   }
   function down(event: PointerEvent<SVGSVGElement>) {
-    if (applying) return
+    if (applying || event.button !== 0 || drag.current) return
     const at = mark(event)
     setKeyboard(false)
     setAnchor(null)
@@ -143,20 +143,35 @@ export function PhotoExtract({ input, cancel, keepOriginal, commit }: {
     setError('')
     setResult(null)
     try {
-      if (!session.current) {
+      const openSession = () => {
         const opening = api<{session: string}>('/module-c/extract-sessions', { asset_id: asset }).then(r => r.session)
         session.current = opening
         void opening.catch(() => {
           if (session.current === opening) session.current = null
         })
+        return opening
       }
-      const key = await session.current
-      if (ticket !== version.current) return
-      const data = await api('/module-c/extract-sessions/' + key + '/preview', {
-        asset_id: asset, box, points, generation: ticket,
-        ...(quad.length === 4 ? { quad } : {}),
-      })
-      if (ticket === version.current && data.source_asset_id === asset) setResult(data)
+      const runPreview = async () => {
+        const key = await (session.current || openSession())
+        if (ticket !== version.current) return null
+        return api('/module-c/extract-sessions/' + key + '/preview', {
+          asset_id: asset, box, points, generation: ticket,
+          ...(quad.length === 4 ? { quad } : {}),
+        })
+      }
+      let data: Data | null
+      try {
+        data = await runPreview()
+      } catch (err) {
+        const status = (err as { status?: number })?.status
+        if (status === 410 || status === 409) {
+          session.current = null
+          data = await runPreview()
+        } else {
+          throw err
+        }
+      }
+      if (data && ticket === version.current && data.source_asset_id === asset) setResult(data)
     } catch (e) {
       if (ticket === version.current) setError(e instanceof Error ? e.message : String(e))
     } finally {
@@ -183,6 +198,7 @@ export function PhotoExtract({ input, cancel, keepOriginal, commit }: {
       })
       await commit(adopted.asset_id)
     } catch (e) {
+      session.current = null
       setApplying(false)
       setError(e instanceof Error ? e.message : String(e))
     }
@@ -212,6 +228,7 @@ export function PhotoExtract({ input, cancel, keepOriginal, commit }: {
               onBlur={() => setKeyboard(false)} onKeyDown={keyMark}
               onPointerDown={down} onPointerMove={move}
               onPointerUp={() => { drag.current = null; setDragging(false) }}
+              onLostPointerCapture={() => { drag.current = null; setDragging(false) }}
               onPointerCancel={() => { drag.current = null; setDragging(false); setBox(null) }}>
             {shownBox && <rect x={shownBox[0]} y={shownBox[1]} width={shownBox[2]-shownBox[0]} height={shownBox[3]-shownBox[1]}
               fill="#73acff36" stroke="#56a2ff" strokeWidth="2" vectorEffect="non-scaling-stroke" />}

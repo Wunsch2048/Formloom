@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { api, saveFile } from './api'
-import { asBase64 } from './deliveryPack'
+import { asBase64, fileName } from './deliveryPack'
 
 export type ExportFormat = 'json' | 'fp_json' | 'svg' | 'zip'
 
@@ -65,7 +65,7 @@ export async function saveFormattedBundle(
 ): Promise<{ path: string | null; filename: string; count: number; rasterized: number }> {
   const stem = baseName.replace(/\.zip$/i, '') || 'Formloom'
   if (format === 'zip') {
-    const filename = stem + '.zip'
+    const filename = fileName(stem) + '.zip'
     const path = await saveFile(filename, zipBytes, exclusive, destinationTicket)
     return { path, filename, count: 1, rasterized: 0 }
   }

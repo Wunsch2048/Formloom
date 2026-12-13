@@ -413,10 +413,10 @@ export function Onboarding({
                 className="fl-onboard-cta is-sm"
                 onClick={() => {
                   if (modeChoice === 'handdraw') {
-                    setSettings({ workspaceMode: 'handdraw', startPage: '06' })
+                    setSettings({ workspaceMode: 'handdraw', startPage: '06', simpleModePreference: settings.simpleModePreference })
                     go('06')
                   } else if (modeChoice === 'minimal') {
-                    setSettings({ workspaceMode: 'minimal', startPage: '03' })
+                    setSettings({ workspaceMode: 'minimal', startPage: '03', simpleModePreference: settings.simpleModePreference })
                     go('03')
                   }
                   onFinish()
