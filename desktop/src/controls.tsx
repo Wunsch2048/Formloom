@@ -76,7 +76,7 @@ export function SelectMenu({ value, children, onValueChange, disabled, className
   }
   return <>
     <button ref={button} type="button" className={'fl-select ' + className} role="combobox"
-      title={options[selected]?.title}
+      data-tooltip={options[selected]?.title}
       aria-label={label} aria-controls={menu ? id : undefined} aria-expanded={!!menu}
       aria-activedescendant={menu && active >= 0 ? id + '-' + active : undefined}
       disabled={disabled || !options.length} onBlur={() => setMenu(undefined)}
@@ -104,7 +104,7 @@ export function SelectMenu({ value, children, onValueChange, disabled, className
     {menu && createPortal(<div id={id} ref={list} role="listbox" className="fl-select-list" style={menu} aria-label={label}>
       <div ref={glide} className="fl-select-glide" aria-hidden="true" />
       {options.map((item, n) => <div key={item.value} id={id + '-' + n} role="option"
-        title={item.title}
+        data-tooltip={item.title}
         aria-selected={n === selected} aria-disabled={item.disabled} data-active={n === active}
         onPointerMove={() => !item.disabled && active !== n && setActive(n)} onPointerDown={e => e.preventDefault()}
         onClick={() => choose(n)}>
@@ -409,6 +409,8 @@ export function TooltipLayer() {
     document.addEventListener('focusin', enter)
     document.addEventListener('focusout', leave)
     document.addEventListener('keydown', key)
+    document.addEventListener('dragstart', clearNow, true)
+    document.addEventListener('contextmenu', clearNow, true)
     window.addEventListener('scroll', clearNow, true)
     window.addEventListener('resize', clearNow)
     return () => {
@@ -418,6 +420,8 @@ export function TooltipLayer() {
       document.removeEventListener('focusin', enter)
       document.removeEventListener('focusout', leave)
       document.removeEventListener('keydown', key)
+      document.removeEventListener('dragstart', clearNow, true)
+      document.removeEventListener('contextmenu', clearNow, true)
       window.removeEventListener('scroll', clearNow, true)
       window.removeEventListener('resize', clearNow)
     }
@@ -431,7 +435,15 @@ export function TooltipLayer() {
     let anchorTop = rect.top
     if (tip.element.closest('.ed-dock')) {
       const hotbar = tip.element.closest('.ed-canvas-wrap')?.querySelector('.ed-hotbar')?.getBoundingClientRect()
-      if (hotbar && left < hotbar.right && left + width > hotbar.left) anchorTop = Math.min(anchorTop, hotbar.top)
+      if (
+        hotbar &&
+        left < hotbar.right &&
+        left + width > hotbar.left &&
+        hotbar.bottom >= anchorTop - height - 18 &&
+        hotbar.top <= rect.bottom
+      ) {
+        anchorTop = Math.min(anchorTop, hotbar.top)
+      }
     }
     const placeAbove = anchorTop >= height + 18
     const top = placeAbove

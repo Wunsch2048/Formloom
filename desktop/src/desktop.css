@@ -539,13 +539,27 @@ pre,
   padding: 0 11px;
   border-radius: var(--r-pill);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: 600;
   line-height: 1;
   white-space: nowrap;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 5px;
+}
+.btn-mini {
+  min-height: 24px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--r-pill);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
 }
 .fl-quick-start-anchor {
   position: relative;
@@ -622,6 +636,11 @@ pre,
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  line-height: 1;
+}
+.top-queue-pill .queue-toggle-btn > span:last-child {
+  display: inline-block;
+  text-box: trim-both cap alphabetic;
 }
 .spring-thumb[hidden] {
   display: none !important;
@@ -961,7 +980,9 @@ pre,
 .fl-proj-rename .text-input {
   min-width: 0;
   flex: 1;
-  padding: 3px 6px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 8px;
   font-size: 12px;
 }
 .fl-project-dialog::backdrop,
@@ -1106,8 +1127,14 @@ select:focus-visible {
   font-family: var(--font-sans);
   font-size: 12px;
   line-height: 1;
-  padding-block: 7px;
+  height: 28px;
+  padding-block: 0;
   text-rendering: geometricPrecision;
+}
+#mainNavSeg .step-code {
+  display: inline-block;
+  line-height: 1;
+  text-box: trim-both cap alphabetic;
 }
 #mainNavSeg .editor-dot {
   display: block;
@@ -1435,6 +1462,9 @@ button, input, select, textarea, dialog { font-family: inherit; }
   color: var(--text-1);
 }
 .fl-rail-btn:active {
+  transform: scale(0.92);
+}
+.fl-rail-btn:active {
   transform: scale(0.94);
 }
 .fl-rail-btn.active {
@@ -1465,17 +1495,23 @@ button, input, select, textarea, dialog { font-family: inherit; }
   pointer-events: none;
   z-index: 0;
   transform-origin: center center;
-  transition: transform 320ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease;
+  transition: transform 300ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease;
 }
-.fl-rail-thumb::before {
-  content: '';
+.fl-rail-accent {
   position: absolute;
-  left: -8px;
-  top: 10px;
-  bottom: 10px;
+  top: 0;
+  left: 0;
   width: 3px;
+  height: 20px;
   border-radius: 0 3px 3px 0;
   background: var(--nothing-red);
+  pointer-events: none;
+  z-index: 1;
+  transform-origin: center center;
+  transition: transform 390ms cubic-bezier(0.34, 1.32, 0.64, 1) 48ms, opacity 180ms ease;
+}
+@media (prefers-reduced-motion: reduce) {
+  .fl-rail-accent { transition: none; }
 }
 /* Codex-style sidebar update button (download -> circular progress ring -> install) */
 .fl-rail-update-btn {

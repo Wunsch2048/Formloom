@@ -18,6 +18,47 @@ type Payload = {
   zip: Uint8Array
   groups: Uint8Array[]
   layers: number
+  nameMap: Record<string, string>
+}
+
+const SIDE_SHORT: Record<Side, string> = {
+  left: '左',
+  right: '右',
+  front: '前',
+  rear: '后',
+  top_rear: '顶',
+}
+
+export function trimUtf16Units(raw: string, maxUnits = 11): string {
+  const cleaned = (raw || '').replace(/[\x00-\x1F\\/:*?"<>|]/g, '').trim()
+  let out = ''
+  for (const ch of cleaned) {
+    if (out.length + ch.length > maxUnits) break
+    out += ch
+  }
+  return out.trim()
+}
+
+export function deriveGameGroupName(prefix: string, card: Card, index: number, total: number): string {
+  const base = trimUtf16Units(prefix, 11)
+  if (total <= 1) {
+    return base || trimUtf16Units(card.label, 11) || 'Formloom'
+  }
+  let suffix = ''
+  if (card.faceExport && card.side) {
+    suffix = '-' + (SIDE_SHORT[card.side] || String(index + 1))
+  } else if (card.meta?.splitId && card.side) {
+    const numMatch = String(card.meta?.section || card.label).match(/\d+/)
+    suffix = '-' + (SIDE_SHORT[card.side] || '') + (numMatch ? numMatch[0] : String(index + 1))
+  } else {
+    suffix = '-' + String(index + 1)
+  }
+  if (!base) {
+    return trimUtf16Units(card.label, 11) || trimUtf16Units('贴图' + suffix, 11)
+  }
+  const maxBase = Math.max(1, 11 - suffix.length)
+  const head = trimUtf16Units(base, maxBase)
+  return head + suffix
 }
 export function asBase64(data: Uint8Array) {
   let s = ''
@@ -69,6 +110,7 @@ export async function prepareExport(
   name: string,
   limit: number,
   refresh: (p: Data) => void,
+  customNames?: Record<string, string>,
 ) {
   if (!cards.length || cards.some((v) => v.blocked || v.layers > limit))
     throw Error('请选择安全层数以内且通过预检的内容')
@@ -132,22 +174,30 @@ export async function prepareExport(
     const zip = await readExportBundle(receipt.folder),
       files = unzipSync(zip)
     const groups: Uint8Array[] = []
+    const faceNameMap: Record<string, string> = {}
     let layers = 0
     for (const side of sides) {
       const face = receipt.faces[side],
-        manifest = JSON.parse(strFromU8(files[face.placement]))
+        manifest = JSON.parse(strFromU8(files[face.placement])),
+        sideCard = cards.find((c) => c.faceExport && c.side === side)
       retainSurface(manifest, files)
       layers += face.layers
-      for (const folder of [
+      const folders = [
         manifest.game_group?.folder,
         ...(manifest.marks ?? []).map((m: Data) => m.folder),
-      ].filter(Boolean)) {
+      ].filter(Boolean)
+      for (const folder of folders) {
         const raw = files[folder + '/C_group']
         if (!raw) throw Error('工程交付缺少已登记图组')
         groups.push(raw)
       }
+      const custom = sideCard ? customNames?.[sideCard.id]?.trim() : ''
+      if (custom && folders.length > 0) {
+        const primaryFolder = manifest.game_group?.folder || folders[0]
+        faceNameMap[primaryFolder + '/C_group'] = custom
+      }
     }
-    chunks.push({ label: '车面工程', zip, groups, layers })
+    chunks.push({ label: '车面工程', zip, groups, layers, nameMap: faceNameMap })
   }
   for (const card of cards.filter((c) => !c.faceExport)) {
     let zip: Uint8Array
@@ -220,15 +270,25 @@ export async function prepareExport(
       zip = zipSync(files, { level: 0 })
     } else if (card.download) zip = await bytes(card.download)
     else if (card.meta?.document || card.source) {
+      const itemTitle = customNames?.[card.id]?.trim()
+      const useTitle = itemTitle && validName(itemTitle) ? itemTitle : 'FLitem'
       zip = card.meta?.document
-        ? (await publishDocument(await openDocument(card.meta.document), 'FLitem')).zip
-        : await bytes('/editor/documents/source-bundle', { source: card.source, name: 'FLitem' })
+        ? (await publishDocument(await openDocument(card.meta.document), useTitle)).zip
+        : await bytes('/editor/documents/source-bundle', { source: card.source, name: useTitle })
     } else throw Error(card.label + ' 缺少可下载的原生图组')
+    const chunkFiles = unzipSync(zip)
+    const cGroupKeys = Object.keys(chunkFiles).filter((k) => /(^|\/)C_group$/.test(k))
+    const chunkNameMap: Record<string, string> = {}
+    const cardCustom = customNames?.[card.id]?.trim()
+    if (cardCustom && cGroupKeys.length === 1) {
+      chunkNameMap[cGroupKeys[0]] = cardCustom
+    }
     chunks.push({
       label: card.label,
       zip,
       groups: nativeGroups(zip),
       layers: cardLayers,
+      nameMap: chunkNameMap,
     })
   }
   if (!chunks.length) throw Error('没有可导出的内容')
@@ -238,12 +298,16 @@ export async function prepareExport(
   const notes = [...new Set(surfaces.map(item => item.vehicle_surface.note)
     .filter((value): value is string => typeof value === 'string' && value.length > 0))]
   if (!merge && chunks.length === 1)
-    return { zip: chunks[0].zip, name: zipName, notes }
+    return { zip: chunks[0].zip, name: zipName, notes, nameOverrides: chunks[0].nameMap }
   if (!merge) {
     const files: Record<string, Uint8Array> = {}
+    const nameOverrides: Record<string, string> = {}
     chunks.forEach((p, i) => {
-      files[String(i + 1).padStart(2, '0') + '-' + fileName(p.label) + '.zip'] =
-        p.zip
+      const entryName = String(i + 1).padStart(2, '0') + '-' + fileName(p.label) + '.zip'
+      files[entryName] = p.zip
+      for (const [innerPath, title] of Object.entries(p.nameMap)) {
+        nameOverrides[entryName + '/' + innerPath] = title
+      }
     })
     files['selection.json'] = strToU8(
       JSON.stringify(
@@ -255,7 +319,7 @@ export async function prepareExport(
         2,
       ),
     )
-    return { zip: zipSync(files, { level: 0 }), name: zipName, notes }
+    return { zip: zipSync(files, { level: 0 }), name: zipName, notes, nameOverrides }
   }
   const docs: Data[] = []
   for (const chunk of chunks) {
@@ -295,7 +359,7 @@ export async function prepareExport(
     references['placement-context.json'] = strToU8(JSON.stringify({
       schema: 'formloom.merge-placement-context/1', native_group_placement_applied: false, sources: surfaces,
     }, null, 2))
-    return { zip: zipSync({ ...unzipSync(zip), ...references }, { level: 0 }), name: zipName, notes }
+    return { zip: zipSync({ ...unzipSync(zip), ...references }, { level: 0 }), name: zipName, notes, nameOverrides: {} as Record<string, string> }
   }
-  return { zip, name: zipName, notes }
+  return { zip, name: zipName, notes, nameOverrides: {} as Record<string, string> }
 }

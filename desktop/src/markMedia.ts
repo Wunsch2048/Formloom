@@ -185,7 +185,7 @@ export async function posterTiles(revision: string, asset: string): Promise<Tile
 }
 export type PosterTile = Tile
 
-export async function mergeMarks(rows: DeliveryItem[], cap: number) {
+export async function mergeMarks(rows: DeliveryItem[], cap: number, packName = 'FLmarks') {
   if (!rows.length) throw Error('请选择要合包的图组')
   const declared = rows.reduce((sum, row) => sum + row.layers, 0)
   if (declared > cap)
@@ -241,9 +241,11 @@ export async function mergeMarks(rows: DeliveryItem[], cap: number) {
     canvas,
     layers,
   })
+  const cleanName = (packName || '').replace(/[\x00-\x1F]/g, '').trim()
+  const exportName = cleanName && cleanName.length <= 11 ? cleanName : 'FLmarks'
   const exportRow = await api(prefix + '/export', {
     revision: updated.revision,
-    name: 'FLmarks',
+    name: exportName,
   })
   return {
     document: doc.id,

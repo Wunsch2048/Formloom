@@ -105,6 +105,7 @@ export function MarkHistory({ close }: { close: () => void }) {
           <div className="fl-photo-actions-right">
             <SelectMenu aria-label="导出文件格式" value={exportFormat} disabled={!!saving} onValueChange={setExportFormat}>
               <Choice value="json">{EXPORT_FORMAT_LABELS.json.menu}</Choice>
+              <Choice value="fp_json">{EXPORT_FORMAT_LABELS.fp_json.menu}</Choice>
               <Choice value="svg">{EXPORT_FORMAT_LABELS.svg.menu}</Choice>
               <Choice value="zip">{EXPORT_FORMAT_LABELS.zip.menu}</Choice>
             </SelectMenu>

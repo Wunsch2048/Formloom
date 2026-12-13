@@ -75,10 +75,12 @@ pub fn startup_install_mode() -> &'static str {
     }
     use std::io::Read;
     let mut value = String::new();
-    if fs::File::open(path).and_then(|file| file.take(33).read_to_string(&mut value)).is_ok()
-        && value.trim_start_matches('\u{feff}').trim() == "minimal"
-    {
-        "minimal"
+    if fs::File::open(path).and_then(|file| file.take(33).read_to_string(&mut value)).is_ok() {
+        match value.trim_start_matches('\u{feff}').trim() {
+            "minimal" => "minimal",
+            "handdraw" => "handdraw",
+            _ => "full",
+        }
     } else {
         "full"
     }

@@ -34,7 +34,7 @@ namespace Formloom.Portable
             const string prefix = "--install-mode=";
             if (argument == null || !argument.StartsWith(prefix, StringComparison.Ordinal)) return null;
             var mode = argument.Substring(prefix.Length);
-            if (mode != "full" && mode != "minimal") throw new ArgumentException("不支持此安装档位。");
+            if (mode != "full" && mode != "minimal" && mode != "handdraw") throw new ArgumentException("不支持此安装档位。");
             return mode;
         }
 
@@ -46,13 +46,13 @@ namespace Formloom.Portable
             Installer.CheckAncestors(data);
             if (new FileInfo(flag).Length > 32) throw new IOException("安装档位记录无效。");
             var value = File.ReadAllText(flag, Encoding.UTF8).Trim();
-            if (value != "full" && value != "minimal") throw new IOException("安装档位记录无效。");
+            if (value != "full" && value != "minimal" && value != "handdraw") throw new IOException("安装档位记录无效。");
             return value;
         }
 
         internal static void SaveInstallMode(string data, string mode)
         {
-            if (mode != "full" && mode != "minimal") throw new ArgumentException("不支持此安装档位。");
+            if (mode != "full" && mode != "minimal" && mode != "handdraw") throw new ArgumentException("不支持此安装档位。");
             Installer.CheckAncestors(data);
             if (InstallMode(data) == mode) return;
             Directory.CreateDirectory(data);

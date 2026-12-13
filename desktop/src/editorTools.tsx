@@ -453,8 +453,9 @@ function Popup({anchor,close,label,className,menu=false,pinned=false,boundary,ch
       if(el.contains(document.activeElement) && restore.current instanceof HTMLElement)restore.current.focus({preventScroll:true})
     }
   },[])
+  const popOrigin = `${anchor.above ? 'bottom' : 'top'} ${anchor.fromRight ? 'right' : 'left'}`
   return createPortal(<div ref={root} role={menu?'menu':'dialog'} aria-label={label} tabIndex={-1}
-    className={'ed-popup '+(className??'')} style={position} onKeyDown={event=>{
+    className={'ed-popup '+(className??'')} style={{ ...position, transformOrigin: popOrigin }} onKeyDown={event=>{
       if(!menu||!['ArrowDown','ArrowUp','Home','End'].includes(event.key)||event.target instanceof HTMLInputElement)return
       const items=Array.from(root.current!.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]:not(:disabled),button[role="menuitemcheckbox"]:not(:disabled)'))
         .filter(item=>item.getClientRects().length)
@@ -471,16 +472,59 @@ export type MenuAction = {label:string; run:()=>void; shortcut?:string; disabled
 export function ContextMenu({anchor,label,close,groups,children,footer}:{
   anchor:PopupAnchor; label:string; close:()=>void; groups:MenuAction[][]; children?:ReactNode; footer?:ReactNode
 }) {
+  const bodyRef = useRef<HTMLDivElement>(null)
+  const glideRef = useRef<HTMLSpanElement>(null)
+  const placedGlide = useRef(false)
+  const moveGlide = (target: HTMLElement | null) => {
+    const glide = glideRef.current, body = bodyRef.current
+    if (!glide || !body) return
+    if (!target) {
+      glide.style.opacity = '0'
+      placedGlide.current = false
+      return
+    }
+    const bRect = body.getBoundingClientRect()
+    const tRect = target.getBoundingClientRect()
+    if (!placedGlide.current) glide.style.transition = 'none'
+    glide.style.transform = `translateY(${tRect.top - bRect.top}px)`
+    glide.style.height = `${tRect.height}px`
+    glide.style.opacity = '1'
+    if (!placedGlide.current) {
+      void glide.offsetHeight
+      glide.style.transition = ''
+      placedGlide.current = true
+    }
+  }
+  useLayoutEffect(() => {
+    const body = bodyRef.current
+    if (!body) return
+    const checkedEl = body.querySelector<HTMLElement>('button[aria-checked="true"]:not(:disabled)')
+    if (checkedEl) moveGlide(checkedEl)
+  }, [])
   return <Popup anchor={anchor} close={close} label={label} className="ed-context-menu" menu>
-    {children}
-    {groups.map((actions,i)=><div role="group" className="ed-menu-group" key={i}>
-      {actions.map(({label,run,shortcut,disabled,checked,danger})=><button key={label} type="button"
-        role={checked===undefined?'menuitem':'menuitemcheckbox'} aria-checked={checked}
-        className={danger?'ed-menu-danger':undefined} disabled={disabled} onClick={()=>{close();run()}}>
-        <span>{label}</span><kbd>{shortcut}</kbd>
-      </button>)}
-    </div>)}
-    {footer}
+    <div ref={bodyRef} className="ed-context-menu-body" onPointerLeave={() => moveGlide(null)}>
+      <span ref={glideRef} className="fl-select-glide ed-menu-glide" aria-hidden="true" />
+      {children}
+      {groups.map((actions,i)=><div role="group" className="ed-menu-group" key={i}>
+        {actions.map(({label,run,shortcut,disabled,checked,danger})=><button key={label} type="button"
+          role={checked===undefined?'menuitem':'menuitemcheckbox'} aria-checked={checked}
+          className={danger?'ed-menu-danger':undefined} disabled={disabled}
+          onPointerEnter={(e) => { if (!disabled) moveGlide(e.currentTarget) }}
+          onFocus={(e) => { if (!disabled) moveGlide(e.currentTarget) }}
+          onClick={()=>{close();run()}}>
+          <span className="ed-menu-label">{label}</span>
+          <span className="ed-menu-end">
+            {shortcut && <kbd>{shortcut}</kbd>}
+            {checked && (
+              <svg className="fl-select-opt-check" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M3.5 8.5 6.5 11.5 12.8 4.8" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            )}
+          </span>
+        </button>)}
+      </div>)}
+      {footer}
+    </div>
   </Popup>
 }
 export function ShortcutHelp({anchor,close,bindings,onChange}:{anchor:PopupAnchor;close:()=>void;

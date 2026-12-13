@@ -3,10 +3,10 @@
 在 PowerShell 中启动已构建的桌面应用。窗口启动时会自动启动统一本机服务，关闭窗口时宿主收回本次服务和子进程。
 
 ```powershell
-& 'D:/GPT工作流/FH6/Formloom/desktop/Start-Desktop.ps1'
+.\Start-Desktop.ps1
 ```
 
-本机服务默认位于 `D:/FormloomEngine/Formloom-Unified-20261128`，用户数据默认位于 `%LOCALAPPDATA%/Formloom`。可用 `-ServiceRoot` 和 `-DataDirectory` 指向其他安装与独立验收库。手动启动第二份服务前，应为它指定独立的数据目录。 启动前检查服务入口和发行 EXE，文件缺失时输出中文路径并以非零状态退出。
+本机服务默认随便携版安装目录中的 `service/` 提供，用户数据默认位于 `%LOCALAPPDATA%/Formloom`。可用 `-ServiceRoot` 和 `-DataDirectory` 指向其他安装与独立验收库。手动启动第二份服务前，应为它指定独立的数据目录。 启动前检查服务入口和发行 EXE，文件缺失时输出中文路径并以非零状态退出。
 
 ## 工程布局
 

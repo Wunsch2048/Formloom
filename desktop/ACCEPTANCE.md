@@ -2,7 +2,7 @@
 
 ## 1. 交付
 
-[启动正式桌面端](<D:/FormloomEngine/Formloom-Desktop-20261128/Formloom.exe>)，当前发行 EXE 的 SHA-256 为 `1c8f5c05f0b748719616231fbe326307871fd08cf112f2cbc1715fab9ca11eb7`。[本版发行文件与验收指纹](<D:/FormloomEngine/formloom-desktop-ui-polish-20261128/release-files.json>)
+正式桌面端 `Formloom.exe`（归档指纹 SHA-256 为 `1c8f5c05f0b748719616231fbe326307871fd08cf112f2cbc1715fab9ca11eb7`，详见同批次发行文件清单 `release-files.json`）。
 
 Tauri v2、React、TypeScript 和 Vite 的 Windows 发行版使用一个宿主、一个统一本机服务和一个会话 token。首页为 01 接入车辆。运行与工程目录见 [桌面工程说明](README.md)。
 
@@ -24,7 +24,7 @@ Tauri v2、React、TypeScript 和 Vite 的 Windows 发行版使用一个宿主�
 
 ### 本次六页打磨复验
 
-同一发行构建在 1440×900、1024×768 和 900×720 下，分别以日间、夜间主题打开 01–06 与设置，共 42 张正式窗口截图。控制台错误、破图、横向溢出和可视控件遮挡检查均为零。[发行窗口回执](<D:/FormloomEngine/formloom-desktop-ui-polish-20261128/release-window/audit.json>) · [日间六页](<D:/FormloomEngine/formloom-desktop-ui-polish-20261128/release-window/desktop-overview.jpg>) · [夜间六页](<D:/FormloomEngine/formloom-desktop-ui-polish-20261128/release-window/desktop-overview-dark.jpg>)
+同一发行构建在 1440×900、1024×768 和 900×720 下，分别以日间、夜间主题打开 01–06 与设置，共 42 张正式窗口截图。控制台错误、破图、横向溢出和可视控件遮挡检查均为零（发行窗口回执与日夜六页截图归档于同批次 `release-window/` 目录）。
 
 | 页面 | 复核结果 |
 | --- | --- |
@@ -35,7 +35,7 @@ Tauri v2、React、TypeScript 和 Vite 的 Windows 发行版使用一个宿主�
 | 05 导出 | 1440px 窗口下预览卡宽 280px，缩略图高 171px，色点 16px。历史列出车面、层数、归档状态和清单的本机文件时间。正式窗口已点击打开目录，独立读取 Windows 资源管理器核对实际所在路径；专项另验了历史 ZIP 下载。内存直写置灰。 |
 | 06 编辑 | 网格吸附、对称中轴采用轻量激活态，保存导出作为唯一主按钮。正式窗口由 04 进入编辑并显示刚生成的原生图层。 |
 
-窗口冒烟还复验了队列插队、移出与中止。发布目录 EXE 已实测启动动画跳过、320ms 弹簧跨布局重测、点击位置 400ms 主题扩散、180ms 队列抽屉和减少动态效果。启动脚本在服务入口或桌面 EXE 缺失时给出中文路径并以状态码 1 退出。[动效回执](<D:/FormloomEngine/formloom-desktop-ui-polish-20261128/release-motion/audit.json>) · [启动预检](<D:/FormloomEngine/formloom-desktop-ui-polish-20261128/startup-preflight.json>)
+窗口冒烟还复验了队列插队、移出与中止。发布目录 EXE 已实测启动动画跳过、320ms 弹簧跨布局重测、点击位置 400ms 主题扩散、180ms 队列抽屉和减少动态效果。启动脚本在服务入口或桌面 EXE 缺失时给出中文路径并以状态码 1 退出（动效回执与启动预检归档于同批次 `release-motion/audit.json` 与 `startup-preflight.json`）。
 
 ### 首版全链与界面基线
 
@@ -43,9 +43,9 @@ Tauri v2、React、TypeScript 和 Vite 的 Windows 发行版使用一个宿主�
 
 首版发行 EXE 在 1440×900、1024×768 和 900×720 各完成七个视图，共 21 张截图。真实窗口中从顶栏将第二个等待项移至队首，移出两项并中止运行项，三个状态均经服务确认。第 2 节另有自然完成任务的实包回读。
 
-[正式窗口回执与队列结果](<D:/FormloomEngine/formloom-desktop-ui-check-20261128/release-window/audit.json>) · [六页截图](<D:/FormloomEngine/formloom-desktop-ui-check-20261128/release-window/desktop-overview.jpg>)
+首版正式窗口回执、队列结果与六页截图归档于同批次 `release-window/` 目录。
 
-在发布目录的 EXE 中重播并点击跳过点阵启动动画。导航滑块处于 320ms 弹簧过渡时触发布局重测，窗口保留了同一个运行中的动画。主题圆形扩散从实际点击点出发，持续 400ms，缓动为 ease-out。队列抽屉过渡为 180ms，系统开启减少动态效果后，主题立即切换。[正式发行包动效回执](<D:/FormloomEngine/formloom-desktop-ui-check-20261128/release-motion/audit.json>)
+在发布目录的 EXE 中重播并点击跳过点阵启动动画。导航滑块处于 320ms 弹簧过渡时触发布局重测，窗口保留了同一个运行中的动画。主题圆形扩散从实际点击点出发，持续 400ms，缓动为 ease-out。队列抽屉过渡为 180ms，系统开启减少动态效果后，主题立即切换（动效回执归档于同批次 `release-motion/audit.json`）。
 
 ## 4. 测试中发现和修复
 
@@ -61,16 +61,16 @@ Tauri v2、React、TypeScript 和 Vite 的 Windows 发行版使用一个宿主�
 ## 6. 启动与复跑
 
 ```powershell
-& 'D:/GPT工作流/FH6/Formloom/desktop/Start-Desktop.ps1'
+.\Start-Desktop.ps1
 ```
 
 全链函数级复跑见[宿主说明](host-acceptance/HOST.md)。用新的专用目录执行 `python acceptance/prepare-ui-data.py <归档根> <新数据根>`，再执行 `node acceptance/ui-smoke.mjs <新数据根> <新回执目录> --queue-check --open-folder-check`。此项真实提交并中止测试任务、打开归档目录。加 `--motion-only` 单独复验动效；`python acceptance/window-overview.py <通过验收的截图目录>` 生成日夜六页总览。
 
 ## 7. 证据索引
 
-- [车库、车壳、实验室与跨窗回放](<D:/DSH工作流/FH6/_vinyl_gen/out/formloom-desktop-20261128/studio-split-02/receipt.json>)
-- [真实色卡、字标与合组](<D:/FormloomEngine/desktop-art-marks-20261128-03/report.json>) · [3000 / 3001 边界及小屏](<D:/FormloomEngine/desktop-art-marks-extra-20261128-02/report.json>) · [底影重读](<D:/FormloomEngine/desktop-backing-color-20261128-01/report.json>)
-- [05 / 06 操作、导出和冲突复验](<D:/FormloomEngine/desktop-editor-delivery-ui-release/verification.json>)
+- 车库、车壳、实验室与跨窗回放：`studio-split-02/receipt.json`
+- 真实色卡、字标与合组 / 3000 & 3001 边界及小屏 / 底影重读：对应批次验收报告 `report.json`
+- 05 / 06 操作、导出和冲突复验：`verification.json`
 
 ## 8. 验收范围
 

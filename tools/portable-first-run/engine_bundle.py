@@ -17,7 +17,7 @@ from release_inventory import (
 HERE = Path(__file__).resolve().parent
 H2_CATALOG = "3b8f67bf5ccabda901b47d81f5aecf2250e6a82af40e8f8aa9e492b212a5bf0c"
 SERVICE = "service/unified/service/"
-H2_OVERLAYS = ("service.py", "probe_vulkan.py", "probe_mark_vulkan.py", "marks_vulkan_api.py")
+H2_OVERLAYS = ("service.py", "editor.py", "probe_vulkan.py", "probe_mark_vulkan.py", "marks_vulkan_api.py")
 PROFILE = "engine-profile.json"
 
 
@@ -67,7 +67,8 @@ def add_vulkan(starter, manifest, identity, standard, h2_app, staging, runtime, 
     # Reuse exactly the desktop, tool and common model installers from this release.
     # H2's module_c.py, editor, portrait workers and native code are profile-specific.
     for name in ("Formloom.exe", "release-identity.json", HELPER, "使用说明.txt", "THIRD-PARTY-NOTICES.txt",
-                 SERVICE + "gpu_platform.py", SERVICE + "app_updater.py"):
+                 SERVICE + "gpu_platform.py", SERVICE + "app_updater.py",
+                 SERVICE + "unified_runtime.py", SERVICE + "vinyl_library.py", SERVICE + "fp_export.py"):
         files[name] = standard[name]
     for mod in ("ai-models", "prereq-webview2"):
         wanted = {n: rec for n, (_, rec) in standard.items() if classify_relpath(n) == mod}
@@ -75,7 +76,8 @@ def add_vulkan(starter, manifest, identity, standard, h2_app, staging, runtime, 
         if wanted != actual:
             raise ValueError(f"H2 cannot share a different {mod} archive")
     backend = HERE.parents[1] / "backend"
-    for name in ("service.py", "module_c.py", "app_updater.py", "gpu_platform.py"):
+    for name in ("service.py", "module_c.py", "editor.py", "fp_export.py",
+                 "app_updater.py", "gpu_platform.py", "unified_runtime.py", "vinyl_library.py"):
         if standard[SERVICE + name][1]["sha256"] != sha256_file(backend / name):
             raise ValueError(f"Re-stage the standard engine with the current {name}")
     for name in H2_OVERLAYS:

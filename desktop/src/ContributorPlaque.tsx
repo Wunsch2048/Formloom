@@ -366,7 +366,7 @@ export function ContributorPlaqueModal({ open, onClose }: ContributorPlaqueModal
                             className="fl-plaque-pager is-btn"
                             tabIndex={isFlipped ? 0 : -1}
                             onClick={nextQuote}
-                            title="切换下一句原话"
+                            data-tooltip="切换下一句原话"
                           >
                             {active + 1}/{total} · 下一句
                           </button>
@@ -377,7 +377,7 @@ export function ContributorPlaqueModal({ open, onClose }: ContributorPlaqueModal
                       <blockquote className="fl-plaque-quote">
                         {item.quotes[active]}
                       </blockquote>
-                      <div className="fl-plaque-author" title={item.author}>—— {item.author}</div>
+                      <div className="fl-plaque-author" data-tooltip={item.author}>—— {item.author}</div>
                       {isSeamKeeper && (
                         <span className="fl-seam-note" aria-hidden="true">本卡不担保 · 要验，去跑一遍</span>
                       )}

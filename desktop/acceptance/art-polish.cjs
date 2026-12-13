@@ -7,7 +7,7 @@ const { spawn } = require('node:child_process'),
 const { chromium } = require('playwright')
 const root = path.resolve(__dirname, '..'),
   out = path.resolve(process.argv[2]),
-  seed = 'D:/FormloomEngine/desktop-art-marks-20261128-03'
+  seed = process.env.FORMLOOM_SEED || path.resolve(root, 'acceptance', 'fixtures', 'art-marks-seed')
 async function main() {
   await fs.mkdir(out)
   const data = path.join(out, 'data')
@@ -19,7 +19,7 @@ async function main() {
       '-ExecutionPolicy',
       'Bypass',
       '-File',
-      'D:/FormloomEngine/Formloom-Unified-20261128/Start-Formloom.ps1',
+      process.env.FORMLOOM_SERVICE_SCRIPT || path.resolve(root, '..', 'service', 'Start-Formloom.ps1'),
       '-Port',
       '0',
       '-DataDirectory',

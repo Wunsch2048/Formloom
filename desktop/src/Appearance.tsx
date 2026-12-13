@@ -134,7 +134,7 @@ export function AppearancePanel({ ordinal, value, onSave }: {
       {readError ? <div role="alert" className="appearance-note">{readError} <button type="button" className="btn-secondary" onClick={() => setRetry(n => n + 1)}>重试</button></div>
         : !catalog ? <span className="section-meta" role="status">正在读取改件…</span>
         : !hasAnyOptions ? <span className="section-meta">当前车型暂无可选改件</span> : null}
-      {!!bodyOptions.length && <label className="appearance-field"><span title={bodyLabel}>{bodyLabel}</span>
+      {!!bodyOptions.length && <label className="appearance-field"><span data-tooltip={bodyLabel}>{bodyLabel}</span>
         <SelectMenu value={body ?? 'stock'} aria-label={bodyLabel} disabled={saving}
           onValueChange={raw => configure(raw === 'stock' ? null : Number(raw), upgrades)}>
           <Choice value="stock" title={stockBodyName}>{stockBodyName}</Choice>
@@ -146,7 +146,7 @@ export function AppearancePanel({ ordinal, value, onSave }: {
         const defaultOption = slot.options.find(option => option.default && fits(option, choices) &&
           (option.name_source === 'game_exact' || (option.name_source === 'game_category' && option.text_key?.startsWith('Upgrades.'))))
         const defaultName = defaultOption?.label || (body === null ? '原厂' : '套件默认')
-        return <label key={slot.part_type} className="appearance-field"><span title={slot.label}>{slot.label}</span>
+        return <label key={slot.part_type} className="appearance-field"><span data-tooltip={slot.label}>{slot.label}</span>
           <SelectMenu aria-label={slot.label} value={upgrades[slot.part_type] ?? 'default'} disabled={saving}
             onValueChange={raw => {
               const next = { ...upgrades }

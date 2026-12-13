@@ -827,9 +827,9 @@ function Projects({ resume }: { resume: () => void }) {
                         </button>
                       </form>
                     ) : (
-                      <strong className="fl-proj-title" title={title}>{title}</strong>
+                      <strong className="fl-proj-title" data-tooltip={title}>{title}</strong>
                     )}
-                    <span className="fl-proj-sub" title={isVeh ? p.vehicle?.model : '通用二维立绘'}>
+                    <span className="fl-proj-sub" data-tooltip={isVeh ? p.vehicle?.model : '通用二维立绘'}>
                       {isVeh ? (p.vehicle?.model || '3D 车壳') : '二维立绘'}
                     </span>
                     <div className="fl-proj-foot">
@@ -1325,6 +1325,7 @@ export default function App() {
   }, [requestCloseWindow])
   const railRef = useRef<HTMLElement>(null),
     railThumbRef = useRef<HTMLSpanElement>(null),
+    railAccentRef = useRef<HTMLSpanElement>(null),
     railHoverRef = useRef<HTMLSpanElement>(null),
     railPlaced = useRef(false),
     railLastPage = useRef<string>('')
@@ -1343,14 +1344,17 @@ export default function App() {
   }, [])
   useLayoutEffect(() => {
     const rail = railRef.current,
-      thumb = railThumbRef.current
+      thumb = railThumbRef.current,
+      accent = railAccentRef.current
     if (!rail || !thumb) return
     let stretchTimer: ReturnType<typeof setTimeout>,
+      accentTimer: ReturnType<typeof setTimeout>,
       alive = true
     const measure = (animate: boolean) => {
       const btn = rail.querySelector<HTMLButtonElement>('button[data-rail-page="true"].active')
       if (!btn || !railOpen || !rail.offsetWidth) {
         thumb.style.opacity = '0'
+        if (accent) accent.style.opacity = '0'
         railPlaced.current = false
         return
       }
@@ -1359,20 +1363,33 @@ export default function App() {
       const x = Math.round(bb.left - rb.left),
         y = Math.round(bb.top - rb.top)
       const shouldAnimate = animate && railPlaced.current
-      if (!shouldAnimate) thumb.style.transition = 'none'
+      if (!shouldAnimate) {
+        thumb.style.transition = 'none'
+        if (accent) accent.style.transition = 'none'
+      }
       thumb.style.opacity = '1'
+      if (accent) accent.style.opacity = '1'
       if (shouldAnimate) {
         thumb.style.transform = `translate3d(${x}px, ${y}px, 0) scaleY(1.12) scaleX(0.92)`
         clearTimeout(stretchTimer)
         stretchTimer = setTimeout(() => {
           if (alive && thumb) thumb.style.transform = `translate3d(${x}px, ${y}px, 0)`
         }, 125)
+        if (accent) {
+          accent.style.transform = `translate3d(0px, ${y + 10}px, 0) scaleY(1.28)`
+          clearTimeout(accentTimer)
+          accentTimer = setTimeout(() => {
+            if (alive && accent) accent.style.transform = `translate3d(0px, ${y + 10}px, 0)`
+          }, 165)
+        }
       } else {
         thumb.style.transform = `translate3d(${x}px, ${y}px, 0)`
+        if (accent) accent.style.transform = `translate3d(0px, ${y + 10}px, 0)`
       }
       if (!shouldAnimate) {
         void thumb.offsetHeight
         thumb.style.transition = ''
+        if (accent) accent.style.transition = ''
       }
       railPlaced.current = true
     }
@@ -1385,8 +1402,9 @@ export default function App() {
       alive = false
       ro.disconnect()
       clearTimeout(stretchTimer)
+      clearTimeout(accentTimer)
     }
-  }, [page, railOpen])
+  }, [page, railOpen, settings.workspaceMode, settings.simpleMode])
 
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo>({ state: 'idle' })
   const [markSelection, setMarkSelection] = useState<{ id: string; scope: string } | null>(null)
@@ -1607,12 +1625,17 @@ export default function App() {
     })
     return () => { alive = false }
   }, [app.applyInstallMode])
+  const workspaceMode = settings.workspaceMode ?? (settings.simpleMode ? 'minimal' : 'full')
   useEffect(() => {
-    if (!settings.simpleMode) return
-    if (page !== '03' && page !== '05' && page !== 'projects' && page !== 'settings') {
+    if (workspaceMode === 'full') return
+    if (workspaceMode === 'handdraw') {
+      if (page !== '06' && page !== 'library' && page !== 'settings') go('06')
+      return
+    }
+    if (page !== '03' && page !== '04' && page !== '05' && page !== 'library' && page !== 'projects' && page !== 'settings') {
       go('03')
     }
-  }, [settings.simpleMode, page, go])
+  }, [workspaceMode, page, go])
   useEffect(() => {
     void saveHostTheme(settings.theme).catch(() => {})
     try { sessionStorage.setItem('formloom.window-theme', settings.theme) } catch {}
@@ -1730,13 +1753,22 @@ export default function App() {
   }, [page, project, notify, app.saveWorkspace, app.projectSwitchStatus, app.editorWorkspace?.dirty])
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
-      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== 's') return
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.key.toLowerCase() !== 's') return
+      if (event.shiftKey) {
+        if (page === '06') {
+          event.preventDefault()
+          if (!event.repeat && !document.querySelector('[aria-modal=true], dialog[open]')) {
+            window.dispatchEvent(new CustomEvent('formloom:editor-export'))
+          }
+        }
+        return
+      }
       event.preventDefault()
       if (!event.repeat && !document.querySelector('[aria-modal=true], dialog[open]')) void requestSave()
     }
     window.addEventListener('keydown', key, true)
     return () => window.removeEventListener('keydown', key, true)
-  }, [requestSave])
+  }, [requestSave, page])
   const save = async () => {
     if (!saveConfirm || saving) return
     setSaving(true)
@@ -1812,7 +1844,7 @@ export default function App() {
           />
 
           <div className="top-actions">
-            {!settings.simpleMode && (
+            {workspaceMode === 'full' && (
               <button
                 className={'car-badge' + (project?.vehicle?.ordinal ? '' : ' planar')}
                 data-tooltip={project?.vehicle?.ordinal ? '切换车型' : '点击绑定 3D 车壳'}
@@ -1921,10 +1953,13 @@ export default function App() {
           >
             <span ref={railHoverRef} className="fl-rail-hover-pill" aria-hidden="true" />
             <span ref={railThumbRef} className="fl-rail-thumb" aria-hidden="true" />
+            <span ref={railAccentRef} className="fl-rail-accent" aria-hidden="true" />
             <div className="fl-rail-group">
-              {(settings.simpleMode
-                ? pages.filter(([id]) => id === '03' || id === '05')
-                : pages.slice(0, 5)
+              {(workspaceMode === 'handdraw'
+                ? pages.filter(([id]) => id === '06' || id === 'library')
+                : workspaceMode === 'minimal'
+                  ? pages.filter(([id]) => id === '03' || id === '04' || id === '05')
+                  : pages.slice(0, 5)
               ).map(([id, label]) => (
                 <button
                   key={id}
@@ -1945,11 +1980,14 @@ export default function App() {
                 </button>
               ))}
             </div>
-            {!settings.simpleMode && (
+            {workspaceMode !== 'handdraw' && (
               <>
                 <div className="fl-rail-sep" role="separator" />
                 <div className="fl-rail-group">
-                  {pages.slice(5).map(([id, label]) => (
+                  {(workspaceMode === 'minimal'
+                    ? pages.filter(([id]) => id === 'library')
+                    : pages.slice(5)
+                  ).map(([id, label]) => (
                     <button
                       key={id}
                       type="button"
@@ -1981,18 +2019,20 @@ export default function App() {
                   </svg>
                 </button>
               )}
-              <button
-                type="button"
-                data-rail-page="true"
-                className={'fl-rail-btn' + (page === 'projects' ? ' active' : '')}
-                aria-label="工程列表"
-                data-tooltip="工程列表"
-                aria-current={page === 'projects' ? 'page' : undefined}
-                onPointerEnter={(e) => moveRailHover(e.currentTarget)}
-                onClick={() => go('projects')}
-              >
-                <Icon name="folder" size={17} />
-              </button>
+              {workspaceMode !== 'handdraw' && (
+                <button
+                  type="button"
+                  data-rail-page="true"
+                  className={'fl-rail-btn' + (page === 'projects' ? ' active' : '')}
+                  aria-label="工程列表"
+                  data-tooltip="工程列表"
+                  aria-current={page === 'projects' ? 'page' : undefined}
+                  onPointerEnter={(e) => moveRailHover(e.currentTarget)}
+                  onClick={() => go('projects')}
+                >
+                  <Icon name="folder" size={17} />
+                </button>
+              )}
               <div
                 className="fl-quick-start-anchor is-rail"
                 onMouseEnter={openQuickStart}
@@ -2034,7 +2074,15 @@ export default function App() {
                 aria-label="设置"
                 data-tooltip="设置"
                 onPointerEnter={(e) => moveRailHover(e.currentTarget)}
-                onClick={() => go(page === 'settings' ? previous.current : 'settings')}
+                onClick={() => {
+                  if (page === 'settings') {
+                    if (!go(previous.current)) {
+                      go(workspaceMode === 'handdraw' ? '06' : workspaceMode === 'minimal' ? '03' : '01')
+                    }
+                  } else {
+                    go('settings')
+                  }
+                }}
               >
                 <Icon name="settings" size={17} />
               </button>
@@ -2051,7 +2099,7 @@ export default function App() {
                 </div>}
               </aside>
             )}
-            {caps && !portrait.ready && !gpuNoticeDismissed && (
+            {caps && !portrait.ready && !gpuNoticeDismissed && workspaceMode !== 'handdraw' && (
               <aside className="fl-gpu-notice" role="status">
                 <span><strong>03 立绘生图不可用</strong>　{stripLeadingPortraitNotice(portrait.warning)}</span>
                 <button type="button" className="btn-secondary" onClick={() => setGpuNoticeDismissed(true)}>收起</button>

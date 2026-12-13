@@ -491,15 +491,15 @@ export function RollingNumber({
               <span key={chars.length - idx} className="fl-odo-col">
                 <span className="fl-odo-reel" style={{ transform: `translate3d(0, -${digit * 10}%, 0)` }}>
                   {DIGIT_REEL.map((d) => (
-                    <span key={d} className="fl-odo-digit">{d}</span>
+                    <span key={d} className={d === ch ? 'fl-odo-digit is-current' : 'fl-odo-digit'}><i>{d}</i></span>
                   ))}
                 </span>
               </span>
             )
           }
-          return <span key={`sep-${idx}`} className="fl-odo-sep">{ch}</span>
+          return <span key={`sep-${idx}`} className="fl-odo-sep"><i>{ch}</i></span>
         })}
-        {suffix && <span className="fl-odo-sep">{suffix}</span>}
+        {suffix && <span className="fl-odo-sep"><i>{suffix}</i></span>}
       </span>
     </span>
   )

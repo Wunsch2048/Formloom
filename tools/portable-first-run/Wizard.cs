@@ -809,7 +809,7 @@ namespace Formloom.Portable
         readonly bool canChooseData;
         bool migrateSetupData;
         string originalData;
-        readonly PillButton browse, secondary, modeFull, modeMinimal;
+        readonly PillButton browse, secondary, modeFull, modeMinimal, modeHanddraw;
         readonly bool canChooseMode, showEngines;
         readonly PillButton cudaChoice, vulkanChoice;
         readonly Label engineCaption, engineHint;
@@ -857,13 +857,15 @@ namespace Formloom.Portable
             browse = new PillButton(dark, Program.IsUpgrade ? "更改位置…" : "选择文件夹…");
             secondary = new PillButton(dark, "退出");
             modeFull = new PillButton(dark, "完整工作站（全部模块）");
-            modeMinimal = new PillButton(dark, "极简模式（仅生图导出 · 省 339 MiB）");
+            modeMinimal = new PillButton(dark, "极简模式（生图·图标·贴图库）");
+            modeHanddraw = new PillButton(dark, "纯手绘（仅编辑器·贴图库）");
             canChooseMode = Program.CanChooseInstallMode();
             showEngines = installer.HasEngineChoices && !Program.IsUpgrade;
             if (showEngines)
             {
-                modeFull.Text = "完整工作站（含 AI 抠图模型）";
-                modeMinimal.Text = "极简模式（仅生图与导出）";
+                modeFull.Text = "完整工作站（含 AI 抠图）";
+                modeMinimal.Text = "极简模式（生图·图标·库）";
+                modeHanddraw.Text = "纯手绘（编辑器·贴图库）";
             }
             primary = new FuseProgressButton(dark);
 
@@ -1027,25 +1029,31 @@ namespace Formloom.Portable
             if (canChooseMode)
             {
                 Add(layout, LabelFor("安装模式", 9F, true), 26);
-                var modeRow = new PageLayout { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
-                modeRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 46));
-                modeRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 54));
+                var modeRow = new PageLayout { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, Margin = Padding.Empty };
+                modeRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 34));
+                modeRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33));
+                modeRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33));
                 modeRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
                 string initialMode = Program.SelectedInstallMode ?? Program.InstallMode(Program.DataRoot());
-                modeFull.Font = new Font("Microsoft YaHei UI", 9F);
+                modeFull.Font = new Font("Microsoft YaHei UI", 8.5F);
                 modeFull.Dock = DockStyle.Fill;
-                modeFull.Margin = new Padding(0, 1, 8, 1);
-                modeFull.Selected = initialMode != "minimal";
-                modeMinimal.Font = new Font("Microsoft YaHei UI", 9F);
+                modeFull.Margin = new Padding(0, 1, 6, 1);
+                modeFull.Selected = initialMode != "minimal" && initialMode != "handdraw";
+                modeMinimal.Font = new Font("Microsoft YaHei UI", 8.5F);
                 modeMinimal.Dock = DockStyle.Fill;
-                modeMinimal.Margin = new Padding(0, 1, 0, 1);
+                modeMinimal.Margin = new Padding(0, 1, 6, 1);
                 modeMinimal.Selected = initialMode == "minimal";
+                modeHanddraw.Font = new Font("Microsoft YaHei UI", 8.5F);
+                modeHanddraw.Dock = DockStyle.Fill;
+                modeHanddraw.Margin = new Padding(0, 1, 0, 1);
+                modeHanddraw.Selected = initialMode == "handdraw";
                 modeFull.Click += async delegate
                 {
                     if (transfer != null || switchingUpgrade || modeFull.Selected) return;
                     Program.SelectedInstallMode = "full";
                     modeFull.Selected = true;
                     modeMinimal.Selected = false;
+                    modeHanddraw.Selected = false;
                     await Inspect();
                 };
                 modeMinimal.Click += async delegate
@@ -1054,10 +1062,21 @@ namespace Formloom.Portable
                     Program.SelectedInstallMode = "minimal";
                     modeFull.Selected = false;
                     modeMinimal.Selected = true;
+                    modeHanddraw.Selected = false;
+                    await Inspect();
+                };
+                modeHanddraw.Click += async delegate
+                {
+                    if (transfer != null || switchingUpgrade || modeHanddraw.Selected) return;
+                    Program.SelectedInstallMode = "handdraw";
+                    modeFull.Selected = false;
+                    modeMinimal.Selected = false;
+                    modeHanddraw.Selected = true;
                     await Inspect();
                 };
                 modeRow.Controls.Add(modeFull, 0, 0);
                 modeRow.Controls.Add(modeMinimal, 1, 0);
+                modeRow.Controls.Add(modeHanddraw, 2, 0);
                 Add(layout, modeRow, 42);
             }
 
@@ -1438,7 +1457,7 @@ namespace Formloom.Portable
                         switchingUpgrade = true;
                         RefreshEngines();
                         browse.Enabled = target.Enabled = chooseData.Enabled = primary.Enabled = secondary.Enabled = false;
-                        if (canChooseMode) modeFull.Enabled = modeMinimal.Enabled = false;
+                        if (canChooseMode) modeFull.Enabled = modeMinimal.Enabled = modeHanddraw.Enabled = false;
                         try
                         {
                             if (changed)
@@ -1467,7 +1486,7 @@ namespace Formloom.Portable
                             RefreshEngines();
                             browse.Enabled = target.Enabled = primary.Enabled = secondary.Enabled = true;
                             chooseData.Enabled = canChooseData;
-                            if (canChooseMode) modeFull.Enabled = modeMinimal.Enabled = true;
+                            if (canChooseMode) modeFull.Enabled = modeMinimal.Enabled = modeHanddraw.Enabled = true;
                         }
                     }
                     Close();

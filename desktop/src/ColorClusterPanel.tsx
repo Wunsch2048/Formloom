@@ -251,7 +251,7 @@ export function ColorClusterPanel({
                     </button>
                     <button
                       type="button"
-                      className="btn-primary"
+                      className="btn-primary btn-compact"
                       disabled={!dirty || disabled}
                       onClick={() => {
                         onApplyShift(current.paths, dH, dS, dL)

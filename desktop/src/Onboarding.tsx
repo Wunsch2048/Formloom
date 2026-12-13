@@ -39,7 +39,9 @@ export function Onboarding({
   const { caps, settings, setSettings, notify, go } = useApp()
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1)
   const [handoffDone, setHandoffDone] = useState(false)
-  const [simpleChoice, setSimpleChoice] = useState<boolean>(() => Boolean(settings.simpleMode))
+  const [modeChoice, setModeChoice] = useState<'full' | 'minimal' | 'handdraw'>(() =>
+    settings.workspaceMode ?? (settings.simpleMode ? 'minimal' : 'full'),
+  )
   const [termsBusy, setTermsBusy] = useState(false)
   const [sources, setSources] = useState<Data[]>([])
   const [checkingEnv, setCheckingEnv] = useState(false)
@@ -48,7 +50,8 @@ export function Onboarding({
   useEffect(() => {
     let alive = true
     void fetchAiModelsStatus().then((st) => {
-      if (alive && st?.mode === 'minimal') setSimpleChoice(true)
+      if (!alive || !st) return
+      if (st.mode === 'minimal' || st.mode === 'handdraw') setModeChoice(st.mode)
     })
     return () => { alive = false }
   }, [])
@@ -364,20 +367,35 @@ export function Onboarding({
           <section className="fl-onboard-card is-wide">
             <div className="fl-onboard-card-head">
               <span className="fl-onboard-badge">STEP 04 · 准备就绪</span>
-              <h2>{simpleChoice ? '两步完成生图与写入' : '五步完成一张痛车贴图'}</h2>
+              <h2>
+                {modeChoice === 'handdraw'
+                  ? '专注手绘与贴图库管理'
+                  : modeChoice === 'minimal'
+                    ? '轻量完成生图、图标与写入'
+                    : '五步完成一张痛车贴图'}
+              </h2>
               <p>
-                {simpleChoice
-                  ? '当前已启用极简模式，只保留核心生图与导出写入；随时可在「设置」切回完整工作站。'
-                  : '左侧导航栏随时可切换步骤，也可以跳过选车直接制作通用贴纸；随时可在「设置」切换极简模式。'}
+                {modeChoice === 'handdraw'
+                  ? '当前已启用纯手绘模式，仅保留离线编辑器与贴图库；随时可在「设置」切换完整工作站。'
+                  : modeChoice === 'minimal'
+                    ? '当前已启用极简模式，保留立绘生图、车标字标、打包导出与贴图库；随时可在「设置」切回完整工作站。'
+                    : '左侧导航栏随时可切换步骤，也可以跳过选车直接制作通用贴纸；随时可在「设置」切换极简或纯手绘模式。'}
               </p>
             </div>
-            <div className={'fl-onboard-flow' + (simpleChoice ? ' is-simple' : '')}>
-              {(simpleChoice
+            <div className={'fl-onboard-flow' + (modeChoice !== 'full' ? ' is-simple' : '')}>
+              {(modeChoice === 'handdraw'
                 ? [
-                    { num: '03', title: '立绘生图', desc: '直接拖入图片，本地拟合高精度矢量图层' },
-                    { num: '05', title: '写入游戏', desc: '一键打包导出或安全写入 FH6 本地存档' },
+                    { num: '06', title: '离线编辑器', desc: '全量游戏原生图元、参考底图临摹与历史快照' },
+                    { num: '库', title: '贴图库', desc: '统一管理游戏内外贴图分组并一键同步回存档' },
                   ]
-                : WORKFLOW_STEPS
+                : modeChoice === 'minimal'
+                  ? [
+                      { num: '03', title: '立绘生图', desc: '直接拖入图片，本地拟合高精度矢量图层' },
+                      { num: '04', title: '车标字标', desc: '快速生成高清车标、文字贴纸并自动入库' },
+                      { num: '05', title: '写入游戏', desc: '一键打包导出或安全写入 FH6 本地存档' },
+                      { num: '库', title: '贴图库', desc: '统一管理、备份与批量整理游戏内外贴图' },
+                    ]
+                  : WORKFLOW_STEPS
               ).map((item) => (
                 <div key={item.num} className="fl-onboard-flow-item">
                   <span className="fl-onboard-flow-num">{item.num}</span>
@@ -394,8 +412,11 @@ export function Onboarding({
                 type="button"
                 className="fl-onboard-cta is-sm"
                 onClick={() => {
-                  if (simpleChoice) {
-                    setSettings({ simpleMode: true, startPage: '03' })
+                  if (modeChoice === 'handdraw') {
+                    setSettings({ workspaceMode: 'handdraw', startPage: '06' })
+                    go('06')
+                  } else if (modeChoice === 'minimal') {
+                    setSettings({ workspaceMode: 'minimal', startPage: '03' })
                     go('03')
                   }
                   onFinish()

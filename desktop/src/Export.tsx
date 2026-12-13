@@ -5,7 +5,7 @@ import { api, bytes, blobUrl, openExportFolder, readExportBundle, saveFile, sele
 import { persist, recall, useApp } from './store'
 import { Switch } from './ui'
 import { CountUp, onSpotlightMove, triggerClickSpark } from './motion/MotionPrimitives'
-import { asBase64, faceNames, fileName, prepareExport } from './deliveryPack'
+import { asBase64, deriveGameGroupName, faceNames, fileName, prepareExport, trimUtf16Units } from './deliveryPack'
 import type { Card } from './deliveryPack'
 import { EXPORT_FORMAT_LABELS, saveFormattedBundle, useExportFormat } from './exportFormat'
 import { openDocument, validName } from './editorModel'
@@ -227,6 +227,7 @@ export function Delivery() {
   useModalFocus(removalDialog, pendingRemoval !== null, () => setPendingRemoval(null))
   const [merge, setMerge] = useState(false),
     [name, setName] = useState('Formloom'),
+    [cardNames, setCardNames] = useState<Record<string, string>>({}),
     [excluded, setExcluded] = useState<Set<string>>(new Set())
   const [exportFormat, setExportFormat] = useExportFormat()
   const [pre, setPre] = useState<Data | null>(null),
@@ -336,6 +337,8 @@ export function Delivery() {
   }, [project?.id, project?.revision, page, stamp])
   useEffect(() => {
     setExcluded(new Set())
+    setCardNames({})
+    setName(trimUtf16Units(project?.name || '', 11) || 'Formloom')
     setPendingRemoval(null)
     setRecent('')
     setSurfaceNote('')
@@ -394,16 +397,89 @@ export function Delivery() {
   const selected = cards.filter((c) => !excluded.has(c.id) && !c.blocked),
     layers = selected.reduce((a, c) => a + c.layers, 0),
     tooMany = merge && layers > settings.safeLimit
+  const autoCardNames = useMemo(() => {
+    const out: Record<string, string> = {}
+    const used = new Set<string>()
+    selected.forEach((card, idx) => {
+      let candidate = deriveGameGroupName(name, card, idx, selected.length)
+      if (used.has(candidate.toLowerCase())) {
+        let n = 2
+        while (n < 100) {
+          const tag = '-' + String(n)
+          const head = trimUtf16Units(candidate, Math.max(1, 11 - tag.length))
+          const next = head + tag
+          if (!used.has(next.toLowerCase())) {
+            candidate = next
+            break
+          }
+          n += 1
+        }
+      }
+      used.add(candidate.toLowerCase())
+      out[card.id] = candidate
+    })
+    return out
+  }, [selected, name])
+  const resolvedGameNames = useMemo(() => {
+    const out: Record<string, string> = {}
+    if (merge) return out
+    if (selected.length === 1) {
+      out[selected[0].id] = name.trim()
+      return out
+    }
+    for (const card of selected) {
+      const hasCustom = Object.prototype.hasOwnProperty.call(cardNames, card.id)
+      out[card.id] = (hasCustom ? cardNames[card.id] : autoCardNames[card.id] ?? '').trim()
+    }
+    return out
+  }, [merge, selected, name, cardNames, autoCardNames])
+  const { duplicateGameNames, gameNameProblem } = useMemo(() => {
+    const dups = new Set<string>()
+    if (merge) {
+      return {
+        duplicateGameNames: dups,
+        gameNameProblem: !validName(name.trim()) ? '游戏内图组名称须为 1–11 个字符' : '',
+      }
+    }
+    const seen = new Map<string, string>()
+    let firstProblem = ''
+    for (const card of selected) {
+      const val = resolvedGameNames[card.id] ?? ''
+      if (!validName(val)) {
+        if (!firstProblem) {
+          firstProblem = selected.length === 1
+            ? `直写游戏名称须为 1–11 个字符（当前 ${val.length}/11）`
+            : `「${card.label}」的游戏内名称须为 1–11 个字符`
+        }
+        continue
+      }
+      const low = val.toLowerCase()
+      if (seen.has(low)) {
+        dups.add(low)
+        if (!firstProblem) firstProblem = `存在重复的游戏内名称「${val}」，请区分后再写入`
+      } else {
+        seen.set(low, card.label)
+      }
+    }
+    return { duplicateGameNames: dups, gameNameProblem: firstProblem }
+  }, [merge, name, selected, resolvedGameNames])
   const nameOK =
     !merge
-      ? !!name.trim() && !/[\x00-\x1F]/.test(name)
-      : validName(name)
+      ? (selected.length >= 2 || !!name.trim()) && !/[\x00-\x1F]/.test(name)
+      : validName(name.trim())
   const enabled =
     !loading &&
     !busy &&
     selected.length > 0 &&
     !tooMany &&
     nameOK &&
+    (!merge || layers >= 3)
+  const writeEnabled =
+    !loading &&
+    !busy &&
+    selected.length > 0 &&
+    !tooMany &&
+    !gameNameProblem &&
     (!merge || layers >= 3)
   const run = async (fn: () => Promise<void>, refreshHistory = false) => {
     if (working.current) return
@@ -430,15 +506,19 @@ export function Delivery() {
   const exportNow = () =>
     void run(async () => {
       if (!enabled) return
-      const ticket = await selectDeliveryDestination(fileName(name) + (exportFormat === 'zip' ? '.zip' : ''))
+      const exportStem = !merge && selected.length === 1 && resolvedGameNames[selected[0].id]
+        ? resolvedGameNames[selected[0].id]
+        : (name.trim() || 'Formloom')
+      const ticket = await selectDeliveryDestination(fileName(exportStem) + (exportFormat === 'zip' ? '.zip' : ''))
       if (ticket == null) return
       const output = await prepareExport(
         selected,
         project,
         merge,
-        name,
+        exportStem,
         settings.safeLimit,
         next => { if (activeContext.current === context) setProject(next) },
+        resolvedGameNames,
       )
       const saved = await saveFormattedBundle(output.name, output.zip, exportFormat, false, ticket)
       if (saved.path && activeContext.current === context) {
@@ -450,7 +530,7 @@ export function Delivery() {
       }
     }, true)
   const writeNow = () => void run(async () => {
-    if (!enabled) return
+    if (!writeEnabled) return
     setLastWrite(undefined)
     setDuplicateWriteAlert(null)
     const selectedAccount = targetAccount
@@ -466,14 +546,26 @@ export function Delivery() {
     if (garage.selected && garage.selected !== selectedAccount && approvedPair !== garage.selected + '/' + selectedAccount)
       throw Error('写入账号与 01 读取的账号不同，请核对后确认')
     if (activeContext.current !== context) throw Error('目标已变化，请重新核对')
-    const output = await prepareExport(selected, project, merge, name, settings.safeLimit, next => {
-      if (activeContext.current === context) setProject(next)
-    })
+    const writeBaseName = merge ? name.trim() : (name.trim() || 'Formloom')
+    const output = await prepareExport(
+      selected,
+      project,
+      merge,
+      writeBaseName,
+      settings.safeLimit,
+      next => { if (activeContext.current === context) setProject(next) },
+      resolvedGameNames,
+    )
     if (activeContext.current !== context) throw Error('目标已变化，本次未写入')
     if (output.zip.byteLength > 64 * 1024 * 1024) throw Error('图组包超过 64 MB，请分批写入')
-    const result = await api<{ groups: WrittenGroup[] }>('/vinyl-library/write-selected', {
-      account: selectedAccount, data_base64: asBase64(output.zip),
-    })
+    const payload: Data = {
+      account: selectedAccount,
+      data_base64: asBase64(output.zip),
+    }
+    if (!merge && Object.keys(output.nameOverrides).length > 0) {
+      payload.name_overrides = output.nameOverrides
+    }
+    const result = await api<{ groups: WrittenGroup[] }>('/vinyl-library/write-selected', payload)
     if (activeContext.current !== context) return
     if (!result.groups?.length) throw Error('写入未返回任何图组，请核对游戏存档')
     const added = result.groups.filter(group => group.status === 'written').length
@@ -536,6 +628,11 @@ export function Delivery() {
             <div className="fl-receipt-body">
               <strong>{writeReceipt.summary}</strong>
               <span className="section-meta">{writeReceipt.time}{writeReceipt.detail ? '，' + writeReceipt.detail : ''}</span>
+              {writeReceipt.tone === 'ok' && project?.vehicle?.ordinal && (
+                <span className="section-meta">
+                  3D 车壳图组在游戏内对应车面加载后保持 (0, 0) 即可自动对齐；如需自由旋转，可在游戏内解组并重新成组以居中锚点。
+                </span>
+              )}
             </div>
             <button type="button" className="btn-secondary fl-receipt-close" onClick={() => setLastWrite(prev => prev && { ...prev, dismissed: true })}>我知道了</button>
           </div>
@@ -667,19 +764,78 @@ export function Delivery() {
               )}
         </div>
         <div className="ctrl-card">
-          <label className="ctrl-label" htmlFor="flExportName">
-            {merge ? '容器名称' : '文件名前缀'}
-          </label>
+          <div className="fl-exp-name-head">
+            <label className="ctrl-label" htmlFor="flExportName">
+              {merge || selected.length <= 1 ? '游戏内图组名称' : '游戏内名称前缀'}
+            </label>
+            {(merge || selected.length <= 1) && (
+              <span className={'dot-num section-meta' + (!validName(name.trim()) ? ' fl-ed-danger' : '')}>
+                {name.trim().length} / 11
+              </span>
+            )}
+          </div>
           <input
             className="text-input"
             id="flExportName"
             value={name}
+            placeholder={merge || selected.length <= 1 ? '输入游戏内显示的图组名称（1–11 字符）' : '输入统一前缀，自动派生各面不重名'}
             onChange={(e) => setName(e.target.value)}
-            aria-invalid={!nameOK}
+            aria-invalid={merge || selected.length <= 1 ? !validName(name.trim()) : !nameOK}
           />
-          {merge && (
-            <span className={'section-meta ' + (!nameOK ? 'fl-ed-danger' : '')}>
-              {name.length} / 11
+          <span className="section-meta">
+            {merge || selected.length <= 1
+              ? '直写游戏后会在贴图库中显示此名称（同步用作导出文件名）'
+              : `已按前缀为 ${selected.length} 项派生游戏内名称，可点击下方单独修改`}
+          </span>
+          {!merge && selected.length >= 2 && (
+            <div className="fl-exp-name-list" aria-label="各项写入游戏内名称">
+              {selected.map((card) => {
+                const autoVal = autoCardNames[card.id] ?? ''
+                const hasCustom = Object.prototype.hasOwnProperty.call(cardNames, card.id)
+                const rawVal = hasCustom ? cardNames[card.id] : autoVal
+                const trimmed = rawVal.trim()
+                const itemValid = validName(trimmed)
+                const isDup = !!trimmed && duplicateGameNames.has(trimmed.toLowerCase())
+                return (
+                  <div key={card.id} className="fl-exp-name-row">
+                    <span className="fl-exp-name-tag" data-tooltip={card.label}>{card.label}</span>
+                    <input
+                      className="text-input fl-exp-name-input"
+                      aria-label={card.label + ' 游戏内名称'}
+                      value={rawVal}
+                      maxLength={24}
+                      aria-invalid={!itemValid || isDup}
+                      onChange={(e) => {
+                        const val = e.target.value
+                        setCardNames((prev) => ({ ...prev, [card.id]: val }))
+                      }}
+                    />
+                    <span className={'dot-num fl-exp-name-count' + (!itemValid || isDup ? ' fl-ed-danger' : '')}>
+                      {trimmed.length}/11
+                    </span>
+                    {hasCustom && (
+                      <button
+                        type="button"
+                        className="fl-exp-name-reset"
+                        aria-label={'恢复 ' + card.label + ' 自动命名'}
+                        data-tooltip="恢复按前缀自动命名"
+                        onClick={() => setCardNames((prev) => {
+                          const next = { ...prev }
+                          delete next[card.id]
+                          return next
+                        })}
+                      >
+                        ↺
+                      </button>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          )}
+          {gameNameProblem && selected.length > 0 && (
+            <span className="section-meta fl-ed-danger" role="alert">
+              {gameNameProblem}
             </span>
           )}
         </div>
@@ -755,7 +911,7 @@ export function Delivery() {
           <button
             type="button"
             className="btn-primary rb-glare-hover"
-            disabled={!enabled || !target || checkingAccounts || Boolean(pair && approvedPair !== pair)}
+            disabled={!writeEnabled || !target || checkingAccounts || Boolean(pair && approvedPair !== pair)}
             onClick={(e) => {
               triggerClickSpark(e)
               writeNow()
@@ -767,6 +923,7 @@ export function Delivery() {
           <div className="fl-exp-file-row">
             <SelectMenu aria-label="导出文件格式" value={exportFormat} disabled={busy} onValueChange={setExportFormat}>
               <Choice value="json">{EXPORT_FORMAT_LABELS.json.menu}</Choice>
+              <Choice value="fp_json">{EXPORT_FORMAT_LABELS.fp_json.menu}</Choice>
               <Choice value="svg">{EXPORT_FORMAT_LABELS.svg.menu}</Choice>
               <Choice value="zip">{EXPORT_FORMAT_LABELS.zip.menu}</Choice>
             </SelectMenu>
@@ -774,6 +931,11 @@ export function Delivery() {
               {EXPORT_FORMAT_LABELS[exportFormat].button}
             </button>
           </div>
+          {exportFormat === 'fp_json' && (
+            <span className="section-meta">
+              拖入 FH4 / FH5 原版 forza-painter.exe 即可导入（请先在游戏内解组占位模板）
+            </span>
+          )}
         </div>
       </aside>
       {page === '05' && duplicateWriteAlert && createPortal(

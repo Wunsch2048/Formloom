@@ -1,4 +1,6 @@
-.fl-select{display:inline-flex;align-items:center;justify-content:space-between;gap:9px;min-width:0;max-width:100%;padding:5px 10px;border:1px solid var(--border);border-radius:var(--r-pill);background:var(--surface-solid);text-align:left}
+.fl-select{display:inline-flex;align-items:center;justify-content:space-between;gap:8px;min-width:0;max-width:100%;height:32px;min-height:32px;padding:0 12px;border:1px solid var(--border-strong);border-radius:var(--r-pill);background:var(--surface-solid);font-size:12px;line-height:1;text-align:left;transition:background-color 160ms ease,border-color 160ms ease}
+.fl-select:hover:not(:disabled){background:var(--surface-hover)}
+.fl-select.fl-select-compact{height:28px;min-height:28px;padding:0 10px}
 .fl-select span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.fl-select svg{flex:none}.fl-select:focus-visible,.fl-check:focus-visible,.fl-info:focus-visible{outline:2px solid var(--text-1);outline-offset:2px}
 .fl-select-list{position:fixed;z-index:9500;background:var(--surface-solid);border:1px solid var(--border-strong);border-radius:12px;box-shadow:var(--shadow-float)}
 .fl-select-list{padding:4px;overflow:auto;overscroll-behavior:contain;isolation:isolate}

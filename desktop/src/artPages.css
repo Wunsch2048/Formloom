@@ -58,11 +58,20 @@
 .fl-effects .fl-apply {
   align-self: flex-end;
 }
-.fl-matte .btn-secondary,
-.fl-effects .btn-secondary,
-.fl-palette .btn-secondary {
-  padding: 4px 10px;
-  font-size: 11px;
+.fl-matte :is(.btn-primary, .btn-secondary),
+.fl-effects :is(.btn-primary, .btn-secondary),
+.fl-palette :is(.btn-primary, .btn-secondary) {
+  height: 28px;
+  min-height: 28px;
+  padding: 0 11px;
+  font-size: 12px;
+}
+.fl-matte .fl-select,
+.fl-effects .fl-select,
+.fl-palette .fl-select {
+  height: 28px;
+  min-height: 28px;
+  padding: 0 10px;
 }
 .fl-matte .slider-row {
   flex: 1;
@@ -351,13 +360,20 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 3px 8px;
+  height: 24px;
+  padding: 0 8px;
   border-radius: 999px;
   background: color-mix(in srgb, var(--surface-solid, #161719) 86%, transparent);
   border: 1px solid var(--border);
   backdrop-filter: blur(8px);
   font-size: 11px;
+  line-height: 1;
   color: var(--text-1);
+}
+.fl-mark-zoom-pill > span {
+  display: inline-block;
+  line-height: 1;
+  text-box: trim-both cap alphabetic;
 }
 .fl-mark-zoom-pill button {
   padding: 0 2px;

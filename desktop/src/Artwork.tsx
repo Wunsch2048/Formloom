@@ -1714,9 +1714,23 @@ export function Artwork() {
                       </span>
                       <span className="art-slot-foot">
                         <strong>{f.label}</strong>
-                        <span className="section-meta dot-num">
-                          {row?.asset_id ? `预算 ${row.budget} 层` : '点击导入'}
-                        </span>
+                        {(() => {
+                          if (!row?.asset_id) {
+                            return <span className="section-meta dot-num">点击导入</span>
+                          }
+                          const markLayers = (row.marks || []).reduce((sum: number, m: Data) => sum + Number(m.layers || 0), 0)
+                          const occ = Number(row.occupied_layers || 0)
+                          const used = markLayers + occ
+                          const limit = faceLimit(f.value)
+                          const tip = used > 0
+                            ? `本面物理上限 ${limit} 层；${[markLayers > 0 ? `已挂载贴图 ${markLayers} 层` : '', occ > 0 ? `已有图层 ${occ} 层` : ''].filter(Boolean).join('、')}，剩余可用 ${Math.max(0, limit - used)} 层。可在 03 或 05 中移除多余贴图。`
+                            : undefined
+                          return (
+                            <span className="section-meta dot-num" data-tooltip={tip}>
+                              {used > 0 ? `预算 ${row.budget} 层 · 已占 ${used}` : `预算 ${row.budget} 层`}
+                            </span>
+                          )
+                        })()}
                       </span>
                     </button>
                     {hasArt && (

@@ -1496,7 +1496,24 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
           </div>
           {!!face.marks?.length && <ul className="studio-added-marks" aria-label="当前车面贴图">
             {face.marks.map((mark: Data) => <li key={mark.id}>
-              <span>{mark.name}</span><span>{mark.layers} 层</span>
+              <span>{mark.name}</span>
+              <span className="studio-added-mark-right">
+                <span className="dot-num">{mark.layers} 层</span>
+                <button
+                  type="button"
+                  className="studio-added-mark-del"
+                  disabled={busy || runningJob}
+                  aria-label={`移除车面贴图 ${mark.name || ''}`}
+                  data-tooltip="从此车面移除并释放预算"
+                  onClick={() => void operation(async () => {
+                    if (!project) return
+                    await mutateProject(`/projects/${project.id}/faces/${side}/marks/${encodeURIComponent(mark.id)}/remove`, {})
+                    notify(`已移除车面贴图「${mark.name || '贴图'}」，释放 ${mark.layers || 0} 层预算`)
+                  })}
+                >
+                  ×
+                </button>
+              </span>
             </li>)}
           </ul>}
         </div>
@@ -2261,9 +2278,19 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                   <label className="ctrl-label" htmlFor="studio-budget">
                     {hasShell ? '车漆层数预算' : '贴纸层数预算'}
                   </label>
-                  <span className="section-meta dot-num" id="studio-budget-limit">
-                    上限 {max} / {faceLimit(side)}
-                  </span>
+                  {(() => {
+                    const markLayers = pre.mark_layers ?? (face.marks || []).reduce((sum: number, mark: Data) => sum + Number(mark.layers || 0), 0)
+                    const occ = Number(face.occupied_layers || 0)
+                    const used = markLayers + occ
+                    const tip = used > 0
+                      ? `本面物理上限 ${faceLimit(side)} 层；${[markLayers > 0 ? `已挂载贴图 ${markLayers} 层` : '', occ > 0 ? `已有图层 ${occ} 层` : ''].filter(Boolean).join('、')}。移除多余贴图后即可恢复剩余预算。`
+                      : undefined
+                    return (
+                      <span className="section-meta dot-num" id="studio-budget-limit" data-tooltip={tip}>
+                        上限 {max} / {faceLimit(side)}{used > 0 ? `（已占 ${used} 层）` : ''}
+                      </span>
+                    )
+                  })()}
                 </div>
                 <input
                   id="studio-budget"

@@ -1,5 +1,7 @@
 import { droppedImage, useImageDrop } from './imageDrop'
 import { Check, Choice, Info, Range, SelectMenu, SliderReset } from './controls'
+import { fileName } from './deliveryPack'
+import { validName } from './editorModel'
 import { EXPORT_FORMAT_LABELS, saveFormattedBundle, useExportFormat } from './exportFormat'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
@@ -188,6 +190,7 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
   const scope = project?.id || ''
   const [chosen, choose] = useProjectState<string[]>(scope, [])
   const [pack, setPack] = useProjectState<DeliveryItem | null>(scope, null)
+  const [packName, setPackName] = useState('车标合包')
   useEffect(() => {
     if (queueSelection && queueSelection.scope === scope) {
       selectJob(queueSelection.id)
@@ -655,10 +658,12 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
   }
   async function combine(exportImmediately = false) {
     if (total > packLimit) throw Error(`合并后共 ${total} 层，超过单组 ${packLimit} 层上限`)
-    const r = await mergeMarks(packed, packLimit)
+    const cleanPackName = packName.trim()
+    if (!validName(cleanPackName)) throw Error('合包名称须为 1–11 个字符')
+    const r = await mergeMarks(packed, packLimit, cleanPackName)
     const item: DeliveryItem = {
       id: 'pack-' + r.document,
-      label: '车标合包',
+      label: cleanPackName,
       kind: 'pack',
       layers: r.count,
       project: scope,
@@ -668,7 +673,7 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
     addItem(item)
     setPack(item)
     if (exportImmediately && item.download) {
-      const saved = await saveFormattedBundle('FLmarks', await bytes(item.download), exportFormat)
+      const saved = await saveFormattedBundle(fileName(cleanPackName), await bytes(item.download), exportFormat)
       if (saved.path) app.notify(`已合并导出 ${packed.length} 个图标 · ${r.count} 层（${saved.filename}）`)
     } else {
       notify(`已合并 ${packed.length} 个图标（${r.count} 层）并加入导出列表`)
@@ -1146,7 +1151,7 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
               )}
               {deliver && (
                 <div className="fl-inline fl-readback-controls">
-                  <span role="status" className="fl-generated-status" title={archive.target?.label}>
+                  <span role="status" className="fl-generated-status" data-tooltip={archive.target?.label}>
                     <i aria-hidden="true"/>{receipt?.error || archive.error ? '未能入库' : receipt
                       ? receipt.existing ? '贴图库已有相同图组' : '已自动存入贴图库'
                       : archiveAccount ? '正在入库' : '图标已生成'}
@@ -1164,6 +1169,7 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                   )}
                   <SelectMenu aria-label="导出文件格式" value={exportFormat} disabled={busy} onValueChange={setExportFormat}>
                     <Choice value="json">{EXPORT_FORMAT_LABELS.json.menu}</Choice>
+                    <Choice value="fp_json">{EXPORT_FORMAT_LABELS.fp_json.menu}</Choice>
                     <Choice value="svg">{EXPORT_FORMAT_LABELS.svg.menu}</Choice>
                     <Choice value="zip">{EXPORT_FORMAT_LABELS.zip.menu}</Choice>
                   </SelectMenu>
@@ -1181,8 +1187,9 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                     onClick={(e) => {
                       triggerClickSpark(e)
                       void work(async () => {
+                        const baseLabel = (row?.uiLabel || row?.label || '').trim()
                         const saved = await saveFormattedBundle(
-                          'Formloom-' + selected!.id.slice(0, 6),
+                          fileName(baseLabel || ('Formloom-' + selected!.id.slice(0, 6))),
                           await bytes(row!.export_url),
                           exportFormat,
                         )
@@ -1291,7 +1298,7 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                       defaultOpen={playback.running}
                       steps={steps}
                     />
-                    {reason && <span className="section-meta" title={reason}>{reason}</span>}
+                    {reason && <span className="section-meta" data-tooltip={reason}>{reason}</span>}
                   </>
                 )
               })()}
@@ -1417,8 +1424,7 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                       <>
                         <button
                           type="button"
-                          className="btn-secondary"
-                          style={{ padding: '2px 7px', minHeight: 22, fontSize: 11 }}
+                          className="btn-secondary btn-mini"
                           disabled={busy}
                           onClick={() => {
                             const allIds = candidateList.map((c) => c.id)
@@ -1429,8 +1435,7 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                         </button>
                         <button
                           type="button"
-                          className="btn-secondary"
-                          style={{ padding: '2px 7px', minHeight: 22, fontSize: 11 }}
+                          className="btn-secondary btn-mini"
                           disabled={busy}
                           onClick={() => {
                             const allIds = candidateList.map((c) => c.id)
@@ -1444,8 +1449,7 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                     {(chosen.length > 0 || stagedCandidates.length > 0) && (
                       <button
                         type="button"
-                        className="btn-secondary"
-                        style={{ padding: '2px 7px', minHeight: 22, fontSize: 11 }}
+                        className="btn-secondary btn-mini"
                         disabled={busy}
                         onClick={() => { choose([]); setStagedCandidates([]); setPack(null) }}
                       >
@@ -1491,16 +1495,32 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                 {total > packLimit && (
                   <span className="section-meta fl-ed-danger">当前选中 {total} 层，已超过 {packLimit} 层上限，请取消部分勾选项</span>
                 )}
+                <div className="fl-exp-name-row">
+                  <span className="fl-exp-name-tag">合包名称</span>
+                  <input
+                    className="text-input fl-exp-name-input"
+                    aria-label="合包名称"
+                    value={packName}
+                    maxLength={24}
+                    placeholder="写入游戏内显示的名称（1–11 字符）"
+                    aria-invalid={!validName(packName.trim())}
+                    onChange={(e) => setPackName(e.target.value)}
+                  />
+                  <span className={'dot-num fl-exp-name-count' + (!validName(packName.trim()) ? ' fl-ed-danger' : '')}>
+                    {packName.trim().length}/11
+                  </span>
+                </div>
                 <div className="fl-exp-file-row">
                   <SelectMenu aria-label="合包导出格式" value={exportFormat} disabled={busy} onValueChange={setExportFormat}>
                     <Choice value="json">{EXPORT_FORMAT_LABELS.json.menu}</Choice>
+                    <Choice value="fp_json">{EXPORT_FORMAT_LABELS.fp_json.menu}</Choice>
                     <Choice value="svg">{EXPORT_FORMAT_LABELS.svg.menu}</Choice>
                     <Choice value="zip">{EXPORT_FORMAT_LABELS.zip.menu}</Choice>
                   </SelectMenu>
                   <button
                     className="btn-primary"
                     disabled={
-                      busy || !packed.length || total > packLimit
+                      busy || !packed.length || total > packLimit || !validName(packName.trim())
                     }
                     onClick={(e) => {
                       triggerClickSpark(e)
@@ -1513,7 +1533,7 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                 <button
                   className="btn-secondary"
                   disabled={
-                    busy || !packed.length || total > packLimit
+                    busy || !packed.length || total > packLimit || !validName(packName.trim())
                   }
                   onClick={() => work(() => combine(false))}
                 >

@@ -8,7 +8,7 @@ const { createInterface } = require('node:readline'),
 const root = path.resolve(__dirname, '..'),
   out = path.resolve(process.argv[2]),
   data = path.join(out, 'data'),
-  fixture = 'D:/FormloomEngine/fu-final-28'
+  fixture = process.env.FORMLOOM_FIXTURE || path.resolve(root, 'acceptance', 'fixtures', 'backing-seed')
 const relocate = String.raw`
 import sys,sqlite3,json,pathlib,shutil
 src,dst=map(pathlib.Path,sys.argv[1:]); dst.mkdir()
@@ -39,7 +39,7 @@ async function main() {
       '-ExecutionPolicy',
       'Bypass',
       '-File',
-      'D:/FormloomEngine/Formloom-Unified-20261128/Start-Formloom.ps1',
+      process.env.FORMLOOM_SERVICE_SCRIPT || path.resolve(root, '..', 'service', 'Start-Formloom.ps1'),
       '-Port',
       '0',
       '-DataDirectory',

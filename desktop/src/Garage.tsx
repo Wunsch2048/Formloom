@@ -883,7 +883,7 @@ export function Garage() {
           </button>
 
           {player && player.accounts?.length > 1 && (
-            <div className="m01-account-slot" title={playerName || '选择游戏账号'}>
+            <div className="m01-account-slot" data-tooltip={playerName || '选择游戏账号'}>
               <SelectMenu className="text-input"
                 aria-label="本机游戏账号" value={playerAccount} disabled={playerSyncing}
                 onValueChange={value => void syncPlayerGarage(value)}>

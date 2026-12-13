@@ -1,5 +1,5 @@
 import { version as appVersion } from '../package.json'
-import release from '../../docs/release-1.11.0.json'
+import release from '../../docs/release-1.12.0.json'
 import { Choice, Info, Range, SelectMenu, SliderReset } from './controls'
 import { DiagnosticButton } from './DiagnosticButton'
 import { ContributorPlaqueModal } from './ContributorPlaque'
@@ -8,7 +8,7 @@ import { StorageSettings } from './StorageSettings'
 import { useState, useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { installedEngine, markRoutes, portraitDevice } from './computeCapabilities'
-import { fullStartupPages, minimalStartupPages, useApp } from './store'
+import { fullStartupPages, handdrawStartupPages, minimalStartupPages, resolveWorkspaceMode, useApp } from './store'
 import { api, changeDeliveryLocation, clearWorkingCopyEditor, pickDirectory, pickFile, setPgsRoot, workingCopyEditor } from './api'
 import { Seg, Switch } from './ui'
 import type { Settings, ThemeMode } from './types'
@@ -129,14 +129,37 @@ const CURRENT_RELEASE_NOTES = {
   date: release.date,
   summary: release.notes,
   sections: [
-    { title: '首次安装与运行环境', items: release.changelog.slice(0, 2) },
-    { title: '制作与保存', items: release.changelog.slice(2) },
+    { title: '跨代兼容与直写命名', items: release.changelog.slice(0, 2) },
+    { title: '贴图库、离线编辑与界面打磨', items: release.changelog.slice(2) },
   ],
 }
 
 const AFDIAN_URL = 'https://ifdian.net/a/Wunsch2048'
 
 const PREVIEW_NOTES: Record<number, typeof CURRENT_RELEASE_NOTES> = {
+  4: {
+    version: '1.12.0', date: '2026-12-13',
+    summary: '修复 1280×720 下 06 热栏遮挡缩放按钮、贴图库新建/改名文件夹卡片溢出与后端自定义命名键强校验，并补齐 v1.12.0 正式发版说明。',
+    sections: [
+      { title: '发版前复核闭环', items: ['06 离线编辑器热栏顶部对称预留 46px 禁区并提升顶角缩放胶囊层级，窄屏吸顶不再遮挡 100% 缩放按钮。', '后端 /vinyl-library/write-selected 验包后强制核对 name_overrides 路径键，未命中时整体返回 422；补齐贴图库文件夹表单高度适配、跨文件夹移动失败刷新与 docs/release-1.12.0.json。'] },
+    ],
+  },
+  3: {
+    version: '1.12.0', date: '2026-12-13',
+    summary: '支持直写游戏贴图存档时自定义游戏内显示名称（单选直填、多选前缀派生或逐项微调），并补齐 04 图标与合包命名。',
+    sections: [
+      { title: '05 直写游戏自定义命名', items: ['单选导出或直写游戏时，可直接填写 1–11 字符的游戏内图组名称，写入存档后在 FH6 贴图库内直接显示你的命名。', '多选不合并时支持填写统一前缀自动派生不重名（如「初音-左 / 初音-右」），并可展开逐项单独修改，写入前实时校验字数上限与重名冲突。'] },
+      { title: '04 车标字标与贴图库命名', items: ['04 自动入库同步把图标真实名称写入图组头，单图导出改用图标名，候选合包新增 1–11 字符「合包名称」输入框。'] },
+    ],
+  },
+  2: {
+    version: '1.12.0', date: '2026-12-13',
+    summary: '统一全端主次按钮与同行表单控件尺寸，消除各页面白色主按钮高矮、留白和字重不一致的问题。',
+    sections: [
+      { title: '全端按钮与表单对齐', items: ['统一 .btn-primary 与 .btn-secondary 的边框、高度（标准 32px / 紧凑 28px）、左右内边距与字重，切换选中态不再发生宽度抖动。', '拉齐同行下拉框（.fl-select）与单行输入框（.text-input）高度，清理 02 抠图工作台、设置页路径行、06 相对调色与快照弹窗、04 图标候选栏和 03 精修弹窗的局部尺寸混用。'] },
+      { title: '1.12.0 核心更新', items: ['支持 FH4 / FH5 Forza-Painter 兼容 JSON 双向导入与导出，贴图库层数读取、底部操作浮栏分区与 06 离线编辑器交互动效已全面对齐。'] },
+    ],
+  },
   20: CURRENT_RELEASE_NOTES,
   14: {
     version: '1.11.0', date: '2026-12-12',
@@ -231,8 +254,8 @@ export function Preferences({
       setModelsStatus(next)
       applyInstallMode(next.mode)
       await refreshModels()
-      notify(settings.simpleMode && settings.simpleModePreference === 'manual'
-        ? '本地 AI 抠图模型已补装，可在设置中退出极简模式'
+      notify(resolveWorkspaceMode(settings) !== 'full' && settings.simpleModePreference === 'manual'
+        ? '本地 AI 抠图模型已补装，可在设置中切回完整工作站使用 02 抠图配色'
         : '本地 AI 抠图模型已补装完成，02 抠图配色现已可用')
     } catch (err) {
       notify('补装本地 AI 模型失败：' + String(err))
@@ -524,23 +547,35 @@ export function Preferences({
             <Seg
               value={settings.startPage || '01'}
               onChange={(startPage) => setSettings({ startPage })}
-              options={settings.simpleMode ? minimalStartupPages : fullStartupPages}
+              options={
+                resolveWorkspaceMode(settings) === 'handdraw'
+                  ? handdrawStartupPages
+                  : resolveWorkspaceMode(settings) === 'minimal'
+                    ? minimalStartupPages
+                    : fullStartupPages
+              }
             />
           </div>
           <div className="toggle-row">
             <span className="ctrl-label fl-help-label">
-              极简模式
-              <Info text="开启后只保留「03 立绘生图」与「05 打包导出 / 写入游戏」，隐藏选车、抠图、车标、贴图库和离线编辑器；随时可切回完整工作站。" />
+              工作区模式
+              <Info text="完整工作站：显示全部 7 个模块；极简模式：保留 03 立绘生图、04 车标字标、05 打包导出与贴图库；纯手绘：仅保留 06 离线编辑器与贴图库，专注手绘与贴图管理。" />
             </span>
-            <Switch
-              label="极简模式"
-              checked={Boolean(settings.simpleMode)}
-              onChange={(next) => {
-                setSettings({ simpleMode: next, ...(next ? { startPage: '03' } : {}) })
-                if (!next && modelsStatus && modelsStatus.status !== 'installed') {
+            <Seg
+              value={resolveWorkspaceMode(settings)}
+              onChange={(mode) => {
+                const nextMode = mode as 'full' | 'minimal' | 'handdraw'
+                const nextStart = nextMode === 'handdraw' ? '06' : nextMode === 'minimal' ? '03' : undefined
+                setSettings({ workspaceMode: nextMode, ...(nextStart ? { startPage: nextStart } : {}) })
+                if (nextMode === 'full' && modelsStatus && modelsStatus.status !== 'installed') {
                   notify('已切回完整工作站；如需使用 02 抠图配色，可点击下方补装本地 AI 模型')
                 }
               }}
+              options={[
+                { value: 'full', label: '完整' },
+                { value: 'minimal', label: '极简' },
+                { value: 'handdraw', label: '纯手绘' },
+              ]}
             />
           </div>
           {modelsStatus && modelsStatus.status !== 'installed' && (
@@ -554,7 +589,7 @@ export function Preferences({
                 </div>
                 <button
                   type="button"
-                  className="btn-primary btn-compact"
+                  className="btn-primary"
                   disabled={modelsBusy}
                   onClick={() => void installOptionalModels()}
                 >
@@ -679,7 +714,7 @@ export function Preferences({
             <div className="fl-inline">
               <button
                 type="button"
-                className="btn-secondary btn-compact"
+                className="btn-secondary"
                 data-tooltip="查看当前已安装版本的更新亮点"
                 onClick={() => setNotesOpen(true)}
               >
@@ -687,7 +722,7 @@ export function Preferences({
               </button>
               <button
                 type="button"
-                className="btn-secondary btn-compact"
+                className="btn-secondary"
                 disabled={busy}
                 onClick={async () => {
                   setBusy(true)
@@ -783,7 +818,7 @@ export function Preferences({
             <div className="fl-sponsor-actions">
               <button
                 type="button"
-                className="btn-primary btn-compact"
+                className="btn-primary"
                 onClick={() => void openExternal(AFDIAN_URL)}
                 data-tooltip="在浏览器中打开爱发电主页"
               >
@@ -791,7 +826,7 @@ export function Preferences({
               </button>
               <button
                 type="button"
-                className="btn-secondary btn-compact"
+                className="btn-secondary"
                 onClick={async () => {
                   try {
                     await navigator.clipboard.writeText(AFDIAN_URL)
@@ -915,7 +950,7 @@ export function Preferences({
                   placeholder={placeholder}
                   readOnly
                   value={field === 'psPath' ? editorPath : field === 'pgsPath' ? nextPgs : settings[field]}
-                  title={field === 'pgsPath' ? nextPgs || '自动检测' : undefined}
+                  data-tooltip={field === 'pgsPath' ? nextPgs || '自动检测' : undefined}
                 />
                 <button
                   type="button"
@@ -951,16 +986,16 @@ export function Preferences({
                     迁移
                   </button>
                 )}
-                {field === 'deliveryPath' && settings.deliveryPath && <button type="button" className="btn-secondary btn-compact"
+                {field === 'deliveryPath' && settings.deliveryPath && <button type="button" className="btn-secondary"
                   disabled={busy || !deliveryReady} aria-label="恢复默认导出交付目录" onClick={() => void applyLocation({kind:'delivery', directory:''}, false)}>默认</button>}
-                {field === 'psPath' && editorPath && <button type="button" className="btn-secondary btn-compact"
+                {field === 'psPath' && editorPath && <button type="button" className="btn-secondary"
                   disabled={busy} aria-label="清除外部 Photoshop 路径" onClick={async () => {
                     try { await clearWorkingCopyEditor(); setEditorPath('') }
                     catch (e) { notify(String(e)) }
                   }}>清除</button>}
                 {field === 'pgsPath' && nextPgs && (
                   <button
-                    className="btn-secondary btn-compact"
+                    className="btn-secondary"
                     type="button"
                     onClick={() => void storePgs('')}
                   >
@@ -1030,7 +1065,7 @@ export function Preferences({
               {localLibLoc?.custom && (
                 <button
                   type="button"
-                  className="btn-secondary btn-compact"
+                  className="btn-secondary"
                   disabled={busy}
                   aria-label="恢复默认贴图本地库目录"
                   onClick={() => { setPathMessage(null); setPendingDir({kind:'library',directory:''}) }}

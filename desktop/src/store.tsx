@@ -22,6 +22,7 @@ import type {
   Settings,
   Side,
   StartPage,
+  WorkspaceMode,
 } from './types'
 export function recall<T>(key: string, fallback: T): T {
   try {
@@ -59,26 +60,52 @@ export const fullStartupPages: { value: StartPage; label: string }[] = [
   { value: '01', label: '选车' },
   { value: '02', label: '抠图' },
   { value: '03', label: '生图' },
+  { value: '04', label: '车标' },
   { value: 'library', label: '贴图库' },
+  { value: '06', label: '编辑器' },
 ]
-export const minimalStartupPages = fullStartupPages.filter(({ value }) => value === '03')
-export function pageAvailable(page: Page, simpleMode: boolean) {
-  return !simpleMode || page === '03' || page === '05' || page === 'projects' || page === 'settings'
+export const minimalStartupPages = fullStartupPages.filter(({ value }) => value === '03' || value === '04' || value === 'library')
+export const handdrawStartupPages = fullStartupPages.filter(({ value }) => value === '06' || value === 'library')
+export function resolveWorkspaceMode(s: Pick<Settings, 'workspaceMode' | 'simpleMode'>): WorkspaceMode {
+  if (s.workspaceMode === 'full' || s.workspaceMode === 'minimal' || s.workspaceMode === 'handdraw') {
+    return s.workspaceMode
+  }
+  return s.simpleMode ? 'minimal' : 'full'
+}
+export function pageAvailable(page: Page, modeOrSimple: WorkspaceMode | boolean) {
+  const mode: WorkspaceMode = typeof modeOrSimple === 'boolean' ? (modeOrSimple ? 'minimal' : 'full') : modeOrSimple
+  if (mode === 'handdraw') {
+    return page === '06' || page === 'library' || page === 'settings'
+  }
+  if (mode === 'minimal') {
+    return page === '03' || page === '04' || page === '05' || page === 'library' || page === 'projects' || page === 'settings'
+  }
+  return true
 }
 
-function normalizeStartupPage(startPage: unknown, simpleMode: boolean): StartPage {
-  const options = simpleMode ? minimalStartupPages : fullStartupPages
-  return options.find(({ value }) => value === startPage)?.value ?? (simpleMode ? '03' : '01')
+function normalizeStartupPage(startPage: unknown, modeOrSimple: WorkspaceMode | boolean): StartPage {
+  const mode: WorkspaceMode = typeof modeOrSimple === 'boolean' ? (modeOrSimple ? 'minimal' : 'full') : modeOrSimple
+  const options = mode === 'handdraw' ? handdrawStartupPages : mode === 'minimal' ? minimalStartupPages : fullStartupPages
+  const fallback: StartPage = mode === 'handdraw' ? '06' : mode === 'minimal' ? '03' : '01'
+  return options.find(({ value }) => value === startPage)?.value ?? fallback
 }
 
 function initialSettings(): Settings {
   const saved = recall<Partial<Settings>>('settings', {})
-  const installMode = (window as Window & { __FORMLOOM_INSTALL_MODE__?: string }).__FORMLOOM_INSTALL_MODE__
+  const rawInstall = (window as Window & { __FORMLOOM_INSTALL_MODE__?: string }).__FORMLOOM_INSTALL_MODE__
+  const installMode: WorkspaceMode = rawInstall === 'minimal' || rawInstall === 'handdraw' ? rawInstall : 'full'
+  const savedMode: WorkspaceMode | undefined =
+    saved.workspaceMode === 'full' || saved.workspaceMode === 'minimal' || saved.workspaceMode === 'handdraw'
+      ? saved.workspaceMode
+      : typeof saved.simpleMode === 'boolean'
+        ? (saved.simpleMode ? 'minimal' : 'full')
+        : undefined
   const simpleModePreference = saved.simpleModePreference ??
-    (typeof saved.simpleMode === 'boolean' && !(saved.simpleMode && installMode === 'minimal') ? 'manual' : 'automatic')
-  const simpleMode = simpleModePreference === 'manual' ? Boolean(saved.simpleMode) : installMode === 'minimal'
-  const result: Settings = { ...defaults, ...saved, simpleMode, simpleModePreference,
-    startPage: normalizeStartupPage(saved.startPage, simpleMode) }
+    (savedMode && !(savedMode === installMode && installMode !== 'full') ? 'manual' : 'automatic')
+  const workspaceMode: WorkspaceMode = simpleModePreference === 'manual' ? (savedMode ?? 'full') : installMode
+  const simpleMode = workspaceMode === 'minimal'
+  const result: Settings = { ...defaults, ...saved, simpleMode, workspaceMode, simpleModePreference,
+    startPage: normalizeStartupPage(saved.startPage, workspaceMode) }
   const mode = document.documentElement.dataset.themeMode
   if (mode === 'dark' || mode === 'light' || mode === 'system') result.theme = mode
   return result
@@ -120,18 +147,28 @@ function useAppState() {
   const setSettings = useCallback(
     (patch: Partial<Settings>) => writeSettings((previous) => {
       const next = { ...previous, ...patch }
-      if (typeof patch.simpleMode === 'boolean' && !patch.simpleModePreference) next.simpleModePreference = 'manual'
-      return { ...next, startPage: normalizeStartupPage(next.startPage, next.simpleMode) }
+      if (patch.workspaceMode) {
+        next.simpleMode = patch.workspaceMode === 'minimal'
+        if (!patch.simpleModePreference) next.simpleModePreference = 'manual'
+      } else if (typeof patch.simpleMode === 'boolean') {
+        next.workspaceMode = patch.simpleMode ? 'minimal' : 'full'
+        if (!patch.simpleModePreference) next.simpleModePreference = 'manual'
+      }
+      const mode = resolveWorkspaceMode(next)
+      next.workspaceMode = mode
+      next.simpleMode = mode === 'minimal'
+      return { ...next, startPage: normalizeStartupPage(next.startPage, mode) }
     }),
     [],
   )
   const applyInstallMode = useCallback((mode: string) => {
-    if (mode !== 'full' && mode !== 'minimal') return
+    if (mode !== 'full' && mode !== 'minimal' && mode !== 'handdraw') return
     writeSettings(previous => {
       if (previous.simpleModePreference === 'manual') return previous
+      const currentMode = resolveWorkspaceMode(previous)
+      if (currentMode === mode) return previous
       const simpleMode = mode === 'minimal'
-      if (previous.simpleMode === simpleMode) return previous
-      return { ...previous, simpleMode, startPage: normalizeStartupPage(previous.startPage, simpleMode) }
+      return { ...previous, workspaceMode: mode, simpleMode, startPage: normalizeStartupPage(previous.startPage, mode) }
     })
   }, [])
   // Make the native decision available before legacy child effects can query
@@ -139,14 +176,15 @@ function useAppState() {
   useLayoutEffect(() => persist('settings', settings), [settings])
   const [page, setPage] = useState<Page>(() => {
     const restored = recovery.page ?? restoreWorkspace.current?.page
-    if (restored && pageAvailable(restored, settings.simpleMode)) return restored
+    const mode = resolveWorkspaceMode(settings)
+    if (restored && pageAvailable(restored, mode)) return restored
     return settings.startPage
   })
   const [artworkCue, setArtworkCue] = useState(0)
   const cueArtwork = useCallback(() => setArtworkCue((n) => n + 1), [])
   const leaveArtwork = useRef<(() => void) | null>(null)
   const go = useCallback((next: Page) => {
-    if (!pageAvailable(next, settings.simpleMode)) return false
+    if (!pageAvailable(next, resolveWorkspaceMode(settings))) return false
     if (page === '02' && next !== '02') leaveArtwork.current?.()
     if (next !== page) {
       setRestoringPortrait(false)
@@ -156,7 +194,7 @@ function useAppState() {
     }
     setPage(next)
     return true
-  }, [page, settings.simpleMode])
+  }, [page, settings.simpleMode, settings.workspaceMode])
   const visibleMark = useRef('')
   const [upgradeDataTarget, setUpgradeDataTarget] = useState<string | null>(null)
   const upgradeTargetOffered = useRef(false)

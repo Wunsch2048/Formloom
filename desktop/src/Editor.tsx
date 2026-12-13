@@ -16,6 +16,14 @@ import { clamp, colorHex, ColorPanel, ContextMenu, EditorColorPicker, EditorDock
 import type { DropMode, EditorKeyBindings, EditorPicker, MenuAction, RGB, Tool } from './editorTools'
 import { ShapeBank, ShapePreview, shapeDragType } from './ShapeBank'
 import { getShapeZhName } from './shapeNamesZh'
+import {
+  clearDocSnapshots,
+  deleteDocSnapshot,
+  fingerprintLayers,
+  listDocSnapshots,
+  saveDocSnapshot,
+  type EditorSnapshot,
+} from './editorSnapshots'
 import { ColorClusterPanel, shiftRgbHsl } from './ColorClusterPanel'
 import type { Data } from './types'
 import {
@@ -105,7 +113,7 @@ const alignments = [
 ] as const
 const layerDragType = 'application/x-formloom-layer'
 type LayerHit = {path: Path; ordinal: number}
-type EditorMenu = {anchor:Point; kind:'canvas'|'layer'|'picking'; hits?:LayerHit[]; error?:string}
+type EditorMenu = {anchor:Point; kind:'canvas'|'layer'|'picking'|'pick_only'; hits?:LayerHit[]; error?:string}
 const TREE_ROW_HEIGHT = 38
 const TREE_OVERSCAN = 8
 const numericProps = ['x','y','sx','sy','rot','skew'] as const
@@ -236,6 +244,147 @@ export function Editor() {
     [rendering, setRendering] = useState(false)
   const [peek, setPeek] = useState(false)
   const [stickyPeek,setStickyPeek]=useState(false)
+  const [hideHandles, setHideHandles] = useState(false)
+  const [hotbarPos, setHotbarPos] = useState<{ x: number; y: number; orient: 'v' | 'h' }>(() => {
+    try {
+      const raw = localStorage.getItem('editor.hotbarPos')
+      if (raw) {
+        const p = JSON.parse(raw)
+        if (typeof p?.x === 'number' && typeof p?.y === 'number' && (p.orient === 'v' || p.orient === 'h')) {
+          return { x: clamp(p.x, 0, 1), y: clamp(p.y, 0, 1), orient: p.orient }
+        }
+      }
+      const legacyRaw = localStorage.getItem('editor.hotbarEdge')
+      const legacy = legacyRaw ? JSON.parse(legacyRaw) : 'left'
+      if (legacy === 'right') return { x: 1, y: 0.5, orient: 'v' }
+      if (legacy === 'top') return { x: 0.5, y: 0, orient: 'h' }
+      if (legacy === 'bottom') return { x: 0.5, y: 1, orient: 'h' }
+      return { x: 0, y: 0.5, orient: 'v' }
+    } catch {
+      return { x: 0, y: 0.5, orient: 'v' }
+    }
+  })
+  const hotbarEl = useRef<HTMLDivElement>(null)
+  const hotbarFlipFrom = useRef<{ rect: DOMRect; orient: 'v' | 'h' } | null>(null)
+  const [hotbarFloat, setHotbarFloat] = useState<{ x: number; y: number; orient: 'v' | 'h' } | null>(null)
+  type HotbarLanding = {
+    x: number
+    y: number
+    w: number
+    h: number
+    nx: number
+    ny: number
+    orient: 'v' | 'h'
+    snapped: boolean
+  }
+  const [hotbarLanding, setHotbarLanding] = useState<HotbarLanding | null>(null)
+  const hotbarDrag = useRef<{
+    sx: number
+    sy: number
+    ox: number
+    oy: number
+    shortSide: number
+    longSide: number
+    wrapLeft: number
+    wrapTop: number
+    wrapW: number
+    wrapH: number
+    orient: 'v' | 'h'
+    fx: number
+    fy: number
+    moved: boolean
+    landing: HotbarLanding | null
+  } | null>(null)
+  const computeHotbarLanding = (
+    fx: number,
+    fy: number,
+    orient: 'v' | 'h',
+    shortSide: number,
+    longSide: number,
+    wrapW: number,
+    wrapH: number,
+  ): HotbarLanding => {
+    const w = orient === 'h' ? longSide : shortSide
+    const h = orient === 'h' ? shortSide : longSide
+    const minX = 10
+    const minY = 46
+    const maxX = Math.max(minX, wrapW - w - 10)
+    const maxY = Math.max(minY, wrapH - h - 58)
+    const cx = clamp(fx, minX, maxX)
+    const cy = clamp(fy, minY, maxY)
+    const snapDist = 38
+    let landX = cx
+    let landY = cy
+    let snapped = false
+    if (orient === 'v') {
+      if (cx - minX <= snapDist) {
+        landX = minX
+        snapped = true
+      } else if (maxX - cx <= snapDist) {
+        landX = maxX
+        snapped = true
+      }
+    } else {
+      if (cy - minY <= snapDist) {
+        landY = minY
+        snapped = true
+      } else if (maxY - cy <= snapDist) {
+        landY = maxY
+        snapped = true
+      }
+    }
+    const availW = Math.max(1, maxX - minX)
+    const availH = Math.max(1, maxY - minY)
+    const nx = clamp((landX - minX) / availW, 0, 1)
+    const ny = clamp((landY - minY) / availH, 0, 1)
+    return { x: landX, y: landY, w, h, nx, ny, orient, snapped }
+  }
+  const commitHotbarPos = (next: { x: number; y: number; orient: 'v' | 'h' }) => {
+    const clean = { x: clamp(next.x, 0, 1), y: clamp(next.y, 0, 1), orient: next.orient }
+    setHotbarPos(clean)
+    persist('editor.hotbarPos', clean)
+  }
+  const activeHotbarOrient: 'v' | 'h' = hotbarFloat?.orient ?? hotbarPos.orient
+  const hotbarFloating = Boolean(hotbarFloat)
+  useLayoutEffect(() => {
+    if (!hotbarFlipFrom.current || !hotbarEl.current) return
+    const from = hotbarFlipFrom.current
+    hotbarFlipFrom.current = null
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
+    const el = hotbarEl.current
+    const to = el.getBoundingClientRect()
+    const dx = (from.rect.left + from.rect.width / 2) - (to.left + to.width / 2)
+    const dy = (from.rect.top + from.rect.height / 2) - (to.top + to.height / 2)
+    const turned = from.orient !== activeHotbarOrient
+    if (!turned && Math.hypot(dx, dy) < 1) return
+    el.getAnimations().forEach((a) => a.cancel())
+    if (turned) {
+      const startDeg = activeHotbarOrient === 'h' ? 90 : -90
+      el.animate(
+        [
+          { translate: `${dx}px ${dy}px`, rotate: `${startDeg}deg` },
+          { translate: '0px 0px', rotate: '0deg' },
+        ],
+        { duration: 280, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' },
+      )
+      el.querySelectorAll<HTMLElement>('.ed-hotbar-btn').forEach((btn) => {
+        btn.getAnimations().forEach((a) => a.cancel())
+        btn.animate(
+          [{ rotate: `${-startDeg}deg` }, { rotate: '0deg' }],
+          { duration: 280, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' },
+        )
+      })
+    } else {
+      el.animate(
+        [{ translate: `${dx}px ${dy}px` }, { translate: '0px 0px' }],
+        { duration: 240, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' },
+      )
+    }
+  }, [activeHotbarOrient, hotbarPos, hotbarFloating])
+  const [refFloatOpen, setRefFloatOpen] = useState(false)
+  const [refFloatAlpha, setRefFloatAlpha] = useState(100)
+  const [refFloatRect, setRefFloatRect] = useState({ x: 0, y: 0, w: 300, h: 240, placed: false })
+  const refFloatDrag = useRef<{ mode: 'move' | 'resize'; sx: number; sy: number; ox: number; oy: number; ow: number; oh: number } | null>(null)
   const [liveGeometry, setLiveGeometry] = useState(false)
   const [previewHold, setPreviewHold] = useState(false)
   const [opacityMode, setOpacityMode] = useState<'scale' | 'uniform'>('scale')
@@ -244,9 +393,10 @@ export function Editor() {
   const [colorPreview, setColorPreview] = useState<{ frame: Frame; hex: string } | null>(null)
   const [context,setContext]=useState<EditorMenu|null>(null)
   const [expandedHitList,setExpandedHitList]=useState(false)
-  const [flyout,setFlyout]=useState<'help'|'zoom'|null>(null)
+  const [flyout,setFlyout]=useState<'help'|'zoom'|'doc'|null>(null)
   const zoomButton=useRef<HTMLButtonElement>(null)
   const helpButton=useRef<HTMLButtonElement>(null)
+  const docMenuButton=useRef<HTMLButtonElement>(null)
   const pickerSequence=useRef(0)
   const screenSession=useRef(false)
   const layerTree = useRef<HTMLDivElement>(null)
@@ -258,6 +408,15 @@ export function Editor() {
   const [referenceReload, setReferenceReload] = useState(0)
   const [aspect, setAspect] = useState(false)
   const [tool,setTool]=useState<Tool>('select')
+  const [rightTab, setRightTab] = useState<'props' | 'shapes'>('shapes')
+  const selectedPathKey = model.selected?.join('.') || ''
+  useEffect(() => {
+    setRightTab(selectedPathKey ? 'props' : 'shapes')
+  }, [selectedPathKey])
+  useEffect(() => {
+    if (tool === 'draw' || tool === 'mask') setRightTab('shapes')
+    else if (tool === 'reference') setRightTab('props')
+  }, [tool])
   const [blankDismissed, setBlankDismissed] = useState(false)
   const [librarySync, setLibrarySync] = useState({overwrite: false, save_as: false})
   const [echoKey, setEchoKey] = useState('')
@@ -274,7 +433,7 @@ export function Editor() {
   const library = useLibraryTarget(publish, doc?.id || '', boundAccount)
   const saveAccount = library.target?.account
   const [folderList, setFolderList] = useState<{
-    account: string; folders: { id: string; name: string }[]; error?: string
+    account: string; folders: { id: string; name: string; parent_id?: string | null }[]; error?: string
   }>()
   const folderState = folderList?.account === saveAccount ? folderList : undefined
   const libraryFolders = folderState?.folders || []
@@ -283,11 +442,38 @@ export function Editor() {
   const libraryReady = !!saveAccount && !!folderState && !folderState.error
   useEffect(() => {
     const onSaveShortcut = () => {
-      if (doc && !busy) openDelivery()
+      const current = docRef.current
+      if (!current || busy || actionLock.current || liveGeometry || scrub.current) return
+      void perform(async () => {
+        const saved = await saveCurrent()
+        try {
+          const thumb = await makeSnapshotThumb()
+          const snapRes = await saveDocSnapshot({
+            docId: saved.id,
+            kind: 'manual',
+            thumb,
+            layerCount: countLayers(frame.current.layers),
+            fingerprint: fingerprintLayers(frame.current.layers),
+            layers: structuredClone(frame.current.layers),
+            reference: { ...referenceAsset.current, ...referencePose, opacity: refAlpha, visible: referenceVisible },
+          })
+          if (snapRes.items.length) setSnapshots(snapRes.items)
+        } catch {
+          // IndexedDB snapshot is best-effort; backend draft already saved
+        }
+        notify('已保存草稿与快照 · r' + saved.revision)
+      })
+    }
+    const onExportShortcut = () => {
+      if (docRef.current && !busy) openDelivery()
     }
     window.addEventListener('formloom:editor-save', onSaveShortcut)
-    return () => window.removeEventListener('formloom:editor-save', onSaveShortcut)
-  }, [doc, busy])
+    window.addEventListener('formloom:editor-export', onExportShortcut)
+    return () => {
+      window.removeEventListener('formloom:editor-save', onSaveShortcut)
+      window.removeEventListener('formloom:editor-export', onExportShortcut)
+    }
+  }, [busy, liveGeometry])
   useEffect(() => {
     setFolderList(undefined)
     setSaveFolderId('')
@@ -330,6 +516,10 @@ export function Editor() {
   const [spectrum,setSpectrum]=useState<string[]>([])
   const [pen,setPen]=useState<RGB>([255,255,255])
   const [recentColors,setRecentColors]=useState<string[]>(()=>recall('editor.colors',[]))
+  const [docColors,setDocColors]=useState<string[]>([])
+  const [snapshots,setSnapshots]=useState<EditorSnapshot[]>([])
+  const [snapshotsOpen,setSnapshotsOpen]=useState(false)
+  const [snapNote, setSnapNote] = useState('')
   const [replaceColor,setReplaceColor]=useState<string|null>(null)
   const [colorTolerance,setColorTolerance]=useState(0)
   const [pins,setPins]=useState<number[]>(()=>{
@@ -354,6 +544,8 @@ export function Editor() {
   const [rename,setRename]=useState<{path:Path;name:string}|null>(null)
   const [treeFilter,setTreeFilter]=useState<string|null>(null)
   const [filterMode,setFilterMode]=useState<LayerFilter>('all')
+  const [filterColor,setFilterColor]=useState<string|null>(null)
+  const [draggingTree,setDraggingTree]=useState(false)
   const [filterClosed,setFilterClosed]=useState<Set<string>>(new Set())
   const [focusMode,setFocusMode]=useState(false)
   const clickAnchor=useRef<Path|null>(null)
@@ -527,13 +719,14 @@ export function Editor() {
   const treeLayers = liveGeometry&&!sweeping ? stableLayers : model.layers
   const matchingLayers = flagSweep.current?.before.layers ?? treeLayers
   const needle=treeFilter?.trim().toLocaleLowerCase()??''
-  const hasFilter=!!needle||filterMode!=='all'
+  const hasFilter=!!needle||filterMode!=='all'||!!filterColor
   const treeRows=useMemo(()=>{
     const matches = new Set<string>()
     if(hasFilter)visitLayers(matchingLayers,(layer,path)=>{
       const match=filterMode==='all'||filterMode==='group'&&layer.type==='group'||
         filterMode==='mask'&&!!layer.is_mask||filterMode==='hidden'&&!!layer.hidden||filterMode==='locked'&&!!layer.locked
-      if(!match || !label(layer).toLocaleLowerCase().includes(needle))return
+      const colorOk=!filterColor||(layer.type!=='group'&&colorHex(layer.color).toLowerCase()===filterColor)
+      if(!match || !colorOk || (needle && !label(layer).toLocaleLowerCase().includes(needle)))return
       for(let i=1;i<=path.length;i++)matches.add(path.slice(0,i).join('.'))
     })
     const rows:{node:Layer;path:Path;key:string;closed:boolean}[]=[]
@@ -548,7 +741,7 @@ export function Editor() {
     }
     append(treeLayers,[])
     return rows
-  },[treeLayers,matchingLayers,hasFilter,filterMode,needle,fold,filterClosed])
+  },[treeLayers,matchingLayers,hasFilter,filterMode,filterColor,needle,fold,filterClosed])
   const treeStart=Math.min(Math.max(0,treeRows.length-1),Math.max(0,Math.floor(treeViewport.top/TREE_ROW_HEIGHT)-TREE_OVERSCAN))
   const treeEnd=Math.min(treeRows.length,Math.ceil((treeViewport.top+treeViewport.height)/TREE_ROW_HEIGHT)+TREE_OVERSCAN)
   const selectionPalette=useMemo(()=>!chosenPaths.length || leaf && chosenPaths.length===1 ? [] :
@@ -575,6 +768,75 @@ export function Editor() {
   }, [stableLayers, chosenPaths, n, leaf])
   useEffect(()=>{setReplaceColor(null)},[model.selected,model.extra])
   useEffect(()=>{persist('editor.colors',recentColors)},[recentColors])
+  useEffect(() => {
+    const id = doc?.id
+    if (!id) {
+      setDocColors([])
+      setSnapshots([])
+      return
+    }
+    setDocColors(recall<string[]>('editor.docColors.' + id, []))
+    let alive = true
+    void listDocSnapshots(id).then((rows) => { if (alive) setSnapshots(rows) })
+    return () => { alive = false }
+  }, [doc?.id])
+  const makeSnapshotThumb = async (): Promise<string | undefined> => {
+    const src = preview?.url
+    if (!src || !frame.current.layers.length) return undefined
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image()
+        el.onload = () => resolve(el)
+        el.onerror = reject
+        el.src = src
+      })
+      const size = 128
+      const c = document.createElement('canvas')
+      c.width = size
+      c.height = size
+      const ctx = c.getContext('2d')
+      if (!ctx) return undefined
+      const scale = Math.min(size / Math.max(1, img.naturalWidth), size / Math.max(1, img.naturalHeight))
+      const dw = img.naturalWidth * scale
+      const dh = img.naturalHeight * scale
+      ctx.drawImage(img, (size - dw) / 2, (size - dh) / 2, dw, dh)
+      return c.toDataURL('image/webp', 0.82)
+    } catch {
+      return undefined
+    }
+  }
+  const captureSnapshot = async (kind: 'auto' | 'manual', labelText?: string) => {
+    const currentDoc = docRef.current
+    if (!currentDoc?.id) return
+    const layers = frame.current.layers
+    if (kind === 'auto' && !layers.length) return
+    const thumb = await makeSnapshotThumb()
+    const cleanLabel = (labelText ?? '').trim().slice(0, 32) || undefined
+    const res = await saveDocSnapshot({
+      docId: currentDoc.id,
+      kind,
+      label: cleanLabel,
+      thumb,
+      layerCount: countLayers(layers),
+      fingerprint: fingerprintLayers(layers),
+      layers: structuredClone(layers),
+      reference: { ...referenceAsset.current, ...referencePose, opacity: refAlpha, visible: referenceVisible },
+    })
+    if (docRef.current?.id === currentDoc.id) setSnapshots(res.items)
+    if (kind === 'manual') {
+      if (res.saved) setSnapNote('')
+      notify(res.saved ? '已保存历史快照' : '当前画面与最近一份快照完全一致，无需重复保存')
+    }
+  }
+  useEffect(() => {
+    if (page !== '06' || !doc?.id) return
+    const timer = window.setInterval(() => {
+      if (!busy && frame.current.layers.length > 0) {
+        void captureSnapshot('auto')
+      }
+    }, 5 * 60 * 1000)
+    return () => window.clearInterval(timer)
+  }, [page, doc?.id, busy])
   useEffect(()=>{persist('editor.shapePins',pins)},[pins])
   useEffect(()=>{persist('editor.shapeRecent',recentShapes)},[recentShapes])
   const historyChanged = () => setVersion((v) => v + 1)
@@ -666,7 +928,7 @@ export function Editor() {
     setHovered(null)
     setRename(null)
     setTreeFilter(null)
-    setFilterMode('all');setFilterClosed(new Set())
+    setFilterMode('all');setFilterColor(null);setFilterClosed(new Set())
     clickAnchor.current=null;draggedPaths.current=[];setDropMark(null)
     setTool('select')
     setRevisionError('')
@@ -1487,6 +1749,14 @@ export function Editor() {
     setPen(color)
     const hex=colorHex(color)
     setRecentColors(old=>[hex,...old.filter(value=>value!==hex)].slice(0,16))
+    const activeDocId = docRef.current?.id
+    if (activeDocId) {
+      setDocColors(old => {
+        const next = [hex, ...old.filter(value => value !== hex)].slice(0, 24)
+        persist('editor.docColors.' + activeDocId, next)
+        return next
+      })
+    }
   }
   function paintLayersColor(base: Frame, color: RGB, matchReplace: string | null) {
     const hex = colorHex(color)
@@ -1863,33 +2133,44 @@ export function Editor() {
           : null
     })
   }
-  function duplicate(mirror = false) {
+  function duplicate(mirror = false, axis: 'x' | 'y' = 'x') {
     if (!mirror) { copyLayers(); pasteLayers(); return }
-    if (
-      !n ||
-      count + countLayers([n]) > (caps?.offline_editor?.max_layers ?? 3000)
-    )
+    const base = frame.current
+    const nodes = structuredClone(base.layers)
+    const paths = independent(selections(base)).filter((p) => !lockedPath(nodes, p))
+    if (!paths.length) return
+    const adding = paths.reduce((sum, p) => {
+      const node = lookup(nodes, p)
+      return sum + (node ? countLayers([node]) : 0)
+    }, 0)
+    if (count + adding > (caps?.offline_editor?.max_layers ?? 3000)) {
+      notify('超出最大层数上限，无法镜像复制')
       return
-    mutate((nodes, p) => {
-      if (!p || lockedPath(nodes,p)) return
-      const list = siblings(nodes, p),
-        original = lookup(nodes, p)!,
-        copy = structuredClone(original)
+    }
+    const cx = canvas?.center_x ?? 0
+    const cy = canvas?.center_y ?? 0
+    const delta = new DOMMatrix()
+      .translate(cx, cy)
+      .scale(axis === 'x' ? -1 : 1, axis === 'y' ? -1 : 1)
+      .translate(-cx, -cy)
+    const created: Path[] = []
+    for (const p of paths) {
+      const list = siblings(nodes, p)
+      const original = lookup(nodes, p)
+      if (!original) continue
+      const copy = structuredClone(original)
       delete copy.root
       delete copy.wire_compression_level
-      if (mirror) {
-        copy.x = -copy.x
-        copy.rot = -copy.rot
-        copy.sx = -copy.sx
-        if (copy.skew) copy.skew = -copy.skew
-      } else {
-        copy.x += 4
-        copy.y -= 4
-      }
+      const parent = parentMatrix(nodes, p)
+      const mirrored = parent.inverse().multiply(delta).multiply(parent).multiply(localMatrix(copy))
+      if (!setLocalMatrix(copy, mirrored)) continue
       copy.z = nextZ(list)
       list.push(copy)
-      return [...p.slice(0, -1), list.length - 1]
-    })
+      created.push([...p.slice(0, -1), list.length - 1])
+    }
+    if (!created.length) return
+    pulseEcho(axis === 'x' ? 'mirrorH' : 'mirrorV')
+    change({ ...base, layers: nodes, selected: created[0], extra: created.slice(1) })
   }
   function raise(step:'top'|'bottom'|'up'|'down'='top') {
     const base=frame.current
@@ -2466,7 +2747,7 @@ export function Editor() {
     cancelAnimationFrame(paintFrame.current)
     const at = pointer(e)
     if(altPress.current){
-      if(e.type==='pointerup'&&at){const color=sampleCanvas(at);if(color)applyColor(color)}
+      if(e.type==='pointerup'&&at){const color=sampleCanvas(at,e.altKey);if(color)applyColor(color)}
       altPress.current=null;setLoupe(null);return
     }
     refDrag.current=null
@@ -2509,10 +2790,11 @@ export function Editor() {
     event.preventDefault()
     const point=pointer(event)
     if(!doc||!point||busy||drag.current)return
+    const pickOnly = event.altKey
     const seq=++pickerSequence.current,anchor={x:event.clientX,y:event.clientY}
     event.currentTarget.focus({preventScroll:true})
     setFlyout(null);setExpandedHitList(false)
-    if(peek||stickyPeek){setContext({kind:'canvas',anchor});return}
+    if(!pickOnly && (peek||stickyPeek)){setContext({kind:'canvas',anchor});return}
     setContext({kind:'picking',anchor})
     try {
       const result=await api<{layers:LayerHit[]}>('/editor/documents/'+doc.id+'/pick',{
@@ -2521,11 +2803,16 @@ export function Editor() {
       })
       if(pickerSequence.current!==seq)return
       const hits=result.layers
+      if(pickOnly){
+        setContext({kind:'pick_only',anchor,hits})
+        setExpandedHitList(true)
+        return
+      }
       if(hits.length)pickLayer(hits[0].path)
       setContext({kind:hits.length?'layer':'canvas',anchor,hits})
       if(hits.length>1)setExpandedHitList(true)
     }catch(error){
-      if(pickerSequence.current===seq)setContext({kind:'canvas',anchor,error:message(error)})
+      if(pickerSequence.current===seq)setContext({kind:pickOnly?'pick_only':'canvas',anchor,error:message(error)})
     }
   }
   function revealRow(path:Path) {
@@ -2608,9 +2895,9 @@ export function Editor() {
     else revealRow(path)
   }
   function toggleFilterPanel(){
-    setTreeFilter(treeFilter===null?'':null);setFilterMode('all');setFilterClosed(new Set())
+    setTreeFilter(treeFilter===null?'':null);setFilterMode('all');setFilterColor(null);setFilterClosed(new Set())
   }
-  function clearDrop(){draggedPaths.current=[];setDropMark(null)}
+  function clearDrop(){draggedPaths.current=[];setDropMark(null);setDraggingTree(false)}
   function dropPosition(event:React.DragEvent,group:boolean):DropMode {
     const box=event.currentTarget.getBoundingClientRect()
     const fraction=(event.clientY-box.top)/Math.max(1,box.height)
@@ -2630,6 +2917,7 @@ export function Editor() {
     endWheelRotation()
     if(!list.some(p=>same(p,path)))choose(path)
     draggedPaths.current=paths
+    setDraggingTree(true)
     event.dataTransfer.setData(layerDragType,JSON.stringify(paths))
     event.dataTransfer.effectAllowed='move'
   }
@@ -2711,8 +2999,9 @@ export function Editor() {
   function tree(){
     return treeRows.slice(treeStart,treeEnd).map(({node:v,path:p,key,closed},offset)=>{
         const group = v.type==='group', selected=selectedKeys.has(key), locked=lockedPath(treeLayers,p)
+        const depth = Math.min(p.length - 1, 6)
         return (
-          <div key={key} className="ed-tree-virtual-row" style={{top:(treeStart+offset)*TREE_ROW_HEIGHT,height:TREE_ROW_HEIGHT}}>
+          <div key={key} className={'ed-tree-virtual-row' + (depth > 0 ? ' is-nested' : '')} style={{top:(treeStart+offset)*TREE_ROW_HEIGHT,height:TREE_ROW_HEIGHT,['--tree-depth' as string]:depth}}>
             <div
               role="treeitem"
               data-layer-path={key}
@@ -2722,9 +3011,9 @@ export function Editor() {
               aria-expanded={group ? !closed : undefined}
               tabIndex={0}
               className={
-                'layer-row' + (selected?' active':'') + (v.hidden?' is-hidden':'')
+                'layer-row' + (group?' is-group':'') + (selected?' active':'') + (v.hidden?' is-hidden':'')
               }
-              style={{ marginInlineStart: Math.min(p.length-1, 6) * 8 }}
+              style={{ marginInlineStart: depth * 14 }}
               onClick={event=>treeClick(event,p)}
               onContextMenu={event => openLayerMenu(event, p)}
               onPointerEnter={()=>setHovered(p)} onPointerLeave={()=>setHovered(null)}
@@ -2786,10 +3075,12 @@ export function Editor() {
                   if (group) {
                     return <span className="ed-row-name is-muted" data-tooltip="双击可重命名编组">编组</span>
                   }
-                  return <span className="ed-row-name ed-row-tags" data-tooltip={`${label(v)} · 双击可重命名`}>
+                  const hex = colorHex(v.color).toUpperCase()
+                  return <span className="ed-row-name ed-row-tags" data-tooltip={`${label(v)} · ${hex} · 双击可重命名`}>
+                    <span className="ed-row-swatch" style={{ background: hex }} aria-hidden="true" />
+                    <span className="ed-row-shape">{label(v)}</span>
                     {v.is_mask ? <em className="ed-row-pill">蒙版</em> : null}
                     {alphaPct !== null ? <em className="ed-row-pill dot-num">{alphaPct}%</em> : null}
-                    {!v.is_mask && alphaPct === null ? <span className="ed-row-hex dot-num">{colorHex(v.color).toUpperCase()}</span> : null}
                   </span>
                 })()}
               <button type="button" className="ed-mini ed-layer-flag" aria-label={v.hidden?'显示图层':'隐藏图层'}
@@ -2804,7 +3095,9 @@ export function Editor() {
                 onClick={e=>{e.stopPropagation();if(!e.detail)editRow(p,{locked:!v.locked})}}>
                 <ToolGlyph path={v.locked?'M6 10h12v11H6zM8 10V7a4 4 0 0 1 8 0v3':'M6 10h12v11H6zM8 10V7a4 4 0 0 1 7-3'}/>
               </button>
-              <span className="dot-num ed-layer-order">{group ? countLayers(v.children) : v.z + 1}</span>
+              <span className={'dot-num ed-layer-order' + (group ? ' is-group-count' : '')}>
+                {group ? `${countLayers(v.children)}层` : v.z + 1}
+              </span>
             </div>
           </div>
         )
@@ -2966,10 +3259,11 @@ export function Editor() {
     setReferenceVisible(value > 0)
     touchReference()
   }
-  function sampleCanvas(at:Point):RGB|null {
+  function sampleCanvas(at:Point, forceRef = false):RGB|null {
     if(!canvas)return null
-    const ref=(referenceVisible || peek || stickyPeek) && referenceBox ? samplePixel(refPixels,
+    const ref=(forceRef || referenceVisible || peek || stickyPeek) && referenceBox ? samplePixel(refPixels,
       (at.x-referenceBox[0])/referenceBox[2],1-(at.y-referenceBox[1])/referenceBox[3]) : null
+    if (forceRef) return ref?.slice(0,3) as RGB ?? null
     function from(readback: SampleReadback|null) {
       if(!readback)return null
       const x=.5+(at.x-readback.view.center_x)/readback.view.world_width
@@ -2998,12 +3292,13 @@ export function Editor() {
     const opacity=layer[3]/255*(refTop?refAlpha/100:1)
     return layer.slice(0,3).map((v,i)=>Math.round(v*opacity+lower[i]*(1-opacity))) as RGB
   }
-  function showLoupe(at:Point,event:{clientX:number;clientY:number}) {
-    const rgb=sampleCanvas(at)
+  function showLoupe(at:Point,event:{clientX:number;clientY:number;altKey?:boolean}) {
+    const forceRef = Boolean(event.altKey)
+    const rgb=sampleCanvas(at, forceRef)
     if(!rgb||!canvas){setLoupe(null);return}
     const pixels=Array.from({length:25},(_,i)=>{
       const swatch=sampleCanvas({x:at.x+(i%5-2)*canvas.world_width/canvas.width,
-        y:at.y+(2-Math.floor(i/5))*canvas.world_height/canvas.height})
+        y:at.y+(2-Math.floor(i/5))*canvas.world_height/canvas.height}, forceRef)
       return swatch?colorHex(swatch):'transparent'
     })
     setLoupe({at:{x:event.clientX,y:event.clientY},rgb,pixels})
@@ -3170,13 +3465,40 @@ export function Editor() {
       action(titleOf('locked'),()=>toggleSelected('locked'),keys.lock,!n||!!model.selected&&model.selected.length>1&&lockedPath(model.layers,model.selected.slice(0,-1))),
       {...action('删除',remove,keys.remove,transformLocked),danger:true}],
   ]
+  const zoomPct = Math.round(view.zoom * 100)
   const zoomMenu=[[action('适应画布',fitCanvas,keys.fit),action('聚焦所选',focusSelection,keys.focus,!bound)],
-    [50,100,200].map(value=>action(value+'%',()=>zoomTo(value/100)))]
-  function toggleFlyout(kind:'help'|'zoom') {
+    [50,100,200].map(value=>({ ...action(value+'%',()=>zoomTo(value/100)), checked: zoomPct === value }))]
+  const docMenu = [
+    [
+      action('载入本地图组', () => importLocal(false), undefined, busy),
+      action('从贴图库载入', () => pickLibraryGroups(), undefined, busy),
+      action('插入图组…', () => setInsertMenu(true), undefined, !doc || busy),
+    ],
+    [
+      action('前往贴图库管理', () => go('library'), undefined, busy),
+    ],
+    [
+      {
+        ...action('删除当前工程', () => {
+          if (!doc) return
+          if (!window.confirm('确定删除当前编辑工程并放弃所有未保存修改吗？')) return
+          void perform(async () => {
+            await api('/editor/documents/' + doc.id + '/delete', {}).catch(() => {})
+            try { localStorage.removeItem(draftKey) } catch {}
+            await load(emptySource)
+            notify('已删除当前编辑工程')
+          })
+        }, undefined, !doc || busy),
+        danger: true,
+      },
+    ],
+  ]
+  function toggleFlyout(kind:'help'|'zoom'|'doc') {
     closeContext();setFlyout(value=>value===kind?null:kind)
   }
   const zoomRect=flyout==='zoom'?zoomButton.current?.getBoundingClientRect():null
   const helpRect=flyout==='help'?helpButton.current?.getBoundingClientRect():null
+  const docRect=flyout==='doc'?docMenuButton.current?.getBoundingClientRect():null
   const bankEnabled=bankAllowed&&restored&&!!caps?.offline_editor?.available
   const bankDisabled=!doc||busy
   const canReplace=leaf&&!transformLocked&&!model.extra?.length&&!bankDisabled
@@ -3202,20 +3524,98 @@ export function Editor() {
     return [...colors]
   },[project?.palette?.colors])
   const paintPalettes=[{title:'参考色',colors:spectrum},{title:'工程色卡',colors:projectColors},
-    {title:'文档用色',colors:documentPalette},{title:'最近用色',colors:recentColors}]
+    {title:'本稿历史色',colors:docColors},{title:'文档用色',colors:documentPalette},{title:'最近用色',colors:recentColors}]
   void version
   return (
     <div className={'editor-grid'+(focusMode?' ed-focus-mode':'')}>
       <aside className="panel ed-left" hidden={focusMode}>
           <div className="section-head">
-            <span className="section-title">图层</span>
-            <div className="ed-tree-actions">
-              {viewToggle('新建编组','M3 7h7l2 2h9v11H3zM12 11v7m-4-3h8',false,()=>groupSelection(false),busy||!doc,keys.group)}
-              {viewToggle('解组','M3 4h7v7H3zM14 13h7v7h-7zM3 16h6m-3-3v6m9-13h6',false,()=>groupSelection(true),busy||n?.type!=='group',keys.ungroup)}
-              {viewToggle('全部折叠','M3 5h18M3 19h18m5-8 4 4 4-4m-11 4h2m10 0h2',false,collapseAll,false,keys.collapse)}
-              {viewToggle('删除图层','M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7',false,remove,busy||!n,keys.remove)}
-              {viewToggle('过滤图层','M3 6h18l-7 8v5l-4 2v-7z',treeFilter!==null,toggleFilterPanel)}
-            </div>
+            <span className="ed-tree-title-wrap">
+              <span className="section-title">图层</span>
+              <span className="section-meta dot-num ed-tree-count">
+                {chosenPaths.length > 0 ? `${chosenPaths.length}/` : ''}{countLayers(treeLayers)}
+              </span>
+            </span>
+            <button
+              type="button"
+              className="ed-tree-filter-btn"
+              aria-label="筛选与查找图层"
+              aria-pressed={treeFilter !== null || !!filterColor}
+              data-tooltip="按名称、状态或颜色筛选图层"
+              onClick={toggleFilterPanel}
+            >
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M3 6h18M6 12h12M10 18h4" />
+              </svg>
+              <span>筛选</span>
+            </button>
+          </div>
+          <div className="ed-tree-actions" role="toolbar" aria-label="图层快捷操作">
+            <button
+              type="button"
+              aria-label="定位选中层"
+              data-tooltip="滚动并高亮当前选中图层"
+              disabled={!chosenPaths.length}
+              onClick={() => { if (chosenPaths[0]) revealRow(chosenPaths[0]) }}
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="6" />
+                <circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none" />
+                <path d="M12 2v3M12 19v3M2 12h3M19 12h3" />
+              </svg>
+              <span>定位</span>
+            </button>
+            <button
+              type="button"
+              aria-label="新建编组"
+              data-tooltip={'新建编组 · ' + shortcutLabel(keys.group)}
+              disabled={busy || !doc}
+              onClick={() => groupSelection(false)}
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9L9.6 3.9A2 2 0 0 0 7.9 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
+                <path d="M12 10.5v5M9.5 13h5" />
+              </svg>
+              <span>编组</span>
+            </button>
+            <button
+              type="button"
+              aria-label="解组"
+              data-tooltip={'解散当前分组 · ' + shortcutLabel(keys.ungroup)}
+              disabled={busy || n?.type !== 'group'}
+              onClick={() => groupSelection(true)}
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <rect x="3" y="3" width="8" height="8" rx="1.8" />
+                <rect x="13" y="13" width="8" height="8" rx="1.8" />
+                <path d="M15 5h4v4M9 19H5v-4" />
+              </svg>
+              <span>解组</span>
+            </button>
+            <button
+              type="button"
+              aria-label="全部折叠"
+              data-tooltip={'折叠全部图层组 · ' + shortcutLabel(keys.collapse)}
+              onClick={collapseAll}
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="m7 20 5-5 5 5M7 4l5 5 5-5" />
+              </svg>
+              <span>折叠</span>
+            </button>
+            <button
+              type="button"
+              className="is-danger"
+              aria-label="删除图层"
+              data-tooltip={'删除选中图层 · ' + shortcutLabel(keys.remove)}
+              disabled={busy || !n}
+              onClick={remove}
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6M10 11v6M14 11v6" />
+              </svg>
+              <span>删除</span>
+            </button>
           </div>
           {treeFilter!==null&&<div className="ed-tree-filter">
             <input className="text-input ed-layer-filter" aria-label="按名称过滤图层" placeholder="查找图层" autoFocus
@@ -3223,6 +3623,55 @@ export function Editor() {
             <Seg label="图层状态" className="full ed-filter-tabs" value={filterMode}
               options={(Object.keys(filters) as LayerFilter[]).map(value=>({value,label:filters[value]}))}
               onChange={next=>{setFilterClosed(new Set());setFilterMode(next)}}/>
+            {documentPalette.length > 0 && (
+              <div className="ed-filter-colors" role="group" aria-label="按颜色快筛">
+                {leaf && n && n.type !== 'group' && (
+                  <button
+                    type="button"
+                    className={'ed-filter-same-btn' + (filterColor === colorHex(n.color).toLowerCase() ? ' is-active' : '')}
+                    data-tooltip="只看与当前选中层同色的图层"
+                    onClick={() => {
+                      const hex = colorHex(n.color).toLowerCase()
+                      setFilterClosed(new Set())
+                      setFilterColor(old => old === hex ? null : hex)
+                    }}
+                  >
+                    同色
+                  </button>
+                )}
+                {documentPalette.slice(0, 14).map((hex) => {
+                  const low = hex.toLowerCase()
+                  const active = filterColor === low
+                  return (
+                    <button
+                      key={low}
+                      type="button"
+                      className={'ed-filter-swatch' + (active ? ' is-active' : '')}
+                      style={{ background: hex }}
+                      aria-label={`按颜色 ${hex} 过滤`}
+                      aria-pressed={active}
+                      data-tooltip={active ? `取消颜色过滤 (${hex.toUpperCase()})` : `筛选 ${hex.toUpperCase()}`}
+                      onClick={() => {
+                        setFilterClosed(new Set())
+                        setFilterColor(old => old === low ? null : low)
+                      }}
+                    />
+                  )
+                })}
+              </div>
+            )}
+            {hasFilter && (
+              <div className="ed-filter-meta">
+                <span className="section-meta dot-num">命中 {treeRows.length} 项</span>
+                <button
+                  type="button"
+                  className="ed-filter-clear"
+                  onClick={() => { setTreeFilter(''); setFilterMode('all'); setFilterColor(null); setFilterClosed(new Set()) }}
+                >
+                  清除筛选
+                </button>
+              </div>
+            )}
           </div>}
           <div role="tree" aria-label="图层" className={'layer-stack'+(sweeping?' is-sweeping':'')} ref={layerTree}
             onPointerMove={moveFlagSweep} onPointerUp={event=>finishFlagSweep(true,event)}
@@ -3230,55 +3679,50 @@ export function Editor() {
             {treeRows.length>0 && <div className="ed-tree-virtual-space" style={{height:treeRows.length*TREE_ROW_HEIGHT}}>
               {treeBody}
             </div>}
-            <div className="ed-tree-root-drop" aria-label="移到根层" data-drop={dropMark?.key==='root'?'inside':undefined}
-              onDragOver={event=>dragTreeOver(event,null,'inside')} onDragLeave={event=>dragTreeLeave(event,'root')}
-              onDrop={event=>dropTree(event,null,'inside')}>移到根层</div>
+            {draggingTree && (
+              <div className="ed-tree-root-drop" aria-label="移到根层" data-drop={dropMark?.key==='root'?'inside':undefined}
+                onDragOver={event=>dragTreeOver(event,null,'inside')} onDragLeave={event=>dragTreeLeave(event,'root')}
+                onDrop={event=>dropTree(event,null,'inside')}>松开以移到根层</div>
+            )}
           </div>
       </aside>
       <section className="panel ed-center">
         <div className="stage-toolbar ed-doc-toolbar">
-          <div className="fl-ed-actions">
+          <div className="fl-ed-actions ed-toolbar-left">
             <button type="button" className="btn-secondary ed-focus-button" aria-pressed={focusMode}
               aria-label="专注绘图" data-tooltip={'专注绘图 · '+shortcutLabel(keys.focusMode)} onClick={()=>setFocusMode(value=>!value)}>
               <ToolGlyph path={focusMode?'M3 4h18v16H3zM8 4v16m8-16v16':'M3 4h18v16H3zM7 8h10v8H7z'}/>
             </button>
             <Button disabled={busy} onClick={()=>selectSource(emptySource)}>新建</Button>
-            <details className="ed-load-menu">
-              <summary className="btn-secondary">载入</summary>
-              <div className="fl-select-list">
-                <button type="button" onClick={e=>{e.currentTarget.closest('details')!.open=false;importLocal(false)}}>本地图组</button>
-                <button type="button" onClick={e=>{e.currentTarget.closest('details')!.open=false;pickLibraryGroups()}}>贴图库</button>
-              </div>
-            </details>
-            <Button disabled={!doc||busy} onClick={()=>setInsertMenu(true)}>插入图组</Button>
-            <Button
+            <button
+              type="button"
+              ref={docMenuButton}
+              className="btn-secondary ed-doc-menu-btn"
+              aria-haspopup="menu"
+              aria-expanded={flyout === 'doc'}
               disabled={busy}
-              data-tooltip="前往贴图库管理已保存贴图"
-              onClick={() => go('library')}
+              onClick={() => toggleFlyout('doc')}
             >
-              贴图库
-            </Button>
-            <Button
-              disabled={!doc || busy}
-              onClick={() => {
-                if (!doc) return
-                if (!window.confirm('确定删除当前编辑工程并放弃所有未保存修改吗？')) return
-                void perform(async () => {
-                  await api('/editor/documents/' + doc.id + '/delete', {}).catch(() => {})
-                  try { localStorage.removeItem(draftKey) } catch {}
-                  await load(emptySource)
-                  notify('已删除当前编辑工程')
-                })
-              }}
-            >
-              删除工程
-            </Button>
+              <span>文档</span>
+              <svg className="ed-menu-chevron" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M3 4.5 6 7.5 9 4.5" />
+              </svg>
+            </button>
+          </div>
+          <div className="fl-ed-actions ed-toolbar-mid">
             <Button className={echoKey === 'undo' ? 'is-key-echo' : undefined} data-tooltip={"撤销 · "+shortcutLabel(keys.undo)} disabled={busy||!past.current.length} onClick={()=>travel(true)}>撤销</Button>
             <Button className={echoKey === 'redo' ? 'is-key-echo' : undefined} data-tooltip={"重做 · "+shortcutLabel(keys.redo)} disabled={busy||!future.current.length} onClick={()=>travel(false)}>重做</Button>
+            <Button
+              disabled={!doc || busy}
+              data-tooltip="每 5 分钟自动保留最近 20 份历史快照，支持随时回溯（恢复后也可 Ctrl+Z 撤回）"
+              onClick={() => setSnapshotsOpen(true)}
+            >
+              历史快照{snapshots.length > 0 ? ` (${snapshots.length})` : ''}
+            </Button>
           </div>
-          <div className="fl-ed-actions">
+          <div className="fl-ed-actions ed-toolbar-right">
             <span className="dot-num ed-layer-cap" aria-label="已用图层与上限">{count} / {limit}</span>
-            <button className="btn-primary" disabled={!doc||busy} onClick={openDelivery}>导出与采用</button>
+            <button className="btn-primary" disabled={!doc||busy} data-tooltip="打开导出、入库与写回游戏面板 · Ctrl+Shift+S" onClick={openDelivery}>导出与采用</button>
           </div>
         </div>
         <div className={'ed-canvas-wrap fl-file-drop' + (grid ? ' show-grid' : '') + drop.className} {...drop.events}>
@@ -3319,7 +3763,10 @@ export function Editor() {
             <button type="button" ref={zoomButton} aria-label={'画布缩放 '+Math.round(view.zoom*100)+'%'}
               aria-haspopup="menu" aria-expanded={flyout==='zoom'} data-tooltip="画布缩放"
               onClick={()=>toggleFlyout('zoom')}>
-              <RollingNumber value={Math.round(view.zoom * 100)} suffix="%" /> <ToolGlyph path="m7 10 5 5 5-5"/>
+              <RollingNumber value={Math.round(view.zoom * 100)} suffix="%" />
+              <svg viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M3 4.5 6 7.5 9 4.5" />
+              </svg>
             </button>
             {rendering&&<span role="status">回读中</span>}
           </div>}
@@ -3411,7 +3858,7 @@ export function Editor() {
                   vectorEffect="non-scaling-stroke"
                 />
               )}
-              {!seeReferenceOnly && tool==="select" && rect && <g transform={boxTransform}>
+              {!seeReferenceOnly && !hideHandles && tool==="select" && rect && <g transform={boxTransform}>
                 <rect
                   {...rect}
                   fill="none"
@@ -3473,8 +3920,145 @@ export function Editor() {
             {groupScope&&<Button onClick={()=>{setGroupScope(null);setIsolation(null);choose(null)}}>退出编组</Button>}
             {isolation&&<Button onClick={()=>setIsolation(null)}>退出隔离</Button>}
           </div>}
-          {doc && pins.length > 0 && !focusMode && (
-            <div className="ed-hotbar" role="toolbar" aria-label="常用精修形状热栏 1-9">
+          {doc && pins.length > 0 && hotbarLanding && (
+            <div
+              className={'ed-hotbar-landing' + (hotbarLanding.snapped ? ' is-snapped' : '')}
+              style={{
+                left: hotbarLanding.x,
+                top: hotbarLanding.y,
+                width: hotbarLanding.w,
+                height: hotbarLanding.h,
+              }}
+              aria-hidden="true"
+            />
+          )}
+          {doc && pins.length > 0 && (
+            <div
+              ref={hotbarEl}
+              className={'ed-hotbar' + (hotbarFloat ? ' is-floating' : '')}
+              data-orient={activeHotbarOrient}
+              style={
+                hotbarFloat
+                  ? { left: hotbarFloat.x, top: hotbarFloat.y, right: 'auto', bottom: 'auto', transform: 'none' }
+                  : ({ '--hx': hotbarPos.x, '--hy': hotbarPos.y } as React.CSSProperties)
+              }
+              role="toolbar"
+              aria-label="常用精修形状热栏 1-9"
+            >
+              <button
+                type="button"
+                className="ed-hotbar-grip"
+                aria-label="拖动自由摆放热栏"
+                data-tooltip={hotbarFloat ? undefined : '拖动自由摆放（近边自动旋转并预览落位）· 单击切换横竖排 · 双击复位'}
+                onPointerDown={(e) => {
+                  const bar = hotbarEl.current?.getBoundingClientRect()
+                  const wrap = e.currentTarget.closest('.ed-canvas-wrap')?.getBoundingClientRect()
+                  if (!bar || !wrap) return
+                  e.currentTarget.setPointerCapture(e.pointerId)
+                  e.currentTarget.blur()
+                  hotbarDrag.current = {
+                    sx: e.clientX,
+                    sy: e.clientY,
+                    ox: e.clientX - bar.left,
+                    oy: e.clientY - bar.top,
+                    shortSide: Math.min(bar.width, bar.height),
+                    longSide: Math.max(bar.width, bar.height),
+                    wrapLeft: wrap.left,
+                    wrapTop: wrap.top,
+                    wrapW: wrap.width,
+                    wrapH: wrap.height,
+                    orient: hotbarPos.orient,
+                    fx: bar.left - wrap.left,
+                    fy: bar.top - wrap.top,
+                    moved: false,
+                    landing: null,
+                  }
+                }}
+                onPointerMove={(e) => {
+                  const d = hotbarDrag.current
+                  if (!d) return
+                  if (!d.moved && Math.hypot(e.clientX - d.sx, e.clientY - d.sy) > 5) {
+                    d.moved = true
+                    window.dispatchEvent(new Event('scroll'))
+                  }
+                  if (!d.moved) return
+                  const px = e.clientX - d.wrapLeft
+                  const py = e.clientY - d.wrapTop
+                  const dHoriz = Math.min(px - 10, (d.wrapW - 10) - px)
+                  const dVert = Math.min(py - 46, (d.wrapH - 58) - py)
+                  const zone = 76
+                  const hyst = 16
+                  let nextOrient: 'v' | 'h' = d.orient
+                  if (d.orient === 'v' && dVert <= zone && dVert + hyst < dHoriz) {
+                    nextOrient = 'h'
+                  } else if (d.orient === 'h' && dHoriz <= zone && dHoriz + hyst < dVert) {
+                    nextOrient = 'v'
+                  }
+                  if (nextOrient !== d.orient) {
+                    const prevRect = hotbarEl.current?.getBoundingClientRect()
+                    if (prevRect) {
+                      hotbarFlipFrom.current = { rect: prevRect, orient: d.orient }
+                    }
+                    d.orient = nextOrient
+                    d.ox = nextOrient === 'h' ? 10 : d.shortSide / 2
+                    d.oy = nextOrient === 'h' ? d.shortSide / 2 : 10
+                  }
+                  const curW = d.orient === 'h' ? d.longSide : d.shortSide
+                  const curH = d.orient === 'h' ? d.shortSide : d.longSide
+                  const maxX = Math.max(10, d.wrapW - curW - 10)
+                  const maxY = Math.max(46, d.wrapH - curH - 58)
+                  d.fx = clamp(px - d.ox, 10, maxX)
+                  d.fy = clamp(py - d.oy, 46, maxY)
+                  d.landing = computeHotbarLanding(
+                    d.fx,
+                    d.fy,
+                    d.orient,
+                    d.shortSide,
+                    d.longSide,
+                    d.wrapW,
+                    d.wrapH,
+                  )
+                  setHotbarFloat({ x: d.fx, y: d.fy, orient: d.orient })
+                  setHotbarLanding(d.landing)
+                }}
+                onPointerUp={(e) => {
+                  const d = hotbarDrag.current
+                  hotbarDrag.current = null
+                  if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                    e.currentTarget.releasePointerCapture(e.pointerId)
+                  }
+                  const prevRect = hotbarEl.current?.getBoundingClientRect()
+                  if (prevRect) {
+                    hotbarFlipFrom.current = { rect: prevRect, orient: d ? d.orient : hotbarPos.orient }
+                  }
+                  setHotbarFloat(null)
+                  setHotbarLanding(null)
+                  if (!d) return
+                  if (d.moved && d.landing) {
+                    commitHotbarPos({ x: d.landing.nx, y: d.landing.ny, orient: d.landing.orient })
+                  } else {
+                    commitHotbarPos({
+                      x: hotbarPos.x,
+                      y: hotbarPos.y,
+                      orient: hotbarPos.orient === 'v' ? 'h' : 'v',
+                    })
+                  }
+                }}
+                onPointerCancel={() => {
+                  hotbarDrag.current = null
+                  setHotbarFloat(null)
+                  setHotbarLanding(null)
+                }}
+                onDoubleClick={() => {
+                  const prevRect = hotbarEl.current?.getBoundingClientRect()
+                  if (prevRect) {
+                    hotbarFlipFrom.current = { rect: prevRect, orient: hotbarPos.orient }
+                  }
+                  commitHotbarPos({ x: 0, y: 0.5, orient: 'v' })
+                }}
+              >
+                <span aria-hidden="true" />
+              </button>
               {pins.slice(0, 9).map((id, idx) => {
                 const vec = pinnedPaths[id]
                 const isAct = (tool === 'draw' || tool === 'mask') && word === id
@@ -3504,6 +4088,7 @@ export function Editor() {
             </button>} views={<>
             {viewToggle('网格吸附','M4 4h16v16H4zM4 12h16M12 4v16',grid,()=>setGrid(!grid),false,'开启后先拖图层，再按 Shift')}
             {viewToggle('对称中轴','M12 2v20M9 6l-6 6 6 6m6-12 6 6-6 6',sym,()=>setSym(!sym))}
+            {viewToggle(hideHandles?'显示选框手柄':'隐藏选框手柄',hideHandles?'M3 3l18 18M9 4H5a1 1 0 0 0-1 1v4m11-5h4a1 1 0 0 1 1 1v4m0 6v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4':'M4 9V5a1 1 0 0 1 1-1h4m6 0h4a1 1 0 0 1 1 1v4m0 6v4a1 1 0 0 1-1 1h-4m-6 0H5a1 1 0 0 1-1-1v-4',hideHandles,()=>setHideHandles(v=>!v),false,'精修小图时隐藏红框与控制点，方向键和属性面板仍可微调')}
             {viewToggle('底图置顶半透明','M4 9h16v11H4zM12 2v9m-4-5 4-4 4 4',refTop&&refShown,()=>{setRefTop(!(refTop&&refShown));setReferenceVisible(true)},!refPic)}
             {viewToggle('透视原图 (按住 \\ 瞬切)','M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Zm10-3a3 3 0 1 0 0 6 3 3 0 0 0 0-6Z',stickyPeek,()=>setStickyPeek(!stickyPeek),!refPic)}
             {viewToggle('差异查错 (Difference)','M13 5a8 8 0 1 0 0 14M11 5a8 8 0 1 1 0 14m1-14v14',difference&&refShown,()=>{setDifference(!(difference&&refShown));setReferenceVisible(true)},!refPic)}
@@ -3545,6 +4130,17 @@ export function Editor() {
         )}
       </section>
       <aside className="panel ed-right" hidden={focusMode}>
+        <Seg
+          label="右侧面板切换"
+          className="full ed-right-tabs"
+          value={rightTab}
+          options={[
+            { value: 'shapes', label: '原生图元' },
+            { value: 'props', label: n && tool !== 'reference' ? '图层属性' : '画布与参考' },
+          ]}
+          onChange={(next) => setRightTab(next as 'props' | 'shapes')}
+        />
+        {rightTab === 'props' && (
         <div className="ed-right-properties">
         {(tool==='draw'||tool==='mask')&&<fieldset className="ctrl-card ed-compact-card">
           <span className="ctrl-label">落笔变换</span>
@@ -3560,8 +4156,8 @@ export function Editor() {
           </div>
         </fieldset>}
         {!n||tool==='reference'?<>
-          <div className="section-head"><span className="section-title">画布与参考底图</span></div>
           <section className="ctrl-card ed-compact-card">
+            <span className="ctrl-label">参考底图</span>
             <div className="ed-reference-actions">
               <Button onClick={()=>refInput.current?.click()}>导入底图</Button>
               {splitEligibleFaces.length > 0 && (
@@ -3571,12 +4167,32 @@ export function Editor() {
                 </Button>
               )}
               <Button disabled={!refPic} onClick={()=>{setReferencePose({x:0,y:0,scale:1});touchReference()}}>重置对位</Button>
+              <Button
+                disabled={!refPic}
+                className={refFloatOpen ? 'active' : undefined}
+                data-tooltip="把当前参考底图弹出为可拖拽缩放的独立悬浮小窗"
+                onClick={() => {
+                  if (!refFloatOpen && !refFloatRect.placed) {
+                    const w = 300, h = 240
+                    setRefFloatRect({
+                      x: Math.max(16, window.innerWidth - w - 340),
+                      y: Math.max(56, window.innerHeight - h - 72),
+                      w,
+                      h,
+                      placed: true,
+                    })
+                  }
+                  setRefFloatOpen(v => !v)
+                }}
+              >
+                {refFloatOpen ? '关闭悬浮窗' : '悬浮参考窗'}
+              </Button>
               <Button disabled={!refPic} onClick={()=>{
                 referenceTicket.current++
                 loadingReference.current=false
                 referenceAsset.current={mode:'none'}
                 if(activeRef.current)URL.revokeObjectURL(activeRef.current)
-                activeRef.current='';setRefPic('');setRefTop(false);setDifference(false);setStickyPeek(false)
+                activeRef.current='';setRefPic('');setRefTop(false);setDifference(false);setStickyPeek(false);setRefFloatOpen(false)
                 touchReference()
               }}>移除</Button>
             </div>
@@ -3618,31 +4234,24 @@ export function Editor() {
               screen={()=>screenPicker(applyPenColor)} palettes={paintPalettes}/>
           </section>
           {doc && (
-            <ColorClusterPanel
-              layers={model.layers}
-              selectedPaths={[]}
-              disabled={busy}
-              onSelectCluster={selectClusterPaths}
-              onApplyShift={applyClusterShift}
-            />
+            <details className="ed-fold-section">
+              <summary className="ed-fold-summary">
+                <span>色彩聚类调色</span>
+                <span className="section-meta">批量校色</span>
+              </summary>
+              <ColorClusterPanel
+                layers={model.layers}
+                selectedPaths={[]}
+                disabled={busy}
+                onSelectCluster={selectClusterPaths}
+                onApplyShift={applyClusterShift}
+              />
+            </details>
           )}
         </>:<>
           <div className="section-head ed-properties-head">
-            <span className="section-title">图层属性</span><span className="section-meta" data-tooltip={label(n)}>{label(n)}</span>
+            <span className="section-title">已选图层</span><span className="section-meta" data-tooltip={label(n)}>{label(n)}</span>
           </div>
-          <fieldset className="ctrl-card ed-compact-card" disabled={transformLocked||busy}>
-            <span className="ctrl-label">对齐与镜像</span>
-            <div className="ed-compact-align" aria-label="对齐与镜像">
-              {alignments.map(([dir,name,key,path])=><button type="button" className={'ed-icon-action'+(echoKey==='align:'+dir?' is-key-echo':'')} key={dir}
-                aria-label={name} data-tooltip={name+' · Alt+'+key.toUpperCase()} onClick={()=>align(dir)}><ToolGlyph path={path}/></button>)}
-                <button type="button" className={'ed-icon-action'+(echoKey==='flipH'?' is-key-echo':'')} aria-label="水平翻转" data-tooltip={'水平翻转 · '+(bindings[keys.flipH]||keys.flipH)}
-                onClick={()=>reflect('x')}><ToolGlyph path="M12 3v18M9 6l-6 12h6zm6 0 6 12h-6z"/></button>
-              <button type="button" className={'ed-icon-action'+(echoKey==='flipV'?' is-key-echo':'')} aria-label="垂直翻转" data-tooltip={'垂直翻转 · '+(bindings[keys.flipV]||keys.flipV)}
-                onClick={()=>reflect('y')}><ToolGlyph path="M3 12h18M6 9l12-6v6zm0 6 12 6v-6z"/></button>
-              <button type="button" className="ed-icon-action" aria-label="镜像复制" data-tooltip={'镜像复制 · '+keys.mirror}
-                onClick={()=>duplicate(true)}><ToolGlyph path="M12 3v18M3 7h6v10H3zm12 0h6v10h-6z"/></button>
-            </div>
-          </fieldset>
           <fieldset disabled={transformLocked||busy} className="ctrl-card ed-compact-card">
             <div className="ed-property-title">
               <span className="ctrl-label">变换</span>
@@ -3720,26 +4329,109 @@ export function Editor() {
               )}
             </div>
           </fieldset>
-          {doc && (
-            <ColorClusterPanel
-              layers={stableLayers}
-              selectedPaths={selections(model)}
-              disabled={busy}
-              onSelectCluster={selectClusterPaths}
-              onApplyShift={applyClusterShift}
-            />
-          )}
+          <fieldset className="ctrl-card ed-compact-card" disabled={transformLocked||busy}>
+            <span className="ctrl-label">对齐与镜像</span>
+            <div className="ed-compact-align" aria-label="对齐与镜像">
+              {alignments.map(([dir,name,key,path])=><button type="button" className={'ed-icon-action'+(echoKey==='align:'+dir?' is-key-echo':'')} key={dir}
+                aria-label={name} data-tooltip={name+' · Alt+'+key.toUpperCase()} onClick={()=>align(dir)}><ToolGlyph path={path}/></button>)}
+                <button type="button" className={'ed-icon-action'+(echoKey==='flipH'?' is-key-echo':'')} aria-label="水平翻转" data-tooltip={'水平翻转 · '+(bindings[keys.flipH]||keys.flipH)}
+                onClick={()=>reflect('x')}><ToolGlyph path="M12 3v18M9 6l-6 12h6zm6 0 6 12h-6z"/></button>
+              <button type="button" className={'ed-icon-action'+(echoKey==='flipV'?' is-key-echo':'')} aria-label="垂直翻转" data-tooltip={'垂直翻转 · '+(bindings[keys.flipV]||keys.flipV)}
+                onClick={()=>reflect('y')}><ToolGlyph path="M3 12h18M6 9l12-6v6zm0 6 12 6v-6z"/></button>
+              <button type="button" className={'ed-icon-action'+(echoKey==='mirrorH'?' is-key-echo':'')} aria-label="水平镜像复制" data-tooltip={'水平绕中轴镜像复制（支持编组/多选）· '+keys.mirror}
+                onClick={()=>duplicate(true,'x')}><ToolGlyph path="M12 3v18M3 7h6v10H3zm12 0h6v10h-6z"/></button>
+              <button type="button" className={'ed-icon-action'+(echoKey==='mirrorV'?' is-key-echo':'')} aria-label="垂直镜像复制" data-tooltip="垂直绕中轴镜像复制（支持编组/多选）"
+                onClick={()=>duplicate(true,'y')}><ToolGlyph path="M3 12h18M7 3h10v6H7zm0 12h10v6H7z"/></button>
+            </div>
+          </fieldset>
           {refPic&&<label className="ed-reference-mini ctrl-card">底图透明度
             <Range aria-label="底图透明度" min="0" max="100" value={refAlpha}
               onChange={event=>changeReferenceOpacity(+event.target.value)}/>
             <SliderReset dirty={refAlpha !== 30} onReset={() => changeReferenceOpacity(30)} />
           </label>}
+          {doc && (
+            <details className="ed-fold-section">
+              <summary className="ed-fold-summary">
+                <span>色彩聚类调色</span>
+                <span className="section-meta">批量校色</span>
+              </summary>
+              <ColorClusterPanel
+                layers={stableLayers}
+                selectedPaths={selections(model)}
+                disabled={busy}
+                onSelectCluster={selectClusterPaths}
+                onApplyShift={applyClusterShift}
+              />
+            </details>
+          )}
         </>}
         </div>
-        <section className="ed-right-shapes" aria-label="原生图元">
-          <div className="section-head"><span className="section-title">原生图元</span></div>
-          {shapeBank}
-        </section>
+        )}
+        {rightTab === 'shapes' && (
+          <section className="ed-right-shapes" aria-label="原生图元">
+            <div className="ed-shapes-quickbar">
+              <button
+                type="button"
+                className="ed-quick-chip"
+                data-tooltip="切换落笔默认色"
+                onClick={(e) => toggleColorPicker(e.currentTarget)}
+              >
+                <span className="ed-hit-swatch" style={{ background: colorHex(pen) }} aria-hidden="true" />
+                <span>落笔色</span>
+              </button>
+              {!refPic ? (
+                <button
+                  type="button"
+                  className="ed-quick-chip"
+                  data-tooltip="导入图片作为临摹参考底图"
+                  onClick={() => refInput.current?.click()}
+                >
+                  <span>导入底图</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className={'ed-quick-chip' + (refFloatOpen ? ' is-active' : '')}
+                  data-tooltip="开关独立悬浮参考窗"
+                  onClick={() => {
+                    if (!refFloatOpen && !refFloatRect.placed) {
+                      const w = 300, h = 240
+                      setRefFloatRect({
+                        x: Math.max(16, window.innerWidth - w - 340),
+                        y: Math.max(56, window.innerHeight - h - 72),
+                        w, h, placed: true,
+                      })
+                    }
+                    setRefFloatOpen(v => !v)
+                  }}
+                >
+                  <span>{refFloatOpen ? '关悬浮窗' : '悬浮参考'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="ed-quick-chip"
+                data-tooltip="打开画布参考、分片底图与色彩聚类"
+                onClick={() => setRightTab('props')}
+              >
+                <span>更多设置</span>
+              </button>
+            </div>
+            {(tool==='draw'||tool==='mask')&&<fieldset className="ctrl-card ed-compact-card ed-brush-strip">
+              <div className="prop-2col">
+                <label className="prop-field">落笔旋转
+                  <Num value={brushAngle} disabled={busy} wheelStep={1}
+                    onChange={value=>setBrushAngle(((value%360)+360)%360)}/>
+                </label>
+                <label className="prop-field">落笔斜切
+                  <Num value={brushShear} disabled={busy} wheelStep={.05}
+                    onChange={value=>setBrushShear(clamp(value,-8,8))}/>
+                </label>
+              </div>
+            </fieldset>}
+            {shapeBank}
+          </section>
+        )}
       </aside>
       <input type="file" accept="image/*" hidden ref={refInput}
         onChange={event=>{pickReference(event.target.files?.[0]);event.target.value=''}}/>
@@ -3770,12 +4462,43 @@ export function Editor() {
         value={n?layerColor:pen} apply={n?applyColor:applyPenColor} onPreview={n?previewColor:undefined}
         disabled={busy||!!n&&transformLocked}/>}
       {context&&page==='06'&&<ContextMenu anchor={context.anchor}
-        label={context.kind==='layer'?'图层操作':'画布操作'} close={closeContext}
-        groups={context.kind==='picking'?[]:context.kind==='layer'?layerMenu:canvasMenu}
+        label={context.kind==='pick_only'?'重叠图层直选':context.kind==='layer'?'图层操作':'画布操作'} close={closeContext}
+        groups={context.kind==='picking'||context.kind==='pick_only'?[]:context.kind==='layer'?layerMenu:canvasMenu}
         footer={context.kind==='layer'&&<label className="ed-menu-tolerance">近色容差 <Range min="0" max="80"
           aria-label="近色容差" value={colorTolerance} onChange={e=>setColorTolerance(+e.target.value)}/><kbd>{colorTolerance}</kbd></label>}>
         {context.kind==='picking'&&<div className="ed-menu-status" role="status">正在查找图层…</div>}
         {context.error&&<div className="ed-menu-status" role="alert">{context.error}</div>}
+        {context.kind==='pick_only'&&!context.error&&(
+          <div className="ed-menu-group">
+            <div className="ed-pick-only-head">
+              <span>{context.hits?.length ? `重叠图层 (${context.hits.length})` : '此处没有命中图层'}</span>
+              {!!context.hits?.length && <span className="section-meta">悬停预览 · 点击直选</span>}
+            </div>
+            {!!context.hits?.length && (
+              <div role="group" className="ed-hit-list is-pick-only" aria-label="重叠图层直选" onPointerLeave={()=>setHovered(null)}>
+                {context.hits.slice(0, 30).map(({path,ordinal})=>{
+                  const node=lookup(model.layers,path)
+                  return node&&<div className="ed-hit-row" key={path.join('.')} onPointerEnter={()=>setHovered(path)}>
+                    <button type="button" className="ed-hit-main" role="menuitem"
+                      aria-label={'第 '+ordinal+' 层 '+label(node)} onClick={()=>{setHovered(null);selectCanvasHit(path)}}>
+                      {node.type!=='group'&&!node.is_mask&&<span className="ed-hit-swatch" style={{background:colorHex(node.color)}} aria-hidden="true"/>}
+                      <LayerSilhouette node={node} catalog={catalog} vector={vectors[node.type]?.d}
+                        soft={vectors[node.type]?.coverage?vectorPrefix+'-soft-'+node.type:undefined}/><span>{label(node)}</span><kbd>#{ordinal}</kbd>
+                    </button>
+                    <button type="button" className="ed-hit-quick" aria-label={node.hidden?'显示图层':'隐藏图层'}
+                      data-tooltip={node.hidden?'显示':'隐藏'} onClick={()=>{editRow(path,{hidden:!node.hidden})}}>
+                      <ToolGlyph path={node.hidden?'M3 3l18 18M10.6 10.6a2 2 0 0 0 2.8 2.8M9.9 5.1A10 10 0 0 1 22 12s-1.5 2.7-4.1 4.4M6.6 6.6C4 8.3 2 12 2 12s3.5 6 10 6c1.5 0 2.9-.3 4.2-.8':'M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Zm10-3a3 3 0 1 0 0 6 3 3 0 0 0 0-6Z'}/>
+                    </button>
+                    <button type="button" className="ed-hit-quick danger" aria-label="删除该层"
+                      data-tooltip="一键删除" onClick={()=>deleteSpecificLayer(path)}>
+                      <ToolGlyph path="M6 6l12 12M18 6 6 18"/>
+                    </button>
+                  </div>
+                })}
+              </div>
+            )}
+          </div>
+        )}
         {context.kind==='layer'&&(context.hits?.length??0)>1&&<div className="ed-menu-group">
           <button type="button" role="menuitem" aria-expanded={expandedHitList}
             onClick={()=>setExpandedHitList(open=>!open)} onKeyDown={e=>{
@@ -3785,11 +4508,12 @@ export function Editor() {
             <ToolGlyph path={expandedHitList?'m7 10 5 5 5-5':'m10 7 5 5-5 5'}/>
           </button>
           {expandedHitList&&<div role="group" className="ed-hit-list" aria-label="鼠标下的图层" onPointerLeave={()=>setHovered(null)}>
-            {context.hits?.slice(0, 10).map(({path,ordinal})=>{
+            {context.hits?.slice(0, 20).map(({path,ordinal})=>{
               const node=lookup(model.layers,path)
               return node&&<div className="ed-hit-row" key={path.join('.')} onPointerEnter={()=>setHovered(path)}>
                 <button type="button" className="ed-hit-main" role="menuitem"
                   aria-label={'第 '+ordinal+' 层 '+label(node)} onClick={()=>{setHovered(null);selectCanvasHit(path)}}>
+                  {node.type!=='group'&&!node.is_mask&&<span className="ed-hit-swatch" style={{background:colorHex(node.color)}} aria-hidden="true"/>}
                   <LayerSilhouette node={node} catalog={catalog} vector={vectors[node.type]?.d}
                     soft={vectors[node.type]?.coverage?vectorPrefix+'-soft-'+node.type:undefined}/><span>{label(node)}</span><kbd>#{ordinal}</kbd>
                 </button>
@@ -3806,8 +4530,108 @@ export function Editor() {
           </div>}
         </div>}
       </ContextMenu>}
+      {refFloatOpen && refPic && page === '06' && createPortal(
+        <div
+          className="fl-ed-ref-float"
+          role="dialog"
+          aria-label="悬浮参考窗"
+          style={{
+            left: refFloatRect.x,
+            top: refFloatRect.y,
+            width: refFloatRect.w,
+            height: refFloatRect.h,
+            opacity: refFloatAlpha / 100,
+          }}
+        >
+          <div
+            className="fl-ed-ref-float-head"
+            onPointerDown={(e) => {
+              if ((e.target as HTMLElement).closest('button, input')) return
+              e.currentTarget.setPointerCapture(e.pointerId)
+              refFloatDrag.current = {
+                mode: 'move',
+                sx: e.clientX,
+                sy: e.clientY,
+                ox: refFloatRect.x,
+                oy: refFloatRect.y,
+                ow: refFloatRect.w,
+                oh: refFloatRect.h,
+              }
+            }}
+            onPointerMove={(e) => {
+              const d = refFloatDrag.current
+              if (!d || d.mode !== 'move') return
+              const nx = clamp(d.ox + (e.clientX - d.sx), 8, Math.max(8, window.innerWidth - d.ow - 8))
+              const ny = clamp(d.oy + (e.clientY - d.sy), 40, Math.max(40, window.innerHeight - d.oh - 8))
+              setRefFloatRect(prev => ({ ...prev, x: nx, y: ny }))
+            }}
+            onPointerUp={(e) => {
+              if (refFloatDrag.current?.mode === 'move') {
+                refFloatDrag.current = null
+                e.currentTarget.releasePointerCapture(e.pointerId)
+              }
+            }}
+          >
+            <span className="fl-ed-ref-float-title">参考悬浮窗</span>
+            <label className="fl-ed-ref-float-alpha" data-tooltip="调整悬浮窗不透明度">
+              <input
+                type="range"
+                min={35}
+                max={100}
+                value={refFloatAlpha}
+                aria-label="悬浮参考窗不透明度"
+                onChange={(e) => setRefFloatAlpha(+e.target.value)}
+              />
+            </label>
+            <button
+              type="button"
+              className="fl-ed-ref-float-close"
+              aria-label="关闭悬浮参考窗"
+              onClick={() => setRefFloatOpen(false)}
+            >
+              ×
+            </button>
+          </div>
+          <div className="fl-ed-ref-float-body">
+            <img src={refPic} alt="悬浮参考图" draggable={false} />
+          </div>
+          <div
+            className="fl-ed-ref-float-resize"
+            aria-label="拖拽调整悬浮窗大小"
+            onPointerDown={(e) => {
+              e.stopPropagation()
+              e.currentTarget.setPointerCapture(e.pointerId)
+              refFloatDrag.current = {
+                mode: 'resize',
+                sx: e.clientX,
+                sy: e.clientY,
+                ox: refFloatRect.x,
+                oy: refFloatRect.y,
+                ow: refFloatRect.w,
+                oh: refFloatRect.h,
+              }
+            }}
+            onPointerMove={(e) => {
+              const d = refFloatDrag.current
+              if (!d || d.mode !== 'resize') return
+              const nw = clamp(d.ow + (e.clientX - d.sx), 180, Math.min(720, window.innerWidth - d.ox - 8))
+              const nh = clamp(d.oh + (e.clientY - d.sy), 140, Math.min(640, window.innerHeight - d.oy - 8))
+              setRefFloatRect(prev => ({ ...prev, w: nw, h: nh }))
+            }}
+            onPointerUp={(e) => {
+              if (refFloatDrag.current?.mode === 'resize') {
+                refFloatDrag.current = null
+                e.currentTarget.releasePointerCapture(e.pointerId)
+              }
+            }}
+          />
+        </div>,
+        document.body,
+      )}
       {zoomRect&&page==='06'&&<ContextMenu anchor={{x:zoomRect.right,y:zoomRect.bottom+5,fromRight:true,trigger:zoomButton.current}}
         label="画布缩放" close={()=>setFlyout(null)} groups={zoomMenu}/>}
+      {docRect&&page==='06'&&<ContextMenu anchor={{x:docRect.left,y:docRect.bottom+5,trigger:docMenuButton.current}}
+        label="文档操作" close={()=>setFlyout(null)} groups={docMenu}/>}
       {helpRect&&page==='06'&&<ShortcutHelp anchor={{x:helpRect.right,y:helpRect.top-8,fromRight:true,above:true,trigger:helpButton.current}}
         close={()=>setFlyout(null)} bindings={bindings} onChange={(key,chord)=>{
           const next={...bindings}
@@ -3886,10 +4710,16 @@ export function Editor() {
                   导出格式
                   <SelectMenu aria-label="导出文件格式" value={exportFormat} disabled={busy} onValueChange={setExportFormat}>
                     <Choice value="json">{EXPORT_FORMAT_LABELS.json.menu}</Choice>
+                    <Choice value="fp_json">{EXPORT_FORMAT_LABELS.fp_json.menu}</Choice>
                     <Choice value="svg">{EXPORT_FORMAT_LABELS.svg.menu}</Choice>
                     <Choice value="zip">{EXPORT_FORMAT_LABELS.zip.menu}</Choice>
                   </SelectMenu>
                 </label>
+                {exportFormat === 'fp_json' && (
+                  <span className="section-meta">
+                    可直接拖入 FH4 / FH5 原版 forza-painter.exe 导入；已自动居中并保留镜像、斜切与蒙版
+                  </span>
+                )}
                 <span className="section-meta">交付 {deliveryCount} 层{deliveryCount !== count && `（文档共 ${count} 层）`} · {name.length}/11</span>
                 {(nameError || revisionError || layerError || !validName(name)) && (
                   <div className="fl-ed-note" role="alert">
@@ -3938,7 +4768,21 @@ export function Editor() {
                           }}
                         >
                           <Choice value="">不归入文件夹（根目录）</Choice>
-                          {libraryFolders.map(f => <Choice key={f.id} value={f.id}>{f.name}</Choice>)}
+                          {(() => {
+                            const tops = libraryFolders.filter(f => !f.parent_id)
+                            const ordered: Array<{ id: string; label: string }> = []
+                            for (const p of tops) {
+                              ordered.push({ id: p.id, label: p.name })
+                              for (const c of libraryFolders) {
+                                if (c.parent_id === p.id) ordered.push({ id: c.id, label: `└ ${c.name}` })
+                              }
+                            }
+                            const seen = new Set(ordered.map(x => x.id))
+                            for (const f of libraryFolders) {
+                              if (!seen.has(f.id)) ordered.push({ id: f.id, label: f.name })
+                            }
+                            return ordered.map(f => <Choice key={f.id} value={f.id}>{f.label}</Choice>)
+                          })()}
                         </SelectMenu>
                       </label>
                     )}
@@ -3948,7 +4792,7 @@ export function Editor() {
                         return <div key={mode} className="fl-ed-library-action">
                           <button type="button" className={mode === 'overwrite' ? 'btn-primary' : 'btn-secondary'}
                             disabled={deliveryDisabled || !libraryReady} onClick={() => void saveToLibrary(mode)}>{action}</button>
-                          <label className="section-meta" title={library.target?.local_available ? '写入前需先退出游戏' : '未连接该账号的游戏存档'}>
+                          <label className="section-meta" data-tooltip={library.target?.local_available ? '写入前需先退出游戏' : '未连接该账号的游戏存档'}>
                             同步到游戏
                             <Switch label={action + '时同步到游戏'} checked={librarySync[mode]} disabled={busy || !library.target?.local_available}
                               onChange={checked => setLibrarySync(prev => ({...prev, [mode]: checked}))} />
@@ -3994,6 +4838,164 @@ export function Editor() {
             )}
           </div>
         </div>, document.body
+      )}
+      {snapshotsOpen && doc && createPortal(
+        (() => {
+          const currentFp = fingerprintLayers(model.layers)
+          const currentCount = countLayers(model.layers)
+          const formatRel = (ts: number) => {
+            const diff = Math.max(0, Math.floor((Date.now() - ts) / 1000))
+            if (diff < 60) return '刚刚'
+            if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`
+            if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`
+            return `${Math.floor(diff / 86400)} 天前`
+          }
+          return (
+            <div
+              className="fl-hard-alert-backdrop"
+              role="dialog"
+              aria-modal="true"
+              aria-label="历史快照与进程恢复"
+              onClick={() => setSnapshotsOpen(false)}
+            >
+              <div className="fl-ed-snap-modal" onClick={(e) => e.stopPropagation()}>
+                <div className="fl-ed-snap-head">
+                  <div className="fl-ed-snap-head-text">
+                    <div className="fl-ed-snap-title-row">
+                      <strong>历史快照</strong>
+                      <span className="fl-ed-snap-quota dot-num">{snapshots.length} / 20</span>
+                    </div>
+                    <span className="section-meta">
+                      每 5 分钟自动留档，Ctrl+S 同步留档 · 恢复后可随时 Ctrl+Z 撤回
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="fl-ed-snap-close"
+                    aria-label="关闭历史快照"
+                    onClick={() => setSnapshotsOpen(false)}
+                  >
+                    ×
+                  </button>
+                </div>
+                <form
+                  className="fl-ed-snap-create"
+                  onSubmit={(e) => {
+                    e.preventDefault()
+                    if (!busy) void captureSnapshot('manual', snapNote)
+                  }}
+                >
+                  <input
+                    className="text-input"
+                    value={snapNote}
+                    maxLength={32}
+                    placeholder="为当前节点添加备注（可选，如：线稿完成、准备改色）"
+                    onChange={(e) => setSnapNote(e.target.value)}
+                  />
+                  <button type="submit" className="btn-primary" disabled={busy}>
+                    保存节点
+                  </button>
+                </form>
+                <div className="fl-ed-snap-list">
+                  {snapshots.length === 0 ? (
+                    <div className="fl-empty">暂无历史快照，按 Ctrl+S 或点击上方「保存节点」即可留档</div>
+                  ) : (
+                    snapshots.map((snap) => {
+                      const time = new Date(snap.savedAt).toLocaleString('zh-CN', {
+                        month: '2-digit',
+                        day: '2-digit',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                        hour12: false,
+                      })
+                      const isCurrent = snap.fingerprint === currentFp
+                      const delta = snap.layerCount - currentCount
+                      const deltaText = isCurrent
+                        ? '与当前一致'
+                        : delta > 0
+                          ? `比当前多 +${delta} 层`
+                          : delta < 0
+                            ? `比当前少 ${Math.abs(delta)} 层`
+                            : '层数相同 · 画面不同'
+                      const hasRef = Boolean(snap.reference?.mode && snap.reference.mode !== 'none')
+                      return (
+                        <div key={snap.id} className={'fl-ed-snap-row' + (isCurrent ? ' is-current' : '')}>
+                          <div className="fl-ed-snap-thumb">
+                            {snap.thumb ? (
+                              <img src={snap.thumb} alt="" draggable={false} />
+                            ) : (
+                              <span className="fl-ed-snap-thumb-empty">{snap.layerCount === 0 ? '空白' : '预览'}</span>
+                            )}
+                          </div>
+                          <div className="fl-ed-snap-body">
+                            <div className="fl-ed-snap-primary">
+                              <span className="fl-ed-snap-name">
+                                {snap.label || (snap.kind === 'manual' ? '手动存档' : '自动快照')}
+                              </span>
+                              <span className={'fl-ed-snap-tag' + (snap.kind === 'manual' ? ' is-manual' : '')}>
+                                {snap.kind === 'manual' ? '手动' : '自动'}
+                              </span>
+                              {hasRef && <span className="fl-ed-snap-tag">含底图</span>}
+                            </div>
+                            <div className="fl-ed-snap-meta">
+                              <span className="dot-num">{formatRel(snap.savedAt)} · {time}</span>
+                              <span className="dot-num">{snap.layerCount} 层</span>
+                              <span className={'fl-ed-snap-delta' + (isCurrent ? ' is-same' : '')}>{deltaText}</span>
+                            </div>
+                          </div>
+                          <div className="fl-ed-snap-actions">
+                            <button
+                              type="button"
+                              className={isCurrent ? 'btn-secondary btn-compact' : 'btn-primary btn-compact'}
+                              disabled={isCurrent}
+                              onClick={() => {
+                                change({ layers: structuredClone(snap.layers), selected: null, extra: [] })
+                                if (snap.reference) {
+                                  setReferencePose({ x: snap.reference.x, y: snap.reference.y, scale: snap.reference.scale })
+                                  setRefAlpha(snap.reference.opacity)
+                                  setReferenceVisible(snap.reference.visible)
+                                }
+                                setSnapshotsOpen(false)
+                                notify(`已恢复至「${snap.label || time}」（可 Ctrl+Z 撤回）`)
+                              }}
+                            >
+                              {isCurrent ? '当前' : '恢复'}
+                            </button>
+                            <button
+                              type="button"
+                              className="fl-ed-snap-del"
+                              aria-label="删除该快照"
+                              data-tooltip="删除该快照"
+                              onClick={() => void deleteDocSnapshot(doc.id, snap.id).then(setSnapshots)}
+                            >
+                              ×
+                            </button>
+                          </div>
+                        </div>
+                      )
+                    })
+                  )}
+                </div>
+                {snapshots.length > 1 && (
+                  <div className="fl-ed-snap-foot">
+                    <button
+                      type="button"
+                      className="fl-ed-snap-clear"
+                      onClick={() => {
+                        if (!window.confirm(`确定清空本文档的全部 ${snapshots.length} 份历史快照吗？`)) return
+                        void clearDocSnapshots(doc.id).then(setSnapshots)
+                      }}
+                    >
+                      清空全部快照
+                    </button>
+                    <span className="section-meta">本地离线保存在当前设备</span>
+                  </div>
+                )}
+              </div>
+            </div>
+          )
+        })(),
+        document.body,
       )}
     </div>
   )

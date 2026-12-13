@@ -7,10 +7,10 @@ const fs = require('node:fs/promises'),
 const { chromium } = require('playwright')
 const root = path.resolve(__dirname, '..')
 const { strict: assert } = require('node:assert')
-const graph = 'D:/FormloomEngine/Formloom-Unified-20261128/Start-Formloom.ps1'
-const art = 'D:/BaiduNetdiskDownload/TK/已完成/Yoruno Skura/Q.png'
-const intel = 'D:/GPT工作流/FH6/Formloom/handdrawn_marks/analysis/intel-native.png'
-const poster = 'D:/BaiduNetdiskDownload/TK/参考/Adina-1-1024x1024.jpg'
+const graph = process.env.FORMLOOM_SERVICE_SCRIPT || path.resolve(root, '..', 'service', 'Start-Formloom.ps1')
+const art = process.env.FORMLOOM_TEST_ART || path.resolve(root, 'acceptance', 'fixtures', 'art.png')
+const intel = process.env.FORMLOOM_TEST_MARK || path.resolve(root, 'acceptance', 'fixtures', 'mark.png')
+const poster = process.env.FORMLOOM_TEST_POSTER || path.resolve(root, 'acceptance', 'fixtures', 'poster.jpg')
 const out = path.resolve(process.argv[2] || 'art-mark-smoke-' + Date.now())
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const report = {
@@ -46,7 +46,9 @@ async function main() {
       if (!res.ok) throw Error(url + ' ' + JSON.stringify(v))
       return v
     }
-    await post('/vehicles/index', { media_dir: 'D:/steam/steamapps/common/ForzaHorizon6/media' })
+    if (process.env.FORMLOOM_GAME_MEDIA) {
+      await post('/vehicles/index', { media_dir: process.env.FORMLOOM_GAME_MEDIA })
+    }
     const project = prior
       ? (await post('/projects'))[0]
       : await post('/projects', { name: 'ArtMarks ' + Date.now(), ordinal: 1273 })

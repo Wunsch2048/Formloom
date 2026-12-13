@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { api, saveFile } from './api'
 import { asBase64 } from './deliveryPack'
 
-export type ExportFormat = 'json' | 'svg' | 'zip'
+export type ExportFormat = 'json' | 'fp_json' | 'svg' | 'zip'
 
 const EXPORT_FORMAT_KEY = 'formloom.exportFormat'
 const EXPORT_FORMAT_EVENT = 'formloom:export-format'
@@ -12,6 +12,7 @@ export const EXPORT_FORMAT_LABELS: Record<
   { menu: string; button: string; short: string }
 > = {
   json: { menu: '贴图 JSON (.json)', button: '导出 JSON', short: 'JSON' },
+  fp_json: { menu: 'FH4 / FH5 兼容 JSON (.json)', button: '导出 FH4/5 JSON', short: 'FH4/5 JSON' },
   svg: { menu: 'SVG 图像 (.svg)', button: '导出 SVG', short: 'SVG' },
   zip: { menu: '织形原生包 (.zip)', button: '导出原生包 (.zip)', short: 'ZIP' },
 }
@@ -19,13 +20,13 @@ export const EXPORT_FORMAT_LABELS: Record<
 export function readSavedExportFormat(): ExportFormat {
   try {
     const saved = window.localStorage.getItem(EXPORT_FORMAT_KEY)
-    if (saved === 'json' || saved === 'svg' || saved === 'zip') return saved
+    if (saved === 'json' || saved === 'fp_json' || saved === 'svg' || saved === 'zip') return saved
   } catch {}
   return 'json'
 }
 
 export function writeSavedExportFormat(next: string): ExportFormat {
-  const valid: ExportFormat = next === 'svg' || next === 'zip' ? next : 'json'
+  const valid: ExportFormat = next === 'fp_json' || next === 'svg' || next === 'zip' ? next : 'json'
   try {
     window.localStorage.setItem(EXPORT_FORMAT_KEY, valid)
     window.dispatchEvent(new Event(EXPORT_FORMAT_EVENT))

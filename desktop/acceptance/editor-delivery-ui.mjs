@@ -28,7 +28,8 @@ for(const row of db.prepare('SELECT id,result FROM jobs WHERE result IS NOT NULL
 }
 db.close()
 if(process.argv[4])await fs.copyFile(path.resolve(process.argv[4]),path.join(data,'vinyl-library.sqlite3'))
-const service=spawn('powershell.exe',['-NoProfile','-ExecutionPolicy','Bypass','-File','D:/FormloomEngine/Formloom-Unified-20261128/Start-Formloom.ps1','-Port','0','-DataDirectory',data],{windowsHide:true,env:{...process.env,FORMLOOM_PGS_ROOT:path.join(out,'isolated-pgs')}})
+const serviceScript=process.env.FORMLOOM_SERVICE_SCRIPT||path.resolve(desktop,'..','service','Start-Formloom.ps1')
+const service=spawn('powershell.exe',['-NoProfile','-ExecutionPolicy','Bypass','-File',serviceScript,'-Port','0','-DataDirectory',data],{windowsHide:true,env:{...process.env,FORMLOOM_PGS_ROOT:path.join(out,'isolated-pgs')}})
 const viteCli=path.join(desktop,'node_modules/vite/bin/vite.js')
 const web=path.join(out,'web')
 execFileSync(process.execPath,[viteCli,'build','--outDir',web],{cwd:desktop,windowsHide:true,stdio:'pipe'})

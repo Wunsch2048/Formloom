@@ -23,7 +23,8 @@ export interface DeliveryItem {
 export type ThemeMode = 'system' | 'light' | 'dark'
 export type AccentColor = 'red' | 'orange' | 'blue' | 'emerald' | 'violet' | 'mono'
 export type AmbientGlow = 'off' | 'soft' | 'vivid'
-export type StartPage = '01' | '02' | '03' | 'library'
+export type StartPage = '01' | '02' | '03' | '04' | 'library' | '06'
+export type WorkspaceMode = 'full' | 'minimal' | 'handdraw'
 export type CanvasBgPref = 'neutral' | 'dark' | 'checker'
 export interface Settings {
   theme: ThemeMode
@@ -32,6 +33,7 @@ export interface Settings {
   startPage: StartPage
   canvasBg: CanvasBgPref
   simpleMode: boolean
+  workspaceMode?: WorkspaceMode
   simpleModePreference?: "automatic" | "manual"
   splash: boolean
   notifications: boolean

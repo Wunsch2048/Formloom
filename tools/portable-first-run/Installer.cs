@@ -462,7 +462,8 @@ namespace Formloom.Portable
             string data = Program.DataRoot();
             string key;
             using (var hash = SHA256.Create()) key = Hex(hash.ComputeHash(Encoding.UTF8.GetBytes(root.ToUpperInvariant())));
-            return Path.Combine(data, "portable-first-run", key + (mode == "minimal" ? ".minimal.checked" : ".checked"));
+            string suffix = mode == "minimal" ? ".minimal.checked" : mode == "handdraw" ? ".handdraw.checked" : ".checked";
+            return Path.Combine(data, "portable-first-run", key + suffix);
         }
 
         static void CheckDirectory(string dir, HashSet<string> seen)
@@ -521,7 +522,7 @@ namespace Formloom.Portable
         static IEnumerable<string> RequiredModules(bool needWebView, string mode)
         {
             return ModuleOrder.Where(id => (needWebView || id != "prereq-webview2") &&
-                (mode != "minimal" || id != "ai-models"));
+                ((mode != "minimal" && mode != "handdraw") || id != "ai-models"));
         }
 
         internal static IOException LocationTooLong(string root)
