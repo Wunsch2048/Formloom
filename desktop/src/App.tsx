@@ -368,6 +368,7 @@ function Projects({ resume }: { resume: () => void }) {
     saveWorkspace, createProject, editorWorkspace, saveEditor, discardStandaloneEditor } = useApp(),
     [rows, setRows] = useState<Data[] | null>(null),
     [err, error] = useState(''),
+    [reloadSeq, setReloadSeq] = useState(0),
     [opening, setOpening] = useState(false),
     [query, setQuery] = useState(''),
     [filter, setFilter] = useState<'all' | 'vehicle' | 'standalone'>('all'),
@@ -384,9 +385,13 @@ function Projects({ resume }: { resume: () => void }) {
   useEffect(() => {
     if (page !== 'projects') return
     let live = true
+    error('')
     void api<Data[]>('/projects' + (project?.id ? '?current=' + encodeURIComponent(project.id) : ''))
       .then((p) => {
-        if (live) setRows(p)
+        if (live) {
+          error('')
+          setRows(p)
+        }
       })
       .catch((e) => {
         if (live) error(String(e))
@@ -394,7 +399,7 @@ function Projects({ resume }: { resume: () => void }) {
     return () => {
       live = false
     }
-  }, [page, project?.id])
+  }, [page, project?.id, reloadSeq])
 
   const dialog = useRef<HTMLElement>(null)
   const deleteDialog = useRef<HTMLDivElement>(null)
@@ -728,7 +733,22 @@ function Projects({ resume }: { resume: () => void }) {
         }}
       >
         {err ? (
-          <div className="fl-empty">{err}</div>
+          <div className="fl-empty">
+            <div style={{ display: 'grid', justifyItems: 'center', gap: 10 }}>
+              <span>{err}</span>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => {
+                  error('')
+                  setRows(null)
+                  setReloadSeq((n) => n + 1)
+                }}
+              >
+                重试
+              </button>
+            </div>
+          </div>
         ) : !rows ? (
           <div className="fl-empty"><LoadingIndicator label="读取工程列表中…" size={16} showBar /></div>
         ) : filtered.length === 0 ? (
@@ -1764,6 +1784,7 @@ export default function App() {
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
       if (!(event.ctrlKey || event.metaKey) || event.altKey || event.key.toLowerCase() !== 's') return
+      if (document.activeElement?.closest('.ed-shortcut-help')) return
       if (event.shiftKey) {
         if (page === '06') {
           event.preventDefault()

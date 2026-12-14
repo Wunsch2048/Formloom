@@ -1,10 +1,11 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Range, SliderReset } from './controls'
 import type { Layer, Path } from './editorModel'
 
 function walkLayers(nodes: Layer[], fn: (node: Layer, path: Path) => void, prefix: Path = []) {
   for (let i = 0; i < nodes.length; i++) {
     const node = nodes[i]
+    if (node.hidden || node.locked) continue
     const path = [...prefix, i]
     fn(node, path)
     if (node.type === 'group' && Array.isArray(node.children)) {
@@ -157,6 +158,17 @@ export function ColorClusterPanel({
   const [dH, setDH] = useState(0)
   const [dS, setDS] = useState(0)
   const [dL, setDL] = useState(0)
+
+  const scopeKey = useMemo(
+    () => selectedPaths.map((p) => p.join('.')).join('|'),
+    [selectedPaths],
+  )
+  useEffect(() => {
+    setActiveId(0)
+    setDH(0)
+    setDS(0)
+    setDL(0)
+  }, [scopeKey])
 
   const clusters = useMemo(
     () => (open ? buildClusters(layers, selectedPaths) : []),

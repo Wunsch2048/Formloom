@@ -10,7 +10,7 @@ import {
 } from 'react'
 import { api, ApiError, backendDisconnected, ready } from './api'
 import { observeDiagnosticResponse, observeModelReadiness } from './diagnostics'
-import { finishFaceEffects, flushFaceEffects, hasPendingFaceEffects } from './effectQueue'
+import { clearProjectFaceEffects, finishFaceEffects, flushFaceEffects, hasPendingFaceEffects } from './effectQueue'
 import { editorDraftKey } from './editorModel'
 import { recovery, rememberPortraits, savePortraitRecovery } from './portraitRecovery'
 import type {
@@ -284,7 +284,9 @@ function useAppState() {
     )
       return
     cancelProjectRestore()
-    if (proj.current?.id !== p?.id) {
+    const prevId = proj.current?.id
+    if (prevId !== p?.id) {
+      if (prevId) clearProjectFaceEffects(prevId)
       openSequence.current += 1
       epoch((n) => n + 1)
     }
@@ -434,6 +436,7 @@ function useAppState() {
       savePortraitRecovery()
     }
   }, [checkWorkspaceSave, saveEditor, clearProjectOptions, recoverySession])
+  const isActiveProject = useCallback((id: string) => proj.current?.id === id, [])
   const mutateProject = useCallback(
     (path: string, spec: Data = {}, expectedOrdinal?: number): Promise<Data> => {
       const key = proj.current?.id
@@ -992,6 +995,7 @@ function useAppState() {
     projectSwitchStatus,
     discardCurrentWorkspace,
     saveEditor,
+    isActiveProject,
     mutateProject,
     side,
     setSide,

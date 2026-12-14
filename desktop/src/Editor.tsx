@@ -385,6 +385,41 @@ export function Editor() {
   const [refFloatAlpha, setRefFloatAlpha] = useState(100)
   const [refFloatRect, setRefFloatRect] = useState({ x: 0, y: 0, w: 300, h: 240, placed: false })
   const refFloatDrag = useRef<{ mode: 'move' | 'resize'; sx: number; sy: number; ox: number; oy: number; ow: number; oh: number } | null>(null)
+  const clampRefFloatRect = (rect: { x: number; y: number; w: number; h: number; placed: boolean }) => {
+    const availW = Math.max(120, window.innerWidth - 16)
+    const availH = Math.max(100, window.innerHeight - 48)
+    const w = clamp(rect.w, Math.min(180, availW), Math.min(720, availW))
+    const h = clamp(rect.h, Math.min(140, availH), Math.min(640, availH))
+    const x = clamp(rect.x, 8, Math.max(8, window.innerWidth - w - 8))
+    const y = clamp(rect.y, 40, Math.max(40, window.innerHeight - h - 8))
+    if (x === rect.x && y === rect.y && w === rect.w && h === rect.h) return rect
+    return { ...rect, x, y, w, h }
+  }
+  const toggleRefFloat = () => {
+    if (!refFloatOpen) {
+      setRefFloatRect(prev => {
+        if (!prev.placed) {
+          const w = 300, h = 240
+          return clampRefFloatRect({
+            x: Math.max(16, window.innerWidth - w - 340),
+            y: Math.max(56, window.innerHeight - h - 72),
+            w,
+            h,
+            placed: true,
+          })
+        }
+        return clampRefFloatRect(prev)
+      })
+    }
+    setRefFloatOpen(v => !v)
+  }
+  useEffect(() => {
+    if (!refFloatOpen) return
+    const onResize = () => setRefFloatRect(prev => clampRefFloatRect(prev))
+    onResize()
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [refFloatOpen])
   const [liveGeometry, setLiveGeometry] = useState(false)
   const [previewHold, setPreviewHold] = useState(false)
   const [opacityMode, setOpacityMode] = useState<'scale' | 'uniform'>('scale')
@@ -440,40 +475,6 @@ export function Editor() {
   const [saveFolderId, setSaveFolderId] = useState('')
   const folderKey = 'editor.lastFolderId.' + saveAccount
   const libraryReady = !!saveAccount && !!folderState && !folderState.error
-  useEffect(() => {
-    const onSaveShortcut = () => {
-      const current = docRef.current
-      if (!current || busy || actionLock.current || liveGeometry || scrub.current) return
-      void perform(async () => {
-        const saved = await saveCurrent()
-        try {
-          const thumb = await makeSnapshotThumb()
-          const snapRes = await saveDocSnapshot({
-            docId: saved.id,
-            kind: 'manual',
-            thumb,
-            layerCount: countLayers(frame.current.layers),
-            fingerprint: fingerprintLayers(frame.current.layers),
-            layers: structuredClone(frame.current.layers),
-            reference: { ...referenceAsset.current, ...referencePose, opacity: refAlpha, visible: referenceVisible },
-          })
-          if (snapRes.items.length) setSnapshots(snapRes.items)
-        } catch {
-          // IndexedDB snapshot is best-effort; backend draft already saved
-        }
-        notify('已保存草稿与快照 · r' + saved.revision)
-      })
-    }
-    const onExportShortcut = () => {
-      if (docRef.current && !busy) openDelivery()
-    }
-    window.addEventListener('formloom:editor-save', onSaveShortcut)
-    window.addEventListener('formloom:editor-export', onExportShortcut)
-    return () => {
-      window.removeEventListener('formloom:editor-save', onSaveShortcut)
-      window.removeEventListener('formloom:editor-export', onExportShortcut)
-    }
-  }, [busy, liveGeometry])
   useEffect(() => {
     setFolderList(undefined)
     setSaveFolderId('')
@@ -541,7 +542,7 @@ export function Editor() {
   const [isolation,setIsolation]=useState<Path[]|null>(null)
   const [scopePreview,setScopePreview]=useState<Readback|null>(null)
   const [hovered,setHovered]=useState<Path|null>(null)
-  const [rename,setRename]=useState<{path:Path;name:string}|null>(null)
+  const [rename,setRename]=useState<{path:Path;name:string;layers:Layer[]}|null>(null)
   const [treeFilter,setTreeFilter]=useState<string|null>(null)
   const [filterMode,setFilterMode]=useState<LayerFilter>('all')
   const [filterColor,setFilterColor]=useState<string|null>(null)
@@ -555,6 +556,10 @@ export function Editor() {
   const flagSweep=useRef<{before:Frame;draft:Frame;field:LayerFlag;value:boolean;pointer:number;seen:Set<string>;lastY:number;rows:{path:Path;left:number;right:number;top:number;bottom:number}[]}|null>(null)
   const [sweeping,setSweeping]=useState(false)
   const [insertMenu,setInsertMenu]=useState(false)
+  const insertDialog=useRef<HTMLDivElement>(null)
+  const snapshotsDialog=useRef<HTMLDivElement>(null)
+  useModalFocus(insertDialog, page === '06' && insertMenu, () => setInsertMenu(false))
+  useModalFocus(snapshotsDialog, page === '06' && snapshotsOpen && !!doc, () => setSnapshotsOpen(false))
   const [guides,setGuides]=useState<{x?:number;y?:number}>({})
   const [hint,setHint]=useState<{at:Point;text:string}|null>(null)
   const [loupe,setLoupe]=useState<{at:Point;rgb:RGB;pixels:string[]}|null>(null)
@@ -566,7 +571,7 @@ export function Editor() {
   const detailUrl = useRef('')
   const [marquee, setMarquee] = useState<{from: Point; to: Point} | null>(null)
   const space = useRef(false)
-  const clipboard = useRef<Layer[]>([])
+  const clipboard = useRef<{ layer: Layer; world: DOMMatrix }[]>([])
   const past = useRef<Frame[]>([]),
     future = useRef<Frame[]>([]),
     [version, setVersion] = useState(0)
@@ -822,17 +827,86 @@ export function Editor() {
       layers: structuredClone(layers),
       reference: { ...referenceAsset.current, ...referencePose, opacity: refAlpha, visible: referenceVisible },
     })
+    if (res.error) {
+      if (kind === 'manual') notify('保存快照失败，请检查本地存储空间或权限')
+      return
+    }
     if (docRef.current?.id === currentDoc.id) setSnapshots(res.items)
     if (kind === 'manual') {
       if (res.saved) setSnapNote('')
       notify(res.saved ? '已保存历史快照' : '当前画面与最近一份快照完全一致，无需重复保存')
     }
   }
+  const saveShortcutRef = useRef<() => void>(() => {})
+  const exportShortcutRef = useRef<() => void>(() => {})
+  const captureSnapshotRef = useRef<(kind: 'auto' | 'manual', labelText?: string) => Promise<void>>(async () => {})
+  saveShortcutRef.current = () => {
+    const current = docRef.current
+    if (
+      !current ||
+      busy ||
+      actionLock.current ||
+      liveGeometry ||
+      scrub.current ||
+      drag.current ||
+      opacityScrub.current ||
+      stroke.current
+    ) return
+    void perform(async () => {
+      const saved = await saveCurrent()
+      try {
+        const thumb = await makeSnapshotThumb()
+        const snapRes = await saveDocSnapshot({
+          docId: saved.id,
+          kind: 'manual',
+          thumb,
+          layerCount: countLayers(frame.current.layers),
+          fingerprint: fingerprintLayers(frame.current.layers),
+          layers: structuredClone(frame.current.layers),
+          reference: { ...referenceAsset.current, ...referencePose, opacity: refAlpha, visible: referenceVisible },
+        })
+        if (!snapRes.error && docRef.current?.id === saved.id && snapRes.items.length) setSnapshots(snapRes.items)
+      } catch {
+        // IndexedDB snapshot is best-effort; backend draft already saved
+      }
+      notify('已保存草稿与快照 · r' + saved.revision)
+    })
+  }
+  exportShortcutRef.current = () => {
+    if (
+      docRef.current &&
+      !busy &&
+      !actionLock.current &&
+      !drag.current &&
+      !scrub.current &&
+      !opacityScrub.current &&
+      !stroke.current
+    ) openDelivery()
+  }
+  captureSnapshotRef.current = captureSnapshot
+  useEffect(() => {
+    const onSaveShortcut = () => saveShortcutRef.current()
+    const onExportShortcut = () => exportShortcutRef.current()
+    window.addEventListener('formloom:editor-save', onSaveShortcut)
+    window.addEventListener('formloom:editor-export', onExportShortcut)
+    return () => {
+      window.removeEventListener('formloom:editor-save', onSaveShortcut)
+      window.removeEventListener('formloom:editor-export', onExportShortcut)
+    }
+  }, [])
   useEffect(() => {
     if (page !== '06' || !doc?.id) return
     const timer = window.setInterval(() => {
-      if (!busy && frame.current.layers.length > 0) {
-        void captureSnapshot('auto')
+      if (
+        !busy &&
+        !actionLock.current &&
+        !drag.current &&
+        !scrub.current &&
+        !opacityScrub.current &&
+        !stroke.current &&
+        frame.current.layers.length > 0
+      ) {
+        void captureSnapshotRef.current('auto')
       }
     }, 5 * 60 * 1000)
     return () => window.clearInterval(timer)
@@ -862,6 +936,50 @@ export function Editor() {
       sel = fn(nodes, base.selected)
     if (sel !== undefined) change({ layers: nodes, selected: sel }, base)
   }
+  function hiddenPath(nodes: Layer[], path: Path) {
+    let list = nodes
+    for (const index of path) {
+      const node = list[index]
+      if (!node || node.hidden) return true
+      list = node.type === 'group' ? node.children : []
+    }
+    return false
+  }
+  function captureScopeRefs(nodes: Layer[]) {
+    return {
+      scope: groupScope ? lookup(nodes, groupScope) ?? null : null,
+      isolated: isolation ? isolation.map((p) => lookup(nodes, p) ?? null) : null,
+    }
+  }
+  function restoreScopeRefs(
+    nodes: Layer[],
+    refs: { scope: Layer | null; isolated: (Layer | null)[] | null },
+  ) {
+    if (!groupScope && !isolation) return
+    const wanted = new Set<Layer>()
+    if (refs.scope) wanted.add(refs.scope)
+    if (refs.isolated) for (const item of refs.isolated) if (item) wanted.add(item)
+    const found = new Map<Layer, Path>()
+    if (wanted.size) {
+      visitLayers(nodes, (node, p) => {
+        if (wanted.has(node)) found.set(node, p)
+      })
+    }
+    if (groupScope) {
+      const nextScope = refs.scope ? found.get(refs.scope) ?? null : null
+      if (nextScope && lookup(nodes, nextScope)?.type === 'group' && !lockedPath(nodes, nextScope)) {
+        setGroupScope(nextScope)
+      } else {
+        setGroupScope(null)
+      }
+    }
+    if (isolation) {
+      const nextIso = (refs.isolated ?? []).flatMap((node) =>
+        node && found.has(node) ? [found.get(node)!] : [],
+      )
+      setIsolation(nextIso.length ? nextIso : null)
+    }
+  }
   function travel(undo: boolean) {
     if (actionLock.current) return
     pulseEcho(undo ? 'undo' : 'redo')
@@ -873,7 +991,8 @@ export function Editor() {
     to.current.push(frame.current)
     frame.current = previous
     setModel(previous)
-    if(groupScope&&lookup(previous.layers,groupScope)?.type!=='group')setGroupScope(null)
+    setRename(null)
+    if(groupScope&&(lookup(previous.layers,groupScope)?.type!=='group'||lockedPath(previous.layers,groupScope)))setGroupScope(null)
     if(isolation?.some(path=>!lookup(previous.layers,path)))setIsolation(null)
     setDirty(true)
     historyChanged()
@@ -1046,9 +1165,10 @@ export function Editor() {
       if (seq === opening.current) {
         if (cached && !cached.dirty && (e as Data)?.status === 404) {
           try {
-            accept(await newDocument(emptySource, true))
+            const fallback = await newDocument(emptySource, true)
+            if (seq === opening.current) accept(fallback)
           } catch (failure) {
-            setRevisionError(message(failure))
+            if (seq === opening.current) setRevisionError(message(failure))
           }
         } else {
           setRevisionError(message(e))
@@ -1254,8 +1374,24 @@ export function Editor() {
     const observer = new ResizeObserver(update)
     observer.observe(stage)
     window.addEventListener('resize',update)
+    let dprMedia: MediaQueryList | null = null
+    const onDprChange = () => {
+      watchDpr()
+      update()
+    }
+    const watchDpr = () => {
+      dprMedia?.removeEventListener('change', onDprChange)
+      dprMedia = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`)
+      dprMedia.addEventListener('change', onDprChange, { once: true })
+    }
+    watchDpr()
     update()
-    return () => { observer.disconnect(); window.removeEventListener('resize',update) }
+    return () => {
+      dprMedia?.removeEventListener('change', onDprChange)
+      dprMedia = null
+      observer.disconnect()
+      window.removeEventListener('resize',update)
+    }
   }, [doc?.id,page])
   const detailVisibilityKey = useMemo(() => {
     const hidden: string[] = []
@@ -1383,13 +1519,18 @@ export function Editor() {
   useEffect(()=>{
     const source=doc?.views?.reference
     const saved=doc?.views?.editor_reference
-    if(!doc?.id || activeRef.current || referenceAsset.current.mode==='none') return
+    const currentRef=referenceAsset.current
+    if(!doc?.id || activeRef.current || currentRef.mode==='none') return
     let active=true
     const id=doc.id
     const ticket=referenceTicket.current
-    void bytes('/editor/documents/'+id+'/reference.png').then(png=>{
+    const query = currentRef.mode==='local' && currentRef.asset
+      ? '?asset=' + encodeURIComponent(currentRef.asset)
+      : ''
+    void bytes('/editor/documents/'+id+'/reference.png'+query).then(png=>{
       if(!active || activeRef.current || ticket!==referenceTicket.current) return
-      installReference(blobUrl(png,'image/png'),saved?.mode==='local'?undefined:source?.rect,false)
+      const isLocal = currentRef.mode==='local' || saved?.mode==='local'
+      installReference(blobUrl(png,'image/png'),isLocal?undefined:source?.rect,false)
     }).catch(error=>{if(active) notify(message(error))})
     return ()=>{active=false}
   },[doc?.id,referenceReload])
@@ -1559,8 +1700,14 @@ export function Editor() {
   },[registerEditorSave])
   const discardEditor = useRef<(removed: boolean) => Promise<void>>(async () => {})
   discardEditor.current = async (removed) => {
-    if (removed) accept(await newDocument(emptySource, true))
-    else if (docRef.current) accept(await openDocument(docRef.current.id))
+    const seq = ++opening.current
+    if (removed) {
+      const fresh = await newDocument(emptySource, true)
+      if (seq === opening.current) accept(fresh)
+    } else if (docRef.current) {
+      const reopened = await openDocument(docRef.current.id)
+      if (seq === opening.current) accept(reopened)
+    }
   }
   useEffect(() => {
     registerEditorReload((removed) => discardEditor.current(removed))
@@ -1703,13 +1850,22 @@ export function Editor() {
       return
     }
     mutate((nodes, p) => {
-      let parent: Path = groupScope ?? []
-      if (!groupScope && p) {
-        const picked = lookup(nodes, p)!
-        parent = picked.type === 'group' ? p : p.slice(0, -1)
+      let parent: Path = []
+      if (groupScope) {
+        const scoped = lookup(nodes, groupScope)
+        if (scoped?.type === 'group' && Array.isArray(scoped.children) && !lockedPath(nodes, groupScope)) {
+          parent = groupScope
+        } else {
+          setGroupScope(null)
+        }
+      } else if (p) {
+        const picked = lookup(nodes, p)
+        if (picked) parent = picked.type === 'group' ? p : p.slice(0, -1)
       }
-      if (lockedPath(nodes,parent)) return
-      const kids = parent.length ? lookup(nodes, parent)!.children : nodes
+      if (lockedPath(nodes, parent)) return
+      const parentNode = parent.length ? lookup(nodes, parent) : null
+      if (parent.length && (parentNode?.type !== 'group' || !Array.isArray(parentNode.children))) return
+      const kids = parentNode ? parentNode.children : nodes
       const visibleCenter = (() => {
         const host = svg.current?.parentElement ?? svg.current
         if (host) {
@@ -1915,7 +2071,7 @@ export function Editor() {
     const set=new Set(paths.map(p=>p.join('.')))
     let count=0
     visitLayers(nodes,(node,path)=>{
-      if(node.type==='group'||node.is_mask||lockedPath(nodes,path)||!set.has(path.join('.')))return
+      if(node.type==='group'||node.is_mask||lockedPath(nodes,path)||hiddenPath(nodes,path)||!set.has(path.join('.')))return
       const c=node.color as RGB|undefined
       if(!c||c.length<3)return
       node.color=shiftRgbHsl(c,dH,dS,dL)
@@ -1929,10 +2085,12 @@ export function Editor() {
   function deleteSpecificLayer(path:Path) {
     const base=frame.current, nodes=structuredClone(base.layers)
     if(lockedPath(nodes,path))return notify('该图层已锁定')
+    const refs=captureScopeRefs(nodes)
     const list=siblings(nodes,path), i=path[path.length-1]
     if(i<0||i>=list.length)return
     list.splice(i,1);reindex(list)
-    setHovered(null);closeContext()
+    restoreScopeRefs(nodes,refs)
+    setRename(null);setHovered(null);closeContext()
     change({layers:nodes,selected:null})
     notify(`已删除命中图层（可 ${shortcutLabel(keys.undo)} 撤销）`)
   }
@@ -1965,9 +2123,13 @@ export function Editor() {
         const shear=new DOMMatrix([1,0,fields.skew,1,0,0])
         if(!target.children.every((child:Layer)=>setLocalMatrix(child,shear.multiply(localMatrix(child)))))return null
       }else{
+        const clampScale=(v:number,fallback:number)=>
+          Math.abs(v)<1e-4?(v<0||(v===0&&fallback<0)?-1e-4:1e-4):v
         const next={...fields}
-        if(aspect&&'sx' in fields&&target.sx)next.sy=target.sy*fields.sx/target.sx
-        if(aspect&&'sy' in fields&&target.sy)next.sx=target.sx*fields.sy/target.sy
+        if('sx' in fields&&typeof next.sx==='number')next.sx=clampScale(next.sx,target.sx)
+        if('sy' in fields&&typeof next.sy==='number')next.sy=clampScale(next.sy,target.sy)
+        if(aspect&&'sx' in fields&&!('sy' in fields)&&target.sx)next.sy=clampScale(target.sy*next.sx/target.sx,target.sy)
+        if(aspect&&'sy' in fields&&!('sx' in fields)&&target.sy)next.sx=clampScale(target.sx*next.sy/target.sy,target.sx)
         if(!Object.entries(next).some(([key,value])=>target[key]!==value))continue
         Object.assign(target,next)
       }
@@ -2026,6 +2188,7 @@ export function Editor() {
   }
   function choose(path: Path | null, extend = false) {
     endWheelRotation()
+    setRename(null)
     const previous = frame.current
     if (!path || !extend) {
       const result = { layers: previous.layers, selected: path }
@@ -2047,16 +2210,26 @@ export function Editor() {
     const paths = independent(selections(current))
     if(!paths.length && !ungroup) {
       const nodes=structuredClone(current.layers)
-      const list=groupScope?lookup(nodes,groupScope)?.children as Layer[]|undefined:nodes
+      let scopePath: Path = []
+      if (groupScope) {
+        const scoped = lookup(nodes, groupScope)
+        if (scoped?.type === 'group' && Array.isArray(scoped.children) && !lockedPath(nodes, groupScope)) {
+          scopePath = groupScope
+        } else {
+          setGroupScope(null)
+        }
+      }
+      const list=scopePath.length?lookup(nodes,scopePath)?.children as Layer[]|undefined:nodes
       if(!list)return
       list.push({type:'group',name:'新编组',x:0,y:0,sx:1,sy:1,rot:0,z:nextZ(list),children:[]})
-      change({layers:nodes,selected:[...(groupScope??[]),list.length-1]})
+      change({layers:nodes,selected:[...scopePath,list.length-1]})
       return
     }
     if (!paths.length || paths.some(path => lockedPath(current.layers, path))) return
     const common = paths[0].slice(0,-1)
     if (paths.some(path => !same(path.slice(0,-1), common))) return notify('请在同一原生组内编组')
     const nodes = structuredClone(current.layers)
+    const refs = captureScopeRefs(nodes)
     const siblingsList = siblings(nodes, paths[0])
     const slots = paths.map(p => p.at(-1)!).sort((a,b) => a-b)
     const first = slots[0], at = siblingsList[first]
@@ -2069,6 +2242,7 @@ export function Editor() {
       if (at.wire_compression_level !== undefined && kids.length) kids[0].wire_compression_level = at.wire_compression_level
       siblingsList.splice(first, 1, ...kids)
       reindex(siblingsList)
+      restoreScopeRefs(nodes, refs)
       change({layers: nodes, selected: kids.length ? [...common, first] : null,
         extra: kids.slice(1).map((_, i) => [...common, first+i+1])})
     } else {
@@ -2079,62 +2253,100 @@ export function Editor() {
       reindex(children)
       siblingsList.splice(atIndex, 0, {type:'group',name:'新编组',x:0,y:0,sx:1,sy:1,rot:0,flags:32,state:0,z:atIndex,children})
       reindex(siblingsList)
+      restoreScopeRefs(nodes, refs)
       change({layers:nodes,selected:[...common,atIndex]})
     }
   }
 
-  function pasteLayers() {
-    const copies = structuredClone(clipboard.current)
-    if (!copies.length || count + countLayers(copies) > (caps?.offline_editor?.max_layers ?? 3000)) return
+  function pasteLayers(overrideParent?: Path) {
+    const entries = clipboard.current
+    if (!entries.length) return
+    const copies = entries.map(entry => ({
+      layer: structuredClone(entry.layer),
+      world: DOMMatrix.fromMatrix(entry.world),
+    }))
+    if (count + countLayers(copies.map(c => c.layer)) > (caps?.offline_editor?.max_layers ?? 3000)) return
     const base = frame.current, nodes = structuredClone(base.layers)
-    const parent = base.selected?.slice(0,-1) || []
+    let parent: Path = overrideParent ?? (base.selected ? base.selected.slice(0, -1) : (groupScope ?? []))
+    if (parent.length) {
+      const parentNode = lookup(nodes, parent)
+      if (parentNode?.type !== 'group' || !Array.isArray(parentNode.children)) {
+        if (!overrideParent && !base.selected && groupScope) setGroupScope(null)
+        parent = []
+      }
+    }
     if (parent.length && lockedPath(nodes, parent)) return
     const into = parent.length ? lookup(nodes, parent)!.children : nodes
-    const start = into.length
-    for (const item of copies) {
+    const targetInv = parentMatrix(nodes, [...parent, 0]).inverse()
+    if (!Number.isFinite(targetInv.a)) return
+    const created: Path[] = []
+    for (const { layer: item, world } of copies) {
       delete item.root
       delete item.wire_compression_level
+      const shiftedWorld = new DOMMatrix().translate(4, -4).multiply(world)
+      const local = targetInv.multiply(shiftedWorld)
+      if (!setLocalMatrix(item, local)) continue
       item.z = nextZ(into)
-      item.x += 4; item.y -= 4
       into.push(item)
+      created.push([...parent, into.length - 1])
     }
-    change({layers:nodes, selected:[...parent,start], extra:copies.slice(1).map((_,i)=>[...parent,start+i+1])})
+    if (!created.length) return
+    change({ layers: nodes, selected: created[0], extra: created.slice(1) }, base)
   }
-  function copyLayers() {
+  function copyLayers(unlockedOnly = false) {
     const current = frame.current
-    clipboard.current = [...independent(selections(current))]
-      .sort((a,b)=>a.join('.').localeCompare(b.join('.'), undefined, { numeric:true }))
-      .map(path => structuredClone(lookup(current.layers, path)!))
+    const paths = [...independent(selections(current))]
+      .filter(path => !unlockedOnly || !lockedPath(current.layers, path))
+      .sort((a, b) => a.join('.').localeCompare(b.join('.'), undefined, { numeric: true }))
+    clipboard.current = paths.flatMap(path => {
+      const node = lookup(current.layers, path)
+      if (!node) return []
+      const world = parentMatrix(current.layers, path).multiply(localMatrix(node))
+      return [{ layer: structuredClone(node), world }]
+    })
   }
   function remove() {
     const base = frame.current
     const nodes = structuredClone(base.layers)
-    const paths = independent(selections(base)).filter(path => !lockedPath(nodes,path))
+    const paths = independent(selections(base)).filter(path => !lockedPath(nodes, path))
+    if (!paths.length) return
+    const refs = captureScopeRefs(nodes)
+    setRename(null)
     if (paths.length > 1) {
-      paths.sort((a,b) => b.join('.').localeCompare(a.join('.'), undefined, { numeric:true }))
+      paths.sort((a, b) => b.join('.').localeCompare(a.join('.'), undefined, { numeric: true }))
       for (const p of paths) {
-        const list = siblings(nodes,p)
-        list.splice(p.at(-1)!,1)
+        const list = siblings(nodes, p)
+        list.splice(p.at(-1)!, 1)
         reindex(list)
       }
-      change({layers:nodes, selected:null})
+      restoreScopeRefs(nodes, refs)
+      change({ layers: nodes, selected: null }, base)
       return
     }
-    mutate((nodes, p) => {
-      if (!p || lockedPath(nodes,p)) return
-      const list = siblings(nodes, p),
-        i = p[p.length - 1]
-      list.splice(i, 1)
-      reindex(list)
-      return list.length
-        ? [...p.slice(0, -1), Math.min(i, list.length - 1)]
-        : p.slice(0, -1).length
-          ? p.slice(0, -1)
-          : null
-    })
+    const p = paths[0]
+    const list = siblings(nodes, p), i = p[p.length - 1]
+    list.splice(i, 1)
+    reindex(list)
+    restoreScopeRefs(nodes, refs)
+    const nextSel = list.length
+      ? [...p.slice(0, -1), Math.min(i, list.length - 1)]
+      : p.slice(0, -1).length
+        ? p.slice(0, -1)
+        : null
+    change({ layers: nodes, selected: nextSel }, base)
   }
   function duplicate(mirror = false, axis: 'x' | 'y' = 'x') {
-    if (!mirror) { copyLayers(); pasteLayers(); return }
+    if (!mirror) {
+      const base = frame.current
+      const paths = independent(selections(base)).filter((p) => !lockedPath(base.layers, p))
+      if (!paths.length) return
+      const unlockedParent = base.selected && !lockedPath(base.layers, base.selected)
+        ? base.selected.slice(0, -1)
+        : paths[0].slice(0, -1)
+      copyLayers(true)
+      pasteLayers(unlockedParent)
+      return
+    }
     const base = frame.current
     const nodes = structuredClone(base.layers)
     const paths = independent(selections(base)).filter((p) => !lockedPath(nodes, p))
@@ -2284,7 +2496,7 @@ export function Editor() {
     const k=e.key.toLowerCase(),ctrl=e.ctrlKey||e.metaKey
     const pickerUndo=ctrl&&(k==='z'||k==='y')&&!!target.closest('.ed-hsv-popup')
     if(!pickerUndo&&target.closest('input,textarea,select,[role=combobox],[contenteditable=true]')||busy||pending||publish||
-      scrub.current||flagSweep.current||document.querySelector('[aria-modal=true]'))return
+      scrub.current||flagSweep.current||drag.current||opacityScrub.current||stroke.current||document.querySelector('[aria-modal=true]'))return
     if((k==='?'||e.code==='Slash'&&e.shiftKey)&&!ctrl&&!e.altKey){e.preventDefault();setFlyout(old=>old==='help'?null:'help');return}
     if(!pickerUndo&&target.closest('.ed-popup'))return
     const chord=editorChord(e)
@@ -2733,7 +2945,6 @@ export function Editor() {
     const next = { ...d.start, layers: nodes }
     frame.current = next
     setModel(next)
-    setDirty(true)
   }
   function finishDrag(e: React.PointerEvent<SVGSVGElement>) {
     if(stroke.current?.id===e.pointerId){
@@ -2747,7 +2958,7 @@ export function Editor() {
     cancelAnimationFrame(paintFrame.current)
     const at = pointer(e)
     if(altPress.current){
-      if(e.type==='pointerup'&&at){const color=sampleCanvas(at,e.altKey);if(color)applyColor(color)}
+      if(e.type==='pointerup'&&at){const color=sampleCanvas(at,tool==='sample'&&Boolean(e.altKey));if(color)applyColor(color)}
       altPress.current=null;setLoupe(null);return
     }
     refDrag.current=null
@@ -2773,6 +2984,7 @@ export function Editor() {
     if (d?.moved) {
       retainedMotion.current=d.start
       rememberEdit(d.undo ?? d.start)
+      setDirty(true)
     }
   }
   function closeContext() {++pickerSequence.current;setContext(null)}
@@ -2876,13 +3088,27 @@ export function Editor() {
     visitLayers(frame.current.layers,(node,path)=>{if(node.type==='group')groups.push(path.join('.'))})
     setFilterClosed(new Set(groups))
   }
+  useEffect(() => {
+    if (!rename) return
+    if (rename.layers !== model.layers) {
+      setRename(null)
+      return
+    }
+    if (pendingScroll.current && same(pendingScroll.current, rename.path)) return
+    const key = rename.path.join('.')
+    const idx = treeRows.findIndex((row) => row.key === key)
+    if (idx < 0 || idx < treeStart || idx >= treeEnd) {
+      setRename(null)
+    }
+  }, [rename, model.layers, treeRows, treeStart, treeEnd])
   function renameRow(path:Path){
-    const node=lookup(frame.current.layers,path)
+    const layers=frame.current.layers
+    const node=lookup(layers,path)
     if(!node)return
     endWheelRotation()
     setFocusMode(false)
     revealRow(path)
-    choose(path);setRename({path,name:label(node)})
+    choose(path);setRename({path,name:label(node),layers})
   }
   function renameSelected(){const path=frame.current.selected;if(path)renameRow(path)}
   function finishRename(input:HTMLInputElement,path:Path,name:string,next?:Path){
@@ -3293,7 +3519,7 @@ export function Editor() {
     return layer.slice(0,3).map((v,i)=>Math.round(v*opacity+lower[i]*(1-opacity))) as RGB
   }
   function showLoupe(at:Point,event:{clientX:number;clientY:number;altKey?:boolean}) {
-    const forceRef = Boolean(event.altKey)
+    const forceRef = tool === 'sample' && Boolean(event.altKey)
     const rgb=sampleCanvas(at, forceRef)
     if(!rgb||!canvas){setLoupe(null);return}
     const pixels=Array.from({length:25},(_,i)=>{
@@ -3439,11 +3665,15 @@ export function Editor() {
   const pickerVisible=page==='06'&&!focusMode&&colorPicker?.document===(doc?.id??null)
   const pickedPaths=n?selections(model):[]
   const layerColor=replaceColor?rgbHex(replaceColor):leaf?n.color:pen
-  function toggleColorPicker(trigger:HTMLButtonElement) {
+  function toggleColorPicker(trigger:HTMLButtonElement, mode:'layer'|'pen' = 'layer') {
     const rect=trigger.getBoundingClientRect()
-    setColorPicker(pickerVisible?null:{document:doc?.id??null,pinned:false,
+    setColorPicker(pickerVisible && colorPicker?.mode === mode ? null : {
+      document:doc?.id??null,
+      pinned:false,
+      mode,
       boundary:trigger.closest<HTMLElement>('#page-m06'),
-      anchor:{x:rect.left-8,y:rect.top,fromRight:true,trigger}})
+      anchor:{x:rect.left-8,y:rect.top,fromRight:true,trigger},
+    })
   }
   const action=(label:string,run:()=>void,shortcut?:string,disabled=false):MenuAction=>
     ({label,run,shortcut:shortcut&&shortcutLabel(shortcut),disabled})
@@ -4175,19 +4405,7 @@ export function Editor() {
                 disabled={!refPic}
                 className={refFloatOpen ? 'active' : undefined}
                 data-tooltip="把当前参考底图弹出为可拖拽缩放的独立悬浮小窗"
-                onClick={() => {
-                  if (!refFloatOpen && !refFloatRect.placed) {
-                    const w = 300, h = 240
-                    setRefFloatRect({
-                      x: Math.max(16, window.innerWidth - w - 340),
-                      y: Math.max(56, window.innerHeight - h - 72),
-                      w,
-                      h,
-                      placed: true,
-                    })
-                  }
-                  setRefFloatOpen(v => !v)
-                }}
+                onClick={toggleRefFloat}
               >
                 {refFloatOpen ? '关闭悬浮窗' : '悬浮参考窗'}
               </Button>
@@ -4234,24 +4452,9 @@ export function Editor() {
           </section>
           <section className="ctrl-card ed-compact-card ed-default-pen">
             <span className="ctrl-label">落笔默认色</span>
-            <ColorPanel value={pen} apply={applyPenColor} replace={null} pickerOpen={pickerVisible} togglePicker={toggleColorPicker}
+            <ColorPanel value={pen} apply={applyPenColor} replace={null} pickerOpen={pickerVisible && colorPicker?.mode === 'pen'} togglePicker={t => toggleColorPicker(t, 'pen')}
               screen={()=>screenPicker(applyPenColor)} palettes={paintPalettes}/>
           </section>
-          {doc && (
-            <details className="ed-fold-section">
-              <summary className="ed-fold-summary">
-                <span>色彩聚类调色</span>
-                <span className="section-meta">批量校色</span>
-              </summary>
-              <ColorClusterPanel
-                layers={model.layers}
-                selectedPaths={[]}
-                disabled={busy}
-                onSelectCluster={selectClusterPaths}
-                onApplyShift={applyClusterShift}
-              />
-            </details>
-          )}
         </>:<>
           <div className="section-head ed-properties-head">
             <span className="section-title">已选图层</span><span className="section-meta" data-tooltip={label(n)}>{label(n)}</span>
@@ -4286,7 +4489,7 @@ export function Editor() {
           </fieldset>
           <fieldset className="ctrl-card ed-compact-card" disabled={transformLocked||busy}>
             <span className="ctrl-label">外观与填充</span>
-            <ColorPanel value={layerColor} opacity={activeAlpha} pickerOpen={pickerVisible} togglePicker={toggleColorPicker}
+            <ColorPanel value={layerColor} opacity={activeAlpha} pickerOpen={pickerVisible && colorPicker?.mode === 'layer'} togglePicker={t => toggleColorPicker(t, 'layer')}
               apply={applyColor} replace={replaceColor} setReplace={setReplaceColor} screen={screenPicker}
               palettes={[{title:'选区色板',colors:selectionPalette,selection:true},...paintPalettes]}/>
             <div className="ed-opacity-block">
@@ -4353,22 +4556,23 @@ export function Editor() {
               onChange={event=>changeReferenceOpacity(+event.target.value)}/>
             <SliderReset dirty={refAlpha !== 30} onReset={() => changeReferenceOpacity(30)} />
           </label>}
-          {doc && (
-            <details className="ed-fold-section">
-              <summary className="ed-fold-summary">
-                <span>色彩聚类调色</span>
-                <span className="section-meta">批量校色</span>
-              </summary>
-              <ColorClusterPanel
-                layers={stableLayers}
-                selectedPaths={selections(model)}
-                disabled={busy}
-                onSelectCluster={selectClusterPaths}
-                onApplyShift={applyClusterShift}
-              />
-            </details>
-          )}
         </>}
+        {doc && (
+          <details className="ed-fold-section" key={doc.id}>
+            <summary className="ed-fold-summary">
+              <span>色彩聚类调色</span>
+              <span className="section-meta">批量校色</span>
+            </summary>
+            <ColorClusterPanel
+              key={doc.id}
+              layers={stableLayers}
+              selectedPaths={chosenPaths}
+              disabled={busy}
+              onSelectCluster={selectClusterPaths}
+              onApplyShift={applyClusterShift}
+            />
+          </details>
+        )}
         </div>
         )}
         {rightTab === 'shapes' && (
@@ -4378,7 +4582,7 @@ export function Editor() {
                 type="button"
                 className="ed-quick-chip"
                 data-tooltip="切换落笔默认色"
-                onClick={(e) => toggleColorPicker(e.currentTarget)}
+                onClick={(e) => toggleColorPicker(e.currentTarget, 'pen')}
               >
                 <span className="ed-hit-swatch" style={{ background: colorHex(pen) }} aria-hidden="true" />
                 <span>落笔色</span>
@@ -4397,17 +4601,7 @@ export function Editor() {
                   type="button"
                   className={'ed-quick-chip' + (refFloatOpen ? ' is-active' : '')}
                   data-tooltip="开关独立悬浮参考窗"
-                  onClick={() => {
-                    if (!refFloatOpen && !refFloatRect.placed) {
-                      const w = 300, h = 240
-                      setRefFloatRect({
-                        x: Math.max(16, window.innerWidth - w - 340),
-                        y: Math.max(56, window.innerHeight - h - 72),
-                        w, h, placed: true,
-                      })
-                    }
-                    setRefFloatOpen(v => !v)
-                  }}
+                  onClick={toggleRefFloat}
                 >
                   <span>{refFloatOpen ? '关悬浮窗' : '悬浮参考'}</span>
                 </button>
@@ -4447,7 +4641,7 @@ export function Editor() {
         <span className="dot-num">{colorHex(loupe.rgb).toUpperCase()}</span>
       </div>,document.body)}
       {insertMenu&&page==='06'&&createPortal(<div className="fl-ed-scrim" onClick={()=>setInsertMenu(false)}>
-        <div className="panel fl-ed-modal" role="dialog" aria-modal="true" aria-label="插入图组" onClick={e=>e.stopPropagation()}>
+        <div ref={insertDialog} className="panel fl-ed-modal" role="dialog" aria-modal="true" aria-label="插入图组" onClick={e=>e.stopPropagation()}>
           <div className="section-head"><span className="section-title">插入图组</span><Button onClick={()=>setInsertMenu(false)}>关闭</Button></div>
           <div className="fl-ed-actions">
             <Button onClick={()=>importLocal(true)}>本地 C_group</Button>
@@ -4460,11 +4654,16 @@ export function Editor() {
           </div>}
         </div>
       </div>,document.body)}
-      {pickerVisible&&colorPicker&&<EditorColorPicker picker={colorPicker} setPicker={setColorPicker}
-        target={pickedPaths.length?pickedPaths.map(path=>path.join('.')).join('/'):'pen'}
-        label={pickedPaths.length>1?`所选 ${pickedPaths.length} 层`:n?'所选图层':'落笔默认色'}
-        value={n?layerColor:pen} apply={n?applyColor:applyPenColor} onPreview={n?previewColor:undefined}
-        disabled={busy||!!n&&transformLocked}/>}
+      {pickerVisible&&colorPicker&&(() => {
+        const penMode = colorPicker.mode === 'pen' || !n
+        return <EditorColorPicker picker={colorPicker} setPicker={setColorPicker}
+          target={penMode ? 'pen' : pickedPaths.length ? pickedPaths.map(path=>path.join('.')).join('/') : 'pen'}
+          label={penMode ? '落笔默认色' : pickedPaths.length>1 ? `所选 ${pickedPaths.length} 层` : '所选图层'}
+          value={penMode ? pen : layerColor}
+          apply={penMode ? applyPenColor : applyColor}
+          onPreview={penMode ? undefined : previewColor}
+          disabled={penMode ? busy : (busy || transformLocked)}/>
+      })()}
       {context&&page==='06'&&<ContextMenu anchor={context.anchor}
         label={context.kind==='pick_only'?'重叠图层直选':context.kind==='layer'?'图层操作':'画布操作'} close={closeContext}
         groups={context.kind==='picking'||context.kind==='pick_only'?[]:context.kind==='layer'?layerMenu:canvasMenu}
@@ -4843,7 +5042,7 @@ export function Editor() {
           </div>
         </div>, document.body
       )}
-      {snapshotsOpen && doc && createPortal(
+      {snapshotsOpen && doc && page === '06' && createPortal(
         (() => {
           const currentFp = fingerprintLayers(model.layers)
           const currentCount = countLayers(model.layers)
@@ -4862,7 +5061,7 @@ export function Editor() {
               aria-label="历史快照与进程恢复"
               onClick={() => setSnapshotsOpen(false)}
             >
-              <div className="fl-ed-snap-modal" onClick={(e) => e.stopPropagation()}>
+              <div ref={snapshotsDialog} className="fl-ed-snap-modal" onClick={(e) => e.stopPropagation()}>
                 <div className="fl-ed-snap-head">
                   <div className="fl-ed-snap-head-text">
                     <div className="fl-ed-snap-title-row">
@@ -4954,10 +5153,39 @@ export function Editor() {
                               disabled={isCurrent}
                               onClick={() => {
                                 change({ layers: structuredClone(snap.layers), selected: null, extra: [] })
+                                setGroupScope(null)
+                                setIsolation(null)
+                                setRename(null)
                                 if (snap.reference) {
+                                  const nextMode = (snap.reference.mode === 'local' || snap.reference.mode === 'source'
+                                    ? snap.reference.mode
+                                    : 'none') as 'local' | 'source' | 'none'
+                                  const nextAsset = nextMode === 'local' ? snap.reference.asset : undefined
+                                  const prevRef = referenceAsset.current
+                                  const refChanged = prevRef.mode !== nextMode || prevRef.asset !== nextAsset
                                   setReferencePose({ x: snap.reference.x, y: snap.reference.y, scale: snap.reference.scale })
                                   setRefAlpha(snap.reference.opacity)
                                   setReferenceVisible(snap.reference.visible)
+                                  if (refChanged) {
+                                    referenceTicket.current++
+                                    loadingReference.current = false
+                                    referenceAsset.current = { mode: nextMode, asset: nextAsset }
+                                    if (activeRef.current) URL.revokeObjectURL(activeRef.current)
+                                    activeRef.current = ''
+                                    setRefPic('')
+                                    setRefBox(null)
+                                    setRefPixels(null)
+                                    setSpectrum([])
+                                    if (nextMode === 'none') {
+                                      setRefTop(false)
+                                      setDifference(false)
+                                      setStickyPeek(false)
+                                      setRefFloatOpen(false)
+                                    } else {
+                                      setReferenceReload((v) => v + 1)
+                                    }
+                                  }
+                                  touchReference()
                                 }
                                 setSnapshotsOpen(false)
                                 notify(`已恢复至「${snap.label || time}」（可 Ctrl+Z 撤回）`)
@@ -4970,7 +5198,13 @@ export function Editor() {
                               className="fl-ed-snap-del"
                               aria-label="删除该快照"
                               data-tooltip="删除该快照"
-                              onClick={() => void deleteDocSnapshot(doc.id, snap.id).then(setSnapshots)}
+                              onClick={() => {
+                                const targetId = doc.id
+                                void deleteDocSnapshot(targetId, snap.id).then((res) => {
+                                  if (res.error) { notify('删除快照失败'); return }
+                                  if (docRef.current?.id === targetId) setSnapshots(res.items)
+                                })
+                              }}
                             >
                               ×
                             </button>
@@ -4987,7 +5221,11 @@ export function Editor() {
                       className="fl-ed-snap-clear"
                       onClick={() => {
                         if (!window.confirm(`确定清空本文档的全部 ${snapshots.length} 份历史快照吗？`)) return
-                        void clearDocSnapshots(doc.id).then(setSnapshots)
+                        const targetId = doc.id
+                        void clearDocSnapshots(targetId).then((res) => {
+                          if (res.error) { notify('清空快照失败'); return }
+                          if (docRef.current?.id === targetId) setSnapshots(res.items)
+                        })
                       }}
                     >
                       清空全部快照
@@ -5038,7 +5276,8 @@ function Num({
     const v = Number(draft)
     if (draft.trim() && Number.isFinite(v) && Math.abs(v) <= 1e7) {
       if (v !== value) onChange(v)
-    } else setDraft(String(value))
+    }
+    setDraft(String(Number(value.toFixed(5))))
   }
   return (
     <input

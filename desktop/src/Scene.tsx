@@ -231,15 +231,19 @@ export function Scene({
   onSquare,
 }: Props) {
   const mount = useRef<HTMLDivElement>(null),
-    [error, setError] = useState('')
+    [error, setError] = useState(''),
+    [contextNonce, setContextNonce] = useState(0)
   const room = useRef<{
     refresh: () => void
     camera: () => void
+    setZoom: () => void
     texture: (t: T.Texture | null) => void
   } | null>(null)
   const current = useRef({ look, hazards, stretch, checker, liveryRegions, glass, adjacentTop, nativeCrop, riskFocus, smoothLook, zoom, onZoomChange, onPick, squareSize, onSquare, onArtworkDrag, artworkHit })
   current.current = { look, hazards, stretch, checker, liveryRegions, glass, adjacentTop, nativeCrop, riskFocus, smoothLook, zoom, onZoomChange, onPick, squareSize, onSquare, onArtworkDrag, artworkHit }
-  const wheelZoomRef = useRef<number | null>(null)
+  const renderSeq = useRef(0)
+  renderSeq.current += 1
+  const cameraSetAtRender = useRef(0)
   const image = useArtImage(artworkPath, artworkPath, undefined, true),
     tex = useRef<T.Texture | null>(null),
     draftTexture = useRef<T.CanvasTexture | null>(null)
@@ -290,13 +294,13 @@ export function Scene({
     room.current?.refresh()
   }, [hazards, stretch, checker, liveryRegions, glass, adjacentTop, nativeCrop, riskFocus, squareSize, !!onArtworkDrag])
   useEffect(() => {
-    if (wheelZoomRef.current !== null && Math.abs(wheelZoomRef.current - zoom) < 0.005) {
-      wheelZoomRef.current = null
-      return
-    }
-    wheelZoomRef.current = null
+    cameraSetAtRender.current = renderSeq.current
     room.current?.camera()
-  }, [look, reset, zoom])
+  }, [look, reset])
+  useEffect(() => {
+    if (cameraSetAtRender.current === renderSeq.current) return
+    room.current?.setZoom()
+  }, [zoom])
   useEffect(() => {
     const host = mount.current,
       url = info.scene?.model_url
@@ -360,6 +364,16 @@ export function Scene({
       const canvas = renderer.domElement
       canvas.setAttribute('aria-label', '真实车辆外壳，可拖动旋转和滚轮缩放')
       canvas.style.display = 'block'
+      canvas.style.width = '100%'
+      canvas.style.height = '100%'
+      const onContextLost = (e: Event) => {
+        e.preventDefault()
+      }
+      const onContextRestored = () => {
+        if (live) setContextNonce((n) => n + 1)
+      }
+      canvas.addEventListener('webglcontextlost', onContextLost)
+      canvas.addEventListener('webglcontextrestored', onContextRestored)
       host.appendChild(canvas)
       const stage = new T.Scene(),
         camera = new T.PerspectiveCamera(33, 1, 0.01, 100)
@@ -652,6 +666,7 @@ export function Scene({
       }
       let cameraFrame = 0
       let settingCamera = false
+      let sized = false
       const cancelCamera = () => cancelAnimationFrame(cameraFrame)
       controls.addEventListener('start', cancelCamera)
       const baseDistance = (angle: Look) => {
@@ -661,16 +676,16 @@ export function Scene({
         return d
       }
       controls.addEventListener('change', () => {
-        if (settingCamera || !current.current.onZoomChange) return
+        if (settingCamera || !sized || !current.current.onZoomChange) return
         const dist = camera.position.distanceTo(controls.target)
         if (!(dist > 1e-4)) return
         const nextZoom = Math.min(3, Math.max(0.35, Math.round((baseDistance(current.current.look) / dist) * 100) / 100))
         if (Math.abs(nextZoom - current.current.zoom) >= 0.01) {
-          wheelZoomRef.current = nextZoom
           current.current.onZoomChange(nextZoom)
         }
       })
       const setCamera = (animate = true) => {
+        if (!sized) return
         const { look: angle, zoom: z } = current.current
         const d = baseDistance(angle) / Math.max(0.35, z)
         cancelCamera()
@@ -705,15 +720,73 @@ export function Scene({
         }
         cameraFrame = requestAnimationFrame(tick)
       }
+      const setZoomDistance = () => {
+        if (!sized) return
+        const offset = camera.position.clone().sub(controls.target)
+        const dist = offset.length()
+        if (!(dist > 1e-4)) return
+        const base = baseDistance(current.current.look)
+        const targetZoom = Math.min(3, Math.max(0.35, current.current.zoom))
+        const actualZoom = Math.min(3, Math.max(0.35, base / dist))
+        if (Math.abs(actualZoom - targetZoom) < 0.015) return
+        const nextDist = Math.min(
+          controls.maxDistance,
+          Math.max(controls.minDistance, base / targetZoom),
+        )
+        cancelCamera()
+        settingCamera = true
+        camera.position.copy(controls.target).add(offset.normalize().multiplyScalar(nextDist))
+        camera.lookAt(controls.target)
+        controls.update()
+        settingCamera = false
+        render()
+      }
       const resize = () => {
         const w = host.clientWidth,
           h = host.clientHeight
         if (!w || !h) return
+        renderer?.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75))
         renderer?.setSize(w, h, false)
+        if (!sized) {
+          sized = true
+          camera.aspect = w / h
+          camera.updateProjectionMatrix()
+          setCamera(false)
+          return
+        }
+        const oldBase = baseDistance(current.current.look)
         camera.aspect = w / h
         camera.updateProjectionMatrix()
+        const newBase = baseDistance(current.current.look)
+        if (oldBase > 1e-4 && newBase > 1e-4 && Math.abs(newBase / oldBase - 1) > 1e-4) {
+          const offset = camera.position.clone().sub(controls.target)
+          const dist = offset.length()
+          if (dist > 1e-4) {
+            const nextDist = Math.min(
+              controls.maxDistance,
+              Math.max(controls.minDistance, dist * (newBase / oldBase)),
+            )
+            settingCamera = true
+            camera.position.copy(controls.target).add(offset.normalize().multiplyScalar(nextDist))
+            camera.lookAt(controls.target)
+            controls.update()
+            settingCamera = false
+          }
+        }
         render()
       }
+      let dprMedia: MediaQueryList | null = null
+      const onDprChange = () => {
+        watchDpr()
+        resize()
+      }
+      const watchDpr = () => {
+        if (!live) return
+        dprMedia?.removeEventListener('change', onDprChange)
+        dprMedia = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`)
+        dprMedia.addEventListener('change', onDprChange, { once: true })
+      }
+      watchDpr()
       const observer = new ResizeObserver(resize)
       observer.observe(host)
       const ray = new T.Raycaster()
@@ -846,6 +919,7 @@ export function Scene({
       room.current = {
         refresh: update,
         camera: setCamera,
+        setZoom: setZoomDistance,
         texture: (t) => {
           uniforms.faceArtwork.value = t
           uniforms.hasArt.value = t ? 1 : 0
@@ -854,15 +928,18 @@ export function Scene({
         },
       }
       resize()
-      setCamera(false)
       room.current.texture(draftTexture.current || tex.current)
       update()
       dispose = () => {
         room.current = null
+        dprMedia?.removeEventListener('change', onDprChange)
+        dprMedia = null
         observer.disconnect()
         cancelCamera()
         uniforms.focusMask.value?.dispose()
         controls.dispose()
+        canvas.removeEventListener('webglcontextlost', onContextLost)
+        canvas.removeEventListener('webglcontextrestored', onContextRestored)
         canvas.removeEventListener('pointerdown', down, true)
         canvas.removeEventListener('pointerup', up)
         canvas.removeEventListener('pointermove', move)
@@ -884,7 +961,7 @@ export function Scene({
       live = false
       dispose()
     }
-  }, [info.scene?.model_url, info.scene?.model_sha256, info.catalog, side, overlayPath, approximateArtwork])
+  }, [info.scene?.model_url, info.scene?.model_sha256, info.catalog, side, overlayPath, approximateArtwork, contextNonce])
   return (
     <div className="fl-real-scene" ref={mount}>
       {(error || !info.scene?.model_url) && (

@@ -303,13 +303,14 @@ function appliedSettings(face: Data) {
 }
 
 export function useFaceEffects() {
-  const { project, side, faceOptions, setFaceOptions, mutateProject, notify } =
+  const { project, side, faceOptions, setFaceOptions, isActiveProject, mutateProject, notify } =
     useApp()
   const face = project?.faces[side] || {},
     opts: Data = { ...appliedSettings(face), ...faceOptions }
   const rev = face.artwork_revision as string | undefined
   const effectKey = (project?.id || '') + '/' + side
   function patch(delta: Data) {
+    if (!project) return
     const next = { ...opts, ...delta }
     const previous = appliedFx.get(effectKey)
     const base = rev && ((previous?.revision === rev && previous?.base) ||
@@ -321,13 +322,17 @@ export function useFaceEffects() {
     draftFaceEffects(
       effectKey,
       () => apply(next),
-      (e) => notify(e instanceof Error ? e.message : String(e)),
+      (e) => {
+        if (!isActiveProject(project.id)) return
+        notify(e instanceof Error ? e.message : String(e))
+      },
     )
   }
   async function apply(options: Data) {
-    if (!project || !rev) return
+    if (!project || !rev || !isActiveProject(project.id)) return
     const path = '/projects/' + project.id + '/faces/' + side
     const live = (await api('/projects/' + project.id)).faces[side]
+    if (!isActiveProject(project.id)) return
     const previous = appliedFx.get(effectKey)
     if (
       live.asset_id !== face.asset_id ||
@@ -351,6 +356,7 @@ export function useFaceEffects() {
         region: options.region || 'canvas_edges',
         radius_px: options.edgeRadius ?? 18,
       })
+      if (!isActiveProject(project.id)) return
       current = r.artwork.id
     }
     if (!same && !cached && options.style === 'lineart') {
@@ -360,16 +366,25 @@ export function useFaceEffects() {
         background: options.lineBg || 'transparent',
         project_id: project.id,
       })
+      if (!isActiveProject(project.id)) return
       current = r.artwork.id
     }
     let result = project
-    if (current !== live.artwork_revision)
-      result = await mutateProject(path + '/artwork', {
-        artwork_revision: current,
-      })
+    if (current !== live.artwork_revision) {
+      if (!isActiveProject(project.id)) return
+      try {
+        result = await mutateProject(path + '/artwork', {
+          artwork_revision: current,
+        })
+      } catch (e) {
+        if (!isActiveProject(project.id)) return
+        throw e
+      }
+    }
+    if (!isActiveProject(project.id)) return
     rememberEffect(signature,current)
     // Revision creation and binding are independent immutable operations. Remember the clean root before writing the underlay.
-    setFaceOptions({ effectBase: base, effectResult: current })
+    setFaceOptions({ effectBase: base, effectResult: current }, effectKey)
     appliedFx.set(effectKey, { base, revision: current, signature })
     const cfg = backingSpec(options)
     const backing = result.faces[side].backing || live.backing
@@ -377,8 +392,16 @@ export function useFaceEffects() {
       (cfg.mode !== 'none' || backing) &&
       (backing?.asset !== result.faces[side].prepared_asset ||
         Object.entries(cfg).some(([k, v]) => backing?.config[k] !== v))
-    )
-      await mutateProject(path + '/backing', cfg)
+    ) {
+      if (!isActiveProject(project.id)) return
+      try {
+        await mutateProject(path + '/backing', cfg)
+      } catch (e) {
+        if (!isActiveProject(project.id)) return
+        throw e
+      }
+    }
+    if (!isActiveProject(project.id)) return
     rememberBackingColor(project.id, side, options.shadowColor)
   }
   return { project, rev, opts, patch }
@@ -775,6 +798,11 @@ export function Artwork() {
   const matteNotice = installNote || modelMessage(app.models, 'isnet')
   const faceDetectorReady = modelState(app.models, 'face') === 'available'
   const operationScope = useRef<object | null>(null)
+  const faceScope = useRef<object | null>(null)
+  useLayoutEffect(() => {
+    faceScope.current = {}
+    return () => { faceScope.current = null }
+  }, [project?.id, side, face.asset_id, app.page, app.bootAttempt])
   useLayoutEffect(() => {
     operationScope.current = {}
     setWorkingChoice(null)
@@ -939,24 +967,31 @@ export function Artwork() {
   const syncedPaletteRev = useRef<string | undefined>(undefined)
   useEffect(() => {
     if (!project || !rev) return
-    if (project.palette?.artwork_revision === rev || syncedPaletteRev.current === rev) return
-    syncedPaletteRev.current = rev
+    if (project.palette?.colors && Object.keys(project.palette.colors).length > 0) return
+    const syncKey = project.id + ':' + rev
+    if (syncedPaletteRev.current === syncKey) return
+    syncedPaletteRev.current = syncKey
     void choosePalette(rev, undefined, {}, project).catch(() => {})
   }, [project?.id, side, rev])
   async function resetArt() {
     if (!project || !face.asset_id) return
     if (protectDraft()) return
+    const scope = operationScope.current
+    const targetFace = faceScope.current
     const r = await api('/assets/' + face.asset_id + '/prepare', {})
+    if (scope !== operationScope.current) return
     await bind(r)
+    if (targetFace !== faceScope.current) return
     setFaceOptions({
       effectBase: r.id,
       effectResult: r.id,
       edge: 'none',
       style: 'color',
       backMode: 'none',
-    })
+    }, project.id + '/' + side)
     if (face.backing) {
       await mutateProject(path + '/backing', { mode: 'none' }).catch(() => {})
+      if (targetFace !== faceScope.current) return
     }
     setMarks([])
     setUndoSteps([])
@@ -1006,7 +1041,7 @@ export function Artwork() {
     if (face.backing) {
       const refresh = mutateProject(path + '/backing', face.backing.config)
       if (working) void refresh.catch(() => notify('已载入外部修改，底影刷新失败'))
-      else await refresh
+      else await refresh.catch((err) => notify('立绘已更新，底影刷新失败：' + (err instanceof Error ? err.message : String(err))))
     }
     return true
   }
@@ -1098,7 +1133,7 @@ export function Artwork() {
     })
     const body = {
       artwork_revision: art,
-      environment_asset: env || null,
+      environment_asset: env === undefined ? (currentProject.palette?.asset ?? null) : (env || null),
       overrides: { ...keep, ...overrides },
     }
     await api('/artwork/' + art + '/palette', body)
@@ -1151,7 +1186,9 @@ export function Artwork() {
     notify('立绘和五色卡已载入')
   }
   async function loadComponents() {
+    const scope = operationScope.current
     const r = await api('/artwork/' + rev + '/components')
+    if (scope !== operationScope.current) return
     const sorted = (r.components as Data[])
       .slice()
       .sort((a, b) => b.area_px - a.area_px)
@@ -1166,8 +1203,10 @@ export function Artwork() {
     )
   }
   async function rebaseDraft() {
+    const scope = operationScope.current
     if (remove.length) {
       const result = await api('/artwork/' + rev + '/components')
+      if (scope !== operationScope.current) return
       const kept = parts.filter((p) => remove.includes(p.id))
       const next = result.components as Data[]
       setRemove(
@@ -1275,6 +1314,7 @@ export function Artwork() {
   async function applyRegionDelete(applyMode: 'inside' | 'expanded') {
     if (!rev || !activeRegionDeletePreview) return
     const scope = operationScope.current
+    const targetFace = faceScope.current
     const cid = activeRegionDeletePreview.candidate_id
     try {
       const r = await api('/artwork/' + rev + '/region-delete/apply', {
@@ -1282,10 +1322,11 @@ export function Artwork() {
         mode: applyMode,
       })
       if (scope !== operationScope.current) return
+      await applyMatteRevision(r)
+      if (targetFace !== faceScope.current) return
       setDeleteRegions([])
       setLiveLasso(null)
       setRegionDeleteState(null)
-      await applyMatteRevision(r)
       notify(applyMode === 'expanded' ? '已连同高亮残影一起清除' : '已删除圈内区域')
     } catch (err) {
       if (scope !== operationScope.current) return
@@ -2183,7 +2224,7 @@ export function Artwork() {
                       <button
                         type="button"
                         className="btn-secondary m02-remove-apply"
-                        disabled={!rev}
+                        disabled={!rev || stale}
                         onClick={() => run(edits, '正在应用碎点清除')}
                       >
                         应用碎点清除

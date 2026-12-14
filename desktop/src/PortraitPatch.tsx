@@ -104,6 +104,12 @@ export function PortraitPatch({
   const hdPendingRef = useRef<{
     token: string
     kinds: ('result' | 'before' | 'reference')[]
+    path: string
+    baseJob: string
+    activeVersion: string
+    split?: string
+    section?: string
+    boxSig: string
     x0: number
     y0: number
     x1: number
@@ -200,6 +206,11 @@ export function PortraitPatch({
     }
   }, [refreshLimits, revision, visible, open])
 
+  useEffect(() => {
+    if (!limits?.available) return
+    setCount((current) => clamp(Math.round(current || limits.minimum), limits.minimum, limits.maximum))
+  }, [limits?.available, limits?.minimum, limits?.maximum])
+
   // Load 1:1 aligned reference.png when workspace opens
   useEffect(() => {
     if (!open) {
@@ -264,6 +275,8 @@ export function PortraitPatch({
       })
     return () => {
       live = false
+      setBeforeUrl('')
+      setAfterUrl('')
       if (ownBefore) URL.revokeObjectURL(ownBefore)
       if (ownAfter) URL.revokeObjectURL(ownAfter)
     }
@@ -280,6 +293,8 @@ export function PortraitPatch({
     const cache = hdCacheRef.current
     return () => {
       hdSessionRef.current += 1
+      setHdMain(null)
+      setHdBefore(null)
       for (const u of cache.values()) URL.revokeObjectURL(u)
       cache.clear()
     }
@@ -361,9 +376,10 @@ export function PortraitPatch({
       hdInFlightRef.current = true
       try {
         const fetchOne = async (kind: 'result' | 'before' | 'reference') => {
-          const k = `${path}|${baseJob}|${activeVersion}|${split || ''}|${section || ''}|${kind}|${job.x0},${job.y0},${job.x1},${job.y1}@${job.pw}x${job.ph}`
+          const k = `${job.path}|${job.baseJob}|${job.activeVersion}|${job.split || ''}|${job.section || ''}|${kind}|${job.boxSig}`
           const hit = hdCacheRef.current.get(k)
           if (hit) return { key: k, url: hit }
+          const sessionAtStart = hdSessionRef.current
           const params = new URLSearchParams({
             kind,
             x0: String(job.x0),
@@ -372,15 +388,17 @@ export function PortraitPatch({
             y1: String(job.y1),
             width: String(job.pw),
             height: String(job.ph),
-            base_job: baseJob,
+            base_job: job.baseJob,
           })
-          if (activeVersion) params.set('version', activeVersion)
-          if (split && section) {
-            params.set('split', split)
-            params.set('section', section)
+          if (job.activeVersion) params.set('version', job.activeVersion)
+          if (job.split && job.section) {
+            params.set('split', job.split)
+            params.set('section', job.section)
           }
-          const png = await bytes(`${path}/viewport.png?${params}`)
-          const sessionAtStart = hdSessionRef.current
+          const png = await bytes(`${job.path}/viewport.png?${params}`)
+          if (hdSessionRef.current !== sessionAtStart) {
+            return { key: k, url: '' }
+          }
           const url = blobUrl(png)
           const img = new Image()
           img.src = url
@@ -425,7 +443,22 @@ export function PortraitPatch({
 
     const timer = window.setTimeout(() => {
       if (hdLatestTokenRef.current !== token) return
-      hdPendingRef.current = { token, kinds, x0, y0, x1, y1, pw, ph }
+      hdPendingRef.current = {
+        token,
+        kinds,
+        path,
+        baseJob,
+        activeVersion,
+        split,
+        section,
+        boxSig,
+        x0,
+        y0,
+        x1,
+        y1,
+        pw,
+        ph,
+      }
       void pump()
     }, 140)
     return () => {
@@ -861,6 +894,9 @@ export function PortraitPatch({
           ctx.fill()
           ctx.restore()
         }
+      } else {
+        undoStackRef.current.pop()
+        setCanUndoStroke(undoStackRef.current.length > 0)
       }
       renderOverlay()
     }
@@ -962,7 +998,7 @@ export function PortraitPatch({
   const canCompare = Boolean(limits?.version && beforeUrl && afterUrl)
   const ready = Boolean(
     maskPct > 0 &&
-      limits &&
+      limits?.available &&
       Number.isInteger(count) &&
       count >= limits.minimum &&
       count <= limits.maximum,
@@ -1296,7 +1332,7 @@ export function PortraitPatch({
                         key={n}
                         type="button"
                         className={count === n ? 'btn-primary' : 'btn-secondary'}
-                        disabled={running || requesting || !limits || n > limits.maximum}
+                        disabled={running || requesting || !limits?.available || n < limits.minimum || n > limits.maximum}
                         onClick={() => setCount(n)}
                       >
                         {n}
@@ -1310,9 +1346,9 @@ export function PortraitPatch({
                       max={limits?.maximum}
                       step={1}
                       value={count || ''}
-                      disabled={running || requesting}
+                      disabled={running || requesting || !limits?.available}
                       onBlur={() => {
-                        if (limits) setCount(clamp(Math.round(count), limits.minimum, limits.maximum))
+                        if (limits?.available) setCount(clamp(Math.round(count), limits.minimum, limits.maximum))
                       }}
                       onChange={(e) => setCount(e.currentTarget.valueAsNumber || 0)}
                     />

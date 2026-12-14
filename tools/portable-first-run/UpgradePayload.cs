@@ -250,16 +250,33 @@ namespace Formloom.Portable
         {
             byte[] buffer = new byte[65536];
             long length = 0;
-            int count;
-            while ((count = input.Read(buffer, 0, buffer.Length)) > 0)
+            using (var active = CancellationTokenSource.CreateLinkedTokenSource(token))
+            using (var stop = active.Token.Register(input.Dispose))
             {
-                token.ThrowIfCancellationRequested();
-                length += count;
-                if (length > max) throw new InvalidDataException("升级数据大小超出安全上限。");
-                output.Write(buffer, 0, count);
-                if (advanced != null) advanced(length);
+                var timeout = TimeSpan.FromSeconds(90);
+                active.CancelAfter(timeout);
+                try
+                {
+                    int count;
+                    while ((count = input.Read(buffer, 0, buffer.Length)) > 0)
+                    {
+                        active.Token.ThrowIfCancellationRequested();
+                        active.CancelAfter(timeout);
+                        length += count;
+                        if (length > max) throw new InvalidDataException("升级数据大小超出安全上限。");
+                        output.Write(buffer, 0, count);
+                        if (advanced != null) advanced(length);
+                    }
+                    active.Token.ThrowIfCancellationRequested();
+                }
+                catch (Exception)
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (active.IsCancellationRequested)
+                        throw new TimeoutException("升级数据下载长时间没有响应，请检查网络后重试。");
+                    throw;
+                }
             }
-            token.ThrowIfCancellationRequested();
             return length;
         }
 
@@ -289,10 +306,14 @@ namespace Formloom.Portable
         static void FromOfficial(HttpClient network, string url, string host, CancellationToken token, Action<Stream> use)
         {
             Uri endpoint = new Uri(url);
-            for (int hop = 0; hop < 3; hop++)
+            for (int hop = 0; hop < 6; hop++)
             {
-                if (endpoint.Scheme != "https" || !endpoint.IsDefaultPort || endpoint.UserInfo.Length != 0 ||
-                    (endpoint.Host != host && !(host == "github.com" && endpoint.Host == "release-assets.githubusercontent.com")))
+                bool allowedHost = String.Equals(endpoint.Host, host, StringComparison.OrdinalIgnoreCase) ||
+                    (String.Equals(host, "github.com", StringComparison.OrdinalIgnoreCase) &&
+                     (String.Equals(endpoint.Host, "release-assets.githubusercontent.com", StringComparison.OrdinalIgnoreCase) ||
+                      String.Equals(endpoint.Host, "objects.githubusercontent.com", StringComparison.OrdinalIgnoreCase)));
+                if (!String.Equals(endpoint.Scheme, "https", StringComparison.OrdinalIgnoreCase) ||
+                    !endpoint.IsDefaultPort || endpoint.UserInfo.Length != 0 || !allowedHost)
                     throw new IOException("升级数据下载跳转到非官方来源。");
                 using (var response = network.GetAsync(endpoint, HttpCompletionOption.ResponseHeadersRead, token).GetAwaiter().GetResult())
                 {

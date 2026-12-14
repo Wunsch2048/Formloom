@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "repo": "Wunsch2048/Formloom",
-  "updated_at": "2026-12-13T15:47:34+00:00",
-  "version": "1.12.1",
+  "updated_at": "2026-12-14T09:02:56+00:00",
+  "version": "1.12.2",
   "core_overrides": [
     "service/deps/dsh/_vinyl_gen/out/geometric-v2-20261128/execution-review/review.py",
     "service/deps/dsh/_vinyl_gen/out/module-c-arbitration-20261128/engine/FROZEN-V2.json",
@@ -374,27 +374,27 @@
     },
     "app-core": {
       "id": "app-core",
-      "version": "1.12.1",
+      "version": "1.12.2",
       "channel": "stable",
       "build": 0,
       "required": true,
       "archive_type": "zip",
       "target_path": ".",
-      "asset_name": "formloom-app-core-v1.12.1.zip",
-      "size_bytes": 62022891,
-      "sha256": "2295df9e6695153e74bea53e110ff75b11c981ddc4b66b0584cf8eda9d69bec0",
-      "catalog_sha256": "9f42535328a00585fe33b914c75ac19b7ec2ebcba00817b5b2206a7dc3080f17",
-      "unpacked_bytes": 127208719,
+      "asset_name": "formloom-app-core-v1.12.2.zip",
+      "size_bytes": 62037443,
+      "sha256": "791c0906c01aebb9192411dc43cc829a93d85cbcb6e847361ee6fa50b257f3cc",
+      "catalog_sha256": "fbe6900b791027538cbb044c8240a3151b17879090373da9a95df0c3fd923d51",
+      "unpacked_bytes": 127228501,
       "file_count": 649,
-      "release_tag": "v1.12.1",
+      "release_tag": "v1.12.2",
       "download_url": null,
-      "notes": "维护与稳定性更新：修复安装/升级路径访问被拒绝、FH6 UDP Data Out 换车不同步，以及底图、底影、局部补画与核心后端多项边界问题。",
+      "notes": "稳定性与体验更新：修复 4K / 高分屏 3D 车体画面偏移裁切，优化多屏窗口与安装向导体验，并集中修复离线编辑器、立绘工作台、抠图与局部补画多项状态边界问题。",
       "changelog": [
-        "安装、升级与修复器路径权限加固：安装前自动探测目标目录可写性，替换文件时自动清除只读属性并重试瞬时占用锁，遇到受保护目录或安全软件拦截时给出明确的中文指引。",
-        "修复 FH6 UDP Data Out 一直等待与换车不同步：默认监听端口避开游戏保留段调整为 5500，支持局域网私网接入并过滤代理虚拟网卡，补齐停车保持态下的一键复用与自动跟随车型。",
-        "修复底图精修与原图读取隐患：全链路统一支持 16-bit 灰度 PNG 与 EXIF 方向矫正，修复还原画笔丢失原图 RGB、外部改图异常中断监听以及抠图降级结果误入缓存的问题。",
-        "修复底影、局部补画与贴图库边界崩溃：解决投影底影在常见轮廓上误判重叠、柔边底影不足三层失败、旧版立绘蒙版补画失败及补画高清视口读取异常，并加固手动存档目录安全校验。",
-        "全端稳定性加固：优化服务关机并发收尾避免卡死，将工程删除、换车、素材重链与存储清理的磁盘操作移出数据库写锁，并补齐 Windows 长路径、桌面宿主与前端多项细节修复。"
+        "修复 4K / 150% 及以上高分屏缩放下 3D 车体预览画面偏移与裁切问题（Issue #1），同步优化跨 DPI 多屏拖拽自适应、缩放视角保持及 WebGL 上下文自动恢复。",
+        "优化小屏与多屏桌面窗口适配：下调最小窗口高度并在启动和 WebView2 崩溃恢复时自动居中钳制到当前显示器工作区，避免窗口超出屏幕范围。",
+        "离线编辑器体验与状态加固：修复快捷键与自动快照陈旧状态、编组作用域与隔离模式重映射、粘贴世界矩阵与锁定过滤、悬浮参考底图加载及色簇选择边界问题。",
+        "立绘工作台、抠图、实拍提取与局部补画加固：修复高清视口串图、分块补画进度隔离、自定义调色板被覆盖、异常后撤销栈截断及切换工程残留效果报错等问题。",
+        "优化贴图库、预算输入与安装/升级向导：支持贴图库面包屑内联重命名与自由输入预算数字，修复升级切换目录与安装模式回滚异常，并提升向导滚动与安装包下载超时容错。"
       ]
     }
   },
@@ -403,8 +403,8 @@
   "engine": "cuda",
   "engine_variants": {
     "vulkan": {
-      "manifest_sha256": "3d6a9ebc2bf0b512e9a1dd72dfae114667404bf7c97a2a5a792496e482e90d9d",
-      "catalog_sha256": "a3d49b3933e331afe346f7344c5b73d7692955139afdc2be3413c0c89c86c4b6",
+      "manifest_sha256": "3adbbd826ee05e8bc72356a3c396b9b77c327e9f6b552208830f38f06a50c6c8",
+      "catalog_sha256": "99b3ca6ddeb99fc8ca780801f057f91eb5f26e187a949736062a279a2765accb",
       "runtime": {
         "id": "runtime-base",
         "archive_type": "zip",
@@ -420,37 +420,37 @@
     }
   },
   "upgrade_data": {
-    "version": "1.12.1",
+    "version": "1.12.2",
     "channel": "stable",
     "build": 0,
-    "asset_name": "formloom-upgrade-data-v1.12.1.zip",
-    "sha256": "cbfe605144707a815fa0bfed580bb0fbf94edb30bdd83bcec42a2588b1dfd6e8",
-    "size_bytes": 64258790,
-    "catalog_sha256": "9f42535328a00585fe33b914c75ac19b7ec2ebcba00817b5b2206a7dc3080f17",
-    "core_sha256": "2295df9e6695153e74bea53e110ff75b11c981ddc4b66b0584cf8eda9d69bec0",
-    "release_tag": "v1.12.1",
-    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v1.12.1/formloom-upgrade-data-v1.12.1.zip"
+    "asset_name": "formloom-upgrade-data-v1.12.2.zip",
+    "sha256": "8b871c5d17b2b4c6672b247af334cee89b78ab45acf7ceb16bf0070b79e0389a",
+    "size_bytes": 64273342,
+    "catalog_sha256": "fbe6900b791027538cbb044c8240a3151b17879090373da9a95df0c3fd923d51",
+    "core_sha256": "791c0906c01aebb9192411dc43cc829a93d85cbcb6e847361ee6fa50b257f3cc",
+    "release_tag": "v1.12.2",
+    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v1.12.2/formloom-upgrade-data-v1.12.2.zip"
   },
   "installer": {
-    "asset_name": "Formloom-v1.12.1-Windows-x64.zip",
-    "sha256": "9a060d14a6941516a5a8cc46ec52a51a1860270e72b266eb38bf196e26279a6c",
-    "size_bytes": 118704358,
-    "release_tag": "v1.12.1",
-    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v1.12.1/Formloom-v1.12.1-Windows-x64.zip",
+    "asset_name": "Formloom-v1.12.2-Windows-x64.zip",
+    "sha256": "5ec0f296fad5eab12eb46bb3edfa1c1aac6598bf0b962fae7dd378ed40eb4416",
+    "size_bytes": 118747654,
+    "release_tag": "v1.12.2",
+    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v1.12.2/Formloom-v1.12.2-Windows-x64.zip",
     "release_page": "https://github.com/Wunsch2048/Formloom/releases/latest"
   },
   "installer_alias": {
     "asset_name": "Formloom-Windows-x64.zip",
-    "sha256": "9a060d14a6941516a5a8cc46ec52a51a1860270e72b266eb38bf196e26279a6c",
-    "size_bytes": 118704358,
-    "release_tag": "v1.12.1",
-    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v1.12.1/Formloom-Windows-x64.zip"
+    "sha256": "5ec0f296fad5eab12eb46bb3edfa1c1aac6598bf0b962fae7dd378ed40eb4416",
+    "size_bytes": 118747654,
+    "release_tag": "v1.12.2",
+    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v1.12.2/Formloom-Windows-x64.zip"
   },
   "standalone_upgrade": {
-    "asset_name": "Formloom-Upgrade-v1.12.1-Windows-x64.exe",
-    "sha256": "b30cb025bc5b80d91a2627f0d0cf07f668ff58245227e7d968c10d89977cd7fb",
-    "size_bytes": 64544768,
-    "release_tag": "v1.12.1",
-    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v1.12.1/Formloom-Upgrade-v1.12.1-Windows-x64.exe"
+    "asset_name": "Formloom-Upgrade-v1.12.2-Windows-x64.exe",
+    "sha256": "67a9d53a7e47eee3472bf4c52d879439bf981c4e7937d669c38e7b48cc6a5f01",
+    "size_bytes": 64559616,
+    "release_tag": "v1.12.2",
+    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v1.12.2/Formloom-Upgrade-v1.12.2-Windows-x64.exe"
   }
 }

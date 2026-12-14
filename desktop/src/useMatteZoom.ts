@@ -38,6 +38,8 @@ export function useMatteZoom(enabled: boolean, source: string, freeLeftPan = fal
       window.removeEventListener('keydown', onDown)
       window.removeEventListener('keyup', onUp)
       window.removeEventListener('blur', onBlur)
+      spaceRef.current = false
+      setSpaceDown(false)
     }
   }, [enabled])
 

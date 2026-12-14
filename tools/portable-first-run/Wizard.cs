@@ -892,20 +892,17 @@ namespace Formloom.Portable
             stage.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 650));
             stage.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
             stage.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
-            int pageHeight = showEngines ? (canChooseMode ? 594 : 526) : (canChooseMode ? 574 : 508);
+            int pageHeight = showEngines ? (canChooseMode ? 610 : 542) : (canChooseMode ? 526 : 458);
             stage.RowStyles.Add(new RowStyle(SizeType.Absolute, pageHeight));
             stage.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
-            Control body = stage;
-            if (showEngines)
-            {
-                // On smaller screens keep all rows reachable without shrinking the text.
-                var scroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Margin = Padding.Empty };
-                stage.MinimumSize = new Size(670, pageHeight);
-                stage.Dock = DockStyle.None;
-                scroll.Controls.Add(stage);
-                scroll.ClientSizeChanged += delegate { stage.Size = scroll.ClientSize; };
-                body = scroll;
-            }
+            // On smaller or high-DPI screens keep all rows and footer actions reachable without clipping.
+            var scroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = paper, Margin = Padding.Empty };
+            stage.MinimumSize = new Size(670, pageHeight);
+            stage.Dock = DockStyle.None;
+            scroll.Controls.Add(stage);
+            scroll.ClientSizeChanged += delegate { stage.Size = scroll.ClientSize; };
+            stage.Size = scroll.ClientSize;
+            Control body = scroll;
             Controls.Add(body);
             Controls.Add(UiDraw.CreateTitleBar(this, dark, false));
             body.BringToFront();
@@ -1121,7 +1118,7 @@ namespace Formloom.Portable
                 engineHint = LabelFor("仅准备所选引擎所需的运行库。", 9F, false);
                 engineHint.Name = "engineHint";
                 engineHint.ForeColor = ink;
-                Add(layout, engineHint, 48);
+                Add(layout, engineHint, 64);
             }
 
             // Rounded translucent component summary card with clean breathing room above

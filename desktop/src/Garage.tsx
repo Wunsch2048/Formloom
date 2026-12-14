@@ -712,7 +712,6 @@ export function Garage() {
     if (!ord || lastTeleOrdinal.current === ord) return
     lastTeleOrdinal.current = ord
     const detected = tele.vehicle || cars.find((c) => c.ordinal === ord) || { ordinal: ord }
-    setChosen(detected)
     if (project?.vehicle?.ordinal === ord) return
     const projectHasContent = Boolean(
       project &&
@@ -721,6 +720,7 @@ export function Garage() {
         ),
     )
     if (!projectHasContent) {
+      setChosen(detected)
       void selectProject('stay')
     } else {
       notify(`检测到 FH6 驾驶车型：${carName(detected)}（当前工程已有涂装，点「使用当前车型」确认切换）`)

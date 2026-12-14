@@ -174,9 +174,11 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
   const [portraitWarn, setPortraitWarn] = useState<string | null>(null)
   const [lowResWarn, setLowResWarn] = useState<{ width: number; height: number } | null>(null)
   const [manualBudget, setBudget] = useState<number | null>(null),
+    [budgetDraft, setBudgetDraft] = useState(''),
     [input, setInput] = useState<Data | null>(null),
     [text, setText] = useState(''),
     [font, setFont] = useState(defaultFont)
+  const budgetFocused = useRef(false)
   const [selectedId, selectJob] = useState(''),
     [scale, setScale] = useState('320'),
     [busy, setBusy] = useState(false),
@@ -278,6 +280,32 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
   useEffect(() => {
     if(validRange && manualBudget !== null && manualBudget !== budget)setBudget(budget)
   }, [validRange, manualBudget, budget])
+  useEffect(() => {
+    if (budgetFocused.current) {
+      const trimmed = budgetDraft.trim()
+      if (budget === null && !trimmed) return
+      const parsed = Number(trimmed)
+      if (budget !== null && trimmed !== '' && Number.isInteger(parsed) && parsed === budget) return
+    }
+    setBudgetDraft(budget === null ? '' : String(budget))
+  }, [budget])
+  const commitBudget = () => {
+    budgetFocused.current = false
+    const raw = budgetDraft.trim()
+    if (!raw) {
+      setBudget(null)
+      setBudgetDraft('')
+      return
+    }
+    const n = Number(raw)
+    if (validRange && Number.isFinite(n)) {
+      const next = clamp(n)
+      setBudget(next)
+      setBudgetDraft(String(next))
+    } else {
+      setBudgetDraft(budget === null ? '' : String(budget))
+    }
+  }
   const filtered = items.filter(
     (i) => i.kind === 'mark' && (i.project || '') === scope,
   )
@@ -1390,12 +1418,22 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                           max={max}
                           disabled={!available}
                           placeholder={String(defaultValue ?? max)}
-                          value={budget ?? ''}
+                          value={budgetDraft}
+                          onFocus={() => { budgetFocused.current = true }}
                           onChange={(e) => {
-                            const raw = e.currentTarget.value.trim()
-                            if (!raw) { setBudget(null); return }
-                            const n = Number(raw)
-                            if (Number.isFinite(n)) setBudget(clamp(n))
+                            const raw = e.currentTarget.value
+                            setBudgetDraft(raw)
+                            const trimmed = raw.trim()
+                            if (!trimmed) { setBudget(null); return }
+                            const n = Number(trimmed)
+                            if (Number.isInteger(n) && n >= min && n <= max) setBudget(n)
+                          }}
+                          onBlur={commitBudget}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault()
+                              e.currentTarget.blur()
+                            }
                           }}
                         />
                       ) : (

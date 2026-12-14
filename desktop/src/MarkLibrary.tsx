@@ -181,6 +181,7 @@ export function MarkLibrary() {
   const [rows, setRows] = useState<Data[]>([]), [checked, setChecked] = useState<string[]>([])
   const [limit, setLimit] = useState(pageSize), [multiple, setMultiple] = useState(false)
   const [busy, setBusy] = useState(false), [reading, setReading] = useState(true), [error, setError] = useState('')
+  const busyRef = useRef(false)
   const [duplicateImport, setDuplicateImport] = useState(false)
   const [importReceipt, setImportReceipt] = useState<{
     account: string
@@ -382,6 +383,7 @@ export function MarkLibrary() {
   }, [failures])
   useEffect(() => {
     setFailures([])
+    setRenamingFolder(null)
   }, [account, scope])
   useEffect(() => {
     if ((!confirm && !confirmDraft && !confirmBatchDrafts) || !dialog.current) return
@@ -640,16 +642,22 @@ export function MarkLibrary() {
     }, '已添加到' + faces.find(item => item.value === face)?.label)
   }
   async function perform(targets: Data[], task: (row: Data) => Promise<void>, verb: string) {
+    if (busyRef.current) return
+    busyRef.current = true
     setBusy(true)
     setFailures([])
     const errors: string[] = []
-    for (const row of targets) {
-      try { await task(row) }
-      catch (error) { errors.push((row.name || row.label) + '：' + (error as Error).message) }
+    try {
+      for (const row of targets) {
+        try { await task(row) }
+        catch (error) { errors.push((row.name || row.label) + '：' + (error as Error).message) }
+      }
+      if (accountRef.current === account) setFailures(errors)
+      notify(verb + ' ' + (targets.length - errors.length) + ' 组')
+    } finally {
+      busyRef.current = false
+      setBusy(false)
     }
-    if (accountRef.current === account) setFailures(errors)
-    setBusy(false)
-    notify(verb + ' ' + (targets.length - errors.length) + ' 组')
   }
   async function syncSlot(acct: string, row: Data, change: 'archive' | 'restore' | 'remove' | 'delete-archive') {
     const epochs = listEpochs.current
@@ -1352,7 +1360,36 @@ export function MarkLibrary() {
                     </>
                   )}
                   <span className="fl-crumb-sep" aria-hidden="true">/</span>
-                  <strong className="fl-crumb-name">{activeFolder.name}</strong>
+                  {renamingFolder?.id === activeFolder.id ? (
+                    <form
+                      className="fl-inline"
+                      onSubmit={(e) => {
+                        e.preventDefault()
+                        void handleRenameFolder()
+                      }}
+                    >
+                      <input
+                        className="text-input"
+                        style={{ width: 176 }}
+                        autoFocus
+                        maxLength={40}
+                        aria-label="文件夹名称"
+                        value={renamingFolder.name}
+                        placeholder="文件夹名称"
+                        onChange={(e) => setRenamingFolder({ id: activeFolder.id, name: e.target.value })}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Escape') {
+                            e.stopPropagation()
+                            setRenamingFolder(null)
+                          }
+                        }}
+                      />
+                      <button type="button" className="btn-secondary btn-mini" onClick={() => setRenamingFolder(null)}>取消</button>
+                      <button type="submit" className="btn-primary btn-mini" disabled={!renamingFolder.name.trim() || busy}>保存</button>
+                    </form>
+                  ) : (
+                    <strong className="fl-crumb-name">{activeFolder.name}</strong>
+                  )}
                   <span className="section-meta">{count} 组</span>
                 </div>
                 {!libraryPicker && (
@@ -1794,10 +1831,11 @@ export function MarkLibrary() {
           setRenamingVinyl({ row, name: row.name || '' })
         }}>重命名{menu.row.in_game ? '（同步游戏）' : ''}</button>
       <button type="button"
-        className={'btn-secondary' + (!project ? ' is-disabled-hint' : '')}
+        className={'btn-secondary' + (!safe || !project ? ' is-disabled-hint' : '')}
         aria-disabled={!safe || !project}
         onClick={() => {
           if (!project) { setMenu(null); notify('请先在「01 选车排雷」绑定车型或新建工程'); return }
+          if (!safe) return
           const target = menu.row
           setMenu(null)
           void addToFace([target])
@@ -1893,10 +1931,11 @@ export function MarkLibrary() {
               <div className="fl-lib-dock-group" role="group" aria-label="归类与上车">
                 <button
                   type="button"
-                  className={(restorable.length > 0 ? 'btn-secondary' : 'btn-primary') + ' btn-compact' + (!project ? ' is-disabled-hint' : '')}
+                  className={(restorable.length > 0 ? 'btn-secondary' : 'btn-primary') + ' btn-compact' + (!safe || !project ? ' is-disabled-hint' : '')}
                   aria-disabled={!safe || !project}
                   onClick={() => {
                     if (!project) { notify('请先在「01 选车排雷」绑定车型或新建工程'); return }
+                    if (!safe) return
                     void addToFace(selected)
                   }}
                 >
@@ -2013,10 +2052,11 @@ export function MarkLibrary() {
               </button>
               <button
                 type="button"
-                className={'btn-secondary btn-compact' + (!project ? ' is-disabled-hint' : '')}
+                className={'btn-secondary btn-compact' + (!safe || !project ? ' is-disabled-hint' : '')}
                 aria-disabled={!safe || !project}
                 onClick={() => {
                   if (!project) { notify('请先在「01 选车排雷」绑定车型或新建工程'); return }
+                  if (!safe) return
                   void addToFace([activeRow])
                 }}
               >
@@ -2261,10 +2301,11 @@ export function MarkLibrary() {
                   </button>
                   <button
                     type="button"
-                    className={'btn-secondary' + (!project ? ' is-disabled-hint' : '')}
+                    className={'btn-secondary' + (!safe || !project ? ' is-disabled-hint' : '')}
                     aria-disabled={!safe || !project}
                     onClick={() => {
                       if (!project) { notify('请先在「01 选车排雷」绑定车型或新建工程'); return }
+                      if (!safe) return
                       const t = previewRow
                       setPreviewRow(null)
                       void addToFace([t])

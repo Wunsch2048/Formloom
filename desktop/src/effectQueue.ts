@@ -19,19 +19,31 @@ export function clearFaceEffects(key: string) {
   failures.delete(key)
 }
 
+export function clearProjectFaceEffects(project: string) {
+  const prefix = project + '/'
+  const keys = new Set<string>()
+  for (const key of timers.keys()) if (key.startsWith(prefix)) keys.add(key)
+  for (const key of pending.keys()) if (key.startsWith(prefix)) keys.add(key)
+  for (const key of running.keys()) if (key.startsWith(prefix)) keys.add(key)
+  for (const key of failures.keys()) if (key.startsWith(prefix)) keys.add(key)
+  for (const key of keys) clearFaceEffects(key)
+}
+
 export function draftFaceEffects(
   key: string,
   task: Work,
   onFailure: (e: unknown) => void,
 ) {
-  bumpGeneration(key)
+  const gen = bumpGeneration(key)
   failures.delete(key)
   pending.set(key, task)
   clearTimeout(timers.get(key))
   timers.set(
     key,
     setTimeout(() => {
-      void flushFaceEffects(key).catch(onFailure)
+      void flushFaceEffects(key).catch((e) => {
+        if ((generations.get(key) ?? 0) === gen) onFailure(e)
+      })
     }, 650),
   )
 }

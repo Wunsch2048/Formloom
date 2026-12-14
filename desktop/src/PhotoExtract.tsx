@@ -30,6 +30,7 @@ export function PhotoExtract({ input, cancel, keepOriginal, commit }: {
   const [applying, setApplying] = useState(false)
   const [error, setError] = useState('')
   const version = useRef(0)
+  const mounted = useRef(true)
   const session = useRef<Promise<string> | null>(null)
   const timer = useRef<number | null>(null)
   const drag = useRef<XY | null>(null)
@@ -50,8 +51,15 @@ export function PhotoExtract({ input, cancel, keepOriginal, commit }: {
     if (timer.current !== null) window.clearTimeout(timer.current)
     if (current) void current.then(key => api('/module-c/extract-sessions/' + key + '/close', {})).catch(() => {})
   }, [])
-  useEffect(() => closeSession, [closeSession])
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      closeSession()
+    }
+  }, [closeSession])
   function dismiss(action: () => void) {
+    mounted.current = false
     closeSession()
     action()
   }
@@ -136,7 +144,7 @@ export function PhotoExtract({ input, cancel, keepOriginal, commit }: {
     setCursor(next)
   }
   const request = useCallback(async () => {
-    if (!box || (quad.length !== 0 && quad.length !== 4)) return
+    if (!box || box[2] - box[0] < 8 || box[3] - box[1] < 8 || (quad.length !== 0 && quad.length !== 4)) return
     if (timer.current !== null) window.clearTimeout(timer.current)
     const ticket = ++version.current
     setWorking(true)
@@ -146,14 +154,29 @@ export function PhotoExtract({ input, cancel, keepOriginal, commit }: {
       const openSession = () => {
         const opening = api<{session: string}>('/module-c/extract-sessions', { asset_id: asset }).then(r => r.session)
         session.current = opening
-        void opening.catch(() => {
+        void opening.then(key => {
+          if (!mounted.current || (ticket !== version.current && session.current !== opening)) {
+            if (session.current === opening) session.current = null
+            void api('/module-c/extract-sessions/' + key + '/close', {}).catch(() => {})
+          }
+        }).catch(() => {
           if (session.current === opening) session.current = null
         })
         return opening
       }
+      let usedSession = session.current
       const runPreview = async () => {
-        const key = await (session.current || openSession())
-        if (ticket !== version.current) return null
+        if (ticket !== version.current || !mounted.current) return null
+        const currentSession = session.current || openSession()
+        usedSession = currentSession
+        const key = await currentSession
+        if (ticket !== version.current || !mounted.current) {
+          if (!mounted.current) {
+            if (session.current === currentSession) session.current = null
+            void api('/module-c/extract-sessions/' + key + '/close', {}).catch(() => {})
+          }
+          return null
+        }
         return api('/module-c/extract-sessions/' + key + '/preview', {
           asset_id: asset, box, points, generation: ticket,
           ...(quad.length === 4 ? { quad } : {}),
@@ -163,8 +186,9 @@ export function PhotoExtract({ input, cancel, keepOriginal, commit }: {
       try {
         data = await runPreview()
       } catch (err) {
+        if (ticket !== version.current) return
         const status = (err as { status?: number })?.status
-        if (status === 410 || status === 409) {
+        if (status === 410 && session.current === usedSession) {
           session.current = null
           data = await runPreview()
         } else {
@@ -199,6 +223,7 @@ export function PhotoExtract({ input, cancel, keepOriginal, commit }: {
       await commit(adopted.asset_id)
     } catch (e) {
       session.current = null
+      setResult(null)
       setApplying(false)
       setError(e instanceof Error ? e.message : String(e))
     }
@@ -259,7 +284,7 @@ export function PhotoExtract({ input, cancel, keepOriginal, commit }: {
       <footer className="fl-photo-actions">
         <button className="btn-secondary" disabled={applying} onClick={() => dismiss(keepOriginal)}>保留原图</button>
         <div className="fl-photo-actions-right">
-          <button className="btn-secondary" disabled={!box || working || applying || (quad.length>0 && quad.length<4)}
+          <button className="btn-secondary" disabled={!box || box[2]-box[0]<8 || box[3]-box[1]<8 || working || applying || (quad.length>0 && quad.length<4)}
             onClick={request}>提取预览</button>
           <button className="btn-primary" disabled={result?.status!=='preview' || !preview || applying}
             onClick={() => void confirm()}>确认提取</button>

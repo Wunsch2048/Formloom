@@ -42,20 +42,24 @@ export function fingerprintLayers(layers: Layer[]): string {
   return `${raw.length}:${(h >>> 0).toString(16)}`
 }
 
+function readDocSnapshots(db: IDBDatabase, docId: string): Promise<EditorSnapshot[]> {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readonly')
+    const idx = tx.objectStore(STORE_NAME).index('byDoc')
+    const req = idx.getAll(IDBKeyRange.only(docId))
+    req.onsuccess = () => {
+      const rows = (req.result as EditorSnapshot[]).sort((a, b) => b.savedAt - a.savedAt)
+      resolve(rows)
+    }
+    req.onerror = () => reject(req.error)
+  })
+}
+
 export async function listDocSnapshots(docId: string): Promise<EditorSnapshot[]> {
   if (!docId || typeof indexedDB === 'undefined') return []
   try {
     const db = await openDb()
-    return await new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readonly')
-      const idx = tx.objectStore(STORE_NAME).index('byDoc')
-      const req = idx.getAll(IDBKeyRange.only(docId))
-      req.onsuccess = () => {
-        const rows = (req.result as EditorSnapshot[]).sort((a, b) => b.savedAt - a.savedAt)
-        resolve(rows)
-      }
-      req.onerror = () => reject(req.error)
-    })
+    return await readDocSnapshots(db, docId)
   } catch {
     return []
   }
@@ -63,10 +67,12 @@ export async function listDocSnapshots(docId: string): Promise<EditorSnapshot[]>
 
 export async function saveDocSnapshot(
   entry: Omit<EditorSnapshot, 'id' | 'savedAt'>,
-): Promise<{ saved: boolean; items: EditorSnapshot[] }> {
-  if (!entry.docId || typeof indexedDB === 'undefined') return { saved: false, items: [] }
+): Promise<{ saved: boolean; items: EditorSnapshot[]; error?: boolean }> {
+  if (!entry.docId) return { saved: false, items: [] }
+  if (typeof indexedDB === 'undefined') return { saved: false, items: [], error: true }
   try {
-    const existing = await listDocSnapshots(entry.docId)
+    const db = await openDb()
+    const existing = await readDocSnapshots(db, entry.docId)
     if (
       existing[0]?.fingerprint === entry.fingerprint &&
       (entry.kind === 'auto' || (entry.label || '').trim() === (existing[0]?.label || '').trim())
@@ -79,7 +85,6 @@ export async function saveDocSnapshot(
       id: `${entry.docId}:${now}:${Math.random().toString(36).slice(2, 7)}`,
       savedAt: now,
     }
-    const db = await openDb()
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readwrite')
       const store = tx.objectStore(STORE_NAME)
@@ -91,14 +96,18 @@ export async function saveDocSnapshot(
       tx.oncomplete = () => resolve()
       tx.onerror = () => reject(tx.error)
     })
-    return { saved: true, items: await listDocSnapshots(entry.docId) }
+    return { saved: true, items: await readDocSnapshots(db, entry.docId) }
   } catch {
-    return { saved: false, items: [] }
+    return { saved: false, items: [], error: true }
   }
 }
 
-export async function deleteDocSnapshot(docId: string, id: string): Promise<EditorSnapshot[]> {
-  if (!docId || typeof indexedDB === 'undefined') return []
+export async function deleteDocSnapshot(
+  docId: string,
+  id: string,
+): Promise<{ items: EditorSnapshot[]; error?: boolean }> {
+  if (!docId) return { items: [] }
+  if (typeof indexedDB === 'undefined') return { items: [], error: true }
   try {
     const db = await openDb()
     await new Promise<void>((resolve, reject) => {
@@ -107,18 +116,21 @@ export async function deleteDocSnapshot(docId: string, id: string): Promise<Edit
       tx.oncomplete = () => resolve()
       tx.onerror = () => reject(tx.error)
     })
-    return await listDocSnapshots(docId)
+    return { items: await readDocSnapshots(db, docId) }
   } catch {
-    return []
+    return { items: [], error: true }
   }
 }
 
-export async function clearDocSnapshots(docId: string): Promise<EditorSnapshot[]> {
-  if (!docId || typeof indexedDB === 'undefined') return []
+export async function clearDocSnapshots(
+  docId: string,
+): Promise<{ items: EditorSnapshot[]; error?: boolean }> {
+  if (!docId) return { items: [] }
+  if (typeof indexedDB === 'undefined') return { items: [], error: true }
   try {
-    const existing = await listDocSnapshots(docId)
-    if (!existing.length) return []
     const db = await openDb()
+    const existing = await readDocSnapshots(db, docId)
+    if (!existing.length) return { items: [] }
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readwrite')
       const store = tx.objectStore(STORE_NAME)
@@ -126,8 +138,8 @@ export async function clearDocSnapshots(docId: string): Promise<EditorSnapshot[]
       tx.oncomplete = () => resolve()
       tx.onerror = () => reject(tx.error)
     })
-    return []
+    return { items: [] }
   } catch {
-    return []
+    return { items: [], error: true }
   }
 }

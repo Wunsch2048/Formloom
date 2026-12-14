@@ -698,7 +698,7 @@ function HsvControls({value,apply,onPreview,disabled}:{value:RGB;apply:(value:RG
     </div>
   </fieldset>
 }
-export type EditorPicker = {anchor:PopupAnchor;pinned:boolean;document:string|null;boundary:HTMLElement|null}
+export type EditorPicker = {anchor:PopupAnchor;pinned:boolean;document:string|null;boundary:HTMLElement|null;mode:'layer'|'pen'}
 export function EditorColorPicker({picker,setPicker,label,target,value,apply,onPreview,disabled}:{
   picker:EditorPicker;setPicker:(next:EditorPicker|null)=>void;label:string;target:string;
   value:RGB;apply:(value:RGB)=>void;onPreview?:(value:RGB|null)=>void;disabled:boolean

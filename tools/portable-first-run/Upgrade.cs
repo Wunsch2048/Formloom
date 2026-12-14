@@ -283,8 +283,26 @@ namespace Formloom.Portable
             Directory.CreateDirectory(menu);
             string temporary = Path.Combine(menu, "Formloom-" + Guid.NewGuid().ToString("N") + ".lnk");
             string backup = Path.Combine(menu, "织形（上一版本）.lnk");
+            string modeFlag = Path.Combine(originalData, "install-mode.txt");
+            bool hadModeFlag = false;
+            string priorMode = null;
+            bool modeWritten = false;
             try
             {
+                if (Program.SelectedInstallMode != null)
+                {
+                    if (!String.Equals(Path.GetFullPath(Program.DataRoot()), Path.GetFullPath(originalData),
+                        StringComparison.OrdinalIgnoreCase))
+                        throw new IOException("数据目录已在其他窗口更改。请重新打开升级向导。");
+                    Installer.NoLink(modeFlag);
+                    hadModeFlag = File.Exists(modeFlag);
+                    priorMode = Program.InstallMode(originalData);
+                    if (priorMode != Program.SelectedInstallMode)
+                    {
+                        Program.SaveInstallMode(originalData, Program.SelectedInstallMode);
+                        modeWritten = true;
+                    }
+                }
                 dynamic link = Shortcut(temporary);
                 link.TargetPath = exe;
                 link.WorkingDirectory = app;
@@ -296,26 +314,21 @@ namespace Formloom.Portable
                 if (!String.Equals(prior, ReadShortcut(launcher), StringComparison.OrdinalIgnoreCase))
                     throw new IOException("开始菜单入口在升级期间被修改，未切换入口。新版已打开。");
                 Installer.PromoteFile(temporary, launcher, File.Exists(launcher) ? backup : null);
-                try
+            }
+            catch
+            {
+                if (modeWritten)
                 {
-                    if (Program.SelectedInstallMode != null)
+                    try
                     {
-                        string committedData = moveTo ?? originalData;
-                        if (!String.Equals(Path.GetFullPath(Program.DataRoot()), Path.GetFullPath(committedData),
-                            StringComparison.OrdinalIgnoreCase))
-                            throw new IOException("新版使用的数据目录与升级选择不符。");
-                        Program.SaveInstallMode(committedData, Program.SelectedInstallMode);
+                        if (hadModeFlag) Program.SaveInstallMode(originalData, priorMode);
+                        else if (File.Exists(modeFlag) && (File.GetAttributes(modeFlag) & FileAttributes.ReparsePoint) == 0)
+                            File.Delete(modeFlag);
                     }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
                 }
-                catch
-                {
-                    if (String.Equals(ReadShortcut(launcher), exe, StringComparison.OrdinalIgnoreCase))
-                    {
-                        if (prior != null) File.Replace(backup, launcher, null);
-                        else File.Delete(launcher);
-                    }
-                    throw;
-                }
+                throw;
             }
             finally { if (File.Exists(temporary)) File.Delete(temporary); }
         }

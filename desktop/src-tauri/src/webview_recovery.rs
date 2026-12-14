@@ -85,8 +85,46 @@ fn rebuild(app: AppHandle, label: String, browser_pid: u32) {
     }
     let minimized = window.is_minimized().unwrap_or(false);
     let maximized = window.is_maximized().unwrap_or(false);
-    let position = if minimized || maximized { None } else { window.outer_position().ok() };
-    let size = if minimized || maximized { None } else { window.inner_size().ok() };
+    let monitor = window.current_monitor().ok().flatten();
+    let monitor_work_area = monitor.as_ref().and_then(|m| {
+        let area = m.work_area();
+        if area.size.width > 0 && area.size.height > 0 {
+            Some(crate::PhysicalBounds {
+                x: area.position.x,
+                y: area.position.y,
+                width: area.size.width,
+                height: area.size.height,
+            })
+        } else {
+            None
+        }
+    });
+    let scale_factor = window
+        .scale_factor()
+        .ok()
+        .or_else(|| monitor.as_ref().map(|m| m.scale_factor()))
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .unwrap_or(1.0);
+    let position = if minimized || maximized {
+        None
+    } else {
+        window.outer_position().ok().map(|p| (p.x, p.y))
+    };
+    let logical_size = if minimized || maximized {
+        None
+    } else {
+        window.inner_size().ok().map(|s| {
+            let logical = s.to_logical::<f64>(scale_factor);
+            (logical.width, logical.height)
+        })
+    };
+    let geometry = crate::RecoveryGeometry {
+        monitor_work_area,
+        scale_factor,
+        position,
+        logical_size,
+        maximized,
+    };
     app.state::<crate::bridge::Host>().disconnect_streams();
     report(&format!("BrowserProcessExited PID {browser_pid}; recreating window and keeping sidecar"));
     if let Err(error) = window.destroy() {
@@ -106,11 +144,8 @@ fn rebuild(app: AppHandle, label: String, browser_pid: u32) {
         }
         // Tauri must dispatch creation from outside the WebView2 callback on Windows.
         for attempt in 1..=2 {
-            match crate::open_main_window(&app) {
+            match crate::open_main_window(&app, Some(geometry)) {
                 Ok(window) => {
-                    if let Some(position) = position { let _ = window.set_position(position); }
-                    if let Some(size) = size { let _ = window.set_size(size); }
-                    if maximized { let _ = window.maximize(); }
                     let _ = window.set_focus();
                     report("BrowserProcessExited; window recreated");
                     app.state::<Recovery>().browser_done();

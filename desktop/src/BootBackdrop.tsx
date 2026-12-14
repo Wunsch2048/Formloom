@@ -275,6 +275,11 @@ export function BootBackdrop({
     const trail: Array<{ x: number; y: number; t: number }> = []
     const trailArr = new Float32Array(MAX_TRAIL * 3)
 
+    const startMs = performance.now()
+    let raf = 0
+    let drawReady = false
+    let dprMedia: MediaQueryList | null = null
+
     const resize = () => {
       const parent = canvas.parentElement
       const w = parent ? parent.clientWidth : window.innerWidth
@@ -283,8 +288,23 @@ export function BootBackdrop({
       canvas.width = Math.max(1, Math.round(w * dpr))
       canvas.height = Math.max(1, Math.round(h * dpr))
       gl.viewport(0, 0, canvas.width, canvas.height)
+      if (drawReady && (optsRef.current.reducedMotion || optsRef.current.paused)) {
+        draw(performance.now(), true)
+      }
     }
     resize()
+
+    const onDprChange = () => {
+      watchDpr()
+      resize()
+    }
+    const watchDpr = () => {
+      if (!isLight) return
+      dprMedia?.removeEventListener('change', onDprChange)
+      dprMedia = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`)
+      dprMedia.addEventListener('change', onDprChange, { once: true })
+    }
+    if (isLight) watchDpr()
 
     const ro = new ResizeObserver(resize)
     if (canvas.parentElement) ro.observe(canvas.parentElement)
@@ -307,12 +327,10 @@ export function BootBackdrop({
       window.addEventListener('pointermove', onMove, { passive: true })
     }
 
-    const startMs = performance.now()
-    let raf = 0
-
-    const draw = (now: number) => {
+    const draw = (now: number, singleFrame = false) => {
+      if (gl.isContextLost()) return
       const opts = optsRef.current
-      if (opts.paused) {
+      if (opts.paused && !singleFrame) {
         raf = requestAnimationFrame(draw)
         return
       }
@@ -345,16 +363,19 @@ export function BootBackdrop({
       }
 
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
-      if (!opts.reducedMotion) {
+      if (!singleFrame && !opts.reducedMotion) {
         raf = requestAnimationFrame(draw)
       }
     }
+    drawReady = true
 
     // Draw the very first frame synchronously (draw itself schedules the next rAF when !reducedMotion)
     draw(startMs)
 
     return () => {
       cancelAnimationFrame(raf)
+      dprMedia?.removeEventListener('change', onDprChange)
+      dprMedia = null
       ro.disconnect()
       if (!isLight) {
         window.removeEventListener('pointermove', onMove)
