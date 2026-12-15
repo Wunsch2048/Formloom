@@ -1,11 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { api, pickDirectory, setPgsRoot } from './api'
 import { fetchAiModelsStatus } from './aiModels'
 import { useApp } from './store'
 import { installedEngine, portraitDevice } from './computeCapabilities'
-import { Icon } from './ui'
-import type { Data, ThemeMode } from './types'
+import { Icon, RailGlyph } from './ui'
+import type { Data, Page, ThemeMode } from './types'
 
 const isTauriEnv = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 
@@ -19,12 +19,32 @@ interface OnboardingProps {
   onFinish: () => void
 }
 
-const WORKFLOW_STEPS = [
-  { num: '01', title: '选车排雷', desc: '绑定 3D 车壳，提前标出高畸变区域' },
-  { num: '02', title: '抠图配色', desc: '快速粗抠与手动修补，整理主色与轮廓' },
-  { num: '03', title: '立绘生图', desc: '拟合高精度矢量，控制层数上限' },
-  { num: '04', title: '离线精修', desc: '在编辑器中逐层微调或自由手绘' },
-  { num: '05', title: '写入游戏', desc: '打包导出并安全写入 FH6 本地存档' },
+type FlowCard = { id: Page; title: string; desc: string }
+type PgsLocation = { path: string; configured: boolean; available: boolean; next_path?: string | null; error?: string }
+
+const WORKFLOW_STEPS: FlowCard[] = [
+  { id: '01', title: '选车排雷', desc: '绑定 3D 车壳与改件，提前标出高畸变区域' },
+  { id: '02', title: '抠图配色', desc: 'AI 粗抠与笔刷精修，整理主色与轮廓' },
+  { id: '03', title: '立绘生图', desc: '本地拟合高精度矢量，精准控制层数上限' },
+  { id: '04', title: '车标字标', desc: '原生字形打字或单图拟合，生成后自动入库' },
+  { id: '05', title: '打包导出', desc: '自定义游戏内名称，直写 FH6 存档或导出兼容包' },
+]
+
+const STANDALONE_TOOLS: FlowCard[] = [
+  { id: 'library', title: '贴图库', desc: '统一管理游戏内外贴图、批量整理备份并一键同步回存档' },
+  { id: '06', title: '离线编辑器', desc: '全量游戏原生图元、参考底图临摹、局部精修与历史快照' },
+]
+
+const MINIMAL_STEPS: FlowCard[] = [
+  { id: '03', title: '立绘生图', desc: '直接拖入图片，本地拟合高精度矢量图层' },
+  { id: '04', title: '车标字标', desc: '原生字形打字或单图拟合，自动入库管理' },
+  { id: '05', title: '打包导出', desc: '自定义游戏内名称，直写 FH6 存档或导出兼容包' },
+  { id: 'library', title: '贴图库', desc: '统一管理、备份与批量整理游戏内外贴图' },
+]
+
+const HANDDRAW_STEPS: FlowCard[] = [
+  { id: '06', title: '离线编辑器', desc: '全量游戏原生图元、参考底图临摹与历史快照' },
+  { id: 'library', title: '贴图库', desc: '统一管理游戏内外贴图分组并一键同步回存档' },
 ]
 
 export function Onboarding({
@@ -44,8 +64,12 @@ export function Onboarding({
   )
   const [termsBusy, setTermsBusy] = useState(false)
   const [sources, setSources] = useState<Data[]>([])
-  const [checkingEnv, setCheckingEnv] = useState(false)
+  const [pgsInfo, setPgsInfo] = useState<PgsLocation | null>(null)
+  const [checkingMedia, setCheckingMedia] = useState(false)
+  const [checkingPgs, setCheckingPgs] = useState(false)
   const [picking, setPicking] = useState<'media' | 'pgs' | null>(null)
+  const mediaPathRef = useRef(settings.mediaPath)
+  mediaPathRef.current = settings.mediaPath
 
   useEffect(() => {
     let alive = true
@@ -65,22 +89,38 @@ export function Onboarding({
   useEffect(() => {
     if (step !== 3) return
     let alive = true
-    setCheckingEnv(true)
-    void api<{ sources?: Data[] }>('/vehicles/sources')
-      .then((res) => {
-        if (!alive) return
-        const list = Array.isArray(res?.sources) ? res.sources : []
-        setSources(list)
-        if (!settings.mediaPath && list[0]?.media_dir) {
-          setSettings({ mediaPath: list[0].media_dir })
-        }
+    setCheckingPgs(true)
+    void api<PgsLocation>('/vehicles/player-garage/location')
+      .then((loc) => {
+        if (alive) setPgsInfo(loc)
       })
-      .catch(() => {})
+      .catch(() => {
+        if (alive) setPgsInfo(null)
+      })
       .finally(() => {
-        if (alive) setCheckingEnv(false)
+        if (alive) setCheckingPgs(false)
       })
+
+    if (modeChoice === 'full') {
+      setCheckingMedia(true)
+      void api<{ sources?: Data[] }>('/vehicles/sources')
+        .then((res) => {
+          if (!alive) return
+          const list = Array.isArray(res?.sources) ? res.sources : []
+          setSources(list)
+          if (!mediaPathRef.current && list[0]?.media_dir) {
+            setSettings({ mediaPath: list[0].media_dir })
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (alive) setCheckingMedia(false)
+        })
+    } else {
+      setCheckingMedia(false)
+    }
     return () => { alive = false }
-  }, [step, settings.mediaPath, setSettings])
+  }, [step, modeChoice, setSettings])
 
   const handleAgreeTerms = async () => {
     if (termsBusy) return
@@ -119,6 +159,9 @@ export function Onboarding({
       if (!dir) return
       await setPgsRoot(dir)
       setSettings({ pgsPath: dir })
+      void api<PgsLocation>('/vehicles/player-garage/location')
+        .then((loc) => setPgsInfo(loc))
+        .catch(() => {})
       notify('已指定本地存档目录，下次启动生效')
     } catch (err) {
       notify('设置存档目录失败：' + String(err))
@@ -128,6 +171,41 @@ export function Onboarding({
   }
 
   const mediaDir = settings.mediaPath || sources[0]?.media_dir || ''
+  const nextPgs = pgsInfo?.next_path ?? settings.pgsPath
+  const pgsResetPending = Boolean(pgsInfo && pgsInfo.configured && pgsInfo.next_path === '')
+  const pgsSetPending = Boolean(
+    nextPgs &&
+      (!pgsInfo ||
+        !pgsInfo.configured ||
+        pgsInfo.path.toLowerCase() !== nextPgs.toLowerCase()),
+  )
+  const pgsPending = pgsSetPending || pgsResetPending
+  const pgsPill = checkingPgs
+    ? { cls: 'is-muted', label: '检测中…' }
+    : pgsSetPending
+      ? { cls: 'is-ok', label: '已指定（重启生效）' }
+      : pgsResetPending
+        ? { cls: 'is-ok', label: '待恢复自动识别' }
+        : pgsInfo?.available
+          ? { cls: 'is-ok', label: pgsInfo.configured ? '已指定' : '已自动识别' }
+          : pgsInfo?.error
+            ? { cls: 'is-warn', label: '路径无效' }
+            : pgsInfo?.configured
+              ? { cls: 'is-warn', label: '目录不可用' }
+              : pgsInfo
+                ? { cls: 'is-warn', label: '未检测到' }
+                : { cls: 'is-warn', label: '待确认' }
+  const pgsDesc = pgsSetPending
+    ? '重启后使用 ' + nextPgs
+    : pgsResetPending
+      ? '重启后恢复自动识别（当前仍使用 ' + pgsInfo!.path + '）'
+      : pgsInfo?.available && pgsInfo.path
+        ? pgsInfo.path
+        : pgsInfo?.error
+          ? pgsInfo.error
+          : pgsInfo?.configured
+            ? '当前指定的存档目录不可用：' + pgsInfo.path + '；请接回原磁盘或重新指定。'
+            : '未自动找到 Steam / Xbox 版 FH6 本地存档（PGS）目录；可手动指定，稍后也可在设置中补充。'
   const portrait = portraitDevice(caps)
   const engine = installedEngine(caps)
 
@@ -212,7 +290,7 @@ export function Onboarding({
             </div>
             <h1 className="fl-onboard-headline">更快，更细，更少层数。</h1>
             <p className="fl-onboard-sub">
-              本地离线运行，从 3D 车壳畸变排雷、高精度矢量拟合到直接写入游戏存档一站完成。
+              本地离线运行，集 3D 车壳排雷、立绘与车标矢量生成、贴图库管理及离线手绘于一体，支持直写 FH6 存档。
             </p>
             <div className="fl-onboard-hero-actions">
               <button
@@ -289,44 +367,44 @@ export function Onboarding({
             <div className="fl-onboard-card-head">
               <span className="fl-onboard-badge">STEP 03 · 环境检查</span>
               <h2>本机环境与游戏目录</h2>
-              <p>已自动检查常用路径与硬件状态，缺项可现在指定，也可以稍后在设置里补充。</p>
+              <p>
+                {modeChoice === 'handdraw'
+                  ? '纯手绘模式仅需定位 FH6 本地存档目录，未配置时也可先离线创作。'
+                  : '已自动检查常用路径与硬件状态，缺项可现在指定，也可以稍后在设置里补充。'}
+              </p>
             </div>
             <div className="fl-onboard-env-list">
-              <div className="fl-onboard-env-row">
-                <div className="fl-onboard-env-info">
-                  <div className="fl-onboard-env-title">
-                    <span>FH6 游戏媒体目录</span>
-                    <span className={'fl-onboard-pill ' + (mediaDir ? 'is-ok' : 'is-warn')}>
-                      {checkingEnv ? '检测中…' : mediaDir ? '已就绪' : '未检测到'}
-                    </span>
+              {modeChoice === 'full' && (
+                <div className="fl-onboard-env-row">
+                  <div className="fl-onboard-env-info">
+                    <div className="fl-onboard-env-title">
+                      <span>FH6 游戏媒体目录</span>
+                      <span className={'fl-onboard-pill ' + (checkingMedia ? 'is-muted' : mediaDir ? 'is-ok' : 'is-warn')}>
+                        {checkingMedia ? '检测中…' : mediaDir ? '已就绪' : '未检测到'}
+                      </span>
+                    </div>
+                    <div className="fl-onboard-env-path">
+                      {mediaDir || '用于「选车排雷」加载 3D 车壳模型；未配置仍可制作通用平面贴纸。'}
+                    </div>
                   </div>
-                  <div className="fl-onboard-env-path">
-                    {mediaDir || '用于「01 选车排雷」加载 3D 车壳模型；未配置仍可做通用平面贴纸。'}
-                  </div>
-                </div>
-                {!mediaDir && (
                   <button
                     type="button"
                     className="fl-onboard-ghost"
                     disabled={picking !== null}
                     onClick={() => void pickMediaDir()}
                   >
-                    {picking === 'media' ? '选择中…' : '选择目录'}
+                    {picking === 'media' ? '选择中…' : mediaDir ? '更改' : '选择目录'}
                   </button>
-                )}
-              </div>
+                </div>
+              )}
 
               <div className="fl-onboard-env-row">
                 <div className="fl-onboard-env-info">
                   <div className="fl-onboard-env-title">
-                    <span>本地 Xbox 云存档</span>
-                    <span className="fl-onboard-pill is-ok">
-                      {settings.pgsPath ? '已指定' : '自动识别'}
-                    </span>
+                    <span>FH6 存档目录（PGS）</span>
+                    <span className={'fl-onboard-pill ' + pgsPill.cls}>{pgsPill.label}</span>
                   </div>
-                  <div className="fl-onboard-env-path">
-                    {settings.pgsPath ? '重启后使用 ' + settings.pgsPath : '自动查找本机 Xbox PGS 目录，用于车库同步、贴图库和写入游戏。'}
-                  </div>
+                  <div className="fl-onboard-env-path">{pgsDesc}</div>
                 </div>
                 <button
                   type="button"
@@ -334,23 +412,37 @@ export function Onboarding({
                   disabled={picking !== null}
                   onClick={() => void pickPgsDir()}
                 >
-                  {picking === 'pgs' ? '选择中…' : settings.pgsPath ? '更改' : '手动指定'}
+                  {picking === 'pgs' ? '选择中…' : pgsPending || pgsInfo?.available || pgsInfo?.configured ? '更改' : '手动指定'}
                 </button>
               </div>
 
-              <div className="fl-onboard-env-row">
-                <div className="fl-onboard-env-info">
-                  <div className="fl-onboard-env-title">
-                    <span>立绘加速（{engine.shortLabel}）</span>
-                    <span className={'fl-onboard-pill ' + (portrait.ready ? 'is-ok' : 'is-warn')}>
-                      {portrait.ready ? '已就绪' : '03 不可用'}
-                    </span>
-                  </div>
-                  <div className="fl-onboard-env-path">
-                    {portrait.ready ? portrait.name : portrait.warning}
+              {modeChoice !== 'handdraw' ? (
+                <div className="fl-onboard-env-row">
+                  <div className="fl-onboard-env-info">
+                    <div className="fl-onboard-env-title">
+                      <span>立绘加速（{engine.shortLabel}）</span>
+                      <span className={'fl-onboard-pill ' + (portrait.ready ? 'is-ok' : 'is-warn')}>
+                        {portrait.ready ? '已就绪' : '立绘不可用'}
+                      </span>
+                    </div>
+                    <div className="fl-onboard-env-path">
+                      {portrait.ready ? portrait.name : portrait.warning}
+                    </div>
                   </div>
                 </div>
-              </div>
+              ) : (
+                <div className="fl-onboard-env-row">
+                  <div className="fl-onboard-env-info">
+                    <div className="fl-onboard-env-title">
+                      <span>纯手绘工作模式</span>
+                      <span className="fl-onboard-pill is-ok">已就绪</span>
+                    </div>
+                    <div className="fl-onboard-env-path">
+                      当前仅启用离线编辑器与贴图库，无需 GPU 生图引擎与 3D 车壳媒体目录。
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
             <div className="fl-onboard-card-actions">
               <button type="button" className="fl-onboard-ghost" onClick={() => setStep(4)}>
@@ -371,38 +463,49 @@ export function Onboarding({
                 {modeChoice === 'handdraw'
                   ? '专注手绘与贴图库管理'
                   : modeChoice === 'minimal'
-                    ? '轻量完成生图、图标与写入'
+                    ? '轻量完成生图、车标与导出'
                     : '五步完成一张痛车贴图'}
               </h2>
               <p>
                 {modeChoice === 'handdraw'
                   ? '当前已启用纯手绘模式，仅保留离线编辑器与贴图库；随时可在「设置」切换完整工作站。'
                   : modeChoice === 'minimal'
-                    ? '当前已启用极简模式，保留立绘生图、车标字标、打包导出与贴图库；随时可在「设置」切回完整工作站。'
-                    : '左侧导航栏随时可切换步骤，也可以跳过选车直接制作通用贴纸；随时可在「设置」切换极简或纯手绘模式。'}
+                    ? '当前已启用极简模式，保留立绘生图、车标字标、打包导出与贴图库；随时可在「设置」补装模型或切回完整工作站。'
+                    : '左侧导航栏随时可切换模块，也可以跳过选车直接制作通用贴纸；随时可在「设置」切换极简或纯手绘模式。'}
               </p>
             </div>
-            <div className={'fl-onboard-flow' + (modeChoice !== 'full' ? ' is-simple' : '')}>
-              {(modeChoice === 'handdraw'
-                ? [
-                    { num: '06', title: '离线编辑器', desc: '全量游戏原生图元、参考底图临摹与历史快照' },
-                    { num: '库', title: '贴图库', desc: '统一管理游戏内外贴图分组并一键同步回存档' },
-                  ]
-                : modeChoice === 'minimal'
-                  ? [
-                      { num: '03', title: '立绘生图', desc: '直接拖入图片，本地拟合高精度矢量图层' },
-                      { num: '04', title: '车标字标', desc: '快速生成高清车标、文字贴纸并自动入库' },
-                      { num: '05', title: '写入游戏', desc: '一键打包导出或安全写入 FH6 本地存档' },
-                      { num: '库', title: '贴图库', desc: '统一管理、备份与批量整理游戏内外贴图' },
-                    ]
-                  : WORKFLOW_STEPS
-              ).map((item) => (
-                <div key={item.num} className="fl-onboard-flow-item">
-                  <span className="fl-onboard-flow-num">{item.num}</span>
-                  <strong>{item.title}</strong>
-                  <p>{item.desc}</p>
+            <div className="fl-onboard-flow-wrap">
+              <div className={'fl-onboard-flow' + (modeChoice !== 'full' ? ' is-simple' : '')}>
+                {(modeChoice === 'handdraw'
+                  ? HANDDRAW_STEPS
+                  : modeChoice === 'minimal'
+                    ? MINIMAL_STEPS
+                    : WORKFLOW_STEPS
+                ).map((item) => (
+                  <div key={item.id} className="fl-onboard-flow-item">
+                    <span className="fl-onboard-flow-icon" aria-hidden="true">
+                      <RailGlyph id={item.id} size={18} />
+                    </span>
+                    <strong>{item.title}</strong>
+                    <p>{item.desc}</p>
+                  </div>
+                ))}
+              </div>
+              {modeChoice === 'full' && (
+                <div className="fl-onboard-tools" aria-label="常驻独立工具">
+                  {STANDALONE_TOOLS.map((item) => (
+                    <div key={item.id} className="fl-onboard-tool-item">
+                      <span className="fl-onboard-flow-icon" aria-hidden="true">
+                        <RailGlyph id={item.id} size={17} />
+                      </span>
+                      <div className="fl-onboard-tool-body">
+                        <strong>{item.title}</strong>
+                        <p>{item.desc}</p>
+                      </div>
+                    </div>
+                  ))}
                 </div>
-              ))}
+              )}
             </div>
             <div className="fl-onboard-card-actions">
               <button type="button" className="fl-onboard-ghost" onClick={() => setStep(3)}>

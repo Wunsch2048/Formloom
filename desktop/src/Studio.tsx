@@ -3,7 +3,8 @@ import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as Reac
 import { createPortal } from 'react-dom'
 import { api, blobUrl, bytes } from './api'
 import { prepareArtwork, useImageDrop } from './imageDrop'
-import { activeJob, persist, recall, useApp } from './store'
+import { activeJob, pageAvailable, persist, recall, resolveWorkspaceMode, useApp } from './store'
+import { useModalFocus } from './useModalFocus'
 import { Seg } from './ui'
 import { CountUp, ShinyText, triggerClickSpark } from './motion/MotionPrimitives'
 import { FuseButton, LoadingIndicator, RollingNumber, StatusMark, ThoughtLine, type MicroStatus } from './motion/MicroPrimitives'
@@ -569,6 +570,8 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
   const [preferManual, setPreferManual] = useState(false)
   const [shellFailure, setShellFailure] = useState('')
   const [iconWarn, setIconWarn] = useState<string | null>(null)
+  const iconWarnRef = useRef<HTMLDivElement>(null)
+  useModalFocus(iconWarnRef, app.page === '03' && !!iconWarn, () => setIconWarn(null))
   useEffect(() => {
     setShellFailure('')
     setPreferManual(false)
@@ -902,7 +905,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     return response
   }
   async function importFace(dropped?: File) {
-    if (window.__FORMLOOM_ARTWORK_DIRTY__) throw Error('请先回到 02 应用或清空修改，再更换立绘。')
+    if (window.__FORMLOOM_ARTWORK_DIRTY__) throw Error('请先回到「抠图配色」应用或清空修改，再更换立绘。')
     const startIdentity = identity
     const hadProject = Boolean(project?.id)
     const startPose = { ...pose.current }
@@ -954,7 +957,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
   }
   async function removeFace() {
     if (!project || !face.asset_id) return
-    if (window.__FORMLOOM_ARTWORK_DIRTY__) throw Error('请先回到 02 应用或清空修改，再移除立绘。')
+    if (window.__FORMLOOM_ARTWORK_DIRTY__) throw Error('请先回到「抠图配色」应用或清空修改，再移除立绘。')
     const targetIdentity = identity
     const marks = (face.marks || []).reduce((sum: number, mark: Data) => sum + Number(mark.layers || 0), 0)
     const physicalMax = Math.max(3, faceLimit(side) - (face.occupied_layers || 0) - marks)
@@ -2544,7 +2547,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                         </SelectMenu>
                       )}
                       <button type="button" className="btn-secondary" disabled={busy || generating}
-                        onClick={() => void operation(sendSplitReference)}>送往 06 作底图</button>
+                        onClick={() => void operation(sendSplitReference)}>送往编辑器作底图</button>
                     </div>
                   )}
                   <div className="divider" />
@@ -2731,6 +2734,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
       </aside>
       {app.page === '03' && iconWarn && createPortal(
         <div
+          ref={iconWarnRef}
           className="fl-hard-alert-backdrop"
           role="alertdialog"
           aria-modal="true"
@@ -2766,7 +2770,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
               >
                 仍留在当前页
               </button>
-              {!settings.simpleMode && <button
+              {pageAvailable('04', resolveWorkspaceMode(settings)) && <button
                 type="button"
                 className="btn-primary"
                 onClick={() => {

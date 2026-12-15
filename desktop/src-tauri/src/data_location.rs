@@ -1,6 +1,6 @@
 use serde::Serialize;
 use std::{fs, path::{Path, PathBuf}, process::Command};
-use std::os::windows::{fs::MetadataExt, process::CommandExt};
+use std::os::windows::process::CommandExt;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 #[derive(Serialize)]
@@ -43,7 +43,7 @@ pub fn location() -> Result<Location, String> {
     }
     let config = locator()?;
     match fs::symlink_metadata(&config) {
-        Ok(info) if !info.is_file() || info.file_attributes() & 0x400 != 0 || info.len() > 4096 => {
+        Ok(info) if !info.is_file() || crate::process::is_link_metadata(&config, &info) || info.len() > 4096 => {
             return Err("织形数据目录指向文件无效".into());
         }
         Ok(_) => {
@@ -70,7 +70,7 @@ pub fn startup_install_mode() -> &'static str {
     let Ok(data) = location() else { return "full" };
     let path = data.path.join("install-mode.txt");
     let Ok(info) = fs::symlink_metadata(&path) else { return "full" };
-    if !info.is_file() || info.file_attributes() & 0x400 != 0 || info.len() > 32 {
+    if !info.is_file() || crate::process::is_link_metadata(&path, &info) || info.len() > 32 {
         return "full";
     }
     use std::io::Read;

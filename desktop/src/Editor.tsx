@@ -54,7 +54,13 @@ import {
 import type { Box, CanvasView, HitMap, Layer, Path, Point } from './editorModel'
 import './editorDelivery.css'
 
-type Frame = { layers: Layer[]; selected: Path | null; extra?: Path[] }
+type Frame = {
+  layers: Layer[]
+  selected: Path | null
+  extra?: Path[]
+  groupScope?: Path | null
+  isolation?: Path[] | null
+}
 type Readback = { url: string; view: CanvasView }
 type SampleReadback = {element:HTMLImageElement;view:CanvasView;url:string;image?:ImageData}
 type Draft = {
@@ -914,8 +920,20 @@ export function Editor() {
   useEffect(()=>{persist('editor.shapePins',pins)},[pins])
   useEffect(()=>{persist('editor.shapeRecent',recentShapes)},[recentShapes])
   const historyChanged = () => setVersion((v) => v + 1)
+  function snapshotScope(): Pick<Frame, 'groupScope' | 'isolation'> {
+    return {
+      groupScope: groupScope ? [...groupScope] : null,
+      isolation: isolation ? isolation.map((p) => [...p]) : null,
+    }
+  }
   function rememberEdit(previous: Frame) {
-    past.current = [...past.current.slice(-99), previous]
+    const entry: Frame = {
+      layers: previous.layers,
+      selected: previous.selected,
+      extra: previous.extra,
+      ...snapshotScope(),
+    }
+    past.current = [...past.current.slice(-99), entry]
     future.current = []
     historyChanged()
   }
@@ -988,12 +1006,35 @@ export function Editor() {
       previous = from.current.pop()
     if (!previous) return
     retainedMotion.current=null
-    to.current.push(frame.current)
-    frame.current = previous
-    setModel(previous)
+    to.current.push({
+      layers: frame.current.layers,
+      selected: frame.current.selected,
+      extra: frame.current.extra,
+      ...snapshotScope(),
+    })
+    const restored: Frame = {
+      layers: previous.layers,
+      selected: previous.selected,
+      extra: previous.extra,
+    }
+    frame.current = restored
+    setModel(restored)
     setRename(null)
-    if(groupScope&&(lookup(previous.layers,groupScope)?.type!=='group'||lockedPath(previous.layers,groupScope)))setGroupScope(null)
-    if(isolation?.some(path=>!lookup(previous.layers,path)))setIsolation(null)
+    const nextScope = previous.groupScope !== undefined ? previous.groupScope : groupScope
+    if (nextScope && lookup(previous.layers, nextScope)?.type === 'group' && !lockedPath(previous.layers, nextScope)) {
+      setGroupScope([...nextScope])
+    } else {
+      setGroupScope(null)
+    }
+    const nextIsolation = previous.isolation !== undefined ? previous.isolation : isolation
+    if (nextIsolation) {
+      const validIso = nextIsolation
+        .filter((path) => lookup(previous.layers, path) && !lockedPath(previous.layers, path))
+        .map((path) => [...path])
+      setIsolation(validIso.length ? validIso : null)
+    } else {
+      setIsolation(null)
+    }
     setDirty(true)
     historyChanged()
   }
@@ -1081,7 +1122,7 @@ export function Editor() {
     if (!project?.id || !project.vehicle?.ordinal || splitLoading) return
     const chosenSide = targetSide || splitEligibleFaces[0]
     if (!chosenSide) {
-      notify('请先在 02/03 为当前工程车面导入立绘')
+      notify('请先在抠图配色或立绘生图为当前工程车面导入立绘')
       return
     }
     setSplitLoading(true)
@@ -1118,7 +1159,7 @@ export function Editor() {
           label: splitSectionLabel(section),
           asset_id: String(spec.asset_id),
         }))
-      if (!items.length) throw Error('当前摆位没有可用的车壳裁切分片，请先在 03 调整摆位')
+      if (!items.length) throw Error('当前摆位没有可用的车壳裁切分片，请先在立绘生图调整摆位')
       setSplitPieces({ project: fresh.id, side: chosenSide, split: String(plan.id), items })
       if (items.length === 1) {
         selectSource({
@@ -4647,7 +4688,7 @@ export function Editor() {
             <Button onClick={()=>importLocal(true)}>本地 C_group</Button>
             <Button onClick={()=>{setInsertMenu(false);pickLibraryGroups(true)}}>贴图库</Button>
           </div>
-          {insertJobs.length>0&&<div className="ed-insert-jobs"><span className="ctrl-label">04 已生成</span>
+          {insertJobs.length>0&&<div className="ed-insert-jobs"><span className="ctrl-label">已生成车标</span>
             {insertJobs.map(job=><Button key={job.id} onClick={()=>{setInsertMenu(false);void insertGroup({kind:'module_c',job:job.id})}}>
               {job.row.uiLabel||job.id.slice(0,8)} · {job.row.result.layers} 层
             </Button>)}

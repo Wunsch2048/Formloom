@@ -94,7 +94,8 @@ fn check(owns_session: bool) -> StartupCheck {
     let module = engine.archive();
     let component_bytes = module["size_bytes"].as_u64().unwrap_or_default();
     let cache = data.path.join("runtime-repair/cache").join(module["asset_name"].as_str().unwrap_or(""));
-    let cached = fs::symlink_metadata(cache).is_ok_and(|metadata| metadata.is_file()
+    let cached = fs::symlink_metadata(&cache).is_ok_and(|metadata| metadata.is_file()
+        && !crate::process::is_link_metadata(&cache, &metadata)
         && metadata.len() == component_bytes);
     let label = match engine {
         Engine::Vulkan => "通用引擎（Vulkan）",

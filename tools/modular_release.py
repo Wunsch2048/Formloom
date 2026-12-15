@@ -181,7 +181,7 @@ def main() -> None:
             from check_release_version import check_executable, check_source
             from release_inventory import HELPER, require_helper_pin, seal_app
             from release_identity import from_app, sha
-        version = check_source(args.app_version)
+        version = check_source(args.app_version, public_release=True)
         identity = from_app(args.app_dir)
         if identity["version"] != version:
             parser.error("Staged software identity differs from the source version")

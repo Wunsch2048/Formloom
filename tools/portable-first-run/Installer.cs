@@ -5,6 +5,7 @@ using System.IO.Compression;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -369,7 +370,7 @@ namespace Formloom.Portable
                 && !p.EndsWith(".") && !p.EndsWith(" ") && p.IndexOfAny(invalid) < 0 && !Device.IsMatch(p));
         }
 
-        static bool ValidHash(string value) { return value != null && Digest.IsMatch(value); }
+        internal static bool ValidHash(string value) { return value != null && Digest.IsMatch(value); }
         static bool SameHash(string a, string b) { return String.Equals(a, b, StringComparison.OrdinalIgnoreCase); }
         static string Hex(byte[] value) { return BitConverter.ToString(value).Replace("-", "").ToLowerInvariant(); }
         internal static string HashFile(string path, CancellationToken token, Action<long> advanced = null)
@@ -392,15 +393,79 @@ namespace Formloom.Portable
             }
         }
 
-        internal static void NoLink(string path)
+        const uint IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003u;
+        const uint IO_REPARSE_TAG_SYMLINK = 0xA000000Cu;
+        static readonly IntPtr InvalidHandleValue = new IntPtr(-1);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct WIN32_FIND_DATAW
         {
+            public uint dwFileAttributes;
+            public uint ftCreationTimeLow;
+            public uint ftCreationTimeHigh;
+            public uint ftLastAccessTimeLow;
+            public uint ftLastAccessTimeHigh;
+            public uint ftLastWriteTimeLow;
+            public uint ftLastWriteTimeHigh;
+            public uint nFileSizeHigh;
+            public uint nFileSizeLow;
+            public uint dwReserved0;
+            public uint dwReserved1;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string cFileName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
+            public string cAlternateFileName;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        static extern IntPtr FindFirstFileW(string lpFileName, out WIN32_FIND_DATAW lpFindFileData);
+
+        [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool FindClose(IntPtr hFindFile);
+
+        internal static bool IsDisallowedReparseTag(uint tag)
+        {
+            return tag == 0u || tag == IO_REPARSE_TAG_SYMLINK || tag == IO_REPARSE_TAG_MOUNT_POINT;
+        }
+
+        internal static bool IsReparseLink(string path)
+        {
+            if (String.IsNullOrWhiteSpace(path)) return false;
+            FileAttributes attrs;
+            try { attrs = File.GetAttributes(path); }
+            catch (FileNotFoundException) { return false; }
+            catch (DirectoryNotFoundException) { return false; }
+            if ((attrs & FileAttributes.ReparsePoint) == 0) return false;
+            string query = path;
+            string root = null;
+            try { root = Path.GetPathRoot(path); }
+            catch (ArgumentException) { }
+            if (String.IsNullOrEmpty(root) || query.Length > root.Length)
+            {
+                string trimmed = query.TrimEnd('\\', '/');
+                if (!String.IsNullOrEmpty(root) && trimmed.Length < root.Length)
+                    query = root;
+                else if (trimmed.Length > 0)
+                    query = trimmed;
+            }
+            WIN32_FIND_DATAW data;
+            IntPtr handle = FindFirstFileW(query, out data);
+            if (handle == InvalidHandleValue) return true;
             try
             {
-                if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
-                    throw new InvalidDataException("该位置是链接，请改选普通目录或使用完整便携版：" + path);
+                return IsDisallowedReparseTag(data.dwReserved0);
             }
-            catch (FileNotFoundException) { }
-            catch (DirectoryNotFoundException) { }
+            finally
+            {
+                FindClose(handle);
+            }
+        }
+
+        internal static void NoLink(string path)
+        {
+            if (IsReparseLink(path))
+                throw new InvalidDataException("该位置是链接，请改选普通目录或使用完整便携版：" + path);
         }
 
         internal static void CheckAncestors(string path)
@@ -598,7 +663,8 @@ namespace Formloom.Portable
                         }
                         FileInfo file;
                         if (!contents.TryGetValue(Path.GetFileName(path), out file) || file.Length != entry.bytes
-                            || (file.Attributes & FileAttributes.ReparsePoint) != 0 || file.LastWriteTimeUtc.Ticks != modified
+                            || ((file.Attributes & FileAttributes.ReparsePoint) != 0 && IsReparseLink(file.FullName))
+                            || file.LastWriteTimeUtc.Ticks != modified
                             || (Critical(entry.path) && !SameHash(HashFile(path, token), entry.sha256))) return false;
                     }
                     return reader.BaseStream.Position == reader.BaseStream.Length;
@@ -668,10 +734,20 @@ namespace Formloom.Portable
             Action<InstallProgress> progress, bool verifyAll = false)
         {
             if (String.IsNullOrWhiteSpace(appFolder)) throw new ArgumentException("请先选择组件目录。");
-            string root;
-            try { root = Path.GetFullPath(appFolder).TrimEnd('\\', '/'); }
+            string raw = appFolder.Trim();
+            if (raw.StartsWith(@"\\?\", StringComparison.Ordinal) && raw.Length > 5 && raw[5] == ':')
+                raw = raw.Substring(4);
+            if (raw.Length < 3 || raw[1] != ':' || !Char.IsLetter(raw[0]) || (raw[2] != '\\' && raw[2] != '/')
+                || raw.IndexOfAny(new[] { '\r', '\n', '\0' }) >= 0)
+                throw new IOException("组件目录需要本机磁盘上的绝对路径，不支持网络共享路径（UNC）。");
+            string full;
+            try { full = Path.GetFullPath(raw); }
             catch (PathTooLongException) { throw LocationTooLong(appFolder); }
-            if (root.Length <= Path.GetPathRoot(Path.GetFullPath(appFolder)).Length
+            string pathRoot = Path.GetPathRoot(full);
+            if (String.IsNullOrEmpty(pathRoot) || pathRoot.Length < 2 || pathRoot[1] != ':' || !Char.IsLetter(pathRoot[0]))
+                throw new IOException("组件目录需要本机磁盘上的绝对路径，不支持网络共享路径（UNC）。");
+            string root = full.TrimEnd('\\', '/');
+            if (root.Length <= pathRoot.Length
                 || root.Equals(baseStarter, StringComparison.OrdinalIgnoreCase)
                 || root.StartsWith(baseStarter + "\\", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("请为织形组件选择独立文件夹。");
@@ -736,7 +812,7 @@ namespace Formloom.Portable
             {
                 if (!File.Exists(path)) return;
                 var attrs = File.GetAttributes(path);
-                if ((attrs & FileAttributes.ReparsePoint) != 0) return;
+                if ((attrs & FileAttributes.ReparsePoint) != 0 && IsReparseLink(path)) return;
                 if ((attrs & FileAttributes.ReadOnly) != 0)
                     File.SetAttributes(path, attrs & ~FileAttributes.ReadOnly);
             }
@@ -1025,7 +1101,20 @@ namespace Formloom.Portable
             {
                 if (pinModelRedirects && !OfficialModelDownload(uri))
                     throw new InvalidDataException("模型包下载跳转不属于织形的官方发布渠道。");
-                var response = client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, token).GetAwaiter().GetResult();
+                HttpResponseMessage response;
+                using (var hopCts = CancellationTokenSource.CreateLinkedTokenSource(token))
+                {
+                    hopCts.CancelAfter(TimeSpan.FromSeconds(90));
+                    try
+                    {
+                        response = client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, hopCts.Token).GetAwaiter().GetResult();
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        throw new TimeoutException("服务器连接或响应超时，请检查网络后重试。");
+                    }
+                }
                 int status = (int)response.StatusCode;
                 if (!pinModelRedirects || status < 300 || status >= 400 || response.Headers.Location == null)
                     return response;
@@ -1098,7 +1187,7 @@ namespace Formloom.Portable
             NoLink(dir);
             foreach (var entry in new DirectoryInfo(dir).EnumerateFileSystemInfos())
             {
-                if ((entry.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                if ((entry.Attributes & FileAttributes.ReparsePoint) != 0 && IsReparseLink(entry.FullName)) continue;
                 string rel = relative.Length == 0 ? entry.Name : relative + "/" + entry.Name;
                 if ((entry.Attributes & FileAttributes.Directory) != 0)
                 {
@@ -1116,12 +1205,12 @@ namespace Formloom.Portable
             {
                 Guid id;
                 if (!Guid.TryParseExact(dir.Name.Substring(prefix.Length), "N", out id)
-                    || (dir.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                    || ((dir.Attributes & FileAttributes.ReparsePoint) != 0 && IsReparseLink(dir.FullName))) continue;
                 try
                 {
                     string marker = Path.Combine(dir.FullName, "owner");
                     var info = new FileInfo(marker);
-                    if (!info.Exists || (info.Attributes & FileAttributes.ReparsePoint) != 0
+                    if (!info.Exists || ((info.Attributes & FileAttributes.ReparsePoint) != 0 && IsReparseLink(info.FullName))
                         || info.Length > 128 || File.ReadAllText(marker) != "Formloom.Setup/1 " + catalogHash) continue;
                     ClearStage(dir.FullName, "");
                     if (!dir.EnumerateFileSystemInfos().Any(e => e.Name != "owner"))
@@ -1203,9 +1292,13 @@ namespace Formloom.Portable
                     bool bundled = item.UseBundled;
                     bool reused = item.ReuseInstalled;
                     long need = checked(files[item.Id].Sum(e => e.bytes) + (bundled || reused ? 0 : module.size_bytes));
-                    var drive = new DriveInfo(Path.GetPathRoot(root));
-                    if (drive.IsReady && drive.AvailableFreeSpace < need)
-                        throw new IOException("所选磁盘空间不足以下载和展开" + item.Name + "。");
+                    string rootPath = Path.GetPathRoot(root);
+                    if (!String.IsNullOrEmpty(rootPath) && rootPath.Length >= 2 && rootPath[1] == ':' && Char.IsLetter(rootPath[0]))
+                    {
+                        var drive = new DriveInfo(rootPath);
+                        if (drive.IsReady && drive.AvailableFreeSpace < need)
+                            throw new IOException("所选磁盘空间不足以下载和展开" + item.Name + "。");
+                    }
                     if (!bundled && !reused)
                     {
                         local = Path.Combine(scratch, "download-" + item.Id);

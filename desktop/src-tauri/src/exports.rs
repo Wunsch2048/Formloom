@@ -4,12 +4,11 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, Metadata, OpenOptions},
     io::{Cursor, Read, Write},
-    os::windows::fs::{MetadataExt, OpenOptionsExt},
+    os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 use zip::{write::SimpleFileOptions, ZipWriter};
 
-const REPARSE_POINT: u32 = 0x400;
 const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const MAX_MANIFEST: usize = 8 * 1024 * 1024;
 
@@ -25,13 +24,22 @@ fn ascii_hex(value: &str, len: usize) -> bool {
     value.len() == len && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn checked(metadata: Metadata, directory: bool) -> Result<Metadata, String> {
-    if metadata.file_attributes() & REPARSE_POINT != 0
+fn checked(path: &Path, metadata: Metadata, directory: bool) -> Result<Metadata, String> {
+    if crate::process::is_link_metadata(path, &metadata)
         || (directory && !metadata.is_dir()) || (!directory && !metadata.is_file())
     {
         return Err("导出包含非普通文件或链接".into());
     }
     Ok(metadata)
+}
+
+fn checked_handle(file: &File, metadata: &Metadata, directory: bool) -> Result<(), String> {
+    if crate::process::is_link_handle(file, metadata)
+        || (directory && !metadata.is_dir()) || (!directory && !metadata.is_file())
+    {
+        return Err("导出包含非普通文件或链接".into());
+    }
+    Ok(())
 }
 
 fn within(base: &Path, parts: &[&str]) -> Result<PathBuf, String> {
@@ -44,16 +52,69 @@ fn within(base: &Path, parts: &[&str]) -> Result<PathBuf, String> {
         }
         path.push(part);
         let metadata = fs::symlink_metadata(&path).map_err(|_| "导出文件不存在")?;
-        checked(metadata, index + 1 != parts.len())?;
+        checked(&path, metadata, index + 1 != parts.len())?;
     }
     Ok(path)
 }
 
+// Compare the opened object itself, including when a filter hydrates the file.
+fn verify_source(base: &Path, file: &File, probe: Option<&File>) -> Result<(), String> {
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    use std::ffi::{c_void, OsString};
+    #[repr(C)]
+    #[derive(Default, PartialEq)]
+    struct FileIdInfo { volume: u64, id: [u8; 16] }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandleEx(h: *mut c_void, class: i32, buf: *mut c_void, size: u32) -> i32;
+        fn GetFinalPathNameByHandleW(h: *mut c_void, buf: *mut u16, len: u32, flags: u32) -> u32;
+    }
+    fn identity(f: &File) -> Result<FileIdInfo, String> {
+        let mut info = FileIdInfo::default();
+        let ok = unsafe { GetFileInformationByHandleEx(f.as_raw_handle(), 18,
+            std::ptr::addr_of_mut!(info).cast(), std::mem::size_of::<FileIdInfo>() as u32) };
+        if ok == 0 { return Err("无法验证导出文件身份".into()); }
+        Ok(info)
+    }
+    if let Some(first) = probe {
+        if identity(first)? != identity(file)? { return Err("导出文件已变化，请重试".into()); }
+    }
+    let mut path = vec![0u16; 512];
+    loop {
+        let len = unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), path.as_mut_ptr(), path.len() as u32, 0) } as usize;
+        if len == 0 || len > 32768 { return Err("无法验证导出文件路径".into()); }
+        if len < path.len() {
+            let actual = PathBuf::from(OsString::from_wide(&path[..len]));
+            if !actual.starts_with(base) { return Err("文件不在导出目录内".into()); }
+            return Ok(());
+        }
+        path.resize(len + 1, 0);
+    }
+}
+
 fn bounded_file(base: &Path, name: &str, limit: usize) -> Result<Vec<u8>, String> {
+    let root = base.canonicalize().map_err(|_| "无法验证导出目录")?;
     let path = within(base, &name.split('/').collect::<Vec<_>>())?;
-    let file: File = OpenOptions::new().read(true).custom_flags(OPEN_REPARSE_POINT)
-        .open(path).map_err(|_| "无法读取导出文件")?;
-    let size = checked(file.metadata().map_err(|_| "无法读取导出文件信息")?, false)?.len();
+    let probe: File = OpenOptions::new().read(true).custom_flags(OPEN_REPARSE_POINT)
+        .open(&path).map_err(|_| "无法读取导出文件")?;
+    let probe_meta = probe.metadata().map_err(|_| "无法读取导出文件信息")?;
+    checked_handle(&probe, &probe_meta, false)?;
+    // Allowed non-link reparse points (OneDrive Cloud Files, NTFS CompactOS/WOF)
+    // must be opened without FILE_FLAG_OPEN_REPARSE_POINT so filesystem filters
+    // hydrate or decompress content transparently.
+    let (file, size) = if crate::process::has_reparse_point(&probe_meta) {
+        let file = OpenOptions::new().read(true).open(&path).map_err(|_| "无法读取导出文件")?;
+        verify_source(&root, &file, Some(&probe))?;
+        let meta = file.metadata().map_err(|_| "无法读取导出文件信息")?;
+        checked_handle(&file, &meta, false)?;
+        let link_meta = fs::symlink_metadata(&path).map_err(|_| "无法读取导出文件信息")?;
+        checked(&path, link_meta, false)?;
+        (file, meta.len())
+    } else {
+        verify_source(&root, &probe, None)?;
+        let len = probe_meta.len();
+        (probe, len)
+    };
     if size > limit as u64 { return Err("导出超过桌面传输上限".into()); }
     let mut bytes = Vec::new();
     file.take(limit as u64 + 1).read_to_end(&mut bytes).map_err(|_| "无法读取导出文件")?;
@@ -115,7 +176,7 @@ impl ExportGrant {
         let mut base = self.data.clone();
         for relative in self.folder.components() {
             base.push(relative);
-            checked(fs::symlink_metadata(&base).map_err(|_| "工程导出目录不存在")?, true)?;
+            checked(&base, fs::symlink_metadata(&base).map_err(|_| "工程导出目录不存在")?, true)?;
         }
         let manifest_bytes = bounded_file(&base, self.manifest_name, MAX_MANIFEST)?;
         if serde_json::from_slice::<Value>(&manifest_bytes).map_err(|_| "工程导出清单损坏")? != self.manifest {
@@ -170,4 +231,62 @@ pub(crate) fn open_directory(target: &Path) -> Result<(), String> {
     };
     if result as isize <= 32 { return Err("无法在资源管理器打开目录".into()); }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_checks_identity_and_handle_location() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let one = tempfile::NamedTempFile::new_in(&base).unwrap();
+        let two = tempfile::NamedTempFile::new_in(&base).unwrap();
+        let reopened = File::open(one.path()).unwrap();
+        assert!(verify_source(&base, &reopened, Some(one.as_file())).is_ok());
+        assert!(verify_source(&base, &reopened, Some(two.as_file())).is_err());
+        assert!(verify_source(&base.join("child"), &reopened, None).is_err());
+    }
+
+    #[test]
+    fn bounded_file_reads_plain_and_compactos_files_but_rejects_junctions() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let payload = "formloom export verification payload ".repeat(512);
+        let plain = root.join("placement.json");
+        fs::write(&plain, &payload).unwrap();
+        assert_eq!(bounded_file(root, "placement.json", payload.len() + 64).unwrap(), payload.as_bytes());
+
+        #[cfg(windows)]
+        {
+            // Verify WOF CompactOS reparse point file reads full content instead of 0 bytes.
+            let compact = std::process::Command::new("compact.exe")
+                .args(["/C", "/EXE:XPRESS4K"])
+                .arg(&plain)
+                .output();
+            if let Ok(out) = compact {
+                if out.status.success() {
+                    let bytes = bounded_file(root, "placement.json", payload.len() + 64).unwrap();
+                    assert_eq!(bytes, payload.as_bytes());
+                }
+            }
+
+            // Verify NTFS directory junction inside export tree is rejected.
+            let real_dir = root.join("real");
+            fs::create_dir(&real_dir).unwrap();
+            fs::write(real_dir.join("layer.png"), b"png").unwrap();
+            let linked = root.join("linked");
+            let mklink = std::process::Command::new("cmd.exe")
+                .args(["/C", "mklink", "/J"])
+                .arg(&linked)
+                .arg(&real_dir)
+                .output();
+            if let Ok(out) = mklink {
+                if out.status.success() {
+                    assert!(bounded_file(root, "linked/layer.png", 1024).is_err());
+                }
+            }
+        }
+    }
 }

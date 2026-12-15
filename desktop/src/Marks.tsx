@@ -31,6 +31,7 @@ import { ShinyText, triggerClickSpark } from './motion/MotionPrimitives'
 import { useMarkPlayback } from './useMarkPlayback'
 import { markRoutes } from './computeCapabilities'
 import { useLibraryTarget } from './libraryTargets'
+import { useModalFocus } from './useModalFocus'
 
 const modes = choices([
   ['image', '图片直转'],
@@ -172,6 +173,8 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
   const [photoOpen, showPhoto] = useState(false)
   const [historyOpen, showHistory] = useState(false)
   const [portraitWarn, setPortraitWarn] = useState<string | null>(null)
+  const portraitWarnRef = useRef<HTMLDivElement>(null)
+  useModalFocus(portraitWarnRef, app.page === '04' && !!portraitWarn, () => setPortraitWarn(null))
   const [lowResWarn, setLowResWarn] = useState<{ width: number; height: number } | null>(null)
   const [manualBudget, setBudget] = useState<number | null>(null),
     [budgetDraft, setBudgetDraft] = useState(''),
@@ -187,14 +190,28 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
   const [tiles, setTiles] = useState<PosterTile[]>([]),
     [checked, check] = useState<number[]>([])
   const tileUrls = useRef<PosterTile[]>([]),
+    tileTicket = useRef(0),
+    mountedRef = useRef(true),
     fontRef = useRef<FontFace | null>(null),
     lock = useRef(false)
   const scope = project?.id || ''
+  const prevScopeRef = useRef(scope)
   const [chosen, choose] = useProjectState<string[]>(scope, [])
   const [pack, setPack] = useProjectState<DeliveryItem | null>(scope, null)
   const [packName, setPackName] = useState('车标合包')
   useEffect(() => {
+    if (prevScopeRef.current === scope) return
+    prevScopeRef.current = scope
+    setInput(null)
+    clearTiles()
+    showPhoto(false)
+    setPortraitWarn(null)
+    setLowResWarn(null)
+    selectJob('')
+  }, [scope])
+  useEffect(() => {
     if (queueSelection && queueSelection.scope === scope) {
+      clearTiles()
       selectJob(queueSelection.id)
       setView('preview')
       showHistory(false)
@@ -499,14 +516,17 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
     }
     setView(nextView)
   }
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
       for (const t of tileUrls.current) URL.revokeObjectURL(t.url)
+      tileUrls.current = []
       if (fontRef.current) document.fonts.delete(fontRef.current)
-    },
-    [],
-  )
+    }
+  }, [])
   function clearTiles() {
+    tileTicket.current += 1
     tileUrls.current.forEach((t) => URL.revokeObjectURL(t.url))
     tileUrls.current = []
     setTiles([])
@@ -614,16 +634,21 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
   }
   async function specimen() {
     const r = mode === 'image' && input ? input : await getImage()
-    if (!r) return
+    if (!r || !mountedRef.current) return
     clearTiles()
+    const ticket = tileTicket.current
     setTileBusy(true)
     try {
       const blocks = await posterTiles(r.id, r.asset_id)
+      if (!mountedRef.current || tileTicket.current !== ticket) {
+        blocks.forEach((t) => URL.revokeObjectURL(t.url))
+        return
+      }
       tileUrls.current = blocks
       setTiles(blocks)
       check(blocks.length === 1 ? [0] : [])
     } finally {
-      setTileBusy(false)
+      if (mountedRef.current) setTileBusy(false)
     }
   }
   async function submit(a: string, label: string, revision: string, single = true) {
@@ -672,7 +697,6 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
         if (preview.available === true) {
           const nativeJob = await api('/module-c/native-text/jobs', {
             text: typed,
-            ...(budget === null ? {} : { budget }),
           })
           showSubmitted(nativeJob, typed)
           return
@@ -714,6 +738,7 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
       const saved = await api('/module-c/jobs/' + encodeURIComponent(id))
       trackJob('mark', { ...saved, uiLabel: item.label, uiProject: scope })
     }
+    clearTiles()
     setView('preview')
     selectJob(id)
   }
@@ -1575,10 +1600,10 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                   }
                   onClick={() => work(() => combine(false))}
                 >
-                  合并并加入「05 打包导出」
+                  合并并加入「打包导出」
                 </button>
                 {pack && (
-                  <span className="section-meta">最近合包：{pack.layers} 层 · 已同步至 05 打包导出</span>
+                  <span className="section-meta">最近合包：{pack.layers} 层 · 已同步至打包导出</span>
                 )}
               </div>
             </aside>
@@ -1590,6 +1615,7 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
       )}
       {app.page === '04' && portraitWarn && createPortal(
         <div
+          ref={portraitWarnRef}
           className="fl-hard-alert-backdrop"
           role="alertdialog"
           aria-modal="true"

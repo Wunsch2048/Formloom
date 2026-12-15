@@ -31,7 +31,7 @@ def read_json(path):
     return json.loads(path.read_bytes())
 
 
-def check_source(requested=None):
+def check_source(requested=None, *, public_release=False):
     desktop = ROOT / "desktop"
     rust = desktop / "src-tauri"
     version = read_json(desktop / "package.json")["version"]
@@ -40,6 +40,7 @@ def check_source(requested=None):
     cargo_lock = tomllib.loads((rust / "Cargo.lock").read_text(encoding="utf-8"))
     updater = (ROOT / "backend/app_updater.py").read_text(encoding="utf-8")
     entries = {
+        "release notes": [read_json(ROOT / "docs" / f"release-{version}.json")["version"]],
         "package-lock": [npm_lock["version"], npm_lock["packages"][""]["version"]],
         "Tauri": [read_json(rust / "tauri.conf.json")["version"]],
         "Cargo": [tomllib.loads((rust / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]],
@@ -48,6 +49,13 @@ def check_source(requested=None):
     }
     if requested is not None:
         entries["package argument"] = [requested.removeprefix("v")]
+    # A local Vite build also sees untracked files. A clean checkout will not.
+    if public_release and (ROOT / ".git").exists():
+        path = f"docs/release-{version}.json"
+        tracked = subprocess.run(["git", "ls-files", "--error-unmatch", "--", path],
+                                 cwd=ROOT, capture_output=True)
+        if tracked.returncode:
+            raise ValueError(f"Release notes must be tracked before packaging: {path}")
     for name, values in entries.items():
         if not values or any(item != version for item in values):
             raise ValueError(f"{name}: expected {version}, got {values}")

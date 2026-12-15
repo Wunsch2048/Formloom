@@ -4,6 +4,7 @@ import { flushSync } from 'react-dom'
 import { api, launchWorkingCopy, pickFile, workingCopyEditor } from './api'
 import { runInstallAiModels, type AiModelsProgress } from './aiModels'
 import { prepareArtwork, useImageDrop } from './imageDrop'
+import { bitmapAsset } from './markMedia'
 import { fitArtworkWidth } from './studioPlacement'
 import { useApp } from './store'
 import { Seg } from './ui'
@@ -658,7 +659,7 @@ function PalettePanel({
               try {
                 const p = await pickFile('image')
                 if (p) {
-                  const a = await api('/assets', { path: p })
+                  const a = await bitmapAsset(p)
                   await onSave(a.asset_id)
                 }
               } catch (e) {
@@ -1630,7 +1631,7 @@ export function Artwork() {
   useLayoutEffect(() => {
     window.__FORMLOOM_ARTWORK_DIRTY__ = hasDraft
     const hook = () => {
-      if (hasDraft) notify('02 的修改还未应用，生成时将使用上次已应用的立绘。')
+      if (hasDraft) notify('抠图配色的修改还未应用，生成时将使用上次已应用的立绘。')
     }
     app.leaveArtwork.current = hook
     return () => {
@@ -1769,7 +1770,7 @@ export function Artwork() {
                           const used = markLayers + occ
                           const limit = faceLimit(f.value)
                           const tip = used > 0
-                            ? `本面物理上限 ${limit} 层；${[markLayers > 0 ? `已挂载贴图 ${markLayers} 层` : '', occ > 0 ? `已有图层 ${occ} 层` : ''].filter(Boolean).join('、')}，剩余可用 ${Math.max(0, limit - used)} 层。可在 03 或 05 中移除多余贴图。`
+                            ? `本面物理上限 ${limit} 层；${[markLayers > 0 ? `已挂载贴图 ${markLayers} 层` : '', occ > 0 ? `已有图层 ${occ} 层` : ''].filter(Boolean).join('、')}，剩余可用 ${Math.max(0, limit - used)} 层。可在立绘生图或打包导出中移除多余贴图。`
                             : undefined
                           return (
                             <span className="section-meta dot-num" data-tooltip={tip}>

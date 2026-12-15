@@ -448,7 +448,7 @@ namespace Formloom.Portable
                             CopyBounded(input, output, limit, token, InstallProgress.Stage(progress,
                                 name == coreName ? "正在解包织形程序" : "正在解包升级清单", zip.GetEntry(name).Length));
                         if (name == coreName) Verify(staged, core.sha256, progress, token);
-                        if (File.Exists(dest) && (File.GetAttributes(dest) & FileAttributes.ReparsePoint) != 0)
+                        if (File.Exists(dest) && Installer.IsReparseLink(dest))
                             throw new IOException("升级缓存路径不能为链接。");
                         Installer.PromoteFile(staged, dest);
                     }

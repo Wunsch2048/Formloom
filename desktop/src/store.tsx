@@ -221,7 +221,7 @@ function useAppState() {
   )
   const setSide = useCallback((next: Side) => {
     if (next !== side && (window as Data).__FORMLOOM_ARTWORK_DIRTY__) {
-      notify('请先到 02 应用或清空当前车面的修改')
+      notify('请先到「抠图配色」应用或清空当前车面的修改')
       return false
     }
     assignSide(next)
@@ -242,6 +242,15 @@ function useAppState() {
   }, [clearedJobKeys])
   const queueJobs = jobs.filter(j => !(finishedJob(j.row) && clearedJobKeys.has(queueKey(j.kind, j.id))))
   const removeJob = useCallback((kind: JobRef['kind'], id: string) => {
+    const key = queueKey(kind, id)
+    setClearedJobKeys((prev) => {
+      if (prev.has(key)) return prev
+      const next = new Set(prev)
+      next.add(key)
+      recovery.clearedQueue = [...next]
+      void savePortraitRecovery()
+      return next
+    })
     setJobs((old) => old.filter((j) => !(j.kind === kind && j.id === id)))
   }, [])
   const [items, setItems] = useState<DeliveryItem[]>(() =>
@@ -299,7 +308,7 @@ function useAppState() {
   }, [cancelProjectRestore])
   const createProject = useCallback(async (selection: Data) => {
     if (proj.current && (window as Data).__FORMLOOM_ARTWORK_DIRTY__)
-      throw Error('请先到 02 应用或清空修改，再新建工程')
+      throw Error('请先到「抠图配色」应用或清空修改，再新建工程')
     const fresh = await api('/projects', { ...selection, temporary: true, workspace_session: recoverySession })
     recoveryLease.current = fresh.recovery
     setProject(fresh)
@@ -318,7 +327,7 @@ function useAppState() {
   const openProject = useCallback(
     async (id: string) => {
       if (proj.current?.id !== id && (window as Data).__FORMLOOM_ARTWORK_DIRTY__)
-        throw Error('请先到 02 应用或清空修改，再切换工程')
+        throw Error('请先到「抠图配色」应用或清空修改，再切换工程')
       const ticket = ++openSequence.current
       cancelProjectRestore()
       const claim = await api<WorkspaceSlot>('/workspace-recovery/claim', { project: id, session: recoverySession })
@@ -413,16 +422,31 @@ function useAppState() {
     } : undefined
     return { ...work, project, controls: hasPendingFaceEffects() }
   }, [projectSwitchStatus])
-  const finishExitWork = useCallback(async (save: boolean, expected?: WorkspaceName, editor?: { name?: string }) => {
+  const finishExitWork = useCallback(async (
+    save: boolean,
+    expected?: WorkspaceName,
+    editor?: { name?: string; project?: WorkspaceName },
+  ) => {
     if (expected) checkWorkspaceSave(expected)
     await finishFaceEffects(save)
     await chain.current
     const live = proj.current
     if (expected && live?.id !== expected.id) throw new Error('当前工程已切换，请重新打开退出确认')
-    const project = expected && live ? { id: live.id, revision: live.revision, name: expected.name.trim() } : undefined
-    const result = save && editor
-      ? await saveEditor({ project, name: editor.name, exiting: true })
-      : await api('/workspace-exit', { action: save ? 'save' : 'discard', project })
+    const activeProject = expected && live ? { id: live.id, revision: live.revision, name: expected.name.trim() } : undefined
+    let result: Data | null
+    if (save && editor) {
+      if (editor.project && editor.project.id !== activeProject?.id) {
+        if (activeProject) {
+          const saved = await api('/projects/' + encodeURIComponent(activeProject.id) + '/save-workspace', activeProject)
+          if (saved?.id && proj.current?.id === saved.id) setProject(saved)
+        }
+        result = await saveEditor({ project: editor.project, name: editor.name, exiting: true })
+      } else {
+        result = await saveEditor({ project: activeProject ?? editor.project, name: editor.name, exiting: true })
+      }
+    } else {
+      result = await api('/workspace-exit', { action: save ? 'save' : 'discard', project: activeProject })
+    }
     if (!result) throw new Error('请等待编辑器就绪后重试')
     recoveryLease.current = null
     if (!save && proj.current) clearProjectOptions(proj.current.id)
@@ -435,7 +459,7 @@ function useAppState() {
       recovery.workspace = undefined
       savePortraitRecovery()
     }
-  }, [checkWorkspaceSave, saveEditor, clearProjectOptions, recoverySession])
+  }, [checkWorkspaceSave, saveEditor, clearProjectOptions, recoverySession, setProject])
   const isActiveProject = useCallback((id: string) => proj.current?.id === id, [])
   const mutateProject = useCallback(
     (path: string, spec: Data = {}, expectedOrdinal?: number): Promise<Data> => {
@@ -638,6 +662,7 @@ function useAppState() {
   }, [jobs])
   const bootSequence = useRef(0)
   const modelSequence = useRef(0)
+  const modelPolling = useRef(false)
   const legacyBoot = useRef(false)
   const [bootAttempt, setBootAttempt] = useState(0)
   const [modelAttempt, setModelAttempt] = useState(0)
@@ -651,6 +676,7 @@ function useAppState() {
     if (bootTicket === bootSequence.current && ticket === modelSequence.current) {
       setModels(previous => JSON.stringify(previous) === JSON.stringify(result) ? previous : result)
       observeModelReadiness(result)
+      if (result.state === 'checking' && !modelPolling.current) setModelAttempt(n => n + 1)
     }
     return result
   }, [])
@@ -700,6 +726,11 @@ function useAppState() {
   }, [])
   useEffect(() => {
     void boot()
+    return () => {
+      // Invalidate outstanding boot, manual retry and readiness responses on unmount.
+      ++bootSequence.current
+      ++modelSequence.current
+    }
   }, [boot])
   useEffect(() => {
     const ws = restoreWorkspace.current
@@ -795,15 +826,34 @@ function useAppState() {
     let stopped = false
     let failures = 0
     let timer: ReturnType<typeof setTimeout>
+    let activeTicket: number | undefined
+    modelPolling.current = true
     const poll = async () => {
+      if (stopped) return
+      const bootTicket = bootSequence.current
+      const request = refreshModels()
+      const ticket = modelSequence.current
+      activeTicket = ticket
+      const stale = () => {
+        if (stopped || bootTicket !== bootSequence.current) return true
+        if (ticket === modelSequence.current) return false
+        // A manual refresh superseded this response. Leave the current poll alive.
+        timer = setTimeout(poll, 500)
+        return true
+      }
       try {
-        const result = await refreshModels()
+        const result = await request
+        if (stale()) return
         failures = 0
-        if (result.state !== 'checking') return
+        if (result.state !== 'checking') {
+          modelPolling.current = false
+          return
+        }
       } catch {
-        if (stopped) return
+        if (stale()) return
         failures += 1
         if (failures >= 3) {
+          modelPolling.current = false
           setModels(previous => ({...previous, state: 'failed'}))
           return
         }
@@ -813,6 +863,8 @@ function useAppState() {
     void poll()
     return () => {
       stopped = true
+      if (activeTicket === modelSequence.current) ++modelSequence.current
+      modelPolling.current = false
       clearTimeout(timer)
     }
   }, [bootAttempt, capabilityReady, connectionLost, modelAttempt, refreshModels])

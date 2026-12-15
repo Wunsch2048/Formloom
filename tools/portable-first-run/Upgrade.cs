@@ -160,7 +160,7 @@ namespace Formloom.Portable
             for (var current = new DirectoryInfo(path); current != null; current = current.Parent)
             {
                 if ((Directory.Exists(current.FullName) || File.Exists(current.FullName)) &&
-                    (File.GetAttributes(current.FullName) & FileAttributes.ReparsePoint) != 0)
+                    Installer.IsReparseLink(current.FullName))
                     throw new IOException("升级路径不能包含重解析点：" + current.FullName);
             }
         }
@@ -182,7 +182,7 @@ namespace Formloom.Portable
             {
                 string receipt = Path.Combine(Program.DataRoot(), "portable-first-run", Program.Fingerprint(root) + ".txt");
                 var info = new FileInfo(receipt);
-                if (info.Exists && info.Length <= 4096 && (info.Attributes & FileAttributes.ReparsePoint) == 0)
+                if (info.Exists && info.Length <= 4096 && !Installer.IsReparseLink(receipt))
                 {
                     string outside = File.ReadAllText(receipt).Trim();
                     if (Path.IsPathRooted(outside) && Program.LooksLikeProduct(outside))
@@ -211,7 +211,7 @@ namespace Formloom.Portable
                 CheckPath(remembered);
                 foreach (var file in new DirectoryInfo(remembered).EnumerateFiles("*.txt").Take(256))
                 {
-                    if (file.Length > 4096 || (file.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                    if (file.Length > 4096 || ((file.Attributes & FileAttributes.ReparsePoint) != 0 && Installer.IsReparseLink(file.FullName))) continue;
                     add(File.ReadAllText(file.FullName).Trim());
                 }
             }
@@ -322,7 +322,7 @@ namespace Formloom.Portable
                     try
                     {
                         if (hadModeFlag) Program.SaveInstallMode(originalData, priorMode);
-                        else if (File.Exists(modeFlag) && (File.GetAttributes(modeFlag) & FileAttributes.ReparsePoint) == 0)
+                        else if (File.Exists(modeFlag) && !Installer.IsReparseLink(modeFlag))
                             File.Delete(modeFlag);
                     }
                     catch (IOException) { }

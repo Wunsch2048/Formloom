@@ -36,7 +36,7 @@ impl Engine {
 fn optional_json(path: &Path, limit: u64) -> Result<Option<serde_json::Value>, &'static str> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Ok(m) if m.is_file() && m.len() <= limit => {
+        Ok(m) if m.is_file() && !crate::process::is_link_metadata(path, &m) && m.len() <= limit => {
             let bytes = fs::read(path).map_err(|_| MISMATCH)?;
             serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))
                 .map(Some).map_err(|_| MISMATCH)

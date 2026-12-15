@@ -60,7 +60,7 @@ fn installed_helper() -> Option<PathBuf> {
 pub fn available() -> bool {
     let Some(path) = installed_helper() else { return false };
     let Ok(metadata) = std::fs::symlink_metadata(&path) else { return false };
-    if !metadata.is_file() || metadata.len() > 2 * 1024 * 1024 {
+    if !metadata.is_file() || crate::process::is_link_metadata(&path, &metadata) || metadata.len() > 2 * 1024 * 1024 {
         return false;
     }
     std::fs::File::open(path).and_then(|file| {
@@ -101,7 +101,7 @@ pub async fn launch_versioned_upgrade(version: String, host: tauri::State<'_, cr
             .map_err(|_| "无法读取本地升级向导，可能被安全软件拦截或被其他进程占用".to_string())?;
         let files = std::fs::symlink_metadata(&path)
             .map_err(|_| "无法核验本地升级向导文件状态".to_string())?;
-        if !files.is_file() || files.file_type().is_symlink() || files.len() > 2 * 1024 * 1024 {
+        if !files.is_file() || crate::process::is_link_metadata(&path, &files) || files.len() > 2 * 1024 * 1024 {
             return Err("本地升级向导格式无效".into());
         }
         let mut data = Vec::new();

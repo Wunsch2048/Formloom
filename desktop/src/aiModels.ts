@@ -65,7 +65,7 @@ export function formatMiB(bytes?: number | null): string {
 export function describeAiModelsInstall(status: AiModelsStatus): string {
   const pkg = formatByteSize(status.package_bytes)
   const dl = formatByteSize(status.download_bytes)
-  const suffix = '仅「02 抠图配色」需要；03 生图与 05 导出不受影响。'
+  const suffix = '仅「抠图配色」需要；生图与导出不受影响。'
   if (status.download_bytes === 0) {
     return `${pkg ? `模型包 ${pkg} · ` : ''}已命中有效本地缓存（本次需下载 0 B），${suffix}`
   }

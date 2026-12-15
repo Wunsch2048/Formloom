@@ -875,8 +875,10 @@ export function Garage() {
           <Seg
             value={mode}
             onChange={(v) => {
-              if (v === '3d' && selected?.ordinal) void selectProject('3d')
-              else setMode(v)
+              if (v === '3d' && selected?.ordinal) {
+                if (project?.vehicle?.ordinal === selected.ordinal) setMode('3d')
+                else void selectProject('3d', selected)
+              } else setMode(v)
             }}
             options={[
               {value: 'wall', label: '缩略图墙'},

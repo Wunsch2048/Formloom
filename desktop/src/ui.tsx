@@ -1,5 +1,6 @@
 import { Fragment, useLayoutEffect, useRef, type ReactNode } from 'react'
 import icons from './design/toolbar-icons.json'
+import type { Page } from './types'
 export function Icon({ name, size = 16 }: { name: string; size?: number }) {
   const known = (icons as Record<string, string>)[name]
   if (known)
@@ -192,5 +193,28 @@ export function Switch({
       disabled={disabled}
       onClick={() => onChange(!checked)}
     />
+  )
+}
+export function RailGlyph({ id, size = 19 }: { id: Page; size?: number }) {
+  const paths: Record<string, string> = {
+    // 选车排雷: 车身轮廓 + 双轮
+    '01': 'M3.2 14.2 5.3 8.8A2.2 2.2 0 0 1 7.3 7.5h9.4a2.2 2.2 0 0 1 2 1.3l2.1 5.4M3 14.2h18v3.1a1.2 1.2 0 0 1-1.2 1.2h-1.2a1.9 1.9 0 0 1-3.8 0H9.2a1.9 1.9 0 0 1-3.8 0H4.2A1.2 1.2 0 0 1 3 17.3v-3.1Zm3.3 1.4h1.4m8.6 0h1.4',
+    // 抠图配色: 裁剪剪刀
+    '02': 'M6.2 7.5a2.3 2.3 0 1 0 0 .01Zm0 9a2.3 2.3 0 1 0 0 .01ZM8.3 8.9 19.2 16.5M8.3 15.1 19.2 7.5',
+    // 立绘生图: AI 星芒生成
+    '03': 'M11.2 3.2 13 8.4l5.2 1.8L13 12l-1.8 5.2L9.4 12 4.2 10.2 9.4 8.4 11.2 3.2Zm6.6 11.6.9 2.5 2.5.9-2.5.9-.9 2.5-.9-2.5-2.5-.9 2.5-.9.9-2.5Z',
+    // 车标字标: 盾牌车标徽章 + 中心折徽
+    '04': 'M12 3.2 19 6.2v5.3c0 4.5-3 7.8-7 9.3-4-1.5-7-4.8-7-9.3V6.2l7-3Zm-2.5 9.6 2.5-4.3 2.5 4.3m-4-1.3h3',
+    // 打包导出: 托盘向上导出箭头
+    '05': 'M12 15.2V4.2m0 0-3.8 3.8M12 4.2l3.8 3.8M4.5 14.8v3.4a1.8 1.8 0 0 0 1.8 1.8h11.4a1.8 1.8 0 0 0 1.8-1.8v-3.4',
+    // 贴图库: 相册/图片卡片
+    library: 'M4.5 5.2h15a1.5 1.5 0 0 1 1.5 1.5v10.6a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.3V6.7a1.5 1.5 0 0 1 1.5-1.5Zm.8 12.1 4.6-4.7 3.1 3.1 2.4-2.4 3.3 4M8.8 9.7a1 1 0 1 0 0 .01Z',
+    // 离线编辑器: 铅笔 + 画布底线
+    '06': 'm4.2 16.5 9.8-9.8 3.3 3.3-9.8 9.8H4.2v-3.3Zm11.3-11.3 1.4-1.4a1.7 1.7 0 0 1 2.4 0l.9.9a1.7 1.7 0 0 1 0 2.4l-1.4 1.4M13.5 19.8h6.5',
+  }
+  return (
+    <svg viewBox="0 0 24 24" width={size} height={size} fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d={paths[id] || paths['01']} />
+    </svg>
   )
 }

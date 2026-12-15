@@ -7,7 +7,6 @@ use std::{
     collections::BTreeMap,
     fs::{self, File, Metadata},
     io::{self, Read, Seek, SeekFrom, Write},
-    os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::LazyLock,
     time::SystemTime,
@@ -134,14 +133,13 @@ impl Redaction {
     }
 }
 
-fn plain(metadata: &Metadata) -> bool {
-    // FILE_ATTRIBUTE_REPARSE_POINT includes junctions and symlinks.
-    metadata.file_attributes() & 0x400 == 0
+fn plain(path: &Path, metadata: &Metadata) -> bool {
+    !process::is_link_metadata(path, metadata)
 }
 
 fn tail(path: &Path, limit: usize) -> Option<String> {
     let metadata = fs::symlink_metadata(path).ok()?;
-    if !metadata.is_file() || !plain(&metadata) { return None; }
+    if !metadata.is_file() || !plain(path, &metadata) { return None; }
     let mut file = File::open(path).ok()?;
     let length = file.metadata().ok()?.len();
     let start = length.saturating_sub(limit as u64);
@@ -186,13 +184,14 @@ fn worker_logs(data: &Path, redaction: &Redaction) -> Vec<WorkerLog> {
     let mut pending: Vec<_> = ["jobs", "module-c", "portrait-scratch"]
         .iter().map(|name| (data.join(name), 0)).collect();
     while let Some((folder, depth)) = pending.pop() {
-        if !fs::symlink_metadata(&folder).is_ok_and(|meta| meta.is_dir() && plain(&meta)) { continue; }
+        if !fs::symlink_metadata(&folder).is_ok_and(|meta| meta.is_dir() && plain(&folder, &meta)) { continue; }
         let Ok(files) = fs::read_dir(&folder) else { continue };
         for entry in files.flatten() {
-            let Ok(meta) = fs::symlink_metadata(entry.path()) else { continue };
-            if !plain(&meta) { continue; }
+            let entry_path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&entry_path) else { continue };
+            if !plain(&entry_path, &meta) { continue; }
             if meta.is_dir() && depth < 7 {
-                pending.push((entry.path(), depth + 1));
+                pending.push((entry_path, depth + 1));
                 continue;
             }
             if !meta.is_file() { continue; }
@@ -205,7 +204,7 @@ fn worker_logs(data: &Path, redaction: &Redaction) -> Vec<WorkerLog> {
                 _ => continue,
             };
             let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            entries.push((modified, entry.path(), kind));
+            entries.push((modified, entry_path, kind));
         }
     }
     entries.sort_unstable_by(|left, right| (right.0, &right.1).cmp(&(left.0, &left.1)));
@@ -328,7 +327,7 @@ fn create_bundle(
         };
         add("environment.json", &serde_json::to_vec_pretty(&env)?)?;
         add("frontend-events.json", &serde_json::to_vec_pretty(&events)?)?;
-        if let Some(data) = data.filter(|p| fs::symlink_metadata(p).is_ok_and(|meta| meta.is_dir() && plain(&meta))) {
+        if let Some(data) = data.filter(|p| fs::symlink_metadata(p).is_ok_and(|meta| meta.is_dir() && plain(p, &meta))) {
             for name in SERVICE_LOGS {
                 if let Some(log) = tail(&data.join(name), SERVICE_LIMIT) {
                     add(name, limit_tail(&redaction.text(&log), SERVICE_LIMIT))?;

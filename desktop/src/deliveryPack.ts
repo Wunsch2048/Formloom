@@ -66,6 +66,12 @@ export function asBase64(data: Uint8Array) {
     s += String.fromCharCode(...data.subarray(i, i + 16384))
   return btoa(s)
 }
+export function fromBase64(encoded: string) {
+  const bin = atob(encoded)
+  const out = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
+  return out
+}
 function mayMerge(header: Uint8Array | undefined) {
   if (!header || header.byteLength < 8) return false
   const view = new DataView(header.buffer, header.byteOffset, header.byteLength)
@@ -192,9 +198,21 @@ export async function prepareExport(
         groups.push(raw)
       }
       const custom = sideCard ? customNames?.[sideCard.id]?.trim() : ''
-      if (custom && folders.length > 0) {
-        const primaryFolder = manifest.game_group?.folder || folders[0]
-        faceNameMap[primaryFolder + '/C_group'] = custom
+      if (custom && !merge) {
+        const targets = manifest.game_group?.folder
+          ? [manifest.game_group.folder]
+          : [...new Set<string>(folders)]
+        if (!targets.length) throw Error('车面缺少可命名的图组')
+        targets.forEach((folder, i) => {
+          const key = folder + '/C_group'
+          // A shared physical group has one header, even across several faces.
+          if (Object.hasOwn(faceNameMap, key)) return
+          const suffix = targets.length > 1 ? '-' + (i + 1) : ''
+          const title = suffix ? trimUtf16Units(custom, 11 - suffix.length) + suffix : custom
+          if (Object.values(faceNameMap).some(n => n.toLowerCase() === title.toLowerCase()))
+            throw Error('车面图组名称重复，请缩短或区分各面名称')
+          faceNameMap[key] = title
+        })
       }
     }
     chunks.push({ label: '车面工程', zip, groups, layers, nameMap: faceNameMap })

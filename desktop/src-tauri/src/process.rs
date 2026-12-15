@@ -62,6 +62,265 @@ pub fn strip_windows_verbatim(path: &Path) -> PathBuf {
     PathBuf::from(display_windows_path(path))
 }
 
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+pub const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+pub const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+
+/// Reject only symlink/mount-point reparse tags or an unknown zero tag.
+/// Non-link filter tags such as OneDrive Cloud Files (`0x9000xxxx`) and
+/// NTFS CompactOS/WOF (`0x80000017`) are allowed.
+pub fn is_disallowed_reparse_tag(tag: u32) -> bool {
+    tag == 0 || matches!(tag, IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT)
+}
+
+pub fn has_reparse_point(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct Win32FindDataW {
+    file_attributes: u32,
+    creation_time: windows_sys::Win32::Foundation::FILETIME,
+    last_access_time: windows_sys::Win32::Foundation::FILETIME,
+    last_write_time: windows_sys::Win32::Foundation::FILETIME,
+    file_size_high: u32,
+    file_size_low: u32,
+    reserved0: u32,
+    reserved1: u32,
+    file_name: [u16; 260],
+    alternate_file_name: [u16; 14],
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct FileAttributeTagInfo {
+    file_attributes: u32,
+    reparse_tag: u32,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn FindFirstFileW(
+        file_name: *const u16,
+        find_file_data: *mut Win32FindDataW,
+    ) -> windows_sys::Win32::Foundation::HANDLE;
+    fn FindClose(find_file: windows_sys::Win32::Foundation::HANDLE) -> i32;
+    fn GetFileInformationByHandleEx(
+        file: windows_sys::Win32::Foundation::HANDLE,
+        file_information_class: i32,
+        file_information: *mut core::ffi::c_void,
+        buffer_size: u32,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+fn prepare_find_path(path: &Path) -> Option<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const BACKSLASH: u16 = b'\\' as u16;
+    const SLASH: u16 = b'/' as u16;
+    const COLON: u16 = b':' as u16;
+    const QUESTION: u16 = b'?' as u16;
+    const STAR: u16 = b'*' as u16;
+    const DOT: u16 = b'.' as u16;
+
+    let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if raw.is_empty() || raw.contains(&0) {
+        return None;
+    }
+
+    let is_prefixed = |units: &[u16]| {
+        units.len() >= 4
+            && units[0] == BACKSLASH
+            && units[1] == BACKSLASH
+            && (units[2] == QUESTION || units[2] == DOT)
+            && units[3] == BACKSLASH
+    };
+
+    let mut wide = if is_prefixed(&raw) {
+        raw
+    } else {
+        let abs = std::path::absolute(path).ok()?;
+        let mut units: Vec<u16> = abs.as_os_str().encode_wide().collect();
+        if units.is_empty() || units.contains(&0) {
+            return None;
+        }
+        for unit in &mut units {
+            if *unit == SLASH {
+                *unit = BACKSLASH;
+            }
+        }
+        if is_prefixed(&units) {
+            units
+        } else if units.len() >= 2 && units[0] == BACKSLASH && units[1] == BACKSLASH {
+            let mut extended = Vec::with_capacity(units.len() + 6);
+            extended.extend(r"\\?\UNC\".encode_utf16());
+            extended.extend_from_slice(&units[2..]);
+            extended
+        } else if units.len() >= 3
+            && units[0] <= 0x7F
+            && (units[0] as u8).is_ascii_alphabetic()
+            && units[1] == COLON
+            && units[2] == BACKSLASH
+        {
+            let mut extended = Vec::with_capacity(units.len() + 4);
+            extended.extend(r"\\?\".encode_utf16());
+            extended.extend_from_slice(&units);
+            extended
+        } else {
+            units
+        }
+    };
+
+    let prefix_len = if is_prefixed(&wide) { 4 } else { 0 };
+    let root_len = if prefix_len == 4
+        && wide.len() >= 8
+        && wide[4..8].iter().zip("UNC\\".bytes()).all(|(&u, b)| {
+            u <= 0x7F && (u as u8).eq_ignore_ascii_case(&b)
+        })
+    {
+        // Keep `\\?\UNC\server\share\` intact as root.
+        let mut sep_count = 0;
+        let mut root = wide.len();
+        for (idx, &unit) in wide.iter().enumerate().skip(8) {
+            if unit == BACKSLASH {
+                sep_count += 1;
+                if sep_count == 2 {
+                    root = idx + 1;
+                    break;
+                }
+            }
+        }
+        root
+    } else if prefix_len == 4
+        && wide.len() >= 7
+        && wide[4] <= 0x7F
+        && (wide[4] as u8).is_ascii_alphabetic()
+        && wide[5] == COLON
+        && wide[6] == BACKSLASH
+    {
+        7
+    } else if prefix_len == 0
+        && wide.len() >= 3
+        && wide[0] <= 0x7F
+        && (wide[0] as u8).is_ascii_alphabetic()
+        && wide[1] == COLON
+        && wide[2] == BACKSLASH
+    {
+        3
+    } else {
+        prefix_len
+    };
+
+    while wide.len() > root_len && wide.last() == Some(&BACKSLASH) {
+        wide.pop();
+    }
+
+    if wide[prefix_len..].iter().any(|&u| u == STAR || u == QUESTION || u == 0) {
+        return None;
+    }
+
+    wide.push(0);
+    Some(wide)
+}
+
+#[cfg(windows)]
+fn query_reparse_tag(path: &Path) -> Option<u32> {
+    let wide = prepare_find_path(path)?;
+    unsafe {
+        let mut data: Win32FindDataW = zeroed();
+        let handle = FindFirstFileW(wide.as_ptr(), &mut data);
+        if handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            return None;
+        }
+        FindClose(handle);
+        if (data.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+            return None;
+        }
+        Some(data.reserved0)
+    }
+}
+
+#[cfg(windows)]
+fn query_handle_reparse_tag(file: &File) -> Option<u32> {
+    const FILE_ATTRIBUTE_TAG_INFO_CLASS: i32 = 9;
+    unsafe {
+        let mut info: FileAttributeTagInfo = zeroed();
+        let ok = GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FILE_ATTRIBUTE_TAG_INFO_CLASS,
+            (&mut info as *mut FileAttributeTagInfo).cast(),
+            size_of::<FileAttributeTagInfo>() as u32,
+        );
+        if ok == 0 || (info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+            return None;
+        }
+        Some(info.reparse_tag)
+    }
+}
+
+pub fn is_link_metadata(path: &Path, meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        if !has_reparse_point(meta) {
+            return false;
+        }
+        match query_reparse_tag(path) {
+            Some(tag) => is_disallowed_reparse_tag(tag),
+            None => true,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+pub fn is_link_handle(file: &File, meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        if !has_reparse_point(meta) {
+            return false;
+        }
+        match query_handle_reparse_tag(file) {
+            Some(tag) => is_disallowed_reparse_tag(tag),
+            None => true,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = file;
+        false
+    }
+}
+
+#[allow(dead_code)]
+pub fn is_reparse_link(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => is_link_metadata(path, &meta),
+        Err(_) => false,
+    }
+}
+
 pub fn data_directory_location() -> Result<PathBuf, String> {
     Ok(crate::data_location::location()?.path)
 }
@@ -269,6 +528,87 @@ mod tests {
                 child.env("FORMLOOM_EDITOR_SETTINGS_WRITE", "1");
             }
             assert!(child.status().unwrap().success());
+        }
+    }
+
+    #[test]
+    fn reparse_tag_classification_allows_onedrive_and_compactos_only() {
+        assert!(is_disallowed_reparse_tag(IO_REPARSE_TAG_SYMLINK));
+        assert!(is_disallowed_reparse_tag(IO_REPARSE_TAG_MOUNT_POINT));
+        assert!(is_disallowed_reparse_tag(0));
+        // OneDrive Cloud Files tags (IO_REPARSE_TAG_CLOUD*)
+        assert!(!is_disallowed_reparse_tag(0x9000_001A));
+        assert!(!is_disallowed_reparse_tag(0x9000_101A));
+        assert!(!is_disallowed_reparse_tag(0x9000_601A));
+        // NTFS CompactOS / Windows Overlay Filter (IO_REPARSE_TAG_WOF)
+        assert!(!is_disallowed_reparse_tag(0x8000_0017));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reparse_link_detection_handles_real_paths_junctions_and_compactos() {
+        assert_eq!(size_of::<Win32FindDataW>(), 592);
+        assert_eq!(std::mem::offset_of!(Win32FindDataW, reserved0), 36);
+
+        // Trailing backslash stripping and extended prefix handling
+        let prepared = prepare_find_path(Path::new(r"C:\Users\Test\OneDrive\")).unwrap();
+        let text = String::from_utf16_lossy(&prepared[..prepared.len() - 1]);
+        assert_eq!(text, r"\\?\C:\Users\Test\OneDrive");
+
+        let prepared_verbatim = prepare_find_path(Path::new(r"\\?\C:\Users\Test\OneDrive\\\")).unwrap();
+        let text_verbatim = String::from_utf16_lossy(&prepared_verbatim[..prepared_verbatim.len() - 1]);
+        assert_eq!(text_verbatim, r"\\?\C:\Users\Test\OneDrive");
+
+        let prepared_unc = prepare_find_path(Path::new(r"\\server\share\OneDrive\")).unwrap();
+        let text_unc = String::from_utf16_lossy(&prepared_unc[..prepared_unc.len() - 1]);
+        assert_eq!(text_unc, r"\\?\UNC\server\share\OneDrive");
+
+        assert!(prepare_find_path(Path::new(r"C:\Users\Test\wild*card")).is_none());
+        assert!(prepare_find_path(Path::new(r"C:\Users\Test\bad?name")).is_none());
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("plain-dir");
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("sample.txt");
+        std::fs::write(&file, "formloom compactos test content ".repeat(1024)).unwrap();
+
+        assert!(!is_reparse_link(&dir));
+        assert!(!is_reparse_link(&PathBuf::from(format!(r"{}\", dir.display()))));
+        assert!(!is_reparse_link(&file));
+        let file_meta = std::fs::symlink_metadata(&file).unwrap();
+        assert!(!is_link_metadata(&file, &file_meta));
+
+        // Real NTFS directory junction (IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003)
+        let junction = temp.path().join("dir-junction");
+        let mklink = Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&dir)
+            .output();
+        if let Ok(out) = mklink {
+            if out.status.success() {
+                assert_eq!(query_reparse_tag(&junction), Some(IO_REPARSE_TAG_MOUNT_POINT));
+                assert!(is_reparse_link(&junction));
+                let trailing = PathBuf::from(format!(r"{}\", junction.display()));
+                assert_eq!(query_reparse_tag(&trailing), Some(IO_REPARSE_TAG_MOUNT_POINT));
+                assert!(is_reparse_link(&trailing));
+            }
+        }
+
+        // Real NTFS CompactOS WOF file (IO_REPARSE_TAG_WOF = 0x80000017)
+        let compact = Command::new("compact.exe")
+            .args(["/C", "/EXE:XPRESS4K"])
+            .arg(&file)
+            .output();
+        if let Ok(out) = compact {
+            if out.status.success() {
+                let meta = std::fs::symlink_metadata(&file).unwrap();
+                if has_reparse_point(&meta) {
+                    assert_eq!(query_reparse_tag(&file), Some(0x8000_0017));
+                    assert!(!is_link_metadata(&file, &meta));
+                    assert!(!is_reparse_link(&file));
+                }
+            }
         }
     }
 }

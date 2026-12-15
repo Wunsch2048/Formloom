@@ -1,5 +1,5 @@
 import { version as appVersion } from '../package.json'
-import release from '../../docs/release-1.12.2.json'
+import release from '../../docs/release-1.12.3.json'
 import { Choice, Info, Range, SelectMenu, SliderReset } from './controls'
 import { DiagnosticButton } from './DiagnosticButton'
 import { ContributorPlaqueModal } from './ContributorPlaque'
@@ -125,14 +125,26 @@ function NumberSetting({
     />
   )
 }
+type ReleaseSection = { title: string; items: string[] }
+type ReleaseDoc = {
+  version: string
+  date: string
+  notes: string
+  changelog: string[]
+  sections?: ReleaseSection[]
+}
+const releaseDoc = release as ReleaseDoc
 const CURRENT_RELEASE_NOTES = {
-  version: release.version,
-  date: release.date,
-  summary: release.notes,
-  sections: [
-    { title: '安装权限与 FH6 遥测修复', items: release.changelog.slice(0, 2) },
-    { title: '图像、底影、补画与全端稳定加固', items: release.changelog.slice(2) },
-  ],
+  version: releaseDoc.version,
+  date: releaseDoc.date,
+  summary: releaseDoc.notes,
+  sections:
+    Array.isArray(releaseDoc.sections) && releaseDoc.sections.length > 0
+      ? releaseDoc.sections
+      : [
+          { title: '高分屏 3D 视口与多屏窗口适配', items: releaseDoc.changelog.slice(0, 2) },
+          { title: '编辑器、工作台与安装向导体验加固', items: releaseDoc.changelog.slice(2) },
+        ],
 }
 
 const AFDIAN_URL = 'https://ifdian.net/a/Wunsch2048'
@@ -140,25 +152,25 @@ const AFDIAN_URL = 'https://ifdian.net/a/Wunsch2048'
 const PREVIEW_NOTES: Record<number, typeof CURRENT_RELEASE_NOTES> = {
   4: {
     version: '1.12.0', date: '2026-12-13',
-    summary: '修复 1280×720 下 06 热栏遮挡缩放按钮、贴图库新建/改名文件夹卡片溢出与后端自定义命名键强校验，并补齐 v1.12.0 正式发版说明。',
+    summary: '修复 1280×720 下热栏遮挡缩放按钮、贴图库新建/改名文件夹卡片溢出与后端自定义命名键强校验，并补齐 v1.12.0 正式发版说明。',
     sections: [
-      { title: '发版前复核闭环', items: ['06 离线编辑器热栏顶部对称预留 46px 禁区并提升顶角缩放胶囊层级，窄屏吸顶不再遮挡 100% 缩放按钮。', '后端 /vinyl-library/write-selected 验包后强制核对 name_overrides 路径键，未命中时整体返回 422；补齐贴图库文件夹表单高度适配、跨文件夹移动失败刷新与 docs/release-1.12.0.json。'] },
+      { title: '发版前复核闭环', items: ['离线编辑器热栏顶部对称预留 46px 禁区并提升顶角缩放胶囊层级，窄屏吸顶不再遮挡 100% 缩放按钮。', '后端 /vinyl-library/write-selected 验包后强制核对 name_overrides 路径键，未命中时整体返回 422；补齐贴图库文件夹表单高度适配、跨文件夹移动失败刷新与 docs/release-1.12.0.json。'] },
     ],
   },
   3: {
     version: '1.12.0', date: '2026-12-13',
-    summary: '支持直写游戏贴图存档时自定义游戏内显示名称（单选直填、多选前缀派生或逐项微调），并补齐 04 图标与合包命名。',
+    summary: '支持直写游戏贴图存档时自定义游戏内显示名称（单选直填、多选前缀派生或逐项微调），并补齐图标与合包命名。',
     sections: [
-      { title: '05 直写游戏自定义命名', items: ['单选导出或直写游戏时，可直接填写 1–11 字符的游戏内图组名称，写入存档后在 FH6 贴图库内直接显示你的命名。', '多选不合并时支持填写统一前缀自动派生不重名（如「初音-左 / 初音-右」），并可展开逐项单独修改，写入前实时校验字数上限与重名冲突。'] },
-      { title: '04 车标字标与贴图库命名', items: ['04 自动入库同步把图标真实名称写入图组头，单图导出改用图标名，候选合包新增 1–11 字符「合包名称」输入框。'] },
+      { title: '直写游戏自定义命名', items: ['单选导出或直写游戏时，可直接填写 1–11 字符的游戏内图组名称，写入存档后在 FH6 贴图库内直接显示你的命名。', '多选不合并时支持填写统一前缀自动派生不重名（如「初音-左 / 初音-右」），并可展开逐项单独修改，写入前实时校验字数上限与重名冲突。'] },
+      { title: '车标字标与贴图库命名', items: ['车标自动入库同步把图标真实名称写入图组头，单图导出改用图标名，候选合包新增 1–11 字符「合包名称」输入框。'] },
     ],
   },
   2: {
     version: '1.12.0', date: '2026-12-13',
     summary: '统一全端主次按钮与同行表单控件尺寸，消除各页面白色主按钮高矮、留白和字重不一致的问题。',
     sections: [
-      { title: '全端按钮与表单对齐', items: ['统一 .btn-primary 与 .btn-secondary 的边框、高度（标准 32px / 紧凑 28px）、左右内边距与字重，切换选中态不再发生宽度抖动。', '拉齐同行下拉框（.fl-select）与单行输入框（.text-input）高度，清理 02 抠图工作台、设置页路径行、06 相对调色与快照弹窗、04 图标候选栏和 03 精修弹窗的局部尺寸混用。'] },
-      { title: '1.12.0 核心更新', items: ['支持 FH4 / FH5 Forza-Painter 兼容 JSON 双向导入与导出，贴图库层数读取、底部操作浮栏分区与 06 离线编辑器交互动效已全面对齐。'] },
+      { title: '全端按钮与表单对齐', items: ['统一 .btn-primary 与 .btn-secondary 的边框、高度（标准 32px / 紧凑 28px）、左右内边距与字重，切换选中态不再发生宽度抖动。', '拉齐同行下拉框（.fl-select）与单行输入框（.text-input）高度，清理抠图工作台、设置页路径行、相对调色与快照弹窗、图标候选栏和精修弹窗的局部尺寸混用。'] },
+      { title: '1.12.0 核心更新', items: ['支持 FH4 / FH5 Forza-Painter 兼容 JSON 双向导入与导出，贴图库层数读取、底部操作浮栏分区与离线编辑器交互动效已全面对齐。'] },
     ],
   },
   20: CURRENT_RELEASE_NOTES,
@@ -166,18 +178,18 @@ const PREVIEW_NOTES: Record<number, typeof CURRENT_RELEASE_NOTES> = {
     version: '1.11.0', date: '2026-12-12',
     summary: '抠图时可以一次圈选多处，车标字标支持直接使用游戏字形。',
     sections: [
-      { title: '02 抠图', items: ['可圈选多个区域后一起处理。松开画笔后先预览变化，再决定是否应用。'] },
-      { title: '04 车标字标', items: ['键盘打字优先用游戏原生字形。自选字体或字库缺字时使用拟合，上传图片仍按原图处理。'] },
+      { title: '抠图', items: ['可圈选多个区域后一起处理。松开画笔后先预览变化，再决定是否应用。'] },
+      { title: '车标字标', items: ['键盘打字优先用游戏原生字形。自选字体或字库缺字时使用拟合，上传图片仍按原图处理。'] },
     ],
   },
   16: {
     version: '1.11.0', date: '2026-12-12',
     summary: '修正游戏账号、存档目录和图库保存位置容易混淆的问题，补充操作结果和失败提示。',
     sections: [
-      { title: '01 选车与存档', items: ['同步失败时保留原账号并提示重试。收藏页标明游戏收藏，书签只改织形收藏。', '可在设置核对当前存档目录。指定目录失效时保留原路径，避免误用其它存档。'] },
-      { title: '02 抠图与 03 生图', items: ['修正圈选时的键盘操作和重复点选，保护尚未应用的调整。', '改进分区任务失败后的放弃与重试，修正层数输入，把可用上限放在预算标题下方。'] },
-      { title: '04 车标字标与贴图库', items: ['保护已编辑的图库版本，显示自动入库的结果。'] },
-      { title: '05 导出与 06 编辑', items: ['写入前显示目标账号。修正独立文档的图库保存位置，默认只保存到本机，需要时可勾选同步到游戏。'] },
+      { title: '选车与存档', items: ['同步失败时保留原账号并提示重试。收藏页标明游戏收藏，书签只改织形收藏。', '可在设置核对当前存档目录。指定目录失效时保留原路径，避免误用其它存档。'] },
+      { title: '抠图与生图', items: ['修正圈选时的键盘操作和重复点选，保护尚未应用的调整。', '改进分区任务失败后的放弃与重试，修正层数输入，把可用上限放在预算标题下方。'] },
+      { title: '车标字标与贴图库', items: ['保护已编辑的图库版本，显示自动入库的结果。'] },
+      { title: '导出与编辑', items: ['写入前显示目标账号。修正独立文档的图库保存位置，默认只保存到本机，需要时可勾选同步到游戏。'] },
       { title: '设置与首次使用', items: ['补充本地车库、更新检查和诊断包的说明，按预览构建号显示更新内容。'] },
     ],
   },
@@ -193,7 +205,7 @@ export function Preferences({
   update: UpdateInfo
   checkUpdate: () => Promise<UpdateInfo>
 }) {
-  const { settings, setSettings, project, caps, notify, refreshModels, applyInstallMode, page: useAppPage } = useApp(),
+  const { settings, setSettings, project, caps, notify, refreshModels, retryModels, applyInstallMode, page: useAppPage } = useApp(),
     [busy, setBusy] = useState(false)
   const [sources, setSources] = useState<{media_dir:string}[]>([])
   const [notesOpen, setNotesOpen] = useState(false)
@@ -258,7 +270,7 @@ export function Preferences({
       const prevMode = resolveWorkspaceMode(settings)
       const keepManual = prevMode !== 'full' && settings.simpleModePreference === 'manual'
       applyInstallMode(next.mode)
-      await refreshModels()
+      await retryModels()
       notify(keepManual
         ? '本地 AI 抠图模型已补装，可在设置中切回完整工作站使用抠图配色'
         : '本地 AI 抠图模型已补装完成，抠图配色现已可用')
@@ -420,7 +432,7 @@ export function Preferences({
       'deliveryPath',
       '导出交付目录',
       '系统下载目录',
-      '在 05 导出页打包压缩包时的默认保存目录，留空则保存到系统「下载」文件夹。',
+      '在导出页打包压缩包时的默认保存目录，留空则保存到系统「下载」文件夹。',
     ],
     [
       'psPath',
@@ -564,7 +576,7 @@ export function Preferences({
           <div className="toggle-row">
             <span className="ctrl-label fl-help-label">
               工作区模式
-              <Info text="完整工作站：显示全部 7 个模块；极简模式：保留 03 立绘生图、04 车标字标、05 打包导出与贴图库；纯手绘：仅保留 06 离线编辑器与贴图库，专注手绘与贴图管理。" />
+              <Info text="完整工作站：显示全部 7 个模块；极简模式：保留立绘生图、车标字标、打包导出与贴图库；纯手绘：仅保留离线编辑器与贴图库，专注手绘与贴图管理。" />
             </span>
             <Seg
               value={resolveWorkspaceMode(settings)}
@@ -573,7 +585,7 @@ export function Preferences({
                 const nextStart = nextMode === 'handdraw' ? '06' : nextMode === 'minimal' ? '03' : undefined
                 setSettings({ workspaceMode: nextMode, ...(nextStart ? { startPage: nextStart } : {}) })
                 if (nextMode === 'full' && modelsStatus && modelsStatus.status !== 'installed') {
-                  notify('已切回完整工作站；如需使用 02 抠图配色，可点击下方补装本地 AI 模型')
+                  notify('已切回完整工作站；如需使用抠图配色，可点击下方补装本地 AI 模型')
                 }
               }}
               options={[
@@ -681,7 +693,7 @@ export function Preferences({
               )}
             </div>
             <div className="fl-about-ver-tile">
-              <span className="fl-about-ver-label">立绘引擎（03）</span>
+              <span className="fl-about-ver-label">立绘引擎</span>
               <div className="fl-about-ver-row">
                 <strong className="dot-num fl-about-ver-val">{engineVer}</strong>
               </div>
@@ -697,7 +709,7 @@ export function Preferences({
               )}
             </div>
             <div className="fl-about-ver-tile">
-              <span className="fl-about-ver-label">图标引擎（04）</span>
+              <span className="fl-about-ver-label">图标引擎</span>
               <div className="fl-about-ver-row">
                 <strong className="dot-num fl-about-ver-val">{markEngineVer}</strong>
               </div>

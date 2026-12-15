@@ -11,7 +11,7 @@ import { useApp, activeJob, finishedJob, jobState, pageAvailable, persist, recal
 import { api, saveHostTheme } from './api'
 import { editorProjectsRemovedEvent } from './editorModel'
 import type { Data, Page, ThemeMode, JobRef } from './types'
-import { Seg, Icon } from './ui'
+import { Seg, Icon, RailGlyph } from './ui'
 import { staggerStyle } from './motion/MotionPrimitives'
 import { StatusMark, LoadingIndicator, SwipeRow, type MicroStatus, type SwipeAction } from './motion/MicroPrimitives'
 import { Garage, Generation, StudioTasks } from './Studio'
@@ -52,29 +52,6 @@ const pageTitles: Record<Page, string> = {
   '06': '离线编辑器',
   projects: '工程列表',
   settings: '设置',
-}
-function RailGlyph({ id }: { id: Page }) {
-  const paths: Record<string, string> = {
-    // 01 选车排雷: 清晰车身轮廓 + 双轮
-    '01': 'M3.2 14.2 5.3 8.8A2.2 2.2 0 0 1 7.3 7.5h9.4a2.2 2.2 0 0 1 2 1.3l2.1 5.4M3 14.2h18v3.1a1.2 1.2 0 0 1-1.2 1.2h-1.2a1.9 1.9 0 0 1-3.8 0H9.2a1.9 1.9 0 0 1-3.8 0H4.2A1.2 1.2 0 0 1 3 17.3v-3.1Zm3.3 1.4h1.4m8.6 0h1.4',
-    // 02 抠图配色: 经典裁剪剪刀
-    '02': 'M6.2 7.5a2.3 2.3 0 1 0 0 .01Zm0 9a2.3 2.3 0 1 0 0 .01ZM8.3 8.9 19.2 16.5M8.3 15.1 19.2 7.5',
-    // 03 立绘生图: AI 星芒生成
-    '03': 'M11.2 3.2 13 8.4l5.2 1.8L13 12l-1.8 5.2L9.4 12 4.2 10.2 9.4 8.4 11.2 3.2Zm6.6 11.6.9 2.5 2.5.9-2.5.9-.9 2.5-.9-2.5-2.5-.9 2.5-.9.9-2.5Z',
-    // 04 车标字标: 盾牌车标徽章 + 中心折徽
-    '04': 'M12 3.2 19 6.2v5.3c0 4.5-3 7.8-7 9.3-4-1.5-7-4.8-7-9.3V6.2l7-3Zm-2.5 9.6 2.5-4.3 2.5 4.3m-4-1.3h3',
-    // 05 打包导出: 托盘向上导出箭头
-    '05': 'M12 15.2V4.2m0 0-3.8 3.8M12 4.2l3.8 3.8M4.5 14.8v3.4a1.8 1.8 0 0 0 1.8 1.8h11.4a1.8 1.8 0 0 0 1.8-1.8v-3.4',
-    // 贴图库: 相册/图片卡片（山峰 + 太阳圆点）
-    library: 'M4.5 5.2h15a1.5 1.5 0 0 1 1.5 1.5v10.6a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.3V6.7a1.5 1.5 0 0 1 1.5-1.5Zm.8 12.1 4.6-4.7 3.1 3.1 2.4-2.4 3.3 4M8.8 9.7a1 1 0 1 0 0 .01Z',
-    // 06 离线编辑器: 铅笔 + 画布底线
-    '06': 'm4.2 16.5 9.8-9.8 3.3 3.3-9.8 9.8H4.2v-3.3Zm11.3-11.3 1.4-1.4a1.7 1.7 0 0 1 2.4 0l.9.9a1.7 1.7 0 0 1 0 2.4l-1.4 1.4M13.5 19.8h6.5',
-  }
-  return (
-    <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d={paths[id] || paths['01']} />
-    </svg>
-  )
 }
 const isTauriEnv = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 const resolved = (mode: ThemeMode) =>
@@ -486,7 +463,7 @@ function Projects({ resume }: { resume: () => void }) {
       return
     }
     if ((window as Data).__FORMLOOM_ARTWORK_DIRTY__) {
-      notify('请先到 02 应用或清空修改，再切换工程')
+      notify('请先到「抠图配色」应用或清空修改，再切换工程')
       return
     }
     setOpening(true)
@@ -752,7 +729,7 @@ function Projects({ resume }: { resume: () => void }) {
         ) : !rows ? (
           <div className="fl-empty"><LoadingIndicator label="读取工程列表中…" size={16} showBar /></div>
         ) : filtered.length === 0 ? (
-          <div className="fl-empty">{rows.length === 0 ? '暂无已保存工程，可点击右上角新建二维工程或在 01 选车排雷绑定车型' : '没有匹配的工程'}</div>
+          <div className="fl-empty">{rows.length === 0 ? '暂无已保存工程，可点击右上角新建二维工程或在选车排雷绑定车型' : '没有匹配的工程'}</div>
         ) : (
           <div
             className="fl-proj-grid"
@@ -1130,7 +1107,9 @@ function Queue({
                       : j.kind === 'mark'
                         ? [{ label: '查看', tone: 'neutral' as const, onClick: openSide }]
                         : []),
-                    { label: '移除', tone: 'danger', dismiss: true, onClick: () => removeJob(j.kind, j.id) },
+                    ...(finishedJob(j.row)
+                      ? [{ label: '移除', tone: 'danger' as const, dismiss: true, onClick: () => removeJob(j.kind, j.id) }]
+                      : []),
                   ]
           return (
             <SwipeRow
@@ -1199,7 +1178,7 @@ export default function App() {
   const [exitRisks, setExitRisks] = useState<{
     risks: string[]; editable: boolean; documents: number; offline?: boolean
     project?: { id: string; revision: number; name: string }
-    editor?: { id: string; name?: string; attached: boolean }
+    editor?: { id: string; name?: string; attached: boolean; projectId?: string }
   } | null>(null)
   const recoveryDialog = useRef<HTMLDivElement>(null)
   const [recoveryBusy, setRecoveryBusy] = useState(false)
@@ -1231,7 +1210,7 @@ export default function App() {
       risks.push('当前有局部补画任务正在运行，直接退出将中断补画进度')
     }
     if ((window as Data).__FORMLOOM_ARTWORK_DIRTY__) {
-      risks.push('02 还有未应用的修改，保存工程不会保留这些草稿。请取消退出并返回 02 应用修改。')
+      risks.push('抠图配色还有未应用的修改，保存工程不会保留这些草稿。请取消退出并返回「抠图配色」应用修改。')
     }
     if ((window as Data).__FORMLOOM_PATCH_DIRTY__) {
       risks.push('局部精修工作台尚有未提交的圈选区域，直接退出将丢失本次选区')
@@ -1270,7 +1249,9 @@ export default function App() {
         void win.show().catch(() => {})
         void win.setFocus().catch(() => {})
         const doc = app.editorWorkspace
-        const editor = doc?.dirty ? { id: doc.id, name: doc.name || '未命名贴图', attached: !!doc.project } : undefined
+        const editor = doc?.dirty
+          ? { id: doc.id, name: doc.name || '未命名贴图', attached: !!doc.project, projectId: doc.project }
+          : undefined
         const boundProject = editor?.attached && project && doc?.project === project.id
           ? { id: project.id, revision: project.revision, name: project.name } : undefined
         setExitRisks({ risks, editable: Boolean(editorDirty || work.projects || work.documents || work.controls),
@@ -1300,8 +1281,13 @@ export default function App() {
     try {
       const editor = exitRisks.editor
       if (save && editor && editor.id !== app.editorWorkspace?.id) throw Error('编辑内容已切换，请重新打开退出确认')
+      let editorProject: { id: string; revision: number; name: string } | undefined
+      if (save && editor?.attached && editor.projectId && editor.projectId !== exitRisks.project?.id) {
+        const owner = await api<Data>('/projects/' + encodeURIComponent(editor.projectId))
+        editorProject = { id: owner.id, revision: owner.revision, name: owner.name }
+      }
       if (readyToInspect.current) await finishExitWork(save, save ? exitRisks.project : undefined,
-        save && editor ? { name: editor.attached ? undefined : editor.name } : undefined)
+        save && editor ? { name: editor.attached ? undefined : editor.name, project: editorProject } : undefined)
       setExitRisks(null)
       closeNow()
     } catch (error) {
@@ -1758,7 +1744,7 @@ export default function App() {
       return
     }
     if ((window as Data).__FORMLOOM_ARTWORK_DIRTY__) {
-      notify('02 的修改尚未应用，请先应用或清空')
+      notify('抠图配色的修改尚未应用，请先应用或清空')
       return
     }
     if ((window as Data).__FORMLOOM_PATCH_DIRTY__ || (window as Data).__FORMLOOM_PATCH_RUNNING__) {
@@ -1774,7 +1760,7 @@ export default function App() {
       const status = await app.projectSwitchStatus(saved.id)
       notify(status.dirty || status.revision !== saved.revision
         ? '工程有新的修改，请再次保存'
-        : '工程「' + saved.name + '」已保存' + (app.editorWorkspace?.dirty ? '，06 的图层仍需单独保存' : ''))
+        : '工程「' + saved.name + '」已保存' + (app.editorWorkspace?.dirty ? '，编辑器的图层仍需单独保存' : ''))
     } catch (error) {
       notify('工程保存未完成，' + String(error))
     } finally {
@@ -2132,7 +2118,7 @@ export default function App() {
             )}
             {caps && !portrait.ready && !gpuNoticeDismissed && workspaceMode !== 'handdraw' && (
               <aside className="fl-gpu-notice" role="status">
-                <span><strong>03 立绘生图不可用</strong>　{stripLeadingPortraitNotice(portrait.warning)}</span>
+                <span><strong>立绘生图不可用</strong>　{stripLeadingPortraitNotice(portrait.warning)}</span>
                 <button type="button" className="btn-secondary" onClick={() => setGpuNoticeDismissed(true)}>收起</button>
               </aside>
             )}

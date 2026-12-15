@@ -7,6 +7,7 @@ import { FolderFloat, LoadingIndicator, MorphHeight } from './motion/MicroPrimit
 import { useApp } from './store'
 import type { Data, Side } from './types'
 import { Icon, Seg } from './ui'
+import { useModalFocus } from './useModalFocus'
 import './markLibrary.css'
 
 const VINYL_DRAG_MIME = 'application/x-formloom-vinyl-slots'
@@ -166,6 +167,8 @@ export function MarkLibrary() {
   const [droppedFolderId, setDroppedFolderId] = useState('')
   const [dropCrumb, setDropCrumb] = useState<'all' | 'parent' | ''>('')
   const [renamingVinyl, setRenamingVinyl] = useState<{ row: Data; name: string } | null>(null)
+  const renameVinylModalRef = useRef<HTMLDivElement>(null)
+  const duplicateAlertRef = useRef<HTMLDivElement>(null)
   const pulseFolderDrop = (id: string) => {
     setDroppedFolderId(id)
     window.setTimeout(() => setDroppedFolderId(cur => (cur === id ? '' : cur)), 460)
@@ -201,6 +204,8 @@ export function MarkLibrary() {
     existingCount: number
     existingItems: Data[]
   } | null>(null)
+  useModalFocus(renameVinylModalRef, !!renamingVinyl, () => { if (!busyRef.current) setRenamingVinyl(null) })
+  useModalFocus(duplicateAlertRef, page === 'library' && !!duplicateAlert, () => setDuplicateAlert(null))
   const saveImportReceipt = (next: { time: string; summary: string; detail?: string; tone: 'ok' | 'warn' } | null) => {
     const receipt = next && { ...next, account }
     setImportReceipt(receipt)
@@ -247,10 +252,13 @@ export function MarkLibrary() {
         if (!live || epoch !== draftEpoch.current) return
         setDraftTotal(res.total)
         if (!res.items.length && draftCursor !== undefined) {
+          setCheckedDrafts([])
           setDraftCursors(cursors => cursors.slice(0, -1))
           return
         }
+        const validIds = new Set(res.items.map(item => item.id))
         setEditorDocs(res.items)
+        setCheckedDrafts(ids => ids.some(id => !validIds.has(id)) ? ids.filter(id => validIds.has(id)) : ids)
         setNextDraftCursor(res.next_before)
       })
       .catch((err) => {
@@ -260,6 +268,7 @@ export function MarkLibrary() {
     return () => { live = false }
   }, [page, scope, draftCursor, refresh, notify])
   useEffect(() => {
+    setCheckedDrafts([])
     if (scope === 'editor' && libraryScroll.current) libraryScroll.current.scrollTop = 0
   }, [scope, draftCursor])
 
@@ -751,6 +760,8 @@ export function MarkLibrary() {
     }, deletion === 'game' ? '已从游戏移出' : deletion === 'local' ? '已从本地库删除' : actionText[action])
   }
   async function executeDeleteDrafts(docs: Data[]) {
+    if (busyRef.current) return
+    busyRef.current = true
     setBusy(true)
     const failed: string[] = []
     let removed = 0
@@ -768,15 +779,18 @@ export function MarkLibrary() {
         }
       }
       setFailures(failed)
+      if (removed > 0) setRefresh(n => n + 1)
       notify('已删除 ' + removed + ' 份编辑器草稿' + (failed.length ? '，' + failed.length + ' 份未删除' : ''))
     } finally {
+      busyRef.current = false
       setBusy(false)
     }
   }
 
   async function handleCreateFolder(parentId?: string | null) {
     const clean = newFolderName.trim()
-    if (!clean || busy || !account) return
+    if (!clean || busyRef.current || !account) return
+    busyRef.current = true
     setBusy(true)
     try {
       const payload = parentId ? { name: clean, parent_id: parentId } : { name: clean }
@@ -789,17 +803,19 @@ export function MarkLibrary() {
     } catch (err) {
       notify('新建文件夹失败 · ' + ((err as Error).message || String(err)))
     } finally {
+      busyRef.current = false
       setBusy(false)
     }
   }
 
   async function handleRenameFolder() {
-    if (!renamingFolder || busy || !account) return
+    if (!renamingFolder || busyRef.current || !account) return
     const clean = renamingFolder.name.trim()
     if (!clean) {
       setRenamingFolder(null)
       return
     }
+    busyRef.current = true
     setBusy(true)
     try {
       const res = await api<{ id: string; name: string }>(
@@ -812,12 +828,13 @@ export function MarkLibrary() {
     } catch (err) {
       notify('重命名失败 · ' + ((err as Error).message || String(err)))
     } finally {
+      busyRef.current = false
       setBusy(false)
     }
   }
 
   async function handleRenameVinyl() {
-    if (!renamingVinyl || busy || !account) return
+    if (!renamingVinyl || busyRef.current || !account) return
     const clean = renamingVinyl.name.trim()
     if (!clean || clean.length > 11) {
       notify('贴图名称须为 1–11 个字符')
@@ -829,6 +846,7 @@ export function MarkLibrary() {
       notify('当前贴图尚未完成原创校验，无法重命名')
       return
     }
+    busyRef.current = true
     setBusy(true)
     try {
       const res = await api<{ slot: string; name: string; revision: string; in_game_updated?: boolean; unchanged?: boolean }>(
@@ -847,13 +865,15 @@ export function MarkLibrary() {
     } catch (err) {
       notify('重命名失败 · ' + ((err as Error).message || String(err)))
     } finally {
+      busyRef.current = false
       setBusy(false)
     }
   }
 
   async function moveSlotsBetweenFolders(fromFolder: CustomFolder, toFolder: CustomFolder, slots: string[]) {
     const uniqueSlots = Array.from(new Set(slots.filter(Boolean)))
-    if (!uniqueSlots.length || busy || !account) return
+    if (!uniqueSlots.length || busyRef.current || !account) return
+    busyRef.current = true
     setBusy(true)
     try {
       await api('/vinyl-library/' + encodeURIComponent(account) + '/folders/' + encodeURIComponent(toFolder.id) + '/items', {
@@ -878,13 +898,15 @@ export function MarkLibrary() {
       setRefresh(n => n + 1)
       notify('移动贴图失败 · ' + ((err as Error).message || String(err)))
     } finally {
+      busyRef.current = false
       setBusy(false)
     }
   }
 
   async function handleDeleteFolder(folder: CustomFolder) {
-    if (busy || !account) return
+    if (busyRef.current || !account) return
     setFolderMenu(null)
+    busyRef.current = true
     setBusy(true)
     try {
       await api('/vinyl-library/' + encodeURIComponent(account) + '/folders/' + encodeURIComponent(folder.id) + '/delete', {})
@@ -898,14 +920,16 @@ export function MarkLibrary() {
     } catch (err) {
       notify('删除文件夹失败 · ' + ((err as Error).message || String(err)))
     } finally {
+      busyRef.current = false
       setBusy(false)
     }
   }
 
   async function modifyFolderItems(folderId: string, folderName: string, slots: string[], action: 'add' | 'remove') {
     const uniqueSlots = Array.from(new Set(slots.filter(Boolean)))
-    if (!uniqueSlots.length || busy || !account) return
+    if (!uniqueSlots.length || busyRef.current || !account) return
     setMenu(null)
+    busyRef.current = true
     setBusy(true)
     try {
       await api('/vinyl-library/' + encodeURIComponent(account) + '/folders/' + encodeURIComponent(folderId) + '/items', {
@@ -921,13 +945,16 @@ export function MarkLibrary() {
     } catch (err) {
       notify('更新文件夹失败 · ' + ((err as Error).message || String(err)))
     } finally {
+      busyRef.current = false
       setBusy(false)
     }
   }
 
   async function handleImportPayload(payload: { path?: string; data_base64?: string; filename: string; folder_id?: string }, duplicate = false) {
+    if (busyRef.current) return
     if (!account || account !== accountRef.current) { notify('请先选择要导入的贴图库'); return }
     const targetFolderId = payload.folder_id ?? (activeFolder ? activeFolder.id : undefined)
+    busyRef.current = true
     setBusy(true)
     try {
       const res = await api<Data>('/vinyl-library/import', {
@@ -973,10 +1000,12 @@ export function MarkLibrary() {
     } catch (err) {
       notify('导入贴图失败 · ' + ((err as Error).message || String(err)))
     } finally {
+      busyRef.current = false
       setBusy(false)
     }
   }
   async function handleImportClick(targetFolderId?: string, duplicate = false) {
+    if (busyRef.current) return
     try {
       const picked = await pickVinylImportSource()
       if (!picked) return
@@ -1036,7 +1065,7 @@ export function MarkLibrary() {
       setDragOver(false)
       setDropFolderId('')
       const f = e.dataTransfer.files?.[0]
-      if (!f || busy) return
+      if (!f || busyRef.current) return
       const buf = new Uint8Array(await f.arrayBuffer())
       await handleImportPayload({ data_base64: fileToBase64(buf), filename: f.name })
     }}
@@ -1229,7 +1258,7 @@ export function MarkLibrary() {
                           pulseFolderDrop(folder.id)
                         }
                       } catch { /* ignore malformed drag payload */ }
-                    } else if (e.dataTransfer.files?.[0] && !busy) {
+                    } else if (e.dataTransfer.files?.[0] && !busyRef.current) {
                       const f = e.dataTransfer.files[0]
                       const buf = new Uint8Array(await f.arrayBuffer())
                       await handleImportPayload({
@@ -1520,7 +1549,7 @@ export function MarkLibrary() {
             className={'btn-primary' + (!safe || !project || !selected.length ? ' is-disabled-hint' : '')}
             aria-disabled={!safe || !project || !selected.length}
             onClick={() => {
-              if (!project) { notify('请先在「01 选车排雷」绑定车型或新建工程'); return }
+              if (!project) { notify('请先在「选车排雷」绑定车型或新建工程'); return }
               if (!selected.length) { notify('请先在下方点选要添加的贴图'); return }
               if (!safe) return
               void addToFace(selected)
@@ -1834,7 +1863,7 @@ export function MarkLibrary() {
         className={'btn-secondary' + (!safe || !project ? ' is-disabled-hint' : '')}
         aria-disabled={!safe || !project}
         onClick={() => {
-          if (!project) { setMenu(null); notify('请先在「01 选车排雷」绑定车型或新建工程'); return }
+          if (!project) { setMenu(null); notify('请先在「选车排雷」绑定车型或新建工程'); return }
           if (!safe) return
           const target = menu.row
           setMenu(null)
@@ -1934,7 +1963,7 @@ export function MarkLibrary() {
                   className={(restorable.length > 0 ? 'btn-secondary' : 'btn-primary') + ' btn-compact' + (!safe || !project ? ' is-disabled-hint' : '')}
                   aria-disabled={!safe || !project}
                   onClick={() => {
-                    if (!project) { notify('请先在「01 选车排雷」绑定车型或新建工程'); return }
+                    if (!project) { notify('请先在「选车排雷」绑定车型或新建工程'); return }
                     if (!safe) return
                     void addToFace(selected)
                   }}
@@ -2055,7 +2084,7 @@ export function MarkLibrary() {
                 className={'btn-secondary btn-compact' + (!safe || !project ? ' is-disabled-hint' : '')}
                 aria-disabled={!safe || !project}
                 onClick={() => {
-                  if (!project) { notify('请先在「01 选车排雷」绑定车型或新建工程'); return }
+                  if (!project) { notify('请先在「选车排雷」绑定车型或新建工程'); return }
                   if (!safe) return
                   void addToFace([activeRow])
                 }}
@@ -2121,11 +2150,12 @@ export function MarkLibrary() {
 
     {renamingVinyl && createPortal(
       <div
+        ref={renameVinylModalRef}
         className="fl-hard-alert-backdrop"
         role="dialog"
         aria-modal="true"
         aria-label="重命名贴图"
-        onClick={() => { if (!busy) setRenamingVinyl(null) }}
+        onClick={() => { if (!busyRef.current) setRenamingVinyl(null) }}
       >
         <form
           className="fl-ed-snap-modal fl-lib-rename-modal"
@@ -2304,7 +2334,7 @@ export function MarkLibrary() {
                     className={'btn-secondary' + (!safe || !project ? ' is-disabled-hint' : '')}
                     aria-disabled={!safe || !project}
                     onClick={() => {
-                      if (!project) { notify('请先在「01 选车排雷」绑定车型或新建工程'); return }
+                      if (!project) { notify('请先在「选车排雷」绑定车型或新建工程'); return }
                       if (!safe) return
                       const t = previewRow
                       setPreviewRow(null)
@@ -2423,7 +2453,7 @@ export function MarkLibrary() {
       </dialog>
     )}
     {page === 'library' && duplicateAlert && createPortal(
-      <div className="fl-hard-alert-backdrop" role="alertdialog" aria-modal="true" aria-label="重复导入提醒">
+      <div ref={duplicateAlertRef} className="fl-hard-alert-backdrop" role="alertdialog" aria-modal="true" aria-label="重复导入提醒">
         <div className="fl-hard-alert-card" onClick={(e) => e.stopPropagation()}>
           <div className="fl-hard-alert-head">
             <span className="fl-hard-alert-icon" aria-hidden="true">
@@ -2452,7 +2482,7 @@ export function MarkLibrary() {
             </ul>
           )}
           <div className="fl-hard-alert-actions">
-            <button type="button" className="btn-secondary" onClick={() => {
+            <button type="button" className="btn-secondary" disabled={busy} onClick={() => {
               const req = duplicateAlert.payload
               setDuplicateAlert(null)
               void handleImportPayload(req, true)

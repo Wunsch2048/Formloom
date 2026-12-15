@@ -195,7 +195,7 @@ export async function mergeMarks(rows: DeliveryItem[], cap: number, packName = '
     docs.push(
       item.meta?.document
         ? await api('/editor/documents/' + item.meta.document)
-        : await api('/editor/documents', { source: item.source }),
+        : await api('/editor/documents/imports', { source: item.source }),
     )
   }
   const count = docs.reduce((n, d) => n + leafCount(d.layers), 0)
@@ -234,12 +234,14 @@ export async function mergeMarks(rows: DeliveryItem[], cap: number, packName = '
   const doc = await api('/editor/documents', {
     source: { kind: 'blank' },
     canvas,
+    temporary: true,
   })
   const prefix = '/editor/documents/' + doc.id
   const updated = await api(prefix + '/layers', {
     revision: doc.revision,
     canvas,
     layers,
+    keep_temporary: true,
   })
   const cleanName = (packName || '').replace(/[\x00-\x1F]/g, '').trim()
   const exportName = cleanName && cleanName.length <= 11 ? cleanName : 'FLmarks'

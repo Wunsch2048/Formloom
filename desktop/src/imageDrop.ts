@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { DragEvent } from 'react'
 import { api, importPng, pickFile } from './api'
-import { rasterizeSvg } from './markMedia'
+import { bitmapAsset, rasterizeSvg } from './markMedia'
 
 const extension = /\.(png|jpe?g|webp|bmp|svg)$/i
 const supportedMime = /^image\/(png|jpeg|webp|bmp|svg\+xml)$/i
@@ -63,7 +63,7 @@ export async function droppedImage(file: File) {
 export async function prepareArtwork(file?: File) {
   const path = file ? null : await pickFile('image')
   if (!file && !path) return null
-  const { asset_id } = file ? await droppedImage(file) : await api('/assets', { path })
+  const { asset_id } = file ? await droppedImage(file) : await bitmapAsset(path!)
   const artwork = await api('/assets/' + asset_id + '/prepare', {})
   const { size, components } = await api('/artwork/' + artwork.id + '/components')
   if (!components.length) throw Error('图片完全透明，请选择含有可见内容的图片')

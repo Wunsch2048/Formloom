@@ -56,7 +56,7 @@ export function portraitDevice(caps?: Data | null) {
         : backend === 'CUDA'
           ? 'CUDA'
           : '已就绪'
-      : '03 不可用'
+      : '立绘不可用'
     return {
       ready,
       backend,
@@ -83,7 +83,7 @@ export function portraitDevice(caps?: Data | null) {
       : backend === 'CUDA'
         ? 'CUDA'
         : '已就绪'
-    : '03 不可用'
+    : '立绘不可用'
   return {
     ready,
     backend,
@@ -128,8 +128,8 @@ export function markRoutes(caps?: Data | null) {
       ? 'Vulkan 实验'
       : 'CUDA'
     : imageWorkerAvailable
-      ? '04 自动使用 CPU'
-      : '04 图片不可用'
+      ? '车标自动使用 CPU'
+      : '车标图片不可用'
   const deviceName =
     mod04?.device_name ||
     (gpuAvailable ? matchDefaultDevice(mark?.gpu_platform)?.name || null : null)

@@ -144,6 +144,59 @@ namespace Formloom.Portable
             return pins;
         }
 
+        internal static Dictionary<string, InventoryEntry> CudaFiles(string root, HashSet<string> required)
+        {
+            string path = Path.Combine(root, "FILES.json");
+            Installer.NoLink(path);
+            if (!File.Exists(path) || new FileInfo(path).Length > 12 * 1024 * 1024)
+                throw new InvalidDataException("安装清单缺失或损坏，请运行 Formloom.Setup.exe 或重新解压最新安装包修复。");
+            Inventory inventory;
+            try
+            {
+                inventory = new JavaScriptSerializer { MaxJsonLength = 12 * 1024 * 1024 }
+                    .Deserialize<Inventory>(File.ReadAllText(path));
+            }
+            catch (ArgumentException)
+            {
+                throw new InvalidDataException("安装清单无效，请运行 Formloom.Setup.exe 或重新解压最新安装包修复。");
+            }
+            catch (InvalidOperationException)
+            {
+                throw new InvalidDataException("安装清单无效，请运行 Formloom.Setup.exe 或重新解压最新安装包修复。");
+            }
+            if (inventory == null || inventory.schema != 1 || inventory.files == null)
+                throw new InvalidDataException("安装清单无效，请运行 Formloom.Setup.exe 或重新解压最新安装包修复。");
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var pins = new Dictionary<string, InventoryEntry>(StringComparer.Ordinal);
+            foreach (var item in inventory.files)
+            {
+                if (item == null || !Installer.SafeRelative(item.path) || !seen.Add(item.path) ||
+                    !Installer.ValidHash(item.sha256) || item.bytes < 0)
+                    throw new InvalidDataException("安装文件清单不完整或已损坏，请运行 Formloom.Setup.exe 或重新解压最新安装包修复。");
+                if (item.path.Equals("engine-profile.json", StringComparison.OrdinalIgnoreCase) ||
+                    item.path.StartsWith("service/unified/portrait-vulkan/", StringComparison.OrdinalIgnoreCase) ||
+                    item.path.StartsWith("service/unified/mark-vulkan/", StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("安装清单属于通用引擎，与当前标准运行环境不匹配，请用双引擎安装向导修复。");
+                if (Installer.Classify(item.path) == "runtime-base")
+                    pins.Add(item.path, item);
+            }
+            if (!required.All(pins.ContainsKey))
+                throw new InvalidDataException("安装清单缺少启动所需的运行文件记录，请运行 Formloom.Setup.exe 或重新解压最新安装包修复。");
+            return pins;
+        }
+
+        static InvalidDataException CoreOverrideMissingError(List<string> missingOverrides)
+        {
+            missingOverrides.Sort(StringComparer.OrdinalIgnoreCase);
+            int shown = Math.Min(3, missingOverrides.Count);
+            string sample = String.Join("、", missingOverrides.Take(shown).ToArray());
+            if (missingOverrides.Count > shown)
+                sample += " 等 " + missingOverrides.Count + " 个文件";
+            return new InvalidDataException(
+                "部分运行文件已随新版程序更新，基础运行包无法补齐：" + sample +
+                "。请运行 Formloom.Setup.exe 或重新解压最新安装包来补齐更新后的运行文件。");
+        }
+
         static void Repair(string root, string data)
         {
             Installer.CheckAncestors(root);
@@ -156,11 +209,11 @@ namespace Formloom.Portable
             if (required.All(name => File.Exists(Installer.Destination(root, name)))) return;
             var module = new JavaScriptSerializer().Deserialize<ReleaseModule>(
                 Resource(vulkan ? "runtime-vulkan.json" : "runtime-base.json"));
-            var pins = vulkan ? VulkanFiles(root, module, required) : null;
+            var pins = vulkan ? VulkanFiles(root, module, required) : CudaFiles(root, required);
             var cacheDir = Path.Combine(data, "runtime-repair", "cache");
             Installer.CheckAncestors(cacheDir);
             Directory.CreateDirectory(cacheDir);
-            WithLock("RuntimeCache", cacheDir, () => RepairFromCache(root, cacheDir, module, required, pins));
+            WithLock("RuntimeCache", cacheDir, () => RepairFromCache(root, cacheDir, module, required, pins, vulkan));
             if (required.Any(name => !File.Exists(Installer.Destination(root, name))))
                 throw new IOException("仍有启动组件缺失，请重试。");
             Progress("基础运行环境已就绪");
@@ -289,12 +342,12 @@ namespace Formloom.Portable
         }
 
         static void RepairFromCache(string root, string cacheDir, ReleaseModule module, HashSet<string> required,
-            Dictionary<string, InventoryEntry> pins)
+            Dictionary<string, InventoryEntry> pins, bool vulkan)
         {
             string archive = CachedArchive(cacheDir, module, "基础运行环境");
             using (var stream = OpenVerifiedCache(archive, module, "基础运行环境"))
             using (var zip = new ZipArchive(stream, ZipArchiveMode.Read))
-                InstallMissing(root, zip, module, required, pins);
+                InstallMissing(root, zip, module, required, pins, vulkan);
         }
 
         static string CachedArchive(string cacheDir, ReleaseModule module, string label)
@@ -358,35 +411,68 @@ namespace Formloom.Portable
                 throw new InvalidDataException(label + "校验失败，请重试下载。");
         }
 
-        static void CheckSpace(string root, long size, string label)
+        internal static void CheckSpace(string root, long size, string label)
         {
-            var drive = new DriveInfo(Path.GetPathRoot(root));
+            string rootPath = Path.GetPathRoot(root);
+            if (String.IsNullOrEmpty(rootPath) || rootPath.Length < 2 || rootPath[1] != ':' || !Char.IsLetter(rootPath[0]))
+                return;
+            var drive = new DriveInfo(rootPath);
             if (drive.IsReady && drive.AvailableFreeSpace < size)
                 throw new IOException("磁盘空间不足，无法补装" + label + "。");
         }
 
-        static void InstallMissing(string root, ZipArchive zip, ReleaseModule module, HashSet<string> required,
-            Dictionary<string, InventoryEntry> pins)
+        internal static void InstallMissing(string root, ZipArchive zip, ReleaseModule module, HashSet<string> required,
+            Dictionary<string, InventoryEntry> pins, bool vulkan)
         {
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var missing = new List<ZipArchiveEntry>();
+            var overrideMissing = new List<string>();
             long total = 0;
             foreach (var entry in zip.Entries)
             {
                 var name = entry.FullName;
                 if (!Installer.SafeRelative(name) || Installer.Classify(name) != "runtime-base" || !seen.Add(name))
                     throw new InvalidDataException("运行包含有无效或重复文件。");
-                if (pins != null && (!pins.ContainsKey(name) || pins[name].bytes != entry.Length))
-                    throw new InvalidDataException("通用引擎运行包和本机清单不匹配。");
+                InventoryEntry pin = null;
+                if (pins != null)
+                {
+                    if (!pins.TryGetValue(name, out pin))
+                        throw new InvalidDataException(vulkan
+                            ? "通用引擎运行包和本机清单不匹配。"
+                            : "基础运行包和本机清单不匹配，请运行 Formloom.Setup.exe 或重新解压最新安装包修复。");
+                    if (vulkan && pin.bytes != entry.Length)
+                        throw new InvalidDataException("通用引擎运行包和本机清单不匹配。");
+                }
                 total = checked(total + entry.Length);
                 var target = Installer.Destination(root, name);
                 Installer.CheckAncestors(Path.GetDirectoryName(target));
                 Installer.NoLink(target);
                 if (Directory.Exists(target)) throw new IOException("组件文件位置被同名目录占用：" + name);
-                if (!File.Exists(target)) missing.Add(entry);
+                if (!File.Exists(target))
+                {
+                    if (pin != null && !vulkan && pin.bytes != entry.Length)
+                        overrideMissing.Add(name);
+                    else
+                        missing.Add(entry);
+                }
             }
             if (seen.Count != module.file_count || total != module.unpacked_bytes || !required.IsSubsetOf(seen))
                 throw new InvalidDataException("运行包内容与官方清单不一致。");
+            if (pins != null && !vulkan)
+            {
+                foreach (var kv in pins)
+                {
+                    if (seen.Contains(kv.Key)) continue;
+                    var target = Installer.Destination(root, kv.Key);
+                    Installer.CheckAncestors(Path.GetDirectoryName(target));
+                    Installer.NoLink(target);
+                    if (Directory.Exists(target)) throw new IOException("组件文件位置被同名目录占用：" + kv.Key);
+                    if (!File.Exists(target)) overrideMissing.Add(kv.Key);
+                }
+            }
+            if (overrideMissing.Count > 0)
+                throw CoreOverrideMissingError(overrideMissing);
+            if (missing.Count == 0) return;
             CheckSpace(root, missing.Sum(entry => entry.Length), "基础运行环境");
             Installer.EnsureWritableDirectory(root, "组件目录");
             var stage = Path.Combine(root, ".runtime-" + Guid.NewGuid().ToString("N").Substring(0, 10));
@@ -394,13 +480,23 @@ namespace Formloom.Portable
             try
             {
                 Progress("正在展开基础运行环境…");
-                foreach (var entry in missing)
+                var stagedPaths = new Dictionary<string, string>(StringComparer.Ordinal);
+                for (int index = 0; index < missing.Count; index++)
                 {
-                    string staged = Installer.Destination(stage, entry.FullName);
+                    var entry = missing[index];
+                    string staged = Path.Combine(stage, "f" + index.ToString("x"));
                     using (var input = entry.Open()) Installer.ExpandTo(input, staged, entry.Length, Token);
                     if (pins != null && !ModelMatches(staged, pins[entry.FullName]))
-                        throw new InvalidDataException("通用引擎组件校验失败：" + entry.FullName);
+                    {
+                        if (vulkan)
+                            throw new InvalidDataException("通用引擎组件校验失败：" + entry.FullName);
+                        overrideMissing.Add(entry.FullName);
+                        continue;
+                    }
+                    stagedPaths.Add(entry.FullName, staged);
                 }
+                if (overrideMissing.Count > 0)
+                    throw CoreOverrideMissingError(overrideMissing);
                 Progress("正在安装基础运行环境…");
                 // Probe files are promoted last, so an interrupted install can still be retried.
                 foreach (var entry in missing.OrderBy(entry => required.Contains(entry.FullName)))
@@ -410,13 +506,18 @@ namespace Formloom.Portable
                     Directory.CreateDirectory(Path.GetDirectoryName(target));
                     Installer.NoLink(target);
                     if (!File.Exists(target))
-                        Installer.PromoteFile(Installer.Destination(stage, entry.FullName), target);
+                        Installer.PromoteFile(stagedPaths[entry.FullName], target);
                 }
             }
             finally
             {
-                Installer.NoLink(stage);
-                Directory.Delete(stage, true);
+                try
+                {
+                    if (Directory.Exists(stage) && !Installer.IsReparseLink(stage))
+                        Directory.Delete(stage, true);
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
             }
         }
     }

@@ -94,8 +94,13 @@ namespace Formloom.Portable
                     string app = InitialFolder();
                     if (installer.HasEngineChoices)
                     {
-                        var installed = installer.InstalledEngine(app);
-                        if (installed != null) installer.SelectEngine(installed);
+                        try
+                        {
+                            var installed = installer.InstalledEngine(app);
+                            if (installed != null) installer.SelectEngine(installed);
+                        }
+                        catch (IOException) { /* The wizard can choose a replacement location. */ }
+                        catch (UnauthorizedAccessException) { }
                     }
                     bool ready = false;
                     if (LooksLikeProduct(app) && HasWebView())
@@ -154,7 +159,7 @@ namespace Formloom.Portable
             if (File.Exists(Locator))
             {
                 var info = new FileInfo(Locator);
-                if (info.Length > 4096 || (info.Attributes & FileAttributes.ReparsePoint) != 0)
+                if (info.Length > 4096 || Installer.IsReparseLink(Locator))
                     throw new IOException("织形数据目录指向文件无效。");
                 string configured = LocalAbsolute(new UTF8Encoding(false, true).GetString(File.ReadAllBytes(Locator)).Trim());
                 if (!Directory.Exists(configured))
@@ -189,7 +194,7 @@ namespace Formloom.Portable
                 try
                 {
                     var attributes = File.GetAttributes(item.FullName);
-                    if ((attributes & FileAttributes.ReparsePoint) != 0)
+                    if ((attributes & FileAttributes.ReparsePoint) != 0 && Installer.IsReparseLink(item.FullName))
                         throw new IOException("数据目录不能包含链接或联接。");
                     if ((attributes & FileAttributes.Directory) == 0)
                         throw new IOException("数据目录位置实际是文件。");
@@ -235,7 +240,7 @@ namespace Formloom.Portable
             Installer.EnsureWritableDirectory(pointerDir, "配置目录");
             Directory.CreateDirectory(pointerDir);
             string lockPath = Path.Combine(pointerDir, "data-root.lock");
-            if (File.Exists(lockPath) && (File.GetAttributes(lockPath) & FileAttributes.ReparsePoint) != 0)
+            if (File.Exists(lockPath) && Installer.IsReparseLink(lockPath))
                 throw new IOException("数据目录设置锁不可用。");
             using (var gate = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite))
             {

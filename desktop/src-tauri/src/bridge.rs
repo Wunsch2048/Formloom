@@ -326,7 +326,7 @@ pub async fn http_json(host: State<'_, Host>, method: String, path: String, body
             {
                 return Err("工作副本身份无效".into());
             }
-            let expected = session.data_dir.join("artwork/working").join(id).join("artwork.png");
+            let expected = working_copy_path(&session.data_dir, id);
             let reported = body.get("path").and_then(Value::as_str).map(Path::new);
             let matched = reported.is_some_and(|rep| {
                 rep == expected.as_path()
@@ -456,6 +456,43 @@ fn extension(path: &Path) -> String {
     path.extension().and_then(|ext| ext.to_str()).unwrap_or_default().to_ascii_lowercase()
 }
 
+fn working_copy_path(data_dir: &Path, id: &str) -> PathBuf {
+    data_dir.join("artwork").join("working").join(id).join("artwork.png")
+}
+
+fn validate_picked_path(kind: &PickKind, path: &Path) -> Result<bool, String> {
+    let ext = extension(path);
+    match kind {
+        PickKind::Image => {
+            if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp" | "svg") { return Err("请选择支持的图片".into()); }
+            Ok(true)
+        }
+        PickKind::Font => {
+            if !matches!(ext.as_str(), "ttf" | "otf" | "woff" | "woff2" | "ttc") { return Err("请选择支持的字体".into()); }
+            Ok(true)
+        }
+        PickKind::Directory => Ok(false),
+        PickKind::Executable => {
+            if ext != "exe" { return Err("请选择 Windows exe 程序".into()); }
+            Ok(false)
+        }
+        PickKind::CGroup => {
+            let is_cgroup = path.file_name().and_then(|s| s.to_str()) == Some("C_group");
+            if !is_cgroup && !matches!(ext.as_str(), "json" | "zip" | "vinyl") {
+                return Err("请选择 .zip 图组包、.json（Forza Painter）或 C_group/.vinyl 文件".into());
+            }
+            Ok(true)
+        }
+        PickKind::VinylImport => {
+            let is_cgroup = path.file_name().and_then(|s| s.to_str()) == Some("C_group");
+            if !is_cgroup && !matches!(ext.as_str(), "json" | "zip" | "vinyl") {
+                return Err("请选择 .json（Forza Painter）、.zip 贴图包或 C_group/.vinyl 文件".into());
+            }
+            Ok(true)
+        }
+    }
+}
+
 fn local_pick(kind: PickKind) -> Result<Option<(PathBuf, bool)>, String> {
     let dialog = rfd::FileDialog::new();
     let path = match kind {
@@ -472,36 +509,7 @@ fn local_pick(kind: PickKind) -> Result<Option<(PathBuf, bool)>, String> {
     };
     let Some(path) = path else { return Ok(None) };
     let path = std::fs::canonicalize(path).map_err(|_| "所选路径不可用")?;
-    let ext = extension(&path);
-    let readable = match kind {
-        PickKind::Image => {
-            if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp" | "svg") { return Err("请选择支持的图片".into()); }
-            matches!(ext.as_str(), "png" | "svg")
-        }
-        PickKind::Font => {
-            if !matches!(ext.as_str(), "ttf" | "otf" | "woff" | "woff2" | "ttc") { return Err("请选择支持的字体".into()); }
-            true
-        }
-        PickKind::Directory => false,
-        PickKind::Executable => {
-            if ext != "exe" { return Err("请选择 Windows exe 程序".into()); }
-            false
-        }
-        PickKind::CGroup => {
-            let is_cgroup = path.file_name().and_then(|s| s.to_str()) == Some("C_group");
-            if !is_cgroup && !matches!(ext.as_str(), "json" | "zip" | "vinyl") {
-                return Err("请选择 .zip 图组包、.json（Forza Painter）或 C_group/.vinyl 文件".into());
-            }
-            true
-        }
-        PickKind::VinylImport => {
-            let is_cgroup = path.file_name().and_then(|s| s.to_str()) == Some("C_group");
-            if !is_cgroup && !matches!(ext.as_str(), "json" | "zip" | "vinyl") {
-                return Err("请选择 .json（Forza Painter）、.zip 贴图包或 C_group/.vinyl 文件".into());
-            }
-            true
-        }
-    };
+    let readable = validate_picked_path(&kind, &path)?;
     Ok(Some((path, readable)))
 }
 
@@ -574,13 +582,12 @@ pub fn set_pgs_root(host: State<'_, Host>, path: Option<String>) -> Result<Value
 }
 
 fn check_work_copy(data: &Path, path: &Path) -> Result<(), String> {
-    use std::os::windows::fs::MetadataExt;
     let relative = path.strip_prefix(data).map_err(|_| "工作副本超出数据目录")?;
     let mut current = data.to_owned();
     for part in relative.components() {
         current.push(part);
         let info = std::fs::symlink_metadata(&current).map_err(|_| "工作副本不可用")?;
-        if info.file_attributes() & 0x400 != 0
+        if crate::process::is_link_metadata(&current, &info)
             || (current != path && !info.is_dir()) || (current == path && !info.is_file())
         {
             return Err("工作副本路径包含链接或非普通文件".into());
@@ -715,7 +722,7 @@ async fn pick_delivery_file(app: &AppHandle, session: &Session, name: String, di
 
 fn delivery_file_stamp(path: &Path) -> Result<Option<FileStamp>, String> {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => {
+        Ok(meta) if meta.is_file() && !crate::process::is_link_metadata(path, &meta) => {
             let modified = meta.modified().map_err(|_| "无法核实已有文件")?;
             Ok(Some((meta.len(), modified, meta.created().ok())))
         }
@@ -958,4 +965,63 @@ pub fn smoke_complete(app: AppHandle, result: Value) -> Result<(), String> {
     std::fs::write(path, data).map_err(|_| "Cannot save smoke result")?;
     app.exit(if result.get("ok").and_then(Value::as_bool) == Some(true) { 0 } else { 1 });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_pick_grants_read_for_all_validated_extensions() {
+        for ext in ["png", "jpg", "jpeg", "webp", "bmp", "svg", "PNG", "JPG", "WEBP"] {
+            let candidate = PathBuf::from(format!(r"C:\Pictures\sample.{ext}"));
+            assert_eq!(validate_picked_path(&PickKind::Image, &candidate), Ok(true));
+        }
+        assert!(validate_picked_path(&PickKind::Image, Path::new(r"C:\Pictures\bad.gif")).is_err());
+        assert!(validate_picked_path(&PickKind::Image, Path::new(r"C:\Pictures\bad.exe")).is_err());
+    }
+
+    #[test]
+    fn working_copy_path_uses_pure_windows_backslashes() {
+        let base = Path::new(r"C:\Users\Alice\AppData\Local\Formloom");
+        let id = "0123456789abcdef0123456789abcdef";
+        let path = working_copy_path(base, id);
+        #[cfg(windows)]
+        {
+            let text = path.to_string_lossy();
+            assert!(!text.contains('/'), "unexpected forward slash in {text}");
+            assert!(text.ends_with(r"\artwork\working\0123456789abcdef0123456789abcdef\artwork.png"));
+        }
+    }
+
+    #[test]
+    fn check_work_copy_accepts_plain_tree_and_rejects_junction() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path();
+        let id = "0123456789abcdef0123456789abcdef";
+        let copy = working_copy_path(data, id);
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::write(&copy, b"png-bytes").unwrap();
+        assert!(check_work_copy(data, &copy).is_ok());
+
+        #[cfg(windows)]
+        {
+            let target = temp.path().join("outside");
+            std::fs::create_dir(&target).unwrap();
+            std::fs::write(target.join("artwork.png"), b"png-bytes").unwrap();
+            let linked_id = "fedcba9876543210fedcba9876543210";
+            let linked_dir = data.join("artwork").join("working").join(linked_id);
+            let mklink = std::process::Command::new("cmd.exe")
+                .args(["/C", "mklink", "/J"])
+                .arg(&linked_dir)
+                .arg(&target)
+                .output();
+            if let Ok(out) = mklink {
+                if out.status.success() {
+                    let linked_copy = working_copy_path(data, linked_id);
+                    assert!(check_work_copy(data, &linked_copy).is_err());
+                }
+            }
+        }
+    }
 }

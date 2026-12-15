@@ -5,7 +5,7 @@ import { api, bytes, blobUrl, openExportFolder, readExportBundle, saveFile, sele
 import { persist, recall, useApp } from './store'
 import { Switch } from './ui'
 import { CountUp, onSpotlightMove, triggerClickSpark } from './motion/MotionPrimitives'
-import { asBase64, deriveGameGroupName, faceNames, fileName, prepareExport, trimUtf16Units } from './deliveryPack'
+import { asBase64, deriveGameGroupName, faceNames, fileName, fromBase64, prepareExport, trimUtf16Units } from './deliveryPack'
 import type { Card } from './deliveryPack'
 import { EXPORT_FORMAT_LABELS, saveFormattedBundle, useExportFormat } from './exportFormat'
 import { openDocument, validName } from './editorModel'
@@ -195,7 +195,7 @@ function faceCards(project: Data | null, pre: Data | null): Card[] {
         preview: (modified || markOnly) && f.status === 'ready'
           ? projectUrl(project) + '/faces/' + side + '/delivery-preview?revision=' + project.revision
           : '',
-        meta: { revision: project.revision, vehicleSurface: modified, delivery: f.delivery_identity },
+        meta: { revision: project.revision, vehicleSurface: modified, delivery: f.delivery_identity, markOnly },
         faceExport: true,
       } as Card,
     ]
@@ -258,6 +258,8 @@ export function Delivery() {
     detail: string; tone: 'ok' | 'warn'; dismissed?: boolean
   }>()
   const [duplicateWriteAlert, setDuplicateWriteAlert] = useState<WrittenGroup[] | null>(null)
+  const duplicateWriteAlertRef = useRef<HTMLDivElement>(null)
+  useModalFocus(duplicateWriteAlertRef, page === '05' && !!duplicateWriteAlert, () => setDuplicateWriteAlert(null))
   const receipt = !accountUnavailable && lastWrite?.context === context ? lastWrite : undefined
   const writeReceipt = receipt?.dismissed ? undefined : receipt
   const written = receipt?.groups ?? []
@@ -524,7 +526,15 @@ export function Delivery() {
         next => { if (activeContext.current === context) setProject(next) },
         resolvedGameNames,
       )
-      const saved = await saveFormattedBundle(output.name, output.zip, exportFormat, false, ticket)
+      let bundleZip = output.zip
+      if (exportFormat === 'zip' && !merge && Object.keys(output.nameOverrides).length > 0) {
+        const renamed = await api<{ zip_base64: string }>('/editor/documents/rename-bundle', {
+          zip_base64: asBase64(output.zip),
+          name_overrides: output.nameOverrides,
+        })
+        bundleZip = fromBase64(renamed.zip_base64)
+      }
+      const saved = await saveFormattedBundle(output.name, bundleZip, exportFormat, false, ticket)
       if (saved.path && activeContext.current === context) {
         setRecent(saved.path)
         setSurfaceNote(output.notes.join(' '))
@@ -548,7 +558,7 @@ export function Delivery() {
       throw Error('所选游戏账号已不可用，请重新选择')
     if (!selectedAccount) throw Error('请核对要写入的游戏账号后重试')
     if (garage.selected && garage.selected !== selectedAccount && approvedPair !== garage.selected + '/' + selectedAccount)
-      throw Error('写入账号与 01 读取的账号不同，请核对后确认')
+      throw Error('写入账号与车库读取的账号不同，请核对后确认')
     if (activeContext.current !== context) throw Error('目标已变化，请重新核对')
     const writeBaseName = merge ? name.trim() : (name.trim() || 'Formloom')
     const output = await prepareExport(
@@ -791,6 +801,9 @@ export function Delivery() {
               ? '直写游戏后会在贴图库中显示此名称（同步用作导出文件名）'
               : `已按前缀为 ${selected.length} 项派生游戏内名称，可点击下方单独修改`}
           </span>
+          {!merge && selected.some(card => card.meta?.markOnly) && (
+            <span className="section-meta">纯车标面有多个图组时自动加序号，共用图组按首个车面命名。</span>
+          )}
           {!merge && selected.length >= 2 && (
             <div className="fl-exp-name-list" aria-label="各项写入游戏内名称">
               {selected.map((card) => {
@@ -856,7 +869,7 @@ export function Delivery() {
             {pair && <label className="fl-inline">
               <input type="checkbox" disabled={busy || checkingAccounts}
                 checked={approvedPair === pair} onChange={e => setApprovedPair(e.target.checked ? pair : '')} />
-              与 01 车库账号不同，确认写入此账号
+              与车库账号不同，确认写入此账号
             </label>}
           </div>
         )}
@@ -943,7 +956,7 @@ export function Delivery() {
         </div>
       </aside>
       {page === '05' && duplicateWriteAlert && createPortal(
-        <div className="fl-hard-alert-backdrop" role="alertdialog" aria-modal="true" aria-label="游戏存档重复导入提醒">
+        <div ref={duplicateWriteAlertRef} className="fl-hard-alert-backdrop" role="alertdialog" aria-modal="true" aria-label="游戏存档重复导入提醒">
           <div className="fl-hard-alert-card" onClick={(e) => e.stopPropagation()}>
             <div className="fl-hard-alert-head">
               <span className="fl-hard-alert-icon" aria-hidden="true">
