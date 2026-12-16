@@ -64,6 +64,61 @@ pub fn location() -> Result<Location, String> {
     Ok(Location { path: local_app_data()?.join("Formloom"), source: "default", migration_available: true })
 }
 
+/// Reset an offline or invalid `data-root.txt` pointer back to the default data directory.
+/// Refuses to act while the configured data directory is healthy or overridden by FORMLOOM_DATA_ROOT,
+/// and never touches any directory or user files on the original disk.
+pub fn reset_to_default() -> Result<PathBuf, String> {
+    if std::env::var_os("FORMLOOM_DATA_ROOT").is_some_and(|p| !p.to_string_lossy().trim().is_empty()) {
+        return Err("当前会话由 FORMLOOM_DATA_ROOT 环境变量指定数据目录，无法在此重置。".into());
+    }
+    let local = checked_path(local_app_data()?)?;
+    let host = local.join("FormloomHost");
+    let default = local.join("Formloom");
+    let unsafe_path = "无法检查织形的数据目录设置，请手动检查配置路径是否有链接或重定向。";
+    // Keep parent directories open without delete sharing until the pointer is removed.
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let mut parents = Vec::new();
+    for dir in host.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        let meta = match fs::symlink_metadata(dir) {
+            Err(e) if dir == host && e.kind() == std::io::ErrorKind::NotFound => return Ok(default),
+            other => other.map_err(|_| unsafe_path)?,
+        };
+        if !meta.is_dir() || crate::process::is_link_metadata(dir, &meta) {
+            return Err(unsafe_path.into());
+        }
+        let handle = fs::OpenOptions::new().access_mode(0)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(dir).map_err(|_| unsafe_path)?;
+        if crate::process::is_link_metadata(dir, &handle.metadata().map_err(|_| unsafe_path)?) {
+            return Err(unsafe_path.into());
+        }
+        parents.push(handle);
+    }
+    let canonical_host = fs::canonicalize(&host).map_err(|_| unsafe_path)?;
+    if canonical_host != fs::canonicalize(&local).map_err(|_| unsafe_path)?.join("FormloomHost") {
+        return Err(unsafe_path.into());
+    }
+    let config = host.join("data-root.txt");
+    let meta = match fs::symlink_metadata(&config) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(default),
+        other => other.map_err(|_| unsafe_path)?,
+    };
+    if !meta.is_file() || crate::process::is_link_metadata(&config, &meta)
+        || fs::canonicalize(&config).map_err(|_| unsafe_path)? != canonical_host.join("data-root.txt")
+    {
+        return Err(unsafe_path.into());
+    }
+    if location().is_ok() {
+        return Err("当前数据目录正常可用，如需更换请在设置中使用迁移功能。".into());
+    }
+    fs::remove_file(&config).map_err(|_| "无法清除失效的数据目录配置，请检查权限或安全软件拦截。")?;
+    Ok(default)
+}
+
 // The mode belongs to the effective data directory and is independent of model
 // verification. Read a small local marker before React chooses its first page.
 pub fn startup_install_mode() -> &'static str {
@@ -129,14 +184,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reset_rejects_redirects() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let target = base.join("outside");
+        let host = base.join("FormloomHost");
+        fs::create_dir(&target).unwrap();
+        let original = target.join("data-root.txt");
+        fs::write(&original, b"invalid").unwrap();
+        let check = || {
+            assert!(Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "data_location::tests::data_location_priority_isolated"])
+                .env_remove("FORMLOOM_DATA_ROOT").env("LOCALAPPDATA", base)
+                .env("FORMLOOM_DATA_ROOT_TEST_CASE", "unsafe").status().unwrap().success());
+            assert_eq!(fs::read(&original).unwrap(), b"invalid");
+        };
+        assert!(Command::new("cmd.exe").args(["/d", "/c", "mklink", "/J"])
+            .arg(&host).arg(&target).creation_flags(CREATE_NO_WINDOW).status().unwrap().success());
+        check();
+        fs::remove_dir(&host).unwrap();
+        fs::create_dir(&host).unwrap();
+        let pointer = host.join("data-root.txt");
+        fs::create_dir(&pointer).unwrap();
+        check();
+        fs::remove_dir(&pointer).unwrap();
+        if std::os::windows::fs::symlink_file(&original, &pointer).is_ok() {
+            check();
+            assert!(pointer.is_symlink());
+        }
+    }
+
+    #[test]
     fn data_location_priority_isolated() {
         let case = std::env::var("FORMLOOM_DATA_ROOT_TEST_CASE").ok();
         if let Some(case) = case {
             let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
             let result = location();
             match case.as_str() {
+                "unsafe" => assert!(reset_to_default().is_err()),
                 "default" => assert_eq!(result.unwrap().path, base.join("Formloom")),
                 "env" => {
+                    assert!(reset_to_default().is_err());
                     let loc = result.unwrap();
                     assert_eq!(loc.path, base.join("environment"));
                     assert_eq!(loc.source, "environment");
@@ -150,6 +238,21 @@ mod tests {
                 "offline" => {
                     assert!(result.err().unwrap().contains("不可用"));
                     assert!(!base.join("moved directory").exists());
+                }
+                "reset_refused_healthy" => {
+                    assert!(result.is_ok());
+                    let err = reset_to_default().unwrap_err();
+                    assert!(err.contains("正常可用"));
+                    assert!(base.join("FormloomHost/data-root.txt").is_file());
+                }
+                "reset_offline_recovers" => {
+                    assert!(result.is_err());
+                    let restored = reset_to_default().unwrap();
+                    assert_eq!(restored, base.join("Formloom"));
+                    assert!(!base.join("FormloomHost/data-root.txt").exists());
+                    let after = location().unwrap();
+                    assert_eq!(after.source, "default");
+                    assert_eq!(after.path, base.join("Formloom"));
                 }
                 _ => panic!("unknown case"),
             }
@@ -168,10 +271,14 @@ mod tests {
         fs::write(base.join("FormloomHost/data-root.txt"), format!("{}\n", configured.display())).unwrap();
         child.env("FORMLOOM_DATA_ROOT_TEST_CASE", "configured").env("FORMLOOM_DATA_ROOT", "  ");
         assert!(child.status().unwrap().success());
+        child.env("FORMLOOM_DATA_ROOT_TEST_CASE", "reset_refused_healthy").env_remove("FORMLOOM_DATA_ROOT");
+        assert!(child.status().unwrap().success());
         child.env("FORMLOOM_DATA_ROOT_TEST_CASE", "env").env("FORMLOOM_DATA_ROOT", base.join("environment"));
         assert!(child.status().unwrap().success());
         fs::remove_dir(configured).unwrap();
         child.env("FORMLOOM_DATA_ROOT_TEST_CASE", "offline").env_remove("FORMLOOM_DATA_ROOT");
+        assert!(child.status().unwrap().success());
+        child.env("FORMLOOM_DATA_ROOT_TEST_CASE", "reset_offline_recovers").env_remove("FORMLOOM_DATA_ROOT");
         assert!(child.status().unwrap().success());
     }
 }

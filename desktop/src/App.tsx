@@ -168,15 +168,47 @@ function Splash({ tone, motion, manual, ready, done, error, retry, close, skip, 
   const [startupCheck, setStartupCheck] = useState<StartupCheck>()
   const [repairMessage, setRepairMessage] = useState('')
   const [repairBusy, setRepairBusy] = useState(false)
+  const checkSequence = useRef(0)
+  const [confirmDataReset, setConfirmDataReset] = useState(false)
   useEffect(() => {
     setStartupCheck(undefined)
     setRepairMessage('')
+    setConfirmDataReset(false)
+    const sequence = ++checkSequence.current
+    if (!error || !isTauriEnv()) return
+    let cancelled = false
+    void invoke<StartupCheck>('check_startup_repair').then(result => {
+      if (!cancelled && sequence === checkSequence.current) setStartupCheck(result)
+    }).catch(() => { /* Keep the original error and manual retry available. */ })
+    return () => { cancelled = true; checkSequence.current++ }
   }, [error])
+  const isDataError = startupCheck ? startupCheck.kind === 'data' : [
+    '已设置的数据目录不可用', '织形数据目录指向', '数据目录需要', '无法读取织形的数据目录设置',
+    '无法检查织形的数据目录设置', '没有 LOCALAPPDATA', 'Windows 的 LOCALAPPDATA 路径无效',
+  ].some(prefix => error?.includes(prefix))
+  const resetDataLocation = async () => {
+    checkSequence.current++
+    setRepairBusy(true)
+    setRepairMessage('正在恢复默认数据目录…')
+    try {
+      await invoke<string>('reset_data_location')
+      setConfirmDataReset(false)
+      setStartupCheck(undefined)
+      setRepairMessage('')
+      retry?.()
+    } catch (failure) {
+      setRepairMessage(String(failure))
+    } finally {
+      setRepairBusy(false)
+    }
+  }
   const inspectStartup = async () => {
+    const sequence = ++checkSequence.current
     setRepairBusy(true)
     setRepairMessage('')
     try {
-      setStartupCheck(await invoke<StartupCheck>('check_startup_repair'))
+      const result = await invoke<StartupCheck>('check_startup_repair')
+      if (sequence === checkSequence.current) setStartupCheck(result)
     } catch {
       setRepairMessage('未能完成检查。请导出诊断。')
     } finally {
@@ -287,11 +319,22 @@ function Splash({ tone, motion, manual, ready, done, error, retry, close, skip, 
             {startupCheck.missing.join('、')} · 官方基础包 {(startupCheck.component_bytes / (1024 * 1024)).toFixed(1)} MiB
             {startupCheck.cached ? ' · 先校验现有缓存' : ' · 确认后下载'}
           </div>}
+          {isDataError && isTauriEnv() && confirmDataReset && (
+            <div className="fl-muted" role="group" aria-label="确认恢复默认数据目录">
+              <div>若原磁盘只是暂时拔出，请先插回磁盘再点「重新连接」。恢复默认目录仅清除失效路径指向，不会删除原磁盘上的任何文件；确定切回默认数据目录并重新启动吗？</div>
+              <div className="fl-diagnostic-actions" style={{ marginTop: 8 }}>
+                <button type="button" className="btn-secondary" disabled={repairBusy} onClick={() => setConfirmDataReset(false)}>取消</button>
+                <button type="button" className="btn-primary" disabled={repairBusy} onClick={() => void resetDataLocation()}>确认恢复默认并重连</button>
+              </div>
+            </div>
+          )}
           <div className="fl-diagnostic-actions">
             {startupCheck?.kind === 'missing' ? <button type="button" className="btn-primary"
               disabled={repairBusy} onClick={() => void repairRuntime()}>确认补装</button>
               : startupCheck?.kind === 'interrupted' ? <button type="button" className="btn-primary"
                 onClick={() => void invoke('open_recovery_release').catch(failure => setRepairMessage(String(failure)))}>打开官方修复入口</button>
+              : isDataError && isTauriEnv() ? (!confirmDataReset && <button type="button" className="btn-primary"
+                disabled={repairBusy} onClick={() => setConfirmDataReset(true)}>恢复默认数据目录</button>)
               : isTauriEnv() && <button type="button" className="btn-primary"
                 disabled={repairBusy} onClick={() => void inspectStartup()}>检查并修复</button>}
             <button type="button" className="btn-secondary" disabled={repairBusy} onClick={retry}>重新连接</button>

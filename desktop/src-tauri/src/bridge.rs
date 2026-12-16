@@ -44,7 +44,39 @@ pub struct Host {
     delivery_target: Mutex<Option<DeliveryTarget>>,
 }
 
+fn reset_allowed<T>(state: &Option<Result<T, String>>) -> Result<(), String> {
+    match state {
+        None => Err("本机引擎正在启动中，请稍候再试。".into()),
+        Some(Ok(_)) => Err("本机引擎正在运行，无需重置数据目录。".into()),
+        Some(Err(_)) => Ok(()),
+    }
+}
+
+#[test]
+fn reset_requires_failed_startup() {
+    assert!(reset_allowed::<()>(&None).unwrap_err().contains("启动中"));
+    assert!(reset_allowed(&Some(Ok(()))).unwrap_err().contains("正在运行"));
+    assert!(reset_allowed::<()>(&Some(Err("启动失败".into()))).is_ok());
+}
+
 impl Host {
+    pub fn spawn_initial() -> Self {
+        let (sender, receiver) = watch::channel(None);
+        let host = Self::new(receiver, sender);
+        host.launch(None);
+        host
+    }
+
+    fn launch(&self, old: Option<Arc<Session>>) {
+        let starter = self.starter.clone();
+        std::thread::spawn(move || {
+            if let Some(session) = old {
+                let _ = session.stop_and_wait();
+            }
+            let _ = starter.send(Some(crate::process::start().map(Arc::new)));
+        });
+    }
+
     pub fn owns_service_session(&self) -> bool {
         self.started.borrow().as_ref().is_some_and(Result::is_ok)
     }
@@ -94,13 +126,7 @@ impl Host {
             } else { false }
         });
         if updated {
-            let starter = self.starter.clone();
-            std::thread::spawn(move || {
-                if let Some(session) = old {
-                    let _ = session.stop_and_wait();
-                }
-                let _ = starter.send(Some(crate::process::start().map(Arc::new)));
-            });
+            self.launch(old);
         }
     }
 
@@ -358,6 +384,21 @@ pub async fn open_data_folder() -> Result<(), String> {
 #[tauri::command]
 pub fn data_location() -> Result<crate::data_location::Location, String> {
     crate::data_location::location()
+}
+
+#[tauri::command]
+pub async fn reset_data_location(host: State<'_, Host>) -> Result<String, String> {
+    reset_allowed(&host.started.borrow())?;
+    let _activity = host.data_activity.try_write().map_err(|_| "数据目录正在处理中，请稍后重试。")?;
+    let started = host.started.clone();
+    let path = tauri::async_runtime::spawn_blocking(move || {
+        // Keep the watch read guard through reset. Both startup paths publish via this channel.
+        let state = started.borrow();
+        reset_allowed(&state)?;
+        crate::data_location::reset_to_default()
+    })
+        .await.map_err(|_| "恢复默认数据目录中断")??;
+    Ok(crate::process::display_windows_path(&path))
 }
 
 #[tauri::command]

@@ -1883,6 +1883,47 @@ dialog.fl-vinyl-confirm .fl-inline {
   flex-direction: column;
   gap: 2px;
 }
+.fl-lib-vault-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin-top: 8px;
+  padding: 10px 14px;
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--nothing-red) 10%, var(--surface-solid));
+  border: 1px solid color-mix(in srgb, var(--nothing-red) 28%, var(--border));
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.fl-lib-vault-copy {
+  min-width: 0;
+  max-height: min(112px, 16vh);
+  overflow-y: auto;
+  scrollbar-width: thin;
+  flex: 1 1 280px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  overflow-wrap: anywhere;
+}
+.fl-lib-vault-copy > * { flex-shrink: 0; }
+.fl-lib-vault-copy strong {
+  color: var(--nothing-red);
+  font-size: 13px;
+}
+.fl-lib-vault-hint {
+  font-size: 12px;
+  color: var(--text-2);
+}
+.fl-lib-vault-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex-shrink: 0;
+}
 /* Split comparison divider drag knob */
 .studio-divider::after {
   content: '‹›';

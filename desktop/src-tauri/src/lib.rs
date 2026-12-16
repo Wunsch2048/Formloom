@@ -13,7 +13,6 @@ mod portable_setup;
 #[cfg(windows)]
 mod webview_recovery;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::webview::{Color, PageLoadEvent};
 use tauri::{
@@ -308,14 +307,10 @@ pub fn run() {
     }
     let app = tauri::Builder::default()
         .setup(|app| {
-            let (sender, receiver) = tokio::sync::watch::channel(None);
-            app.manage(bridge::Host::new(receiver, sender.clone()));
+            app.manage(bridge::Host::spawn_initial());
             app.manage(CloseGuard(AtomicBool::new(false)));
             #[cfg(windows)]
             app.manage(webview_recovery::Recovery::default());
-            std::thread::spawn(move || {
-                let _ = sender.send(Some(process::start().map(Arc::new)));
-            });
             open_main_window(app.handle(), None)?;
             Ok(())
         })
@@ -339,7 +334,7 @@ pub fn run() {
                     bridge::read_export_bundle, bridge::open_export_folder, bridge::open_data_folder,
                     bridge::working_copy_editor, bridge::clear_working_copy_editor,
                     bridge::launch_working_copy, bridge::set_pgs_root,
-                    bridge::data_location, bridge::choose_data_location, bridge::migrate_data_location,
+                    bridge::data_location, bridge::choose_data_location, bridge::migrate_data_location, bridge::reset_data_location,
                     native_upgrade::available, native_upgrade::launch_versioned_upgrade,
                     runtime_repair::check_startup_repair, runtime_repair::repair_runtime, runtime_repair::open_recovery_release,
                     runtime_repair::ai_models_status, runtime_repair::install_ai_models
@@ -354,7 +349,7 @@ pub fn run() {
                     bridge::read_export_bundle, bridge::open_export_folder, bridge::open_data_folder,
                     bridge::working_copy_editor, bridge::clear_working_copy_editor,
                     bridge::launch_working_copy, bridge::set_pgs_root,
-                    bridge::data_location, bridge::choose_data_location, bridge::migrate_data_location,
+                    bridge::data_location, bridge::choose_data_location, bridge::migrate_data_location, bridge::reset_data_location,
                     bridge::smoke_context, bridge::smoke_artifact, bridge::smoke_complete
                 ]
             }

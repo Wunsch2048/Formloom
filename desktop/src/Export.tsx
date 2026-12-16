@@ -885,8 +885,9 @@ export function Delivery() {
             <ul className="fl-exp-history-list">
               {written.map((group, index) => <li key={group.slot + '/' + index}>
                 <strong>{group.name}，{group.layers} 层</strong>
-                <span className="fl-exp-history-meta">{group.status === 'written' ? '已写入并备份'
-                  : group.status === 'existing' ? '已在游戏内并备份' : `${group.error}${group.archived ? '，已备份' : ''}`}</span>
+                <span className="fl-exp-history-meta">{group.status !== 'failed'
+                  ? (group.status === 'written' ? '已写入' : '已在游戏内') + (group.archived ? '并备份' : '，图库不可用，未备份')
+                  : `${group.error}${group.archived ? '，已备份' : ''}`}</span>
               </li>)}
             </ul>
           </div>

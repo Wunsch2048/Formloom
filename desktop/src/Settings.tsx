@@ -211,12 +211,16 @@ export function Preferences({
   const [notesOpen, setNotesOpen] = useState(false)
   const notesDialogRef = useRef<HTMLDivElement>(null)
   useModalFocus(notesDialogRef, notesOpen, () => setNotesOpen(false))
-  const [localLibLoc, setLocalLibLoc] = useState<{ directory: string; default_directory: string; custom: boolean } | null>(null)
+  const [localLibLoc, setLocalLibLoc] = useState<{ directory: string; default_directory: string; custom: boolean; available: boolean; error?: string | null } | null>(null)
   const [libraryReadError, setLibraryReadError] = useState('')
   const [libraryRefresh, setLibraryRefresh] = useState(0)
   const [deliveryReady, setDeliveryReady] = useState(false)
   const [deliveryReadError, setDeliveryReadError] = useState('')
   const [deliveryRefresh, setDeliveryRefresh] = useState(0)
+  const [deliveryStatus, setDeliveryStatus] = useState<{ available: boolean; error?: string | null }>({ available: true, error: null })
+  const [mediaReadError, setMediaReadError] = useState('')
+  const [mediaStatus, setMediaStatus] = useState<{ dir: string; available: boolean | null; error?: string | null }>({ dir: '', available: null, error: null })
+  const [mediaRefresh, setMediaRefresh] = useState(0)
   const [pendingDir, setPendingDir] = useState<Relocation | null>(null)
   const [pathMessage, setPathMessage] = useState<{ kind: Relocation['kind']; text: string; error?: boolean } | null>(null)
   const [plaqueOpen, setPlaqueOpen] = useState(false)
@@ -325,22 +329,28 @@ export function Preferences({
     try {
       const result = await api('/vehicles/index', { media_dir: value })
       setSettings({ mediaPath: result.media_dir })
+      setMediaRefresh(n => n + 1)
       window.dispatchEvent(new Event('formloom:vehicle-index'))
     } catch (error) { notify(String(error)) }
     finally { setBusy(false) }
   }
   async function applyLocation(target: Relocation, migrate: boolean) {
+    if (target.kind === 'library' && migrate && !localLibLoc?.available) {
+      setPathMessage({kind: 'library', text: '原贴图库不可用，无法复制备份。请先接回原目录或选择仅切换。', error: true})
+      return
+    }
     setBusy(true)
     setPathMessage(null)
     try {
       if (target.kind === 'library') {
         const result = await api('/vinyl-library/location', {directory:target.directory, migrate})
-        setLocalLibLoc({ directory:result.directory, default_directory:result.default_directory, custom:!!result.custom })
+        setLocalLibLoc({ directory:result.directory, default_directory:result.default_directory, custom:!!result.custom, available: Boolean(result.available), error: result.error || null })
         setPathMessage({kind: target.kind, text: result.migrated ? '已复制现有备份并切换贴图库，原库已保留。'
           : migrate ? '贴图库已切换，无需复制。' : '贴图库已切换，旧目录中的备份仍在原处。'})
       } else {
         const result = await changeDeliveryLocation(target.directory, settings.deliveryPath || '', migrate)
         setSettings({deliveryPath:result.directory})
+        setDeliveryRefresh(value => value + 1)
         setPathMessage({kind: target.kind, text:migrate
           ? `已复制 ${result.migrated} 个成品，目标目录已有 ${result.retained} 个相同成品，跳过 ${result.skipped} 个文件。原件全部保留在旧目录。`
           : '已更新以后导出的默认目录，现有文件仍在原处。'})
@@ -370,10 +380,28 @@ export function Preferences({
   useEffect(() => {
     if (useAppPage !== 'settings') return
     let active = true
-    void api('/vehicles/sources').then(data => { if (active) setSources(data.sources) }).catch(() => {})
+    void api('/vehicles/sources').then(data => { if (active) setSources(data.sources || []) }).catch(() => {})
+    void api<{ media_dir?: string | null; media_available?: boolean | null; media_error?: string | null }>('/vehicles/index')
+      .then(data => {
+        if (!active || !data) return
+        setMediaReadError('')
+        setMediaStatus({
+          dir: data.media_dir || '',
+          available: typeof data.media_available === 'boolean' ? data.media_available : null,
+          error: data.media_error || null,
+        })
+      })
+      .catch(() => {
+        if (active) setMediaReadError('未能读取车辆媒体目录，请检查本机服务后重新检测。')
+      })
+    return () => { active = false }
+  }, [useAppPage, mediaRefresh])
+  useEffect(() => {
+    if (useAppPage !== 'settings') return
+    let active = true
     void api('/vinyl-library/location').then(data => {
       if (active && data?.directory) {
-        setLocalLibLoc({ directory: data.directory, default_directory: data.default_directory, custom: Boolean(data.custom) })
+        setLocalLibLoc({ directory: data.directory, default_directory: data.default_directory, custom: Boolean(data.custom), available: Boolean(data.available), error: data.error || null })
         setLibraryReadError('')
       }
     }).catch(error => {
@@ -388,10 +416,11 @@ export function Preferences({
     if (useAppPage !== 'settings') return
     let current = true
     setDeliveryReady(false)
-    void api<{ directory: string | null }>('/vinyl-library/native-deliveries/location').then(result => {
+    void api<{ directory: string | null; available?: boolean; error?: string | null }>('/vinyl-library/native-deliveries/location').then(result => {
       if (!current) return
       // A null receipt belongs to a user who has only the older desktop preference.
       if (typeof result.directory === 'string') setSettings({ deliveryPath: result.directory })
+      setDeliveryStatus({ available: result.available !== false, error: result.error || null })
       setDeliveryReady(true)
       setDeliveryReadError('')
     }).catch(error => {
@@ -467,7 +496,8 @@ export function Preferences({
           <span>{target.directory || localLibLoc?.default_directory}</span>
         </div>
         <p className="fl-storage-status">{kind === 'library'
-          ? '复制当前贴图备份并切换到目标库，原库保留。'
+          ? localLibLoc?.available ? '复制当前贴图备份并切换到目标库，原库保留。'
+            : '原贴图库不可用，无法复制备份。可仅切换到默认库，若默认库缺失会新建空库。'
           : settings.deliveryPath
             ? '复制并核对能确认来自织形的成品，随后切换导出目录。旧目录中的文件全部保留。'
             : '从系统下载目录复制并核对能确认来自织形的成品。原文件全部保留。'}</p>
@@ -476,7 +506,7 @@ export function Preferences({
             onClick={() => { setPendingDir(null); setPathMessage(null) }}>取消</button>
           {kind === 'library' && !target.directory && <button type="button" className="btn-secondary" disabled={busy}
             onClick={() => void applyLocation(target, false)}>仅切换到默认库</button>}
-          <button type="button" className="btn-primary" disabled={busy || (kind === 'delivery' && !deliveryReady)} onClick={() => void applyLocation(target, true)}>
+          <button type="button" className="btn-primary" disabled={busy || (kind === 'library' ? !localLibLoc?.available : !deliveryReady)} onClick={() => void applyLocation(target, true)}>
             {busy ? '处理中…' : kind === 'library' ? '复制备份并切换' : '确认迁移已有导出'}
           </button>
         </div>
@@ -996,8 +1026,8 @@ export function Preferences({
                   <button
                     type="button"
                     className="btn-secondary"
-                    disabled={busy || !deliveryReady}
-                    data-tooltip="将已有导出文件复制到新目录并切换"
+                    disabled={busy || !deliveryReady || !deliveryStatus.available}
+                    data-tooltip={!deliveryStatus.available ? '原导出目录当前不可用，请接回原磁盘，或改点「选择」/「默认」直接切换' : '将已有导出文件复制到新目录并切换'}
                     onClick={() => void chooseLocation('delivery', true)}
                   >
                     迁移
@@ -1034,7 +1064,17 @@ export function Preferences({
                     <button type="button" className="btn-secondary btn-compact" onClick={() => setPgsRead(n => n + 1)}>重新检测</button>}
                 </div>
               )}
-              {field === 'mediaPath' && sources.length > 1 && (
+              {field === 'mediaPath' && (mediaReadError || mediaStatus.available === false) && (
+                <div className="fl-storage-actions">
+                  <span className="fl-warn" style={{ minWidth: 0, overflowWrap: 'anywhere' }} role="alert">
+                    {!mediaReadError && mediaStatus.dir && mediaStatus.dir.toLowerCase() !== settings.mediaPath?.toLowerCase()
+                      && <span>已索引目录为 {mediaStatus.dir}。 </span>}
+                    {mediaReadError || mediaStatus.error || `当前车辆媒体目录不可用（${mediaStatus.dir || settings.mediaPath}），请接回原磁盘或重新选择游戏 media 目录`}
+                  </span>
+                  <button type="button" className="btn-secondary btn-compact" disabled={busy} onClick={() => setMediaRefresh(v => v + 1)}>重新检测</button>
+                </div>
+              )}
+              {field === 'mediaPath' && (sources.length > 1 || (sources.length === 1 && sources[0].media_dir !== settings.mediaPath)) && (
                 <SelectMenu className="text-input" aria-label="切换已检测的游戏目录"
                   disabled={busy} value={sources.some(s => s.media_dir === settings.mediaPath) ? settings.mediaPath : ''}
                   onValueChange={value => void changeLibrary(value)}>
@@ -1043,6 +1083,14 @@ export function Preferences({
                 </SelectMenu>
               )}
               {field === 'deliveryPath' && locationFeedback('delivery')}
+              {field === 'deliveryPath' && !deliveryReadError && !deliveryStatus.available && (
+                <div className="fl-storage-actions">
+                  <span className="fl-warn" style={{ minWidth: 0, overflowWrap: 'anywhere' }} role="alert">
+                    {deliveryStatus.error || `当前导出交付目录不可用（${settings.deliveryPath}），请接回原磁盘或点击「选择」/「默认」切换`}
+                  </span>
+                  <button type="button" className="btn-secondary btn-compact" disabled={busy} onClick={() => setDeliveryRefresh(value => value + 1)}>重新检测</button>
+                </div>
+              )}
               {field === 'deliveryPath' && deliveryReadError && <div className="fl-storage-actions"><span role="alert" className="fl-storage-status">{deliveryReadError}</span>
                 <button type="button" className="btn-secondary btn-compact" onClick={() => setDeliveryRefresh(value => value + 1)}>重试读取导出目录</button></div>}
             </div>
@@ -1073,13 +1121,13 @@ export function Preferences({
               <button
                 type="button"
                 className="btn-secondary"
-                disabled={busy || !localLibLoc}
-                data-tooltip="复制当前贴图备份并切换到目标目录"
+                disabled={busy || !localLibLoc || !localLibLoc.available}
+                data-tooltip={localLibLoc && !localLibLoc.available ? '原贴图库当前不可用，请先接回原目录或点「仅切换」' : '复制当前贴图备份并切换到目标目录'}
                 onClick={() => void chooseLocation('library', true)}
               >
                 迁移
               </button>
-              {localLibLoc?.custom && (
+              {localLibLoc && (localLibLoc.custom || !localLibLoc.available) && (
                 <button
                   type="button"
                   className="btn-secondary"
@@ -1092,6 +1140,16 @@ export function Preferences({
               )}
             </span>
             {locationFeedback('library')}
+            {!libraryReadError && localLibLoc && !localLibLoc.available && (
+              <div className="fl-storage-actions">
+                <span className="fl-warn" style={{ minWidth: 0, overflowWrap: 'anywhere' }} role="alert">
+                  {localLibLoc.error || `贴图本地库暂不可用（${localLibLoc.directory}），请接回原目录或点击「仅切换」选择新目录`}
+                </span>
+                <button type="button" className="btn-secondary btn-compact" disabled={busy} onClick={() => setLibraryRefresh(value => value + 1)}>
+                  重新检测
+                </button>
+              </div>
+            )}
             {libraryReadError && <div className="fl-storage-actions"><span role="alert" className="fl-storage-status">{libraryReadError}</span>
               <button type="button" className="btn-secondary btn-compact" onClick={() => setLibraryRefresh(value => value + 1)}>重试读取贴图库</button></div>}
           </div>
