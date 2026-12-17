@@ -23,7 +23,14 @@
 .studio-budget-caption {
   display: grid;
   gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.studio-budget-caption .ctrl-label {
   white-space: nowrap;
+}
+.studio-budget-caption .section-meta {
+  line-height: 1.35;
 }
 .studio-inline.studio-budget-presets {
   display: flex;

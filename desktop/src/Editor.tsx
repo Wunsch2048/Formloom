@@ -45,6 +45,7 @@ import {
   viewportPreview,
   reindex,
   selectAt,
+  selectStackAt,
   setLocalMatrix,
   selectionBox,
   shiftWorld,
@@ -251,6 +252,7 @@ export function Editor() {
   const [peek, setPeek] = useState(false)
   const [stickyPeek,setStickyPeek]=useState(false)
   const [hideHandles, setHideHandles] = useState(false)
+  const [selectionLocked, setSelectionLocked] = useState(false)
   const [hotbarPos, setHotbarPos] = useState<{ x: number; y: number; orient: 'v' | 'h' }>(() => {
     try {
       const raw = localStorage.getItem('editor.hotbarPos')
@@ -441,8 +443,9 @@ export function Editor() {
   const pickerSequence=useRef(0)
   const screenSession=useRef(false)
   const layerTree = useRef<HTMLDivElement>(null)
-  const pendingScroll = useRef<Path | null>(null)
+  const pendingScroll = useRef<{ path: Path; focus: boolean } | null>(null)
   const paintFrame = useRef(0)
+  const hoverFrame = useRef(0)
   const [refPic, setRefPic] = useState(''),
     [refAlpha, setRefAlpha] = useState(30)
   const [referenceVisible, setReferenceVisible] = useState(true)
@@ -548,6 +551,21 @@ export function Editor() {
   const [isolation,setIsolation]=useState<Path[]|null>(null)
   const [scopePreview,setScopePreview]=useState<Readback|null>(null)
   const [hovered,setHovered]=useState<Path|null>(null)
+  type CanvasHoverInfo = {
+    path: Path | null
+    key: string
+    name: string
+    color: string | null
+    order: number | null
+    stackCount: number
+    lockedOnly: boolean
+    isGroup: boolean
+  }
+  const [canvasHover, setCanvasHover] = useState<CanvasHoverInfo | null>(null)
+  const clearCanvasHover = () => {
+    cancelAnimationFrame(hoverFrame.current)
+    setCanvasHover(null)
+  }
   const [rename,setRename]=useState<{path:Path;name:string;layers:Layer[]}|null>(null)
   const [treeFilter,setTreeFilter]=useState<string|null>(null)
   const [filterMode,setFilterMode]=useState<LayerFilter>('all')
@@ -558,6 +576,7 @@ export function Editor() {
   const clickAnchor=useRef<Path|null>(null)
   const [treeViewport,setTreeViewport] = useState({top:0,height:650})
   const draggedPaths=useRef<Path[]>([])
+  const lastTreeDragEnd=useRef(0)
   const [dropMark,setDropMark]=useState<{key:string;mode:DropMode}|null>(null)
   const flagSweep=useRef<{before:Frame;draft:Frame;field:LayerFlag;value:boolean;pointer:number;seen:Set<string>;lastY:number;rows:{path:Path;left:number;right:number;top:number;bottom:number}[]}|null>(null)
   const [sweeping,setSweeping]=useState(false)
@@ -575,7 +594,7 @@ export function Editor() {
   const [viewport, setViewport] = useState({width:0,height:0,ratio:1})
   const [detail, setDetail] = useState<(Readback & {id:string; revision:number; layers:Layer[]}) | null>(null)
   const detailUrl = useRef('')
-  const [marquee, setMarquee] = useState<{from: Point; to: Point} | null>(null)
+  const [marquee, setMarquee] = useState<{from: Point; to: Point; startScreen?: Point; preserveMulti?: boolean} | null>(null)
   const space = useRef(false)
   const clipboard = useRef<{ layer: Layer; world: DOMMatrix }[]>([])
   const past = useRef<Frame[]>([]),
@@ -596,9 +615,11 @@ export function Editor() {
   const readbackQueue = useRef<Promise<void>>(Promise.resolve())
   const drag = useRef<{
     from: Point
+    screenFrom?: Point
     start: Frame
     path: Path
     moved: boolean
+    pendingSwitch?: Path | null
     handle?: { x: number; y: number; spin?: boolean; shear?:boolean; rotDeg?: number; obb?: Box; pivot?: Point }
     undo?: Frame
     bounds?: Box
@@ -777,6 +798,18 @@ export function Editor() {
     })
     return { activeAlpha: highest, opacityLeafCount: count, hasAnyGroup: groups }
   }, [stableLayers, chosenPaths, n, leaf])
+  useEffect(() => {
+    if (!model.selected) setSelectionLocked(false)
+  }, [model.selected])
+  useEffect(() => {
+    setSelectionLocked(false)
+    clearCanvasHover()
+  }, [doc?.id])
+  useEffect(() => {
+    if (tool !== 'select' || liveGeometry || peek || stickyPeek || !!context || selectionLocked) {
+      clearCanvasHover()
+    }
+  }, [tool, liveGeometry, peek, stickyPeek, Boolean(context), selectionLocked])
   useEffect(()=>{setReplaceColor(null)},[model.selected,model.extra])
   useEffect(()=>{persist('editor.colors',recentColors)},[recentColors])
   useEffect(() => {
@@ -1116,8 +1149,8 @@ export function Editor() {
       .filter(([, f]) => Boolean((f as Data)?.asset_id))
       .map(([k]) => k)
   }, [project?.id, project?.revision, project?.vehicle?.ordinal, project?.faces])
-  const splitSectionLabel = (section: string) =>
-    section === 'Top' ? '共享顶部' : /glass/i.test(section) ? '车窗' : '车漆主面'
+  const splitSectionLabel = (section: string, side?: string) =>
+    section === 'Top' && (side === 'left' || side === 'right') ? '共享顶部' : /glass/i.test(section) ? '车窗' : '车漆主面'
   async function loadProjectSplitPieces(targetSide?: string) {
     if (!project?.id || !project.vehicle?.ordinal || splitLoading) return
     const chosenSide = targetSide || splitEligibleFaces[0]
@@ -1130,33 +1163,59 @@ export function Editor() {
       const fresh = await api<Data>('/projects/' + project.id)
       const faceData = fresh.faces?.[chosenSide]
       if (!faceData?.asset_id) throw Error('当前车面尚未载入立绘')
-      const bodyBudget = Math.max(3, Math.min(3000, Number(faceData.budget) || 2500))
+      if (faceData.backing) throw Error('当前车面启用了底影，请先在立绘生图关闭底影后再导入裁切底图')
+      if (faceData.accepted?.compact_from) throw Error('当前车面正在复用压缩图组，暂不支持导入裁切底图')
+      const includeTop = chosenSide === 'left' || chosenSide === 'right'
+      const cap = await api<Data>(
+        '/projects/' + fresh.id + '/vehicle-split?face=' + chosenSide + '&include_top=' + includeTop,
+      )
+      if (!cap?.available) throw Error(String(cap?.detail || '当前车型或车面没有可用的车壳裁切分区'))
+      const bodySection = String(
+        cap.body_section ||
+          (chosenSide === 'left' ? 'Left'
+            : chosenSide === 'right' ? 'Right'
+              : chosenSide === 'front' ? 'Front'
+                : chosenSide === 'rear' ? 'Back' : 'Top'),
+      )
+      const sideLimit = chosenSide === 'left' || chosenSide === 'right' || chosenSide === 'top_rear' ? 3000 : 1000
+      const marksLayers = (faceData.marks || []).reduce((sum: number, m: Data) => sum + Number(m.layers || 0), 0)
+      const bodyAvailable = Math.max(
+        0,
+        Math.min(Number(faceData.budget) || sideLimit, sideLimit - Number(faceData.occupied_layers || 0) - marksLayers),
+      )
+      if (bodyAvailable < 3) throw Error('当前车面剩余可用层数不足（至少需要 3 层），请先调整车面预算')
+      const bodyBudget = Math.max(3, Math.min(bodyAvailable, Number(faceData.budget) || bodyAvailable))
+      const glassSection = cap.glass_available && cap.glass_section ? String(cap.glass_section) : ''
+      const glassBudget = glassSection ? Math.max(3, Math.min(400, Number(cap.glass_limit ?? 1000))) : 0
+      const topLimit = Math.min(Number(cap.top_limit ?? 0), 3000)
+      const topAvailable = includeTop && Boolean(cap.top_available) && topLimit >= 3
+      const topBudget = topAvailable ? Math.max(3, Math.min(1000, topLimit)) : 0
+      const crossWindow = Boolean(glassSection || topAvailable)
+      const fullBudgets: Data = { [bodySection]: { capacity: bodyBudget, mode: 'quality' } }
+      if (glassSection) fullBudgets[glassSection] = { capacity: glassBudget, mode: 'quality' }
+      if (topAvailable) fullBudgets.Top = { capacity: topBudget, mode: 'quality' }
       let plan: Data
       try {
         plan = await api<Data>('/projects/' + fresh.id + '/vehicle-split', {
           revision: fresh.revision,
           face: chosenSide,
-          cross_window: true,
-          budgets: {
-            [chosenSide === 'left' ? 'Left' : chosenSide === 'right' ? 'Right' : chosenSide === 'front' ? 'Front' : chosenSide === 'rear' ? 'Rear' : 'Top']: {
-              capacity: bodyBudget,
-              mode: 'color',
-            },
-          },
+          cross_window: crossWindow,
+          budgets: fullBudgets,
         })
-      } catch {
+      } catch (err) {
+        if (!crossWindow || (err as { status?: number })?.status !== 409) throw err
         plan = await api<Data>('/projects/' + fresh.id + '/vehicle-split', {
           revision: fresh.revision,
           face: chosenSide,
           cross_window: false,
-          budgets: {},
+          budgets: { [bodySection]: { capacity: bodyBudget, mode: 'quality' } },
         })
       }
       const items = Object.entries((plan.sections || {}) as Record<string, Data>)
         .filter(([, spec]) => Boolean(spec?.asset_id) && spec?.state !== 'empty')
         .map(([section, spec]) => ({
           section,
-          label: splitSectionLabel(section),
+          label: splitSectionLabel(section, chosenSide),
           asset_id: String(spec.asset_id),
         }))
       if (!items.length) throw Error('当前摆位没有可用的车壳裁切分片，请先在立绘生图调整摆位')
@@ -2580,9 +2639,11 @@ export function Editor() {
       else if(alignment&&!e.shiftKey&&bound)action=()=>align(alignment[0])
     }else{
       if(k==='f2')action=renameSelected
-      else if(k==='escape'&&(groupScope||isolation))action=()=>{
-        if(isolation)setIsolation(null)
-        else {setGroupScope(null);choose(null)}
+      else if(k==='escape'&&(selectionLocked||groupScope||isolation||model.selected))action=()=>{
+        if(selectionLocked)setSelectionLocked(false)
+        else if(isolation)setIsolation(null)
+        else if(groupScope){setGroupScope(null);choose(null)}
+        else choose(null)
       }
       else if(k==='enter'&&e.shiftKey)action=selectParent
       else if(k==='enter'&&model.selected&&n?.type==='group'&&!target.closest('button'))
@@ -2629,6 +2690,7 @@ export function Editor() {
       window.removeEventListener('keyup',release)
       window.removeEventListener('blur',resetSpace)
       cancelAnimationFrame(paintFrame.current)
+      cancelAnimationFrame(hoverFrame.current)
       endWheelRotation()
       middleClick.current=null
       if(flagSweep.current)finishFlagSweep(false)
@@ -2695,16 +2757,56 @@ export function Editor() {
     drag.current.bounds=selectionBox(scopedRows,path)??undefined
     return true
   }
+  function scopedTargetsAt(pt: Point) {
+    const { hits, lockedTop } = selectStackAt(scopedRows, catalog, pt)
+    const targets: Path[] = []
+    const seen = new Set<string>()
+    for (const row of hits) {
+      const target = !isolation ? row.path.slice(0, (groupScope?.length ?? 0) + 1) : row.path
+      const key = target.join('.')
+      if (!seen.has(key)) {
+        seen.add(key)
+        targets.push(target)
+      }
+    }
+    return { targets, lockedTop }
+  }
+  function pointInSmallSelection(pt: Point) {
+    if (!singleObb) return false
+    const minScreen = Math.min(singleObb.stageRect.width * view.zoom, singleObb.stageRect.height * view.zoom)
+    if (minScreen >= 40) return false
+    const rad = (-singleObb.rotDeg * Math.PI) / 180
+    const dx = pt.x - singleObb.pivot.x
+    const dy = pt.y - singleObb.pivot.y
+    const lx = singleObb.pivot.x + dx * Math.cos(rad) - dy * Math.sin(rad)
+    const ly = singleObb.pivot.y + dx * Math.sin(rad) + dy * Math.cos(rad)
+    const padX = canvas ? (3 * canvas.world_width) / Math.max(1, canvas.width * view.zoom) : 0
+    const padY = canvas ? (3 * canvas.world_height) / Math.max(1, canvas.height * view.zoom) : 0
+    const [l, b, r, t] = singleObb.box
+    return lx >= l - padX && lx <= r + padX && ly >= b - padY && ly <= t + padY
+  }
   function enterGroup(e:React.MouseEvent<SVGSVGElement>){
-    if(tool!=='select'||e.altKey)return
+    if(tool!=='select'||e.altKey||selectionLocked)return
     const p=pointer(e)
-    const hit=p&&selectAt(scopedRows,catalog,p)
-    if(!hit||hit.length<2)return
-    const group=hit.slice(0,(groupScope?.length??0)+1)
-    chooseGroup(group)
+    if(!p)return
+    const { targets } = scopedTargetsAt(p)
+    const target = targets[0] ?? null
+    if(!target)return
+    const node = lookup(frame.current.layers, target)
+    if(!node)return
+    if(node.type==='group'){
+      chooseGroup(target)
+      return
+    }
+    if(!lockedPath(frame.current.layers, target)){
+      choose(target)
+      revealRow(target, false)
+      setSelectionLocked(true)
+    }
   }
   function pointerDown(e: React.PointerEvent<SVGSVGElement>) {
     endWheelRotation()
+    clearCanvasHover()
     if(e.button===0)e.currentTarget.focus({preventScroll:true})
     if(e.button===1){
       e.preventDefault()
@@ -2740,29 +2842,66 @@ export function Editor() {
       showBrush(brushPose(word,pt))
       return
     }
-    const hit=selectAt(scopedRows,catalog,pt)
-    const path=hit && !isolation ? hit.slice(0,(groupScope?.length??0)+1) : hit
+    const { targets } = scopedTargetsAt(pt)
+    const path = targets[0] ?? null
     if(tool==='sample'||tool==='select'&&e.altKey){
       altPress.current={screen:{x:e.clientX,y:e.clientY},point:pt,path:tool==='select'?path:null}
       e.currentTarget.setPointerCapture(e.pointerId)
       showLoupe(pt,e)
       return
     }
+    const curSel = selections(frame.current)
+    const canDragCurrent = curSel.length > 0 && curSel.some(p => !lockedPath(frame.current.layers, p))
+    if (selectionLocked && curSel.length > 0) {
+      if (canDragCurrent) {
+        drag.current = {
+          ...makeDrag(pt, curSel[0], frame.current),
+          screenFrom: { x: e.clientX, y: e.clientY },
+        }
+        e.currentTarget.setPointerCapture(e.pointerId)
+      }
+      return
+    }
     if(!path&&groupScope){setGroupScope(null);choose(null);return}
     if (e.shiftKey || e.ctrlKey || e.metaKey) {
-      if (path) choose(path,true)
-      else {
+      if (path) {
+        choose(path,true)
+        revealRow(path, false)
+      } else {
         setMarquee({from:pt,to:pt})
         e.currentTarget.setPointerCapture(e.pointerId)
       }
       return
     }
-    const selected = path && selections(frame.current).some(p => covers(p,path)) ? frame.current : choose(path)
-    if (path) {
-      drag.current = makeDrag(pt,path,selected)
+    const topIsSelected = !!path && curSel.some(p => covers(p, path))
+    const currentUnderCursor = !topIsSelected && canDragCurrent && (
+      targets.some(t => curSel.some(p => covers(p, t))) || pointInSmallSelection(pt)
+    )
+    if (topIsSelected && path) {
+      drag.current = {
+        ...makeDrag(pt, path, frame.current),
+        screenFrom: { x: e.clientX, y: e.clientY },
+      }
+      e.currentTarget.setPointerCapture(e.pointerId)
+    } else if (currentUnderCursor) {
+      drag.current = {
+        ...makeDrag(pt, curSel[0], frame.current),
+        screenFrom: { x: e.clientX, y: e.clientY },
+        pendingSwitch: path,
+      }
+      e.currentTarget.setPointerCapture(e.pointerId)
+    } else if (path) {
+      const selected = choose(path)
+      revealRow(path, false)
+      drag.current = {
+        ...makeDrag(pt, path, selected),
+        screenFrom: { x: e.clientX, y: e.clientY },
+      }
       e.currentTarget.setPointerCapture(e.pointerId)
     } else {
-      setMarquee({from:pt,to:pt})
+      const preserveMulti = curSel.length > 1
+      if (!preserveMulti) choose(null)
+      setMarquee({from:pt,to:pt,startScreen:{x:e.clientX,y:e.clientY},preserveMulti})
       e.currentTarget.setPointerCapture(e.pointerId)
     }
   }
@@ -2904,7 +3043,57 @@ export function Editor() {
     else if(loupe)setLoupe(null)
     const d = drag.current
     if (marquee && p) { setMarquee({...marquee,to:p}); return }
-    if (!d || !p) return
+    if (!d) {
+      if (p && tool === 'select' && !busy && !context && !liveGeometry && !seeReferenceOnly && !selectionLocked && !space.current) {
+        cancelAnimationFrame(hoverFrame.current)
+        const hoverPt = p
+        hoverFrame.current = requestAnimationFrame(() => {
+          if (drag.current || pan.current || space.current) return
+          const { targets, lockedTop } = scopedTargetsAt(hoverPt)
+          const top = targets[0] ?? null
+          if (top) {
+            const node = lookup(frame.current.layers, top)
+            if (!node) { setCanvasHover(null); return }
+            const key = top.join('.')
+            const isGroup = node.type === 'group'
+            const nextInfo: CanvasHoverInfo = {
+              path: top,
+              key,
+              name: label(node),
+              color: !isGroup && !node.is_mask ? colorHex(node.color) : null,
+              order: isGroup ? null : (node.z ?? 0) + 1,
+              stackCount: targets.length,
+              lockedOnly: false,
+              isGroup,
+            }
+            setCanvasHover(prev => (
+              prev && prev.key === nextInfo.key && prev.stackCount === nextInfo.stackCount && !prev.lockedOnly
+                ? prev
+                : nextInfo
+            ))
+          } else if (lockedTop) {
+            const key = lockedTop.path.join('.')
+            const nextInfo: CanvasHoverInfo = {
+              path: null,
+              key: 'locked:' + key,
+              name: label(lockedTop.node),
+              color: !lockedTop.node.is_mask ? colorHex(lockedTop.node.color) : null,
+              order: (lockedTop.node.z ?? 0) + 1,
+              stackCount: 0,
+              lockedOnly: true,
+              isGroup: false,
+            }
+            setCanvasHover(prev => (prev && prev.key === nextInfo.key && prev.lockedOnly ? prev : nextInfo))
+          } else {
+            setCanvasHover(prev => (prev ? null : prev))
+          }
+        })
+      } else if (canvasHover) {
+        clearCanvasHover()
+      }
+      return
+    }
+    if (!p) return
     const event={shiftKey:e.shiftKey,altKey:e.altKey,clientX:e.clientX,clientY:e.clientY}
     cancelAnimationFrame(paintFrame.current)
     paintFrame.current = requestAnimationFrame(() => moveLayers(d,p,event))
@@ -2913,6 +3102,7 @@ export function Editor() {
     event:{shiftKey:boolean;altKey:boolean;clientX:number;clientY:number}) {
     let dx = p.x - d.from.x,
       dy = p.y - d.from.y
+    if (!d.handle && !d.moved && d.screenFrom && Math.hypot(event.clientX - d.screenFrom.x, event.clientY - d.screenFrom.y) < 4) return
     if (grid && event.shiftKey && !d.handle) {
       dx = Math.round(dx / 4) * 4
       dy = Math.round(dy / 4) * 4
@@ -3003,20 +3193,34 @@ export function Editor() {
       altPress.current=null;setLoupe(null);return
     }
     refDrag.current=null
-    if (e.type === 'pointerup' && drag.current && at) moveLayers(drag.current,at,e)
+    if (e.type === 'pointerup' && drag.current && at) {
+      if (drag.current.moved || drag.current.handle) {
+        moveLayers(drag.current, at, e)
+      } else if (drag.current.pendingSwitch) {
+        const target = drag.current.pendingSwitch
+        choose(target)
+        revealRow(target, false)
+      }
+    }
     else if(drag.current?.moved){frame.current=drag.current.undo??drag.current.start;setModel(frame.current);drag.current=null}
     setLiveGeometry(false);setGuides({});setHint(null)
     pan.current=null
     if(e.type==='pointercancel')middleClick.current=null
     if (marquee) {
-      const {from,to}=marquee
-      const paths=scopedRows.filter(({box,locked})=>!locked && Math.min(from.x,to.x)<=box[0]
-        && Math.max(from.x,to.x)>=box[2] && Math.min(from.y,to.y)<=box[1]
-        && Math.max(from.y,to.y)>=box[3]).map(row=>row.path)
-      if (paths.length) {
-        const next={...frame.current,selected:paths.at(-1)!,extra:paths.slice(0,-1)}
-        frame.current=next
-        setModel(next)
+      const {from,to,startScreen,preserveMulti}=marquee
+      const movedMarquee = !startScreen || Math.hypot(e.clientX - startScreen.x, e.clientY - startScreen.y) >= 4
+      if (movedMarquee) {
+        const paths=scopedRows.filter(({box,locked})=>!locked && Math.min(from.x,to.x)<=box[0]
+          && Math.max(from.x,to.x)>=box[2] && Math.min(from.y,to.y)<=box[1]
+          && Math.max(from.y,to.y)>=box[3]).map(row=>row.path)
+        if (paths.length) {
+          const next={...frame.current,selected:paths.at(-1)!,extra:paths.slice(0,-1)}
+          frame.current=next
+          setModel(next)
+        }
+      } else if (preserveMulti && e.type === 'pointerup') {
+        const total = selections(frame.current).length
+        if (total > 1) notify(`多选保护：已保留 ${total} 个选中图层（按 Esc 取消多选）`)
       }
       setMarquee(null)
     }
@@ -3068,8 +3272,8 @@ export function Editor() {
       if(pickerSequence.current===seq)setContext({kind:pickOnly?'pick_only':'canvas',anchor,error:message(error)})
     }
   }
-  function revealRow(path:Path) {
-    pendingScroll.current=path
+  function revealRow(path:Path, focusRow = true) {
+    pendingScroll.current={ path, focus: focusRow }
     const ancestors=path.slice(1).map((_,i)=>path.slice(0,i+1).join('.'))
     setFold(previous=>new Set([...previous,...ancestors]))
     if(ancestors.length)setFilterClosed(previous=>new Set([...previous].filter(key=>!ancestors.includes(key))))
@@ -3079,14 +3283,17 @@ export function Editor() {
     closeContext();revealRow(path);choose(path)
   }
   useLayoutEffect(()=>{
-    const path=pendingScroll.current
-    if(!path||focusMode)return
+    const pending=pendingScroll.current
+    if(!pending||focusMode)return
+    const { path, focus: shouldFocus } = pending
     const root=layerTree.current,key=path.join('.')
     const row=root?.querySelector<HTMLElement>('[data-layer-path="'+key+'"]')
     if(row){
       pendingScroll.current=null
-      const destination=rename&&same(rename.path,path)?row.querySelector<HTMLInputElement>('input.ed-row-name'):row
-      destination?.focus({preventScroll:true})
+      if(shouldFocus){
+        const destination=rename&&same(rename.path,path)?row.querySelector<HTMLInputElement>('input.ed-row-name'):row
+        destination?.focus({preventScroll:true})
+      }
       row.scrollIntoView({block:'nearest',inline:'nearest'})
     } else if(root){
       const i=treeRows.findIndex(row=>row.key===key)
@@ -3109,6 +3316,7 @@ export function Editor() {
     return treeRows.map(row=>row.path)
   }
   function treeClick(event:React.MouseEvent,path:Path){
+    if(performance.now() - lastTreeDragEnd.current < 200) return
     if(event.shiftKey){
       const rows=visibleTreeRows(),from=rows.findIndex(p=>same(p,clickAnchor.current))
       const to=rows.findIndex(p=>same(p,path))
@@ -3135,7 +3343,7 @@ export function Editor() {
       setRename(null)
       return
     }
-    if (pendingScroll.current && same(pendingScroll.current, rename.path)) return
+    if (pendingScroll.current && same(pendingScroll.current.path, rename.path)) return
     const key = rename.path.join('.')
     const idx = treeRows.findIndex((row) => row.key === key)
     if (idx < 0 || idx < treeStart || idx >= treeEnd) {
@@ -3164,7 +3372,10 @@ export function Editor() {
   function toggleFilterPanel(){
     setTreeFilter(treeFilter===null?'':null);setFilterMode('all');setFilterColor(null);setFilterClosed(new Set())
   }
-  function clearDrop(){draggedPaths.current=[];setDropMark(null);setDraggingTree(false)}
+  function clearDrop(){
+    if(draggedPaths.current.length || draggingTree) lastTreeDragEnd.current = performance.now()
+    draggedPaths.current=[];setDropMark(null);setDraggingTree(false)
+  }
   function dropPosition(event:React.DragEvent,group:boolean):DropMode {
     const box=event.currentTarget.getBoundingClientRect()
     const fraction=(event.clientY-box.top)/Math.max(1,box.height)
@@ -3278,7 +3489,7 @@ export function Editor() {
               aria-expanded={group ? !closed : undefined}
               tabIndex={0}
               className={
-                'layer-row' + (group?' is-group':'') + (selected?' active':'') + (v.hidden?' is-hidden':'')
+                'layer-row' + (group?' is-group':'') + (selected?' active':'') + (v.hidden?' is-hidden':'') + (locked?' is-locked':'') + (!selected && canvasHover?.path && canvasHover.key === key ? ' is-canvas-hover' : '')
               }
               style={{ marginInlineStart: depth * 14 }}
               onClick={event=>treeClick(event,p)}
@@ -3672,6 +3883,12 @@ export function Editor() {
     fallback={id=>silhouette(catalog,id)}/>,[vectorPrefix,vectorIds,vectors,catalog])
   const insertJobs=jobs.filter(job=>job.kind==='mark' && !!(job.row.result?.layers) && job.row.status==='complete')
   const hoveredRows=hovered&&!liveGeometry ? rows.filter(row=>covers(hovered,row.path)) : []
+  const canvasHoveredRows=useMemo(() => {
+    const target = canvasHover?.path
+    if (!target || liveGeometry || hovered) return []
+    if (chosenPaths.some(p => covers(p, target))) return []
+    return scopedRows.filter(row => covers(target, row.path))
+  }, [canvasHover?.path, liveGeometry, hovered, chosenPaths, scopedRows])
   const flashRows=useMemo(()=>{
     if(page!=='06'||seeReferenceOnly||liveGeometry||!selectedKeys.size)return []
     return scopedRows.filter(row=>{
@@ -3688,7 +3905,8 @@ export function Editor() {
       return !row.node.is_mask&&alpha>0&&alpha<128 ? {...row,node:{...row.node,alpha:128}} : row
     })
   },[page,seeReferenceOnly,liveGeometry,selectedKeys,scopedRows])
-  const treeBody=useMemo(()=>tree(),[treeRows,treeStart,treeEnd,selectedKeys,catalog,rename,groupScope,busy,dropMark,sweeping])
+  const canvasHoverKey = canvasHover?.path ? canvasHover.key : ''
+  const treeBody=useMemo(()=>tree(),[treeRows,treeStart,treeEnd,selectedKeys,catalog,rename,groupScope,busy,dropMark,sweeping,canvasHoverKey])
   function shortcutLabel(key:string) {return bindings[key]||key}
   function viewToggle(label:string,path:string,on:boolean,action:()=>void,disabled=false,shortcut?:string) {
     return <button type="button" aria-label={label} aria-pressed={on} data-tooltip={shortcut?label+" · "+shortcutLabel(shortcut):label}
@@ -4033,6 +4251,30 @@ export function Editor() {
               {seeReferenceOnly ? '仅看底图' : !refShown ? '底图已隐藏' : difference ? '底图差异' : '底图 ' + refAlpha + '%'}
             </button>}
           </div>
+          {canvasHover && tool === 'select' && !liveGeometry && !context && !seeReferenceOnly && (
+            canvasHover.lockedOnly || canvasHover.stackCount > 1 || !canvasHover.path || !chosenPaths.some(p => covers(p, canvasHover.path!))
+          ) && (
+            <div
+              className={'ed-canvas-hover-pill' + (canvasHover.lockedOnly ? ' is-locked' : '')}
+              aria-hidden="true"
+            >
+              {canvasHover.lockedOnly ? (
+                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+                  <rect x="5" y="11" width="14" height="10" rx="2" />
+                  <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+                </svg>
+              ) : canvasHover.color ? (
+                <i className="ed-canvas-hover-swatch" style={{ background: canvasHover.color }} />
+              ) : null}
+              <span className="ed-canvas-hover-name">{canvasHover.name}</span>
+              {canvasHover.order !== null && <span className="dot-num ed-canvas-hover-meta">#{canvasHover.order}</span>}
+              {canvasHover.lockedOnly ? (
+                <span className="ed-canvas-hover-meta">已锁定 · 左侧栏解锁</span>
+              ) : canvasHover.stackCount > 1 ? (
+                <span className="ed-canvas-hover-meta">此处 {canvasHover.stackCount} 层 · 右键直选</span>
+              ) : null}
+            </div>
+          )}
           {canvas&&<div className="stage-corner tr ed-stage-scale">
             <span>{canvas.width} × {canvas.height}</span>
             <button type="button" ref={zoomButton} aria-label={'画布缩放 '+Math.round(view.zoom*100)+'%'}
@@ -4059,7 +4301,7 @@ export function Editor() {
               onDoubleClick={enterGroup}
               onAuxClick={event=>{if(event.button===1)event.preventDefault()}}
               shapeRendering="geometricPrecision"
-              onPointerLeave={()=>{if(!altPress.current)setLoupe(null);if(!stroke.current)showBrush(null)}}
+              onPointerLeave={()=>{clearCanvasHover();if(!altPress.current)setLoupe(null);if(!stroke.current)showBrush(null)}}
               data-tool={tool}
               style={{isolation:'isolate'}}
               onContextMenu={pickOnCanvas}
@@ -4116,6 +4358,10 @@ export function Editor() {
                 </mask></defs>
                 <rect {...worldArea} className="ed-layer-flash" mask={'url(#'+vectorPrefix+'-flash)'}/>
               </g>}
+              {!seeReferenceOnly&&canvasHoveredRows.length>0&&<g transform={worldTransform} pointerEvents="none">
+                <VectorHover rows={canvasHoveredRows} prefix={vectorPrefix} area={worldArea}
+                  className="ed-canvas-hover-outline" maskSuffix="-canvas-hover-mask"/>
+              </g>}
               {!seeReferenceOnly&&hoveredRows.length>0&&<g transform={worldTransform} pointerEvents="none">
                 <VectorHover rows={hoveredRows} prefix={vectorPrefix} area={worldArea}/>
               </g>}
@@ -4142,9 +4388,17 @@ export function Editor() {
                   strokeDasharray="4 3"
                   pointerEvents="none"
                 />
-                {selections(model).some(path=>!lockedPath(model.layers,path)) && <>
-                  {/* 4 full-length draggable edges (direct non-proportional scale; Ctrl+drag = skew) */}
-                  {[
+                {selections(model).some(path=>!lockedPath(model.layers,path)) && (() => {
+                  const minScreen = Math.min(rect.width * view.zoom, rect.height * view.zoom)
+                  const showEdgeHit = minScreen >= 18
+                  const showMidDots = minScreen >= 22
+                  const edgeStroke = Math.max(3, Math.min(9, minScreen * 0.16)) / view.zoom
+                  const handleR = (minScreen < 28 ? 3.2 : 4) / view.zoom
+                  const rotOffset = (minScreen < 28 ? 11 : 9) / view.zoom
+                  const rotR = (minScreen < 28 ? 5.5 : 7) / view.zoom
+                  return <>
+                  {/* 4 adaptive draggable edges (shrink on tiny shapes so body drag stays accessible) */}
+                  {showEdgeHit && [
                     { key:'top', x1:rect.x, y1:rect.y, x2:rect.x+rect.width, y2:rect.y, hx:0, hy:1 },
                     { key:'bottom', x1:rect.x, y1:rect.y+rect.height, x2:rect.x+rect.width, y2:rect.y+rect.height, hx:0, hy:-1 },
                     { key:'left', x1:rect.x, y1:rect.y, x2:rect.x, y2:rect.y+rect.height, hx:-1, hy:0 },
@@ -4154,7 +4408,7 @@ export function Editor() {
                       key={edge.key}
                       x1={edge.x1} y1={edge.y1} x2={edge.x2} y2={edge.y2}
                       stroke="transparent"
-                      strokeWidth={10 / view.zoom}
+                      strokeWidth={edgeStroke}
                       pointerEvents="stroke"
                       style={{ cursor: resizeCursor(edge.hx, edge.hy, activeRotDeg) }}
                       onPointerDown={event => handleDown(event, edge.hx, edge.hy)}
@@ -4164,20 +4418,20 @@ export function Editor() {
                   {[[-1,1],[1,1],[-1,-1],[1,-1]].map(([cxSign, cySign]) => (
                     <circle
                       key={'rot:'+cxSign+':'+cySign}
-                      cx={rect.x + (cxSign + 1) * rect.width / 2 + cxSign * 9 / view.zoom}
-                      cy={rect.y + (1 - cySign) * rect.height / 2 - cySign * 9 / view.zoom}
-                      r={7 / view.zoom}
+                      cx={rect.x + (cxSign + 1) * rect.width / 2 + cxSign * rotOffset}
+                      cy={rect.y + (1 - cySign) * rect.height / 2 - cySign * rotOffset}
+                      r={rotR}
                       fill="transparent"
                       style={{ cursor: 'grab' }}
                       aria-label="外角旋转"
                       onPointerDown={event => handleDown(event, 0, 0, true)}
                     />
                   ))}
-                  {[-1,0,1].flatMap(y=>[-1,0,1].filter(x=>x||y).map(x=>
+                  {[-1,0,1].flatMap(y=>[-1,0,1].filter(x=>(x||y) && (showMidDots || (x !== 0 && y !== 0))).map(x=>
                     <circle key={x+':'+y} className="ed-handle"
                       aria-label={'缩放手柄 '+x+','+y}
                       cx={rect.x+(x+1)*rect.width/2} cy={rect.y+(1-y)*rect.height/2}
-                      r={4/view.zoom}
+                      r={handleR}
                       style={{ cursor: resizeCursor(x, y, activeRotDeg) }}
                       onPointerDown={event=>handleDown(event,x,y)}/>))}
                   <line x1={rect.x+rect.width/2} x2={rect.x+rect.width/2}
@@ -4186,12 +4440,13 @@ export function Editor() {
                     aria-label="旋转手柄" className="ed-handle rotate"
                     style={{ cursor: 'grab' }}
                     onPointerDown={event=>handleDown(event,0,0,true)}/>
-                </>}
+                </>})()}
               </g>}
               {boxDrag && <rect {...boxDrag} className="ed-marquee" pointerEvents="none"/>}
             </svg>
           )}
-          {(groupScope||isolation)&&<div className="ed-scope-actions">
+          {(selectionLocked||groupScope||isolation)&&<div className="ed-scope-actions">
+            {selectionLocked&&<Button active onClick={()=>setSelectionLocked(false)} data-tooltip="按 Esc 或点击此处解除画布选区锁定">选区已锁定 · 解锁</Button>}
             {groupScope&&<Button onClick={()=>{setGroupScope(null);setIsolation(null);choose(null)}}>退出编组</Button>}
             {isolation&&<Button onClick={()=>setIsolation(null)}>退出隔离</Button>}
           </div>}
@@ -4364,6 +4619,7 @@ export function Editor() {
             {viewToggle('网格吸附','M4 4h16v16H4zM4 12h16M12 4v16',grid,()=>setGrid(!grid),false,'开启后先拖图层，再按 Shift')}
             {viewToggle('对称中轴','M12 2v20M9 6l-6 6 6 6m6-12 6 6-6 6',sym,()=>setSym(!sym))}
             {viewToggle(hideHandles?'显示选框手柄':'隐藏选框手柄',hideHandles?'M3 3l18 18M9 4H5a1 1 0 0 0-1 1v4m11-5h4a1 1 0 0 1 1 1v4m0 6v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4':'M4 9V5a1 1 0 0 1 1-1h4m6 0h4a1 1 0 0 1 1 1v4m0 6v4a1 1 0 0 1-1 1h-4m-6 0H5a1 1 0 0 1-1-1v-4',hideHandles,()=>setHideHandles(v=>!v),false,'精修小图时隐藏红框与控制点，方向键和属性面板仍可微调')}
+            {viewToggle(selectionLocked?'解锁当前选区':'锁定当前选区',selectionLocked?'M6 10h12v11H6zM8 10V7a4 4 0 0 1 8 0v3':'M6 10h12v11H6zM8 10V7a4 4 0 0 1 7-3',selectionLocked,()=>setSelectionLocked(v=>!v),!chosenPaths.length&&!selectionLocked,'开启后画布点击不再切换其他图层，专注精修当前层（Esc 解锁）')}
             {viewToggle('底图置顶半透明','M4 9h16v11H4zM12 2v9m-4-5 4-4 4 4',refTop&&refShown,()=>{setRefTop(!(refTop&&refShown));setReferenceVisible(true)},!refPic)}
             {viewToggle('透视原图 (按住 \\ 瞬切)','M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Zm10-3a3 3 0 1 0 0 6 3 3 0 0 0 0-6Z',stickyPeek,()=>setStickyPeek(!stickyPeek),!refPic)}
             {viewToggle('差异查错 (Difference)','M13 5a8 8 0 1 0 0 14M11 5a8 8 0 1 1 0 14m1-14v14',difference&&refShown,()=>{setDifference(!(difference&&refShown));setReferenceVisible(true)},!refPic)}

@@ -335,6 +335,7 @@ pub fn run() {
                     bridge::working_copy_editor, bridge::clear_working_copy_editor,
                     bridge::launch_working_copy, bridge::set_pgs_root,
                     bridge::data_location, bridge::choose_data_location, bridge::migrate_data_location, bridge::reset_data_location,
+                    bridge::host_environment_paths,
                     native_upgrade::available, native_upgrade::launch_versioned_upgrade,
                     runtime_repair::check_startup_repair, runtime_repair::repair_runtime, runtime_repair::open_recovery_release,
                     runtime_repair::ai_models_status, runtime_repair::install_ai_models
@@ -350,6 +351,7 @@ pub fn run() {
                     bridge::working_copy_editor, bridge::clear_working_copy_editor,
                     bridge::launch_working_copy, bridge::set_pgs_root,
                     bridge::data_location, bridge::choose_data_location, bridge::migrate_data_location, bridge::reset_data_location,
+                    bridge::host_environment_paths,
                     bridge::smoke_context, bridge::smoke_artifact, bridge::smoke_complete
                 ]
             }

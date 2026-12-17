@@ -75,6 +75,21 @@ namespace Formloom.Portable
             try
             {
                 BundleRoot = Directory.GetParent(Application.StartupPath).FullName;
+                if (!String.Equals(Environment.GetEnvironmentVariable("FORMLOOM_ALLOW_TEMP_BUNDLE"), "1", StringComparison.Ordinal)
+                    && Installer.IsTemporaryArchivePath(
+                        BundleRoot,
+                        Path.GetTempPath(),
+                        Environment.GetEnvironmentVariable("TEMP"),
+                        Environment.GetEnvironmentVariable("TMP"),
+                        Path.Combine(LocalData, "Temp")))
+                {
+                    MessageBox.Show(
+                        "检测到织形正从系统临时目录或压缩包预览窗口运行。\n\n请先关闭此窗口，将整个安装包完整解压到普通文件夹（例如 D:\\Formloom），再双击里面的 Formloom.exe 打开。",
+                        "织形 · 请先解压后再运行",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Warning);
+                    return 0;
+                }
                 string id = Fingerprint(BundleRoot);
                 DataRoot();
                 if (args.Length == 1)

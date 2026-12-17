@@ -241,12 +241,12 @@ export function VectorLayers({rows,shapes,prefix,scope,area,registered,stationar
     {composite(portrait,'portrait')}
   </g>)
 }
-export function VectorHover({rows,prefix,area}:{rows:DrawRow[];prefix:string;area:WorldBox}) {
+export function VectorHover({rows,prefix,area,className='ed-hover-outline',maskSuffix='-hover-mask'}:{rows:DrawRow[];prefix:string;area:WorldBox;className?:string;maskSuffix?:string}) {
   if(!rows.length)return null
-  const id=prefix+'-hover-mask'
+  const id=prefix+maskSuffix
   const silhouette=(row:DrawRow,outline=false)=><use key={row.path.join('.')} href={'#'+prefix+'-path-'+row.node.type}
     transform={row.pose.toString()} fill={outline?'none':'black'}
-    className={outline?'ed-hover-outline':undefined} vectorEffect={outline?'non-scaling-stroke':undefined}/>
+    className={outline?className:undefined} vectorEffect={outline?'non-scaling-stroke':undefined}/>
   return <>
     <defs><mask id={id} maskUnits="userSpaceOnUse" {...area} style={{maskType:'luminance'}}>
       <rect {...area} fill="white"/>{rows.map(row=>silhouette(row))}
@@ -379,7 +379,7 @@ const shortcuts = [
     ['旋转 1° / 15°','Q / E','Shift+Q / Shift+E'],['滚轮旋转 1° / 15°','Alt+滚轮','Alt+Shift+滚轮'],
     ['按 15° 旋转','Shift+拖外角手柄'],['斜切','Ctrl+拖边侧手柄'],
     ['网格吸附（开启后）','先拖图层，再按 Shift']]},
-  {title:'图层与编组', rows:[['移至顶层',keys.top],['上移一层',keys.up],['下移一层',keys.down],['移至底层',keys.bottom],
+  {title:'图层与编组', rows:[['重叠图层直选','右键 / Alt+右键'],['锁定当前层精修','双击单层 / 底栏锁'],['解锁 / 取消选择','Esc'],['移至顶层',keys.top],['上移一层',keys.up],['下移一层',keys.down],['移至底层',keys.bottom],
     ['编组',keys.group],['解组',keys.ungroup],['隐藏 / 显示',keys.hidden],['锁定 / 解锁',keys.lock],
     ['全选同级',keys.all],['进入编组',keys.enter],['选回父编组',keys.parent],['切换同级图层','Tab / Shift+Tab'],
     ['列表范围选层','Shift+点击'],['画布切换多选','Shift/Ctrl+点击'],['全部折叠',keys.collapse],['重命名',keys.rename]]},

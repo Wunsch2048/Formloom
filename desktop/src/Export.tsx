@@ -1,5 +1,5 @@
 import { Choice, Info, SelectMenu } from './controls'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { api, bytes, blobUrl, openExportFolder, readExportBundle, saveFile, selectDeliveryDestination } from './api'
 import { persist, recall, useApp } from './store'
@@ -217,8 +217,55 @@ function manifestTime(row: Data) {
   return Number.isFinite(date.getTime()) ? date : null
 }
 
-type WriteOptions = { accounts: { account: string; profile: string; label?: string }[]; message?: string; close_game?: boolean }
+type WriteAccount = {
+  account: string
+  profile: string
+  label?: string
+  group_count?: number
+  last_modified?: number | null
+}
+type WriteOptions = { accounts: WriteAccount[]; message?: string; close_game?: boolean; game_running?: boolean }
 type WrittenGroup = { name: string; layers: number; slot: string; status: 'written' | 'existing' | 'failed'; archived: boolean; error?: string }
+
+const shortClock = new Intl.DateTimeFormat('zh-CN', {
+  month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+})
+function formatAccountHint(row: WriteAccount) {
+  const parts: string[] = []
+  if (typeof row.group_count === 'number') parts.push(`${row.group_count} 组`)
+  if (typeof row.last_modified === 'number' && Number.isFinite(row.last_modified)) {
+    const dt = new Date(row.last_modified * 1000)
+    if (Number.isFinite(dt.getTime())) parts.push(`最近 ${shortClock.format(dt)}`)
+  }
+  return parts.join(' · ')
+}
+
+const targetSectionLabels: Record<string, string> = {
+  Left: '左车身', Right: '右车身', Front: '前脸', Back: '车尾', Top: '顶面',
+  Glass_Left: '左车窗', Glass_Right: '右车窗', Glass_Front: '前风挡', Glass_Back: '后风挡', Glass_Top: '车顶窗',
+}
+const surfaceCapacityLimits: Record<string, { label: string; limit: number; faceKey?: Side }> = {
+  Left: { label: '左车身', limit: 3000, faceKey: 'left' },
+  Right: { label: '右车身', limit: 3000, faceKey: 'right' },
+  Front: { label: '前脸', limit: 1000, faceKey: 'front' },
+  Back: { label: '车尾', limit: 1000, faceKey: 'rear' },
+  Top: { label: '顶面', limit: 3000, faceKey: 'top_rear' },
+  Glass_Left: { label: '左车窗', limit: 1000 },
+  Glass_Right: { label: '右车窗', limit: 1000 },
+  Glass_Front: { label: '前风挡', limit: 1000 },
+  Glass_Back: { label: '后风挡', limit: 1000 },
+  Glass_Top: { label: '车顶窗', limit: 1000 },
+}
+const sideToSection: Record<Side, string> = {
+  left: 'Left', right: 'Right', front: 'Front', rear: 'Back', top_rear: 'Top',
+}
+function cardTargetSurface(card: Card): string | null {
+  if (typeof card.meta?.section === 'string' && surfaceCapacityLimits[card.meta.section]) {
+    return card.meta.section
+  }
+  if (card.side && card.kind === 'face') return sideToSection[card.side] ?? null
+  return null
+}
 
 export function Delivery() {
   const { project, settings, items, removedItems, page, setProject, notify, go, mutateProject, removeItem } = useApp()
@@ -256,6 +303,7 @@ export function Delivery() {
   const [lastWrite, setLastWrite] = useState<{
     context: string; groups: WrittenGroup[]; time: string; summary: string
     detail: string; tone: 'ok' | 'warn'; dismissed?: boolean
+    merged?: boolean; hasSplit?: boolean; hasAppearance?: boolean; targets?: string[]
   }>()
   const [duplicateWriteAlert, setDuplicateWriteAlert] = useState<WrittenGroup[] | null>(null)
   const duplicateWriteAlertRef = useRef<HTMLDivElement>(null)
@@ -274,22 +322,49 @@ export function Delivery() {
     setApprovedPair('')
     setError('')
   }, [context])
-  useEffect(() => {
-    if (page !== '05') return
-    let live = true
-    setCheckingAccounts(true)
-    setApprovedPair('')
-    void Promise.all([
-      api<WriteOptions>('/vinyl-library/write-options'),
-      api('/vehicles/player-garage'),
-    ]).then(([value, garage]) => {
-      if (!live) return
+  const writeOptSeq = useRef(0)
+  const refreshWriteOptions = useCallback(async (silent = false) => {
+    const seq = ++writeOptSeq.current
+    if (!silent) {
+      setCheckingAccounts(true)
+      setApprovedPair('')
+    }
+    try {
+      const [value, garage] = await Promise.all([
+        api<WriteOptions>('/vinyl-library/write-options'),
+        api('/vehicles/player-garage'),
+      ])
+      if (seq !== writeOptSeq.current) return
       setGarageAccount(garage.selected || '')
       setOptions(value)
-    }).catch(error => { if (live) setOptions({ accounts: [], message: msg(error) }) })
-      .finally(() => { if (live) setCheckingAccounts(false) })
-    return () => { live = false }
-  }, [page])
+    } catch (err) {
+      if (seq !== writeOptSeq.current) return
+      if (!silent) setOptions({ accounts: [], message: msg(err) })
+    } finally {
+      if (seq === writeOptSeq.current && !silent) setCheckingAccounts(false)
+    }
+  }, [])
+  useEffect(() => {
+    if (page !== '05') return
+    void refreshWriteOptions(false)
+    const onFocus = () => {
+      if (!document.hidden) void refreshWriteOptions(true)
+    }
+    window.addEventListener('focus', onFocus)
+    document.addEventListener('visibilitychange', onFocus)
+    return () => {
+      writeOptSeq.current += 1
+      window.removeEventListener('focus', onFocus)
+      document.removeEventListener('visibilitychange', onFocus)
+    }
+  }, [page, refreshWriteOptions])
+  useEffect(() => {
+    if (page !== '05' || !options?.close_game) return
+    const timer = window.setInterval(() => {
+      if (!document.hidden && !working.current) void refreshWriteOptions(true)
+    }, 6000)
+    return () => window.clearInterval(timer)
+  }, [page, options?.close_game, refreshWriteOptions])
 
   useEffect(() => {
     if (page !== '05') return
@@ -399,6 +474,41 @@ export function Delivery() {
   const selected = cards.filter((c) => !excluded.has(c.id) && !c.blocked),
     layers = selected.reduce((a, c) => a + c.layers, 0),
     tooMany = merge && layers > settings.safeLimit
+  const surfaceOverLimitWarnings = useMemo(() => {
+    if (!project?.vehicle?.ordinal || selected.length === 0) return []
+    const buckets = new Map<string, { cards: Card[]; layers: number; includesFaceMarks: boolean }>()
+    for (const card of selected) {
+      if (card.project && card.project !== project.id) continue
+      const target = cardTargetSurface(card)
+      if (!target) continue
+      const entry = buckets.get(target) ?? { cards: [], layers: 0, includesFaceMarks: false }
+      entry.cards.push(card)
+      entry.layers += card.layers
+      if (card.faceExport) entry.includesFaceMarks = true
+      buckets.set(target, entry)
+    }
+    const warnings: { target: string; label: string; count: number; total: number; limit: number }[] = []
+    for (const [target, bucket] of buckets.entries()) {
+      const spec = surfaceCapacityLimits[target]
+      if (!spec) continue
+      const faceState = spec.faceKey ? project.faces?.[spec.faceKey] : undefined
+      const manual = Number(faceState?.occupied_layers || 0)
+      const marks = bucket.includesFaceMarks
+        ? 0
+        : (faceState?.marks || []).reduce((sum: number, m: Data) => sum + Number(m.layers || 0), 0)
+      const total = bucket.layers + manual + marks
+      if (bucket.cards.length >= 2 && total > spec.limit) {
+        warnings.push({
+          target,
+          label: spec.label,
+          count: bucket.cards.length,
+          total,
+          limit: spec.limit,
+        })
+      }
+    }
+    return warnings
+  }, [project, selected])
   const autoCardNames = useMemo(() => {
     const out: Record<string, string> = {}
     const used = new Set<string>()
@@ -588,12 +698,21 @@ export function Delivery() {
     const existing = existingGroups.length
     const summaryText = [added ? `已写入游戏 ${added} 组` : '', existing ? `${existing} 组已存在（未重复写入）` : '', failed ? `${failed} 组未写入` : ''].filter(Boolean).join('，')
     notify(summaryText || '写入完成')
+    const writeTargets = [...new Set(
+      selected.map(cardTargetSurface)
+        .filter((s): s is string => Boolean(s))
+        .map((s) => targetSectionLabels[s] ?? s),
+    )]
     setLastWrite({
       context, groups: result.groups,
       time: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
       summary: (target?.label || target?.profile || '') + '　' + (summaryText || '写入完成'),
       detail: result.groups.map(g => `${g.name} (${g.layers} 层)`).slice(0, 4).join('、'),
       tone: failed > 0 || (existing > 0 && added === 0) ? 'warn' : 'ok',
+      merged: merge,
+      hasSplit: selected.some(card => Boolean(card.meta?.splitId)),
+      hasAppearance: Boolean(project?.vehicle?.appearance),
+      targets: writeTargets,
     })
     if (existingGroups.length > 0) {
       setDuplicateWriteAlert(existingGroups)
@@ -644,7 +763,11 @@ export function Delivery() {
               <span className="section-meta">{writeReceipt.time}{writeReceipt.detail ? '，' + writeReceipt.detail : ''}</span>
               {writeReceipt.tone === 'ok' && project?.vehicle?.ordinal && (
                 <span className="section-meta">
-                  3D 车壳图组在游戏内对应车面加载后保持 (0, 0) 即可自动对齐；如需自由旋转，可在游戏内解组并重新成组以居中锚点。
+                  {writeReceipt.merged
+                    ? '已合并为单组（未套用原厂分面坐标），请在游戏内按对应车面手动调整位置与比例。'
+                    : writeReceipt.hasSplit || writeReceipt.hasAppearance
+                      ? `已按目标部位写入${writeReceipt.targets?.length ? `（${writeReceipt.targets.join('、')}）` : ''}；车壳裁切包为离线图集坐标，请在游戏内对应车面加载后按车身轮廓微调位置与缩放。`
+                      : `请在游戏内对应车面${writeReceipt.targets?.length ? `（${writeReceipt.targets.join('、')}）` : ''}加载图组，按需微调位置、缩放或解组重设锚点。`}
                 </span>
               )}
             </div>
@@ -769,13 +892,30 @@ export function Delivery() {
                   onChange={setMerge}
                 />
               </div>
-              {merge && (
-                <span
-                  className={'section-meta ' + (tooMany ? 'fl-ed-danger' : '')}
-                >
-                  {layers} / {settings.safeLimit} 层
-                </span>
-              )}
+              {merge && (() => {
+                const ratio = settings.safeLimit > 0 ? layers / settings.safeLimit : 0
+                const pct = Math.min(100, Math.round(ratio * 100))
+                const stateCls = tooMany ? ' is-over' : ratio >= 0.85 ? ' is-warn' : ''
+                return (
+                  <div className="fl-budget-meter-wrap">
+                    <div className="fl-budget-meter-head">
+                      <span className={'section-meta ' + (tooMany ? 'fl-ed-danger' : ratio >= 0.85 ? 'fl-warn' : '')}>
+                        {layers} / {settings.safeLimit} 层
+                        {tooMany ? `（超出 ${layers - settings.safeLimit} 层）` : ratio >= 0.85 ? '（接近上限）' : ''}
+                      </span>
+                      <span className="section-meta dot-num">{pct}%</span>
+                    </div>
+                    <div className={'fl-budget-meter' + stateCls} role="progressbar" aria-valuenow={layers} aria-valuemin={0} aria-valuemax={settings.safeLimit}>
+                      <span className="fl-budget-meter-fill" style={{ width: `${pct}%` }} />
+                    </div>
+                    {tooMany && (
+                      <span className="section-meta fl-ed-danger" role="alert">
+                        合并后超出单组上限，请取消部分勾选项或关闭「合并为单组导入」。
+                      </span>
+                    )}
+                  </div>
+                )
+              })()}
         </div>
         <div className="ctrl-card">
           <div className="fl-exp-name-head">
@@ -860,12 +1000,27 @@ export function Delivery() {
           <div className="ctrl-card">
             <span className="ctrl-label">写入游戏账号</span>
             {options.accounts.length === 1 && target
-              ? <strong className="fl-ed-wrap">{target.label || target.profile}</strong>
-              : <SelectMenu aria-label="游戏账号" disabled={busy || checkingAccounts}
-                  value={accountUnavailable ? '' : account} onValueChange={chooseAccount}>
-                  <Choice value="" disabled>{accountUnavailable ? '上次账号不可用，请选择' : '请选择游戏账号'}</Choice>
-                  {options.accounts.map(row => <Choice key={row.account} value={row.account}>{row.label || row.profile}</Choice>)}
-                </SelectMenu>}
+              ? <>
+                  <strong className="fl-ed-wrap">{target.label || target.profile}</strong>
+                  {formatAccountHint(target) && (
+                    <span className="section-meta">{formatAccountHint(target)}</span>
+                  )}
+                </>
+              : <>
+                  <SelectMenu aria-label="游戏账号" disabled={busy || checkingAccounts}
+                    value={accountUnavailable ? '' : account} onValueChange={chooseAccount}>
+                    <Choice value="" disabled>{accountUnavailable ? '上次账号不可用，请选择' : '请选择游戏账号'}</Choice>
+                    {options.accounts.map(row => {
+                      const hint = formatAccountHint(row)
+                      return (
+                        <Choice key={row.account} value={row.account}>
+                          {(row.label || row.profile) + (hint ? `（${hint}）` : '')}
+                        </Choice>
+                      )
+                    })}
+                  </SelectMenu>
+                  <span className="section-meta">检测到多个游戏存档，请按图组数与活跃时间核对主账号。</span>
+                </>}
             {pair && <label className="fl-inline">
               <input type="checkbox" disabled={busy || checkingAccounts}
                 checked={approvedPair === pair} onChange={e => setApprovedPair(e.target.checked ? pair : '')} />
@@ -873,15 +1028,34 @@ export function Delivery() {
             </label>}
           </div>
         )}
+        {surfaceOverLimitWarnings.length > 0 && (
+          <div className="ctrl-card fl-exp-game-alert" role="status">
+            {surfaceOverLimitWarnings.map((w) => (
+              <span key={w.target} className="fl-warn">
+                「{w.label}」当前已勾选 {w.count} 组（含手填与车标共 {w.total} 层，超出单面 {w.limit} 层上限）。可分开写入贴图库备选，但无法全部同时贴在{w.label}，请按需取消部分勾选项。
+              </span>
+            ))}
+          </div>
+        )}
         {options?.message && (
-          <div className="ctrl-card" role="status">
-            <span className="section-meta">{options.message}</span>
-            {!options.close_game && <button type="button" className="btn-secondary" onClick={() => go('settings')}>打开设置</button>}
+          <div className={'ctrl-card' + (options.close_game ? ' fl-exp-game-alert' : '')} role="status">
+            <span className={options.close_game ? 'fl-warn' : 'section-meta'}>
+              {options.game_running
+                ? '检测到《极限竞速：地平线 6》正在运行，写入存档前请先完全退出游戏（退出后会自动变为可写）。'
+                : options.message}
+            </span>
+            <div className="fl-inline">
+              {options.close_game
+                ? <button type="button" className="btn-secondary btn-compact" disabled={busy || checkingAccounts} onClick={() => void refreshWriteOptions(false)}>重新检测</button>
+                : <button type="button" className="btn-secondary" onClick={() => go('settings')}>打开设置</button>}
+            </div>
           </div>
         )}
         {!!written.length && (
           <div className="ctrl-card" role="status">
-            <strong className="ctrl-label">上次写入</strong>
+            <strong className="ctrl-label">
+              上次写入{target ? ` · ${target.label || target.profile}` : ''}
+            </strong>
             <ul className="fl-exp-history-list">
               {written.map((group, index) => <li key={group.slot + '/' + index}>
                 <strong>{group.name}，{group.layers} 层</strong>
@@ -890,6 +1064,11 @@ export function Delivery() {
                   : `${group.error}${group.archived ? '，已备份' : ''}`}</span>
               </li>)}
             </ul>
+            {written.some(g => g.status !== 'failed') && (
+              <span className="section-meta fl-exp-guide-hint">
+                启动或重启《极限竞速：地平线 6》→ 涂装与贴花 → 我的图层组，按上方名称即可找到。
+              </span>
+            )}
           </div>
         )}
         <div className="ctrl-card">
@@ -929,14 +1108,14 @@ export function Delivery() {
           <button
             type="button"
             className="btn-primary rb-glare-hover"
-            disabled={!writeEnabled || !target || checkingAccounts || Boolean(pair && approvedPair !== pair)}
+            disabled={!writeEnabled || !target || checkingAccounts || Boolean(options?.close_game) || Boolean(pair && approvedPair !== pair)}
             onClick={(e) => {
               triggerClickSpark(e)
               writeNow()
             }}
           >
             <span className="rec-dot" />
-            {busy ? '正在核验交付' : '直接写入游戏'}
+            {busy ? '正在核验交付' : options?.game_running ? '请先退出游戏' : '直接写入游戏'}
           </button>
           <div className="fl-exp-file-row">
             <SelectMenu aria-label="导出文件格式" value={exportFormat} disabled={busy} onValueChange={setExportFormat}>

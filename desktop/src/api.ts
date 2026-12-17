@@ -163,6 +163,19 @@ export type DataLocation = {
 export function dataLocation() {
   return invoke<DataLocation>('data_location')
 }
+export type HostEnvironmentPaths = {
+  program_dir: string
+  program_in_temp: boolean
+  program_disk_free_bytes: number | null
+  data_dir: string | null
+  data_source: string | null
+  data_error: string | null
+  data_disk_free_bytes: number | null
+  whitelist_text: string
+}
+export function hostEnvironmentPaths() {
+  return invoke<HostEnvironmentPaths>('host_environment_paths')
+}
 export function chooseDataLocation() {
   return invoke<string | null>('choose_data_location')
 }

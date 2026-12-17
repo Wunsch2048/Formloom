@@ -41,10 +41,11 @@ export async function refreshSplitDelivery(pid: string, side: Side, split: strin
     ? read : api(route+'/readback',{jobs:{[section]:jobs[section]}})))
   for (const [i,[section,data]] of sections.entries()) {
     const glass=section.startsWith('Glass_')
+    const sharedTop=section==='Top' && (side==='left' || side==='right')
     addItem({
       id:pid+'-'+split+'-'+section,
       project:pid, side, kind:glass ? 'glass' : 'face',
-      label:sideNames[side]+(glass ? ' · 车窗延伸' : ' · 车漆裁切'),
+      label:sideNames[side]+(glass ? ' · 车窗延伸' : sharedTop ? ' · 共享顶部' : ' · 车漆裁切'),
       layers:data.layers, source:{kind:'portrait_job',job:jobs[section]},
       preview:route+'/readbacks/'+partials[i].id+'/preview.png',
       download:exported.download_url, meta:{splitId:split,jobs,section,manifest:exported},

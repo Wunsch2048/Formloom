@@ -183,7 +183,18 @@ export function shiftWorld(
   node.x += i.a * dx + i.c * dy
   node.y += i.b * dx + i.d * dy
 }
-type HitRow = { node: Layer; path: Path; pose: DOMMatrix; box: Box; locked: boolean }
+export type HitRow = { node: Layer; path: Path; pose: DOMMatrix; box: Box; locked: boolean }
+const hitMaskCache = new Map<string, Uint8Array>()
+function hitMaskBits(encoded: string): Uint8Array {
+  let decoded = hitMaskCache.get(encoded)
+  if (!decoded) {
+    const raw = atob(encoded)
+    decoded = new Uint8Array(raw.length)
+    for (let i = 0; i < raw.length; i++) decoded[i] = raw.charCodeAt(i)
+    hitMaskCache.set(encoded, decoded)
+  }
+  return decoded
+}
 export function flatten(layers: Layer[], catalog: HitMap): HitRow[] {
   const rows: HitRow[] = []
   function walk(nodes: Layer[], prefix: Path, parent: DOMMatrix, ancestorLocked: boolean) {
@@ -222,32 +233,58 @@ export function flatten(layers: Layer[], catalog: HitMap): HitRow[] {
   walk(layers, [], new DOMMatrix(), false)
   return rows
 }
+export function hitTestRow(row: HitRow, catalog: HitMap, point: Point): boolean {
+  const { node, box, pose } = row
+  if (
+    point.x < box[0] ||
+    point.y < box[1] ||
+    point.x > box[2] ||
+    point.y > box[3]
+  )
+    return false
+  const entry = catalog[node.type]
+  if (!entry) return true
+  const [l, b, r, t, bits] = entry
+  const p = pose.inverse().transformPoint(point)
+  if (!Number.isFinite(p.x) || p.x < l || p.x > r || p.y < b || p.y > t)
+    return false
+  const x = Math.round((31 * (p.x - l)) / (r - l || 1))
+  const y = Math.round((31 * (p.y - b)) / (t - b || 1))
+  const mask = hitMaskBits(bits)
+  return Boolean(mask[y * 4 + (x >> 3)] & (128 >> (x % 8)))
+}
+export type StackHitResult = {
+  hits: HitRow[]
+  lockedTop: HitRow | null
+}
+export function selectStackAt(
+  rows: HitRow[],
+  catalog: HitMap,
+  point: Point,
+): StackHitResult {
+  const normal: HitRow[] = []
+  const faint: HitRow[] = []
+  let lockedTop: HitRow | null = null
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i]
+    const alpha = row.node.alpha ?? 255
+    if (alpha === 0 && !row.node.is_mask) continue
+    if (!hitTestRow(row, catalog, point)) continue
+    if (row.locked) {
+      if (!lockedTop) lockedTop = row
+      continue
+    }
+    if (!row.node.is_mask && alpha < 28) faint.push(row)
+    else normal.push(row)
+  }
+  return { hits: [...normal, ...faint], lockedTop }
+}
 export function selectAt(
   rows: HitRow[],
   catalog: HitMap,
   point: Point,
 ): Path | null {
-  for (let i = rows.length - 1; i >= 0; i--) {
-    const { node, box, path, pose, locked } = rows[i]
-    if (
-      locked || (node.alpha === 0 && !node.is_mask) ||
-      point.x < box[0] ||
-      point.y < box[1] ||
-      point.x > box[2] ||
-      point.y > box[3]
-    )
-      continue
-    const entry = catalog[node.type]
-    if (!entry) return path
-    const [l, b, r, t, bits] = entry,
-      p = pose.inverse().transformPoint(point)
-    if (!Number.isFinite(p.x) || p.x < l || p.x > r || p.y < b || p.y > t)
-      continue
-    const x = Math.round((31 * (p.x - l)) / (r - l || 1)),
-      y = Math.round((31 * (p.y - b)) / (t - b || 1))
-    if (atob(bits).charCodeAt(y * 4 + (x >> 3)) & (128 >> x % 8)) return path
-  }
-  return null
+  return selectStackAt(rows, catalog, point).hits[0]?.path ?? null
 }
 export function selectionBox(rows: HitRow[], path: Path | null): Box | null {
   if (!path?.length) return null

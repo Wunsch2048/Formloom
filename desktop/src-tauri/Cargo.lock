@@ -920,7 +920,7 @@ dependencies = [
 
 [[package]]
 name = "formloom"
-version = "1.12.4"
+version = "1.12.5"
 dependencies = [
  "base64 0.22.1",
  "chrono",

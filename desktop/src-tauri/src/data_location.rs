@@ -3,6 +3,45 @@ use std::{fs, path::{Path, PathBuf}, process::Command};
 use std::os::windows::process::CommandExt;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetDiskFreeSpaceExW(
+        directory: *const u16,
+        free_bytes_available: *mut u64,
+        total_bytes: *mut u64,
+        total_free_bytes: *mut u64,
+    ) -> i32;
+}
+
+/// Query free bytes available to the caller on the volume hosting `path` (or its deepest existing ancestor).
+pub fn disk_free_bytes(path: &Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let mut cursor = Some(path);
+        while let Some(dir) = cursor {
+            if dir.exists() {
+                let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+                let mut avail: u64 = 0;
+                let mut total: u64 = 0;
+                let mut free: u64 = 0;
+                let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) };
+                if ok != 0 {
+                    return Some(avail);
+                }
+            }
+            cursor = dir.parent();
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 #[derive(Serialize)]
 pub struct Location {
     pub path: PathBuf,
@@ -182,6 +221,14 @@ pub fn run(action: &str, source: &Path, target: &Path) -> Result<serde_json::Val
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disk_free_bytes_resolves_nonexistent_child() {
+        let temp = tempfile::tempdir().unwrap();
+        let nested = temp.path().join("does-not-exist").join("deep");
+        let free = disk_free_bytes(&nested);
+        assert!(free.is_some_and(|n| n > 0), "expected positive free bytes on temp drive, got {free:?}");
+    }
 
     #[test]
     fn reset_rejects_redirects() {

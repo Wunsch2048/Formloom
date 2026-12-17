@@ -381,6 +381,69 @@ pub async fn open_data_folder() -> Result<(), String> {
     }).await.map_err(|_| "打开数据目录中断")?
 }
 
+#[derive(Serialize)]
+pub struct HostEnvironmentPaths {
+    pub program_dir: String,
+    pub program_in_temp: bool,
+    pub program_disk_free_bytes: Option<u64>,
+    pub data_dir: Option<String>,
+    pub data_source: Option<String>,
+    pub data_error: Option<String>,
+    pub data_disk_free_bytes: Option<u64>,
+    pub whitelist_text: String,
+}
+
+#[tauri::command]
+pub fn host_environment_paths() -> HostEnvironmentPaths {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    let program_path = crate::process::service_directory()
+        .ok()
+        .and_then(|s| s.parent().map(|d| d.to_path_buf()))
+        .or(exe_dir)
+        .unwrap_or_default();
+    let program_dir = if program_path.as_os_str().is_empty() {
+        String::new()
+    } else {
+        crate::process::display_windows_path(&program_path)
+    };
+    #[cfg(windows)]
+    let program_in_temp = !program_path.as_os_str().is_empty()
+        && crate::portable_setup::is_temporary_archive_dir(&program_path, &crate::portable_setup::system_temp_roots());
+    #[cfg(not(windows))]
+    let program_in_temp = false;
+    let program_disk_free_bytes = (!program_path.as_os_str().is_empty())
+        .then(|| crate::data_location::disk_free_bytes(&program_path))
+        .flatten();
+    let (data_dir, data_source, data_error, data_disk_free_bytes) = match crate::data_location::location() {
+        Ok(loc) => {
+            let free = crate::data_location::disk_free_bytes(&loc.path);
+            let display = crate::process::display_windows_path(&loc.path);
+            (Some(display), Some(loc.source.to_string()), None, free)
+        }
+        Err(err) => (None, None, Some(err), None),
+    };
+    let mut lines = Vec::new();
+    if !program_dir.is_empty() {
+        lines.push(format!("织形程序目录：{program_dir}"));
+    }
+    if let Some(ref d) = data_dir {
+        lines.push(format!("织形数据目录：{d}"));
+    }
+    let whitelist_text = lines.join("\r\n");
+    HostEnvironmentPaths {
+        program_dir,
+        program_in_temp,
+        program_disk_free_bytes,
+        data_dir,
+        data_source,
+        data_error,
+        data_disk_free_bytes,
+        whitelist_text,
+    }
+}
+
 #[tauri::command]
 pub fn data_location() -> Result<crate::data_location::Location, String> {
     crate::data_location::location()

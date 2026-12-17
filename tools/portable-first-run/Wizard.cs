@@ -809,7 +809,7 @@ namespace Formloom.Portable
         readonly bool canChooseData;
         bool migrateSetupData;
         string originalData;
-        readonly PillButton browse, secondary, modeFull, modeMinimal, modeHanddraw;
+        readonly PillButton browse, secondary, copyWhitelist, modeFull, modeMinimal, modeHanddraw;
         readonly bool canChooseMode, showEngines;
         readonly PillButton cudaChoice, vulkanChoice;
         readonly Label engineCaption, engineHint;
@@ -856,6 +856,7 @@ namespace Formloom.Portable
 
             browse = new PillButton(dark, Program.IsUpgrade ? "更改位置…" : "选择文件夹…");
             secondary = new PillButton(dark, "退出");
+            copyWhitelist = new PillButton(dark, "复制白名单路径") { Visible = false };
             modeFull = new PillButton(dark, "完整工作站（全部模块）");
             modeMinimal = new PillButton(dark, "极简模式（生图·图标·贴图库）");
             modeHanddraw = new PillButton(dark, "纯手绘（仅编辑器·贴图库）");
@@ -1157,8 +1158,32 @@ namespace Formloom.Portable
             secondary.Font = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Regular);
             secondary.Size = new Size(86, 40);
             secondary.Margin = new Padding(0, 1, 0, 0);
+            copyWhitelist.Font = new Font("Microsoft YaHei UI", 9.0F, FontStyle.Regular);
+            copyWhitelist.Size = new Size(134, 40);
+            copyWhitelist.Margin = new Padding(10, 1, 0, 0);
+            copyWhitelist.Click += delegate
+            {
+                try
+                {
+                    var lines = new List<string>();
+                    string appPath = (target.Text ?? "").Trim();
+                    string dataPath = (dataTarget.Text ?? "").Trim();
+                    if (appPath.Length > 0) lines.Add("织形程序目录：" + appPath);
+                    if (dataPath.Length > 0) lines.Add("织形数据目录：" + dataPath);
+                    if (lines.Count > 0)
+                    {
+                        Clipboard.SetText(String.Join("\r\n", lines));
+                        status.Text = "已复制程序与数据目录路径，可粘贴添加到安全软件白名单后重试。";
+                    }
+                }
+                catch (Exception)
+                {
+                    status.Text = "未能访问剪贴板，请手动记录上方的组件目录和数据目录。";
+                }
+            };
             actions.Controls.Add(primary);
             actions.Controls.Add(secondary);
+            actions.Controls.Add(copyWhitelist);
             Add(layout, actions, 60);
 
             primary.Enabled = false;
@@ -1380,6 +1405,7 @@ namespace Formloom.Portable
                     components.Text = "暂时无法检查组件";
                     var cause = ex.GetBaseException();
                     status.Text = cause is PathTooLongException ? Installer.LocationTooLong(target.Text.Trim()).Message : Installer.FailureMessage(ex);
+                    copyWhitelist.Visible = true;
                     inspectRetry = true;
                     primary.Text = "重新检查";
                     primary.Enabled = true;
@@ -1390,27 +1416,44 @@ namespace Formloom.Portable
 
         void SetPlan(bool needWebView)
         {
+            copyWhitelist.Visible = false;
             webviewPending = needWebView && plan.Missing.Count == 0;
+            bool lowDisk = plan.Missing.Count > 0 && plan.AvailableFreeBytes.HasValue && plan.RequiredBytes > 0
+                && plan.AvailableFreeBytes.Value < plan.RequiredBytes;
             if (plan.Missing.Count > 0)
             {
                 string remote = String.Join("、", plan.Missing.Where(m => m.DownloadBytes > 0).Select(m => m.Name));
                 string local = String.Join("、", plan.Missing.Where(m => m.DownloadBytes == 0).Select(m => m.Name));
                 components.Text = remote.Length > 0 ? "需要下载  " + SizeText(plan.DownloadBytes) + "   ·   " + remote : "无需联网下载";
                 if (local.Length > 0) components.Text += "\n" + (Program.IsUpgrade ? "本地准备  " : "随包提供  ") + local;
-                status.Text = needWebView ? "本机缺少 Microsoft WebView2。准备完成后会提示安装界面组件。"
-                    : (plan.DownloadBytes > 0 ? "从 GitHub 下载的安装包暂存在组件目录。工程和素材存放在数据目录。" : "可以从本地校验并准备全部组件。");
-                if (Program.IsUpgrade)
-                    status.Text = "旧版组件：" + Program.UpgradeSource;
-                primary.Text = Program.IsUpgrade ? "升级" : plan.DownloadBytes > 0 ? "下载并准备" : "准备本地组件";
+                status.ForeColor = lowDisk ? accentRed : muted;
+                if (lowDisk)
+                {
+                    status.Text = "所选磁盘剩余空间不足（当前可用 " + Installer.FormatSpace(plan.AvailableFreeBytes.Value)
+                        + "，准备所选组件预计需要约 " + Installer.FormatSpace(plan.RequiredBytes)
+                        + "），请清理空间或点击「" + (Program.IsUpgrade ? "更改位置…" : "选择文件夹…") + "」换选其他磁盘。";
+                }
+                else
+                {
+                    status.Text = needWebView ? "本机缺少 Microsoft WebView2。准备完成后会提示安装界面组件。"
+                        : (plan.DownloadBytes > 0 ? "从 GitHub 下载的安装包暂存在组件目录。工程和素材存放在数据目录。" : "可以从本地校验并准备全部组件。");
+                    if (Program.IsUpgrade)
+                        status.Text = "旧版组件：" + Program.UpgradeSource;
+                }
+                primary.Text = lowDisk ? "磁盘空间不足" : (Program.IsUpgrade ? "升级" : plan.DownloadBytes > 0 ? "下载并准备" : "准备本地组件");
+                primary.Enabled = !lowDisk;
+                return;
             }
             else if (webviewPending)
             {
+                status.ForeColor = muted;
                 components.Text = "织形组件已齐全。系统还需要 Microsoft WebView2 才能显示软件界面。";
                 status.Text = "点击安装，使用已校验的微软安装程序为此电脑准备界面组件。";
                 primary.Text = "安装界面组件";
             }
             else
             {
+                status.ForeColor = muted;
                 components.Text = "所需组件已就绪";
                 status.Text = Program.IsUpgrade ? "旧版仍可从原目录启动。请先保存并关闭旧版，再启动新版。"
                     : "下次双击便携版即可直接打开。";
@@ -1497,8 +1540,8 @@ namespace Formloom.Portable
                     }
                     Close();
                 }
-                catch (PathTooLongException) { status.Text = "目录太深，请选择离盘符更近的文件夹。"; primary.Enabled = true; }
-                catch (Exception ex) { status.Text = Installer.FailureMessage(ex); primary.Enabled = true; }
+                catch (PathTooLongException) { status.Text = "目录太深，请选择离盘符更近的文件夹。"; copyWhitelist.Visible = true; primary.Enabled = true; }
+                catch (Exception ex) { status.Text = Installer.FailureMessage(ex); copyWhitelist.Visible = true; primary.Enabled = true; }
                 return;
             }
             var stop = new CancellationTokenSource();
@@ -1536,7 +1579,7 @@ namespace Formloom.Portable
                 ready = true;
             }
             catch (OperationCanceledException) { status.Text = "已取消，可以换位置或重新准备。"; }
-            catch (Exception ex) { status.Text = Installer.FailureMessage(ex); }
+            catch (Exception ex) { status.Text = Installer.FailureMessage(ex); copyWhitelist.Visible = true; }
             finally
             {
                 transfer = null;

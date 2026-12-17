@@ -1154,9 +1154,26 @@ button, input, select, textarea, dialog { font-family: inherit; }
 .fl-splash-static *, .fl-splash-static *::before, .fl-splash-static *::after { animation: none !important; }
 .fl-splash-status {
   position: absolute;
-  top: min(calc(50% + 178px), calc(100% - 80px));
-  display: flex; gap: 9px; align-items: center; justify-content: center;
-  max-width: min(85vw, 540px); text-align: center; color: var(--text-1); flex-wrap: wrap;
+  top: min(calc(50% + 168px), calc(100% - 140px));
+  display: flex; flex-direction: column; gap: 10px; align-items: center; justify-content: center;
+  max-width: min(88vw, 640px); text-align: center; color: var(--text-1);
+}
+.fl-splash-status .fl-diagnostic-actions {
+  justify-content: center;
+  gap: 8px;
+}
+.fl-splash-confirm-box {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 14px;
+  border-radius: 10px;
+  border: 1px solid rgba(128, 128, 128, 0.24);
+  background: rgba(128, 128, 128, 0.08);
+  line-height: 1.5;
+  animation: fl-motion-pop var(--dur-fast) var(--ease-out-expo) both;
 }
 .fl-boot-pulse {
   width: 7px; height: 7px; flex: none; border-radius: 50%;
@@ -1205,6 +1222,7 @@ button, input, select, textarea, dialog { font-family: inherit; }
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  flex-shrink: 0;
 }
 
 /* Personalization: Accent Dot & Ambient Glow */
@@ -1990,14 +2008,28 @@ dialog.fl-vinyl-confirm .fl-inline {
   gap: 8px;
   margin-top: 8px;
 }
-.prop-field .fl-storage-actions {
+.prop-field > .fl-storage-actions {
   margin-top: 6px;
+  justify-content: space-between;
+  align-items: flex-start;
+  flex-wrap: nowrap;
+  gap: 10px;
+}
+.prop-field > .fl-storage-actions > span {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  line-height: 1.48;
+}
+.prop-field > .fl-storage-actions > button {
+  flex-shrink: 0;
 }
 .fl-storage-preview .fl-storage-status {
   margin: 8px 0 0;
   font-size: 12px;
   line-height: 1.5;
   color: var(--text-2);
+  text-align: left;
 }
 
 /* ===== Appearance Upgrades Inline Section (Nothing OS style) ===== */
@@ -4543,6 +4575,176 @@ dialog.panel[open] {
     animation: none !important;
   }
   .toast, dialog.panel {
+    transition: none !important;
+  }
+}
+
+/* ── Foolproofing: Budget Meter, Export Game Alert & Environment Health Panel ── */
+.fl-budget-meter-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line, rgba(128, 128, 128, 0.16));
+}
+.fl-budget-meter-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.fl-budget-meter {
+  position: relative;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--line, rgba(128, 128, 128, 0.2));
+  overflow: hidden;
+}
+.fl-budget-meter-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent, #e8352e);
+  transition: width 240ms var(--ease-out-expo), background-color 180ms ease;
+}
+.fl-budget-meter.is-warn .fl-budget-meter-fill {
+  background: #f59e0b;
+}
+.fl-budget-meter.is-over .fl-budget-meter-fill {
+  background: #ef4444;
+}
+
+.fl-exp-game-alert {
+  border-color: rgba(245, 158, 11, 0.42);
+  background: rgba(245, 158, 11, 0.08);
+  animation: fl-motion-pop var(--dur-fast) var(--ease-out-expo) both;
+}
+.fl-exp-game-alert .fl-warn,
+.fl-budget-meter-head .fl-warn,
+.fl-env-health-item.is-warn .fl-env-health-item-detail {
+  color: #b45309 !important;
+}
+:root[data-theme="dark"] .fl-exp-game-alert .fl-warn,
+:root[data-theme="dark"] .fl-budget-meter-head .fl-warn,
+:root[data-theme="dark"] .fl-env-health-item.is-warn .fl-env-health-item-detail {
+  color: #fbbf24 !important;
+}
+.fl-exp-guide-hint {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line, rgba(128, 128, 128, 0.16));
+  display: block;
+  line-height: 1.5;
+}
+
+.fl-env-health-panel {
+  grid-column: 1 / -1;
+  padding: 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  transition: border-color 180ms ease;
+}
+.fl-env-health-panel.is-warn {
+  border-color: rgba(245, 158, 11, 0.42);
+}
+.fl-env-health-panel.is-error {
+  border-color: rgba(239, 68, 68, 0.48);
+}
+.fl-env-health-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.fl-env-health-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.fl-env-health-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.fl-env-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+.fl-env-dot.is-ok {
+  background: #10b981;
+}
+.fl-env-dot.is-warn {
+  background: #f59e0b;
+}
+.fl-env-dot.is-error {
+  background: #ef4444;
+}
+.fl-env-health-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  animation: fl-motion-enter var(--dur-base) var(--ease-out-expo) both;
+}
+@media (max-width: 1040px) {
+  .fl-env-health-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 680px) {
+  .fl-env-health-grid {
+    grid-template-columns: 1fr;
+  }
+}
+.fl-env-health-item {
+  border: 1px solid var(--line, rgba(128, 128, 128, 0.18));
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  transition: border-color 160ms ease, background-color 160ms ease;
+}
+.fl-env-health-item.is-warn {
+  border-color: rgba(245, 158, 11, 0.36);
+  background: rgba(245, 158, 11, 0.05);
+}
+.fl-env-health-item.is-error {
+  border-color: rgba(239, 68, 68, 0.42);
+  background: rgba(239, 68, 68, 0.06);
+}
+.fl-env-health-item-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.fl-env-health-item-title {
+  font-size: 13px;
+  flex: 1;
+  min-width: 0;
+}
+.fl-env-health-item-detail {
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+@media (prefers-reduced-motion: reduce) {
+  .fl-splash-confirm-box,
+  .fl-exp-game-alert,
+  .fl-env-health-grid {
+    animation: none !important;
+  }
+  .fl-budget-meter-fill,
+  .fl-env-health-panel,
+  .fl-env-health-item {
     transition: none !important;
   }
 }

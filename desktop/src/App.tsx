@@ -170,6 +170,19 @@ function Splash({ tone, motion, manual, ready, done, error, retry, close, skip, 
   const [repairBusy, setRepairBusy] = useState(false)
   const checkSequence = useRef(0)
   const [confirmDataReset, setConfirmDataReset] = useState(false)
+  const copyWhitelistPaths = async () => {
+    try {
+      const info = await invoke<{ whitelist_text: string }>('host_environment_paths')
+      if (!info?.whitelist_text) {
+        setRepairMessage('未能读取程序或数据目录路径。')
+        return
+      }
+      await navigator.clipboard.writeText(info.whitelist_text)
+      setRepairMessage('已复制程序与数据目录路径，可粘贴添加到安全软件白名单后重试。')
+    } catch {
+      setRepairMessage('未能复制到剪贴板，请导出诊断包查看完整路径。')
+    }
+  }
   useEffect(() => {
     setStartupCheck(undefined)
     setRepairMessage('')
@@ -320,9 +333,9 @@ function Splash({ tone, motion, manual, ready, done, error, retry, close, skip, 
             {startupCheck.cached ? ' · 先校验现有缓存' : ' · 确认后下载'}
           </div>}
           {isDataError && isTauriEnv() && confirmDataReset && (
-            <div className="fl-muted" role="group" aria-label="确认恢复默认数据目录">
-              <div>若原磁盘只是暂时拔出，请先插回磁盘再点「重新连接」。恢复默认目录仅清除失效路径指向，不会删除原磁盘上的任何文件；确定切回默认数据目录并重新启动吗？</div>
-              <div className="fl-diagnostic-actions" style={{ marginTop: 8 }}>
+            <div className="fl-splash-confirm-box" role="group" aria-label="确认恢复默认数据目录">
+              <div className="fl-muted">若原磁盘只是暂时拔出，请先插回磁盘再点「重新连接」。恢复默认目录仅清除失效路径指向，不会删除原磁盘上的任何文件；确定切回默认数据目录并重新启动吗？</div>
+              <div className="fl-diagnostic-actions">
                 <button type="button" className="btn-secondary" disabled={repairBusy} onClick={() => setConfirmDataReset(false)}>取消</button>
                 <button type="button" className="btn-primary" disabled={repairBusy} onClick={() => void resetDataLocation()}>确认恢复默认并重连</button>
               </div>
@@ -338,6 +351,11 @@ function Splash({ tone, motion, manual, ready, done, error, retry, close, skip, 
               : isTauriEnv() && <button type="button" className="btn-primary"
                 disabled={repairBusy} onClick={() => void inspectStartup()}>检查并修复</button>}
             <button type="button" className="btn-secondary" disabled={repairBusy} onClick={retry}>重新连接</button>
+            {isTauriEnv() && (
+              <button type="button" className="btn-secondary" disabled={repairBusy} onClick={() => void copyWhitelistPaths()}>
+                复制白名单路径
+              </button>
+            )}
             <DiagnosticButton page="startup" />
             <button
               type="button"

@@ -29,6 +29,8 @@ namespace Formloom.Portable
         public string WebViewInstaller { get; internal set; }
         public List<ModuleItem> Missing { get; internal set; }
         public long DownloadBytes { get { return Missing.Sum(m => m.DownloadBytes); } }
+        public long RequiredBytes { get; internal set; }
+        public long? AvailableFreeBytes { get; internal set; }
         internal bool NeedWebView;
         internal string CatalogHash;
         internal string Mode;
@@ -800,9 +802,67 @@ namespace Formloom.Portable
                     break;
                 }
             }
+            if (result.Missing.Count > 0)
+            {
+                long unpacked = 0, maxDownload = 0;
+                foreach (var item in result.Missing)
+                {
+                    unpacked = checked(unpacked + files[item.Id].Sum(e => e.bytes));
+                    if (item.DownloadBytes > maxDownload) maxDownload = item.DownloadBytes;
+                }
+                result.RequiredBytes = checked(unpacked + maxDownload + 256L * 1024L * 1024L);
+                try
+                {
+                    var drive = new DriveInfo(pathRoot);
+                    if (drive.IsReady) result.AvailableFreeBytes = drive.AvailableFreeSpace;
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
             if (result.Missing.Count == 0 && File.Exists(receipt)) RememberVerified(root, needWebView, mode, stamps);
             if (result.Missing.Count > 0 || !File.Exists(receipt)) EnsureWritableDirectory(root, "组件目录");
             return result;
+        }
+
+        internal static string FormatSpace(long bytes)
+        {
+            if (bytes >= 1024L * 1024L * 1024L)
+                return (bytes / (1024d * 1024d * 1024d)).ToString("0.0") + " GiB";
+            return Math.Max(1L, (long)Math.Round(bytes / (1024d * 1024d))) + " MiB";
+        }
+
+        internal static bool IsTemporaryArchivePath(string folder, params string[] tempRoots)
+        {
+            if (String.IsNullOrWhiteSpace(folder)) return false;
+            string norm;
+            try { norm = Path.GetFullPath(folder).TrimEnd('\\', '/'); }
+            catch (Exception) { norm = folder.Trim().TrimEnd('\\', '/'); }
+            if (tempRoots != null)
+            {
+                foreach (string rawRoot in tempRoots)
+                {
+                    if (String.IsNullOrWhiteSpace(rawRoot)) continue;
+                    string root;
+                    try { root = Path.GetFullPath(rawRoot).TrimEnd('\\', '/'); }
+                    catch (Exception) { continue; }
+                    if (norm.Equals(root, StringComparison.OrdinalIgnoreCase)
+                        || norm.StartsWith(root + "\\", StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+            }
+            foreach (string seg in norm.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string low = seg.ToLowerInvariant();
+                if (low.StartsWith("rar$", StringComparison.Ordinal)
+                    || low.StartsWith("bnz.", StringComparison.Ordinal)
+                    || low.StartsWith("wzse", StringComparison.Ordinal)
+                    || (low.StartsWith("7z", StringComparison.Ordinal) && low.Contains("tmp"))
+                    || low.StartsWith("temp1_", StringComparison.Ordinal)
+                    || low.StartsWith("temp2_", StringComparison.Ordinal)
+                    || low.EndsWith(".zip", StringComparison.Ordinal))
+                    return true;
+            }
+            return false;
         }
 
         internal static void ClearReadOnly(string path)
@@ -1297,7 +1357,8 @@ namespace Formloom.Portable
                     {
                         var drive = new DriveInfo(rootPath);
                         if (drive.IsReady && drive.AvailableFreeSpace < need)
-                            throw new IOException("所选磁盘空间不足以下载和展开" + item.Name + "。");
+                            throw new IOException("所选磁盘空间不足以下载和展开" + item.Name
+                                + "（当前可用 " + FormatSpace(drive.AvailableFreeSpace) + "，至少需要 " + FormatSpace(need) + "），请清理空间或换选其他磁盘。");
                     }
                     if (!bundled && !reused)
                     {

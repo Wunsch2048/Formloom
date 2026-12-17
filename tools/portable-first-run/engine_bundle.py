@@ -72,7 +72,9 @@ def add_vulkan(starter, manifest, identity, standard, h2_app, staging, runtime, 
     for name in ("Formloom.exe", "release-identity.json", HELPER, "使用说明.txt", "THIRD-PARTY-NOTICES.txt",
                  SERVICE + "gpu_platform.py", SERVICE + "app_updater.py",
                  SERVICE + "unified_runtime.py", SERVICE + "vinyl_library.py", SERVICE + "fp_export.py",
-                 SERVICE + "vehicles.py", SERVICE + "vehicle_sources.py", SERVICE + "projects.py",
+                 SERVICE + "vehicles.py", SERVICE + "vehicle_sources.py", SERVICE + "vehicle_projection.py",
+                 SERVICE + "vehicle_split.py", SERVICE + "car_scene.py", SERVICE + "scene_hazards.py",
+                 SERVICE + "vehicle_geometry/stock_shell.py", SERVICE + "projects.py",
                  SERVICE + "player_garage.py", SERVICE + "data_migration.py", SERVICE + "delivery_location.py",
                  SERVICE + "library_location.py", SERVICE + "slot_rehearsal.py",
                  SERVICE + "artifacts.py", SERVICE + "artwork.py", SERVICE + "marks.py", SERVICE + "mark_fonts.py",
@@ -90,7 +92,8 @@ def add_vulkan(starter, manifest, identity, standard, h2_app, staging, runtime, 
     backend = HERE.parents[1] / "backend"
     for name in ("service.py", "module_c.py", "editor.py", "fp_export.py",
                  "app_updater.py", "gpu_platform.py", "unified_runtime.py", "vinyl_library.py",
-                 "vehicles.py", "vehicle_sources.py", "projects.py", "player_garage.py",
+                 "vehicles.py", "vehicle_sources.py", "vehicle_projection.py", "vehicle_split.py",
+                 "car_scene.py", "scene_hazards.py", "projects.py", "player_garage.py",
                  "data_migration.py", "delivery_location.py", "library_location.py", "slot_rehearsal.py",
                  "artifacts.py", "artwork.py", "marks.py", "mark_fonts.py",
                  "face_delivery.py", "backing.py", "project_slots.py",
@@ -100,6 +103,9 @@ def add_vulkan(starter, manifest, identity, standard, h2_app, staging, runtime, 
                  "portrait_patch.py", "portrait_patch_api.py"):
         if standard[SERVICE + name][1]["sha256"] != sha256_file(backend / name):
             raise ValueError(f"Re-stage the standard engine with the current {name}")
+    stock_shell_source = HERE.parents[1] / "vehicle_geometry" / "stock_shell.py"
+    if standard[SERVICE + "vehicle_geometry/stock_shell.py"][1]["sha256"] != sha256_file(stock_shell_source):
+        raise ValueError("Re-stage the standard engine with the current vehicle_geometry/stock_shell.py")
     for name in H2_OVERLAYS:
         source = backend / "engine_profiles" / "vulkan" / name
         check_member(source)

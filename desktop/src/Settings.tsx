@@ -1,5 +1,5 @@
 import { version as appVersion } from '../package.json'
-import release from '../../docs/release-1.12.3.json'
+import release from '../../docs/release-1.12.4.json'
 import { Choice, Info, Range, SelectMenu, SliderReset } from './controls'
 import { DiagnosticButton } from './DiagnosticButton'
 import { ContributorPlaqueModal } from './ContributorPlaque'
@@ -10,7 +10,8 @@ import { createPortal } from 'react-dom'
 import { useModalFocus } from './useModalFocus'
 import { installedEngine, markRoutes, portraitDevice } from './computeCapabilities'
 import { fullStartupPages, handdrawStartupPages, minimalStartupPages, resolveWorkspaceMode, useApp } from './store'
-import { api, changeDeliveryLocation, clearWorkingCopyEditor, pickDirectory, pickFile, setPgsRoot, workingCopyEditor } from './api'
+import { api, changeDeliveryLocation, clearWorkingCopyEditor, hostEnvironmentPaths, openDataFolder, pickDirectory, pickFile, setPgsRoot, workingCopyEditor } from './api'
+import type { HostEnvironmentPaths } from './api'
 import { Seg, Switch } from './ui'
 import type { Settings, ThemeMode } from './types'
 type Relocation = { kind: 'delivery' | 'library'; directory: string }
@@ -228,6 +229,19 @@ export function Preferences({
   const [pgs, setPgs] = useState<PgsLocation | null>(null)
   const [pgsError, setPgsError] = useState(false)
   const [pgsRead, setPgsRead] = useState(0)
+  const [hostEnv, setHostEnv] = useState<HostEnvironmentPaths | null>(null)
+  const [envRefresh, setEnvRefresh] = useState(0)
+  const [healthExpanded, setHealthExpanded] = useState<boolean | null>(null)
+  useEffect(() => {
+    if (useAppPage !== 'settings') return
+    let alive = true
+    void hostEnvironmentPaths().then(info => {
+      if (alive) setHostEnv(info)
+    }).catch(() => {
+      if (alive) setHostEnv(null)
+    })
+    return () => { alive = false }
+  }, [useAppPage, envRefresh])
   useEffect(() => {
     if (useAppPage !== 'settings') return
     let live = true
@@ -514,8 +528,246 @@ export function Preferences({
       {message && <div className="fl-storage-status" role={message.error ? 'alert' : 'status'}>{message.text}</div>}
     </>
   }
+  function formatFreeSpace(bytes: number | null | undefined) {
+    if (typeof bytes !== 'number' || !Number.isFinite(bytes)) return ''
+    if (bytes >= 1024 ** 3) return `${(bytes / (1024 ** 3)).toFixed(1)} GiB`
+    return `${Math.max(1, Math.round(bytes / (1024 ** 2)))} MiB`
+  }
+  async function copyWhitelistPaths() {
+    const text = hostEnv?.whitelist_text || ''
+    if (!text) {
+      notify('未能读取程序或数据目录路径')
+      return
+    }
+    try {
+      await navigator.clipboard.writeText(text)
+      notify('已复制程序与数据目录路径，可粘贴添加到安全软件白名单')
+    } catch {
+      notify('未能复制到剪贴板，请在页面下方查看路径')
+    }
+  }
+  function focusSettingInput(id: string) {
+    const el = document.getElementById(id)
+    if (!el) return
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    el.focus({ preventScroll: true })
+  }
+  function runFullHealthCheck() {
+    setEnvRefresh(n => n + 1)
+    setPgsRead(n => n + 1)
+    setMediaRefresh(n => n + 1)
+    setLibraryRefresh(n => n + 1)
+    setDeliveryRefresh(n => n + 1)
+    void fetchAiModelsStatus().then(st => setModelsStatus(st)).catch(() => {})
+    notify('正在重新检测本机环境状态…')
+  }
+  const activeMode = resolveWorkspaceMode(settings)
+  type HealthLevel = 'ok' | 'warn' | 'error'
+  type HealthRow = {
+    id: string
+    label: string
+    level: HealthLevel
+    detail: string
+    actionLabel?: string
+    onAction?: () => void
+  }
+  const healthRows: HealthRow[] = [
+    (() => {
+      if (!hostEnv) return { id: 'program', label: '程序目录与空间', level: 'ok', detail: '正在核对桌面宿主路径…' }
+      const freeText = formatFreeSpace(hostEnv.program_disk_free_bytes)
+      if (hostEnv.program_in_temp) {
+        return {
+          id: 'program', label: '程序目录与空间', level: 'error',
+          detail: `当前位于系统临时目录（${hostEnv.program_dir}），请完整解压到普通文件夹（如 D:\\Formloom）`,
+          actionLabel: '复制白名单路径', onAction: () => void copyWhitelistPaths(),
+        }
+      }
+      if (hostEnv.program_disk_free_bytes != null && hostEnv.program_disk_free_bytes < 2 * 1024 ** 3) {
+        return {
+          id: 'program', label: '程序目录与空间', level: 'warn',
+          detail: `所在磁盘剩余空间偏低（剩 ${freeText}）`,
+          actionLabel: '复制白名单路径', onAction: () => void copyWhitelistPaths(),
+        }
+      }
+      return {
+        id: 'program', label: '程序目录与空间', level: 'ok',
+        detail: freeText ? `正常 · 剩 ${freeText}` : '正常',
+      }
+    })(),
+    (() => {
+      if (!hostEnv) return { id: 'data', label: '主数据目录', level: 'ok', detail: '正在核对数据目录…' }
+      if (hostEnv.data_error) {
+        return { id: 'data', label: '主数据目录', level: 'error', detail: hostEnv.data_error }
+      }
+      const freeText = formatFreeSpace(hostEnv.data_disk_free_bytes)
+      if (hostEnv.data_disk_free_bytes != null && hostEnv.data_disk_free_bytes < 3 * 1024 ** 3) {
+        return {
+          id: 'data', label: '主数据目录', level: 'warn',
+          detail: `剩余空间偏低（剩 ${freeText}），生图缓存与备份可能受限`,
+          actionLabel: '打开目录', onAction: () => void openDataFolder().catch(e => notify(String(e))),
+        }
+      }
+      return {
+        id: 'data', label: '主数据目录', level: 'ok',
+        detail: freeText ? `正常 · 剩 ${freeText}` : '正常',
+        actionLabel: '打开目录', onAction: () => void openDataFolder().catch(e => notify(String(e))),
+      }
+    })(),
+    (() => {
+      if (libraryReadError) {
+        return {
+          id: 'library', label: '贴图本地库', level: 'error', detail: libraryReadError,
+          actionLabel: '定位设置', onAction: () => focusSettingInput('settings-library-dir'),
+        }
+      }
+      if (localLibLoc && !localLibLoc.available) {
+        return {
+          id: 'library', label: '贴图本地库', level: 'error',
+          detail: localLibLoc.error || `目录不可用（${localLibLoc.directory}）`,
+          actionLabel: '定位设置', onAction: () => focusSettingInput('settings-library-dir'),
+        }
+      }
+      return {
+        id: 'library', label: '贴图本地库', level: 'ok',
+        detail: localLibLoc ? (localLibLoc.custom ? '自定义目录可用' : '默认目录可用') : '正在检查…',
+      }
+    })(),
+    (() => {
+      if (pgsError) {
+        return {
+          id: 'pgs', label: 'FH6 存档目录（PGS）', level: 'error', detail: '未能读取存档目录状态',
+          actionLabel: '定位设置', onAction: () => focusSettingInput('settings-pgsPath'),
+        }
+      }
+      if (pgs && !pgs.available) {
+        return {
+          id: 'pgs', label: 'FH6 存档目录（PGS）', level: pgs.configured ? 'error' : 'warn',
+          detail: pgs.configured ? `指定目录不可用（${pgs.path}）` : '未检测到本地存档，不影响手绘与离线导出',
+          actionLabel: '定位设置', onAction: () => focusSettingInput('settings-pgsPath'),
+        }
+      }
+      if (pgsPending) {
+        return {
+          id: 'pgs', label: 'FH6 存档目录（PGS）', level: 'warn', detail: '已更改目录，将在下次重启后生效',
+        }
+      }
+      return {
+        id: 'pgs', label: 'FH6 存档目录（PGS）', level: 'ok',
+        detail: pgs ? '已就绪' : '正在检查…',
+      }
+    })(),
+    (() => {
+      if (mediaReadError) {
+        return {
+          id: 'media', label: 'FH6 车辆媒体目录', level: 'error', detail: mediaReadError,
+          actionLabel: '定位设置', onAction: () => focusSettingInput('settings-mediaPath'),
+        }
+      }
+      if (mediaStatus.available === false) {
+        return {
+          id: 'media', label: 'FH6 车辆媒体目录', level: 'error',
+          detail: mediaStatus.error || `目录不可用（${mediaStatus.dir || settings.mediaPath}）`,
+          actionLabel: '定位设置', onAction: () => focusSettingInput('settings-mediaPath'),
+        }
+      }
+      if (mediaStatus.available === null && activeMode === 'full') {
+        return {
+          id: 'media', label: 'FH6 车辆媒体目录', level: 'warn',
+          detail: '尚未索引游戏 media 目录（3D 车壳排雷与反向裁切需要）',
+          actionLabel: '定位设置', onAction: () => focusSettingInput('settings-mediaPath'),
+        }
+      }
+      return {
+        id: 'media', label: 'FH6 车辆媒体目录', level: 'ok',
+        detail: mediaStatus.available === true ? '已索引可用' : '当前模式按需使用',
+      }
+    })(),
+    (() => {
+      const needPortrait = activeMode !== 'handdraw'
+      const needModels = activeMode === 'full'
+      if (needPortrait && !portrait.ready) {
+        return {
+          id: 'engine', label: '计算引擎与 AI 模型', level: 'error',
+          detail: portrait.warning || '立绘生图引擎未就绪',
+        }
+      }
+      if (needModels && modelsStatus && modelsStatus.status !== 'installed') {
+        return {
+          id: 'engine', label: '计算引擎与 AI 模型', level: 'warn',
+          detail: '未安装本地 AI 抠图模型，抠图配色暂不可用',
+          actionLabel: modelsBusy ? '补装中…' : '立即补装',
+          onAction: modelsBusy ? undefined : () => void installOptionalModels(),
+        }
+      }
+      if (deliveryReadError || !deliveryStatus.available) {
+        return {
+          id: 'engine', label: '导出交付与引擎', level: 'warn',
+          detail: deliveryReadError || deliveryStatus.error || '导出交付目录不可用',
+          actionLabel: '定位设置', onAction: () => focusSettingInput('settings-deliveryPath'),
+        }
+      }
+      return {
+        id: 'engine', label: '计算引擎与 AI 模型', level: 'ok',
+        detail: `${enginePkg.shortLabel}${modelsStatus?.status === 'installed' ? ' · AI 模型就绪' : ''}`,
+      }
+    })(),
+  ]
+  const issueCount = healthRows.filter(row => row.level !== 'ok').length
+  const hasHealthError = healthRows.some(row => row.level === 'error')
+  const showHealthDetails = healthExpanded ?? issueCount > 0
   return (
     <div className="settings-grid">
+      <div className={'panel fl-env-health-panel' + (hasHealthError ? ' is-error' : issueCount > 0 ? ' is-warn' : ' is-ok')}>
+        <div className="fl-env-health-bar">
+          <div className="fl-env-health-summary">
+            <span className={'fl-env-dot is-' + (hasHealthError ? 'error' : issueCount > 0 ? 'warn' : 'ok')} aria-hidden="true" />
+            <strong className="section-title">环境体检</strong>
+            <span className="section-meta">
+              {issueCount === 0
+                ? `${healthRows.length} / ${healthRows.length} 项全部正常`
+                : `发现 ${issueCount} 项需要关注`}
+            </span>
+          </div>
+          <div className="fl-env-health-actions">
+            {hostEnv?.whitelist_text && (
+              <button type="button" className="btn-secondary btn-compact" disabled={busy} onClick={() => void copyWhitelistPaths()}>
+                复制白名单路径
+              </button>
+            )}
+            <button type="button" className="btn-secondary btn-compact" disabled={busy} onClick={runFullHealthCheck}>
+              重新体检
+            </button>
+            <button
+              type="button"
+              className="btn-secondary btn-compact"
+              aria-expanded={showHealthDetails}
+              onClick={() => setHealthExpanded(!showHealthDetails)}
+            >
+              {showHealthDetails ? '收起' : '展开详情'}
+            </button>
+          </div>
+        </div>
+        {showHealthDetails && (
+          <div className="fl-env-health-grid" role="list" aria-label="本机环境体检项">
+            {healthRows.map(row => (
+              <div key={row.id} className={'fl-env-health-item is-' + row.level} role="listitem">
+                <div className="fl-env-health-item-head">
+                  <span className={'fl-env-dot is-' + row.level} aria-hidden="true" />
+                  <strong className="fl-env-health-item-title">{row.label}</strong>
+                  {row.actionLabel && row.onAction && (
+                    <button type="button" className="btn-secondary btn-compact" onClick={row.onAction}>
+                      {row.actionLabel}
+                    </button>
+                  )}
+                </div>
+                <span className={'fl-env-health-item-detail' + (row.level === 'error' ? ' fl-ed-danger' : row.level === 'warn' ? ' fl-warn' : ' section-meta')}>
+                  {row.detail}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
       <div className="panel fl-settings-panel">
         <div className="section-head">
           <span className="section-title">外观与启动</span>

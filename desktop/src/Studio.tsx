@@ -539,6 +539,57 @@ function RunMetrics({
   )
 }
 
+function inspectPortraitImage(img: HTMLImageElement) {
+  const w = img.naturalWidth || 0
+  const h = img.naturalHeight || 0
+  if (w <= 0 || h <= 0) return null
+  const lowRes = Math.min(w, h) < 300
+  let unmatted = false
+  try {
+    const scale = Math.min(1, 128 / Math.max(w, h))
+    const sw = Math.max(1, Math.round(w * scale))
+    const sh = Math.max(1, Math.round(h * scale))
+    const canvas = document.createElement('canvas')
+    canvas.width = sw
+    canvas.height = sh
+    const ctx = canvas.getContext('2d')
+    if (ctx) {
+      ctx.drawImage(img, 0, 0, sw, sh)
+      const data = ctx.getImageData(0, 0, sw, sh).data
+      let opaque = 0
+      let borderTotal = 0
+      let borderOpaque = 0
+      for (let y = 0; y < sh; y++) {
+        for (let x = 0; x < sw; x++) {
+          const a = data[(y * sw + x) * 4 + 3]
+          const isOpaque = a >= 245
+          if (isOpaque) opaque++
+          if (x === 0 || y === 0 || x === sw - 1 || y === sh - 1) {
+            borderTotal++
+            if (isOpaque) borderOpaque++
+          }
+        }
+      }
+      const total = sw * sh
+      unmatted = total > 0 && borderTotal > 0
+        && (opaque / total) > 0.96
+        && (borderOpaque / borderTotal) > 0.95
+    }
+  } catch {
+    unmatted = false
+  }
+  return { w, h, lowRes, unmatted }
+}
+
+type PreGenAlert = {
+  artworkKey: string
+  gameRunning: boolean
+  unmatted: boolean
+  lowRes: boolean
+  width: number
+  height: number
+}
+
 export function Generation() {
   const app = useApp()
   if (app.projectRestoring) {
@@ -572,6 +623,11 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
   const [iconWarn, setIconWarn] = useState<string | null>(null)
   const iconWarnRef = useRef<HTMLDivElement>(null)
   useModalFocus(iconWarnRef, app.page === '03' && !!iconWarn, () => setIconWarn(null))
+  const [preGenAlert, setPreGenAlert] = useState<PreGenAlert | null>(null)
+  const preGenAlertRef = useRef<HTMLDivElement>(null)
+  const acknowledgedPortraitWarnRef = useRef<Set<string>>(new Set())
+  const preGenCheckingRef = useRef(false)
+  useModalFocus(preGenAlertRef, app.page === '03' && !!preGenAlert, () => setPreGenAlert(null))
   useEffect(() => {
     setShellFailure('')
     setPreferManual(false)
@@ -741,11 +797,18 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
   }, [splitPlanPath])
   const workingAspect = replay.workingAspect ?? 1000 / 688
   const compare = view === 'split' && !!sourceImg && !!displayFrameImg
+  const scenePending = Boolean(project?.vehicle?.ordinal) && !preferManual && !shellFailure && !scene.scene && !scene.error
   const canSplit = !!scene.scene?.auto_crop_available && !face.backing && !face.accepted?.compact_from
   const [splitCap, setSplitCap] = useState<Data | null>(null)
   const splitIdentity = [project?.id, project?.vehicle?.ordinal, project?.vehicle?.kit, appearance, side, scene.scene?.model_sha256,
     project?.faces?.top_rear?.occupied_layers, project?.faces?.top_rear?.marks?.reduce((total: number, mark: Data) => total + Number(mark.layers || 0), 0)].join('/')
   const activeSplit = splitCap?.identity === splitIdentity ? splitCap : null
+  const splitPending = !face.backing && !face.accepted?.compact_from && (scenePending || (canSplit && !activeSplit))
+  const wantsCropPending = Boolean(o.crop) && splitPending
+  const latestSplitIdentity = useRef(splitIdentity)
+  latestSplitIdentity.current = splitIdentity
+  const latestWantsCropPending = useRef(wantsCropPending)
+  latestWantsCropPending.current = wantsCropPending
   const bodySection = activeSplit?.body_section || 'Right'
   const topMax = Math.min(activeSplit?.top_limit ?? 0, hardware, settings.safeLimit, 3000)
   const topCan = !!activeSplit?.top_available && topMax >= 3
@@ -772,11 +835,15 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
   latestReferenceScope.current = referenceScope
   const splitReason = face.backing ? '请先关闭当前车面的底影。'
     : face.accepted?.compact_from ? '此车面正在复用压缩图组，不能同时执行裁切。'
-      : !scene.scene?.auto_crop_available ? (scene.scene?.appearance_warnings?.[0] || '当前车面缺少可用的分区或贴花图集。')
-        : !activeSplit ? '正在核对车漆和玻璃的投影…'
+      : scenePending ? '正在读取三维车壳与分区…'
+        : !scene.scene?.auto_crop_available ? (scene.scene?.appearance_warnings?.[0] || '当前车面缺少可用的分区或贴花图集。')
+          : !activeSplit ? '正在核对车漆和玻璃的投影…'
         : !activeSplit.available ? String(activeSplit.detail || '当前车壳资源没有裁切数据。')
         : activeSplit.calibration === 'exact' ? '精确校准 · 原厂车面实拍参照'
-        : crossAvailable ? '自动推算 · 按可贴部位分别生成，游戏内可整体微调'
+        : crossAvailable
+          ? (!activeSplit.glass_available && topCan
+            ? '自动推算 · 此视角没有原厂可贴车窗，仅延伸至共享顶部'
+            : '自动推算 · 按可贴部位分别生成，游戏内可整体微调')
         : '自动推算 · 此视角没有其他可贴部位'
   const expected = useRef(identity)
   expected.current = identity
@@ -1035,9 +1102,48 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     app.openEditor({ kind: 'split_reference', project: doc.id, side, split: plan.id,
       section: referenceSection, asset_id: spec.asset_id })
   }
+  async function requestGenerate() {
+    if (preGenCheckingRef.current || busy || generating) return
+    if (wantsCropPending) {
+      notify('正在核对车壳投影，请稍候片刻再开始生成')
+      return
+    }
+    preGenCheckingRef.current = true
+    try {
+      const artworkKey = `${face.asset_id || ''}:${face.artwork_revision || ''}`
+      const alreadyAcked = acknowledgedPortraitWarnRef.current.has(artworkKey)
+      const imgCheck = !alreadyAcked && decoded?.url === sourceUrl ? inspectPortraitImage(decoded.image) : null
+      let gameRunning = false
+      try {
+        const res = await api<{ running?: boolean | null }>('/vinyl-library/game-status')
+        gameRunning = res?.running === true
+      } catch {
+        gameRunning = false
+      }
+      const unmatted = Boolean(imgCheck?.unmatted)
+      const lowRes = Boolean(imgCheck?.lowRes)
+      if (gameRunning || unmatted || lowRes) {
+        setPreGenAlert({
+          artworkKey,
+          gameRunning,
+          unmatted,
+          lowRes,
+          width: imgCheck?.w ?? 0,
+          height: imgCheck?.h ?? 0,
+        })
+        return
+      }
+      void operation(generate)
+    } finally {
+      preGenCheckingRef.current = false
+    }
+  }
   async function generate() {
     if (!project || !face.asset_id) throw Error('请先为当前车面载入立绘')
+    if (wantsCropPending) throw Error('正在核对车壳投影，请稍候片刻再开始生成')
     const targetIdentity = identity
+    const startSplitIdentity = splitIdentity
+    const wantedCrop = Boolean(o.crop)
     const submittedBudget = budgetValue.current
     const submittedPose = { ...pose.current }
     await flushFaceEffects(targetIdentity)
@@ -1054,6 +1160,8 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     if (expected.current !== targetIdentity) return
     if (doc.vehicle?.ordinal !== project.vehicle?.ordinal || appearanceKey(doc.vehicle?.appearance) !== appearance)
       throw Error('车型或外观已更改，请刷新摆位后重新提交')
+    if (wantedCrop && (latestWantsCropPending.current || latestSplitIdentity.current !== startSplitIdentity))
+      throw Error('车壳投影状态已刷新，请稍候重新开始生成')
     if (crop) {
       // Completed, review, dismissed, or failed splits need a fresh plan on regeneration so they do not hit idempotency.
       const headSplitRunning = Boolean(
@@ -2158,7 +2266,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                       ? ' is-disabled-hint'
                       : '')
                   }
-                  disabled={busy || generating || waitingOtherSections || verifyingDelivery}
+                  disabled={busy || generating || waitingOtherSections || verifyingDelivery || wantsCropPending}
                   aria-disabled={
                     !face.asset_id ||
                     !hardware || !gpuReady ||
@@ -2166,6 +2274,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                     generating ||
                     waitingOtherSections ||
                     verifyingDelivery ||
+                    wantsCropPending ||
                     !Number.isInteger(budget) ||
                     budget > max ||
                     budget < min
@@ -2179,11 +2288,15 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                       notify('请先拖入或点击导入当前车面立绘')
                       return
                     }
+                    if (wantsCropPending) {
+                      notify('正在核对车壳投影，请稍候片刻再开始生成')
+                      return
+                    }
                     if (budgetValue.current > max || budgetValue.current < min) {
                       notify(`车漆层数需在 ${min} ~ ${max} 之间`)
                       return
                     }
-                    void operation(generate)
+                    void requestGenerate()
                   }}
                 >
                   {!generating && !completed && <span className="studio-rec-dot" aria-hidden="true" />}
@@ -2192,11 +2305,13 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                       ? '生图不可用'
                       : busy
                         ? '提交中…'
-                        : runningJob
-                          ? <ShinyText>{jobState === 'queued' ? '排队中…' : '生成中…'}</ShinyText>
-                          : splitRunning || waitingOtherSections ? '分区生成中…'
-                          : verifyingDelivery ? '正在核验…'
-                          : completed || splitState.issue ? '重新生成' : '开始生成'}
+                        : wantsCropPending
+                          ? '核对车壳…'
+                          : runningJob
+                            ? <ShinyText>{jobState === 'queued' ? '排队中…' : '生成中…'}</ShinyText>
+                            : splitRunning || waitingOtherSections ? '分区生成中…'
+                            : verifyingDelivery ? '正在核验…'
+                            : completed || splitState.issue ? '重新生成' : '开始生成'}
                   </span>
                 </button>
               </>
@@ -2411,31 +2526,33 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                     )
                   })()}
                 </div>
-                <input
-                  id="studio-budget"
-                  aria-describedby="studio-budget-limit"
-                  className="num-input"
-                  type="number"
-                  min={min}
-                  max={max}
-                  disabled={generating || busy || max < min}
-                  value={budgetText ?? budget}
-                  onChange={(e) => setBudgetText(e.currentTarget.value)}
-                  onBlur={(e) => {
-                    updateRange(e.currentTarget.valueAsNumber)
-                    setBudgetText(null)
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') e.currentTarget.blur()
-                    if (e.key === 'Escape') setBudgetText(null)
-                  }}
-                />
-                <SliderReset
-                  dirty={budget !== resetBudget}
-                  disabled={generating || busy || max < min}
-                  label="重置为默认层数"
-                  onReset={() => updateRange(resetBudget)}
-                />
+                <span className="fl-slider-val-wrap">
+                  <input
+                    id="studio-budget"
+                    aria-describedby="studio-budget-limit"
+                    className="num-input"
+                    type="number"
+                    min={min}
+                    max={max}
+                    disabled={generating || busy || max < min}
+                    value={budgetText ?? budget}
+                    onChange={(e) => setBudgetText(e.currentTarget.value)}
+                    onBlur={(e) => {
+                      updateRange(e.currentTarget.valueAsNumber)
+                      setBudgetText(null)
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') e.currentTarget.blur()
+                      if (e.key === 'Escape') setBudgetText(null)
+                    }}
+                  />
+                  <SliderReset
+                    dirty={budget !== resetBudget}
+                    disabled={generating || busy || max < min}
+                    label="重置为默认层数"
+                    onReset={() => updateRange(resetBudget)}
+                  />
+                </span>
               </div>
               <Range
                 aria-label={hasShell ? '车漆层数滑块' : '贴纸层数滑块'}
@@ -2461,6 +2578,43 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                   </button>
                 ))}
               </div>
+              {(() => {
+                const physicalLimit = faceLimit(side)
+                const markLayers = pre.mark_layers ?? (face.marks || []).reduce((sum: number, mark: Data) => sum + Number(mark.layers || 0), 0)
+                const occ = Number(face.occupied_layers || 0)
+                const effectiveBudget = max >= min ? clamp(budget, min, max) : budget
+                const totalPlanned = effectiveBudget + markLayers + occ
+                const overLimit = totalPlanned > limit || max < min
+                const ratio = physicalLimit > 0 ? totalPlanned / physicalLimit : 0
+                const pct = Math.min(100, Math.round(ratio * 100))
+                const stateCls = overLimit ? ' is-over' : ratio >= 0.85 ? ' is-warn' : ''
+                const parts = [
+                  `立绘 ${Math.max(0, effectiveBudget - backing)}`,
+                  backing > 0 ? `柔底 ${backing}` : '',
+                  markLayers > 0 ? `车标 ${markLayers}` : '',
+                  occ > 0 ? `已占 ${occ}` : '',
+                ].filter(Boolean).join(' + ')
+                return (
+                  <div className="fl-budget-meter-wrap">
+                    <div className="fl-budget-meter-head">
+                      <span className={'section-meta' + (overLimit ? ' fl-ed-danger' : ratio >= 0.85 ? ' fl-warn' : '')}>
+                        本面合计 {totalPlanned} / {physicalLimit} 层
+                        {overLimit ? `（超出 ${Math.max(0, totalPlanned - limit)} 层）` : ratio >= 0.85 ? '（接近上限）' : ''}
+                      </span>
+                      <span className="section-meta dot-num">{pct}%</span>
+                    </div>
+                    <div className={'fl-budget-meter' + stateCls} role="progressbar" aria-label="本面层数占用比例" aria-valuenow={totalPlanned} aria-valuemin={0} aria-valuemax={physicalLimit}>
+                      <span className="fl-budget-meter-fill" style={{ width: `${pct}%` }} />
+                    </div>
+                    <span className="section-meta">{parts}</span>
+                    {overLimit && (
+                      <span className="section-meta fl-ed-danger" role="alert">
+                        本面总层数超出可用上限，请调低立绘预算或减少车标 / 已占层数。
+                      </span>
+                    )}
+                  </div>
+                )
+              })()}
             </div>
             <div className="ctrl-card">
               {hasShell && (
@@ -2470,7 +2624,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                     on={crop}
                     disabled={!canSplit || !activeSplit?.available || generating}
                     change={() => setFaceOptions({ crop: !crop, glass: false })}
-                    title="按车壳的可贴范围裁除车窗和禁区。"
+                    title={splitPending ? splitReason : '按车壳的可贴范围裁除车窗和禁区。'}
                   />
                   <div className="divider" />
                   <Switch
@@ -2779,6 +2933,72 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
               >
                 前往车标字标
               </button>}
+            </div>
+          </div>
+        </div>,
+        document.body,
+      )}
+      {app.page === '03' && preGenAlert && createPortal(
+        <div
+          ref={preGenAlertRef}
+          className="fl-hard-alert-backdrop"
+          role="alertdialog"
+          aria-modal="true"
+          aria-label="生图前状态提醒"
+        >
+          <div className="fl-hard-alert-card" onClick={(e) => e.stopPropagation()}>
+            <div className="fl-hard-alert-head">
+              <span className="fl-hard-alert-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M12 9v4m0 4h.01M10.3 3.8 2.6 17.2A2 2 0 0 0 4.3 20h15.4a2 2 0 0 0 1.7-2.8L13.7 3.8a2 2 0 0 0-3.4 0Z" />
+                </svg>
+              </span>
+              <strong className="fl-hard-alert-title">开始生成前的注意事项</strong>
+            </div>
+            <ul className="fl-hard-alert-list">
+              {preGenAlert.gameRunning && (
+                <li>检测到《极限竞速：地平线 6》正在运行，同时生图可能会明显变慢或触发显存不足，建议先关闭游戏。</li>
+              )}
+              {preGenAlert.unmatted && (
+                <li>当前原图几乎没有透明背景，直接生图会把背景一起计入层数预算，建议先前往「抠图配色」去背。</li>
+              )}
+              {preGenAlert.lowRes && (
+                <li>当前原图分辨率偏低（{preGenAlert.width}×{preGenAlert.height}），生成的边缘细节可能偏粗。</li>
+              )}
+            </ul>
+            <div className="fl-hard-alert-actions">
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => setPreGenAlert(null)}
+              >
+                取消
+              </button>
+              {preGenAlert.unmatted && pageAvailable('02', resolveWorkspaceMode(settings)) && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => {
+                    setPreGenAlert(null)
+                    void go('02')
+                  }}
+                >
+                  去抠图配色
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => {
+                  if (preGenAlert.unmatted || preGenAlert.lowRes) {
+                    acknowledgedPortraitWarnRef.current.add(preGenAlert.artworkKey)
+                  }
+                  setPreGenAlert(null)
+                  void operation(generate)
+                }}
+              >
+                仍继续生成
+              </button>
             </div>
           </div>
         </div>,

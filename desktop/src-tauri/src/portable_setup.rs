@@ -1,5 +1,5 @@
 //! Enter the portable first-run window before WebView2 or the sidecar is needed.
-use std::{os::windows::ffi::OsStrExt, path::Path, process::Command};
+use std::{os::windows::ffi::OsStrExt, path::{Component, Path, PathBuf}, process::Command};
 
 const FIXED_WEBVIEW: &str = "WEBVIEW2_BROWSER_EXECUTABLE_FOLDER";
 
@@ -19,6 +19,57 @@ fn usable_fixed_webview(path: &Path) -> bool {
     recognized && kind == 6 // SCS_64BIT_BINARY on the Windows x64 distribution.
 }
 
+fn normalize_for_prefix(path: &Path) -> String {
+    let text = crate::process::display_windows_path(path);
+    text.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase()
+}
+
+pub(crate) fn system_temp_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for key in ["TEMP", "TMP"] {
+        if let Some(val) = std::env::var_os(key).filter(|v| !v.is_empty()) {
+            roots.push(PathBuf::from(val));
+        }
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        roots.push(PathBuf::from(local).join("Temp"));
+    }
+    roots
+}
+
+/// Detect launches directly from a ZIP preview window or Windows system Temp directory.
+pub(crate) fn is_temporary_archive_dir(folder: &Path, temp_roots: &[PathBuf]) -> bool {
+    let norm = normalize_for_prefix(folder);
+    for root in temp_roots {
+        let r = normalize_for_prefix(root);
+        if !r.is_empty() && (norm == r || norm.starts_with(&(r.clone() + "\\"))) {
+            return true;
+        }
+        if let Ok(canon) = std::fs::canonicalize(root) {
+            let cr = normalize_for_prefix(&canon);
+            if !cr.is_empty() && (norm == cr || norm.starts_with(&(cr.clone() + "\\"))) {
+                return true;
+            }
+        }
+    }
+    for comp in folder.components() {
+        if let Component::Normal(seg) = comp {
+            let lower = seg.to_string_lossy().to_ascii_lowercase();
+            if lower.starts_with("rar$")
+                || lower.starts_with("bnz.")
+                || lower.starts_with("wzse")
+                || lower.starts_with("7z") && lower.contains("tmp")
+                || lower.starts_with("temp1_")
+                || lower.starts_with("temp2_")
+                || lower.ends_with(".zip")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Returns true when setup has handled this launch, including a user cancellation.
 pub fn handled() -> bool {
     // This is still single-threaded. Setup and the WebView runtime must see the same usable override.
@@ -27,11 +78,22 @@ pub fn handled() -> bool {
     }
     let Ok(exe) = std::env::current_exe() else { return false };
     let Some(folder) = exe.parent() else { return false };
+    let production = cfg!(feature = "custom-protocol") && !cfg!(feature = "host-acceptance")
+        && exe.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("Formloom.exe"));
+    let has_override = std::env::var_os("FORMLOOM_SERVICE_ROOT").is_some_and(|p| !p.is_empty())
+        || std::env::var_os("FORMLOOM_ALLOW_TEMP_BUNDLE").is_some_and(|v| v == "1");
+    if production && !has_override && is_temporary_archive_dir(folder, &system_temp_roots()) {
+        rfd::MessageDialog::new()
+            .set_title("织形 · 请先解压后再运行")
+            .set_description(
+                "检测到织形正从系统临时目录或压缩包预览窗口运行。\n\n请先关闭此窗口，将整个安装包完整解压到普通文件夹（例如 D:\\Formloom），再双击里面的 Formloom.exe 打开。"
+            )
+            .set_level(rfd::MessageLevel::Warning)
+            .show();
+        return true;
+    }
     let resources = folder.join("starter");
     if !resources.is_dir() {
-        let production = cfg!(feature = "custom-protocol") && !cfg!(feature = "host-acceptance")
-            && exe.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("Formloom.exe"));
-        let has_override = std::env::var_os("FORMLOOM_SERVICE_ROOT").is_some_and(|p| !p.is_empty());
         if production && !has_override && !folder.join("service").is_dir() {
             rfd::MessageDialog::new().set_title("织形 · 首次启动")
                 .set_description("启动文件旁边缺少便携版组件。请完整解压整个压缩包，再打开里面的 Formloom.exe。")
@@ -50,5 +112,22 @@ pub fn handled() -> bool {
                 .set_level(rfd::MessageLevel::Error).show();
             true
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_temp_and_archive_preview_folders() {
+        let roots = vec![PathBuf::from(r"C:\Users\Demo\AppData\Local\Temp")];
+        assert!(is_temporary_archive_dir(Path::new(r"C:\Users\Demo\AppData\Local\Temp\Formloom"), &roots));
+        assert!(is_temporary_archive_dir(Path::new(r"C:\Users\Demo\AppData\Local\Temp\Rar$EXa123\Formloom"), &roots));
+        assert!(is_temporary_archive_dir(Path::new(r"D:\Extract\Temp1_Formloom-Windows-x64.zip\Formloom"), &roots));
+        assert!(is_temporary_archive_dir(Path::new(r"D:\Work\Rar$DRb0.123\Formloom"), &roots));
+        assert!(is_temporary_archive_dir(Path::new(r"D:\Work\BNZ.65f8a2\Formloom"), &roots));
+        assert!(!is_temporary_archive_dir(Path::new(r"D:\Formloom"), &roots));
+        assert!(!is_temporary_archive_dir(Path::new(r"D:\Games\Forza\Formloom-Portable"), &roots));
     }
 }
