@@ -1,5 +1,5 @@
 import { version as appVersion } from '../package.json'
-import release from '../../docs/release-1.12.4.json'
+import release from '../../docs/release-1.13.0.json'
 import { Choice, Info, Range, SelectMenu, SliderReset } from './controls'
 import { DiagnosticButton } from './DiagnosticButton'
 import { ContributorPlaqueModal } from './ContributorPlaque'
@@ -131,14 +131,22 @@ type ReleaseDoc = {
   version: string
   date: string
   notes: string
+  closing?: string
   changelog: string[]
   sections?: ReleaseSection[]
 }
 const releaseDoc = release as ReleaseDoc
-const CURRENT_RELEASE_NOTES = {
+const CURRENT_RELEASE_NOTES: {
+  version: string
+  date: string
+  summary: string
+  closing?: string
+  sections: ReleaseSection[]
+} = {
   version: releaseDoc.version,
   date: releaseDoc.date,
   summary: releaseDoc.notes,
+  closing: releaseDoc.closing,
   sections:
     Array.isArray(releaseDoc.sections) && releaseDoc.sections.length > 0
       ? releaseDoc.sections
@@ -318,7 +326,7 @@ export function Preferences({
         : '尚未检查'
   // engine_id identifies build content. Both compute backends ship the same algorithms.
   const engineVer = 'Formloom 1.2'
-  const markEngineVer = 'Mark 2.0'
+  const markEngineVer = 'Mark 2.1'
   const enginePkg = installedEngine(caps)
   const portrait = portraitDevice(caps)
   const markRouteInfo = markRoutes(caps)
@@ -1482,8 +1490,7 @@ export function Preferences({
           >
             <div
               ref={notesDialogRef}
-              className="fl-hard-alert-card"
-              style={{ width: 'min(560px, calc(100vw - 32px))', maxHeight: 'calc(100vh - 48px)', overflowY: 'auto' }}
+              className="fl-hard-alert-card fl-reading-modal"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="fl-hard-alert-head" style={{ justifyContent: 'space-between' }}>
@@ -1493,43 +1500,36 @@ export function Preferences({
                 </div>
                 <span className="section-meta">{engineVer} · {markEngineVer}</span>
               </div>
-              {hasMatchedNotes ? (
-                <>
+              <div className="fl-reading-scroll">
+                {hasMatchedNotes ? (
+                  <>
+                    <p className="fl-update-lead">
+                      {notes.summary}
+                    </p>
+                    <div className="fl-release-sections">
+                      {notes.sections.map((sec) => (
+                        <div key={sec.title} className="fl-release-section-card">
+                          <strong>{sec.title}</strong>
+                          <ul>
+                            {sec.items.map((item, idx) => (
+                              <li key={idx}>{item}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      ))}
+                    </div>
+                    {notes.closing && <p className="fl-update-closing">{notes.closing}</p>}
+                  </>
+                ) : (
                   <p className="fl-hard-alert-body" style={{ marginBottom: 4 }}>
-                    {notes.summary}
+                    {identityBroken
+                      ? '无法确认当前构建的更新说明。'
+                      : isPreviewBuild
+                        ? '此预览构建暂无单独说明。'
+                        : `当前版本（v${appVer}）暂无单独说明。`}
                   </p>
-                  <div style={{ display: 'grid', gap: 10 }}>
-                    {notes.sections.map((sec) => (
-                      <div
-                        key={sec.title}
-                        style={{
-                          padding: '9px 11px',
-                          borderRadius: 10,
-                          background: 'var(--surface-subtle)',
-                          border: '1px solid var(--border)',
-                          display: 'grid',
-                          gap: 5,
-                        }}
-                      >
-                        <strong style={{ fontSize: 12.5, color: 'var(--text-1)' }}>{sec.title}</strong>
-                        <ul style={{ margin: 0, paddingLeft: 18, display: 'grid', gap: 4, fontSize: 12, color: 'var(--text-2)', lineHeight: 1.48 }}>
-                          {sec.items.map((item, idx) => (
-                            <li key={idx}>{item}</li>
-                          ))}
-                        </ul>
-                      </div>
-                    ))}
-                  </div>
-                </>
-              ) : (
-                <p className="fl-hard-alert-body" style={{ marginBottom: 4 }}>
-                  {identityBroken
-                    ? '无法确认当前构建的更新说明。'
-                    : isPreviewBuild
-                      ? '此预览构建暂无单独说明。'
-                      : `当前版本（v${appVer}）暂无单独说明。`}
-                </p>
-              )}
+                )}
+              </div>
               <div className="fl-hard-alert-actions">
                 {hasMatchedNotes && !isPreviewBuild && (
                   <button

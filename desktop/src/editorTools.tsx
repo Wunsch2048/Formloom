@@ -3,7 +3,7 @@ import {createPortal} from 'react-dom'
 import { Range, SliderReset } from './controls'
 import {api} from './api'
 import type {flatten} from './editorModel'
-import { Seg } from './ui'
+import { Seg, Switch } from './ui'
 import type {Box, Layer, Path, Point} from './editorModel'
 import { localMatrix, lookup, parentMatrix, reindex, setLocalMatrix, siblings } from './editorModel'
 
@@ -563,6 +563,129 @@ export function ShortcutHelp({anchor,close,bindings,onChange}:{anchor:PopupAncho
       </div>)}</dl>
     </section>)}</div>}
   </Popup>
+}
+
+export type HandleSize = 'compact' | 'standard' | 'large'
+export type HandlePrefs = {
+  size: HandleSize
+  opacity: number
+  fadeOnDrag: boolean
+}
+export const DEFAULT_HANDLE_PREFS: HandlePrefs = {
+  size: 'standard',
+  opacity: 0.8,
+  fadeOnDrag: true,
+}
+export function normalizeHandlePrefs(raw: unknown): HandlePrefs {
+  if (!raw || typeof raw !== 'object') return { ...DEFAULT_HANDLE_PREFS }
+  const obj = raw as Record<string, unknown>
+  const size: HandleSize = obj.size === 'compact' || obj.size === 'standard' || obj.size === 'large'
+    ? obj.size
+    : DEFAULT_HANDLE_PREFS.size
+  const opacity = typeof obj.opacity === 'number' && Number.isFinite(obj.opacity)
+    ? clamp(Math.round(obj.opacity * 100) / 100, 0.15, 1)
+    : DEFAULT_HANDLE_PREFS.opacity
+  const fadeOnDrag = typeof obj.fadeOnDrag === 'boolean' ? obj.fadeOnDrag : DEFAULT_HANDLE_PREFS.fadeOnDrag
+  return { size, opacity, fadeOnDrag }
+}
+const HANDLE_SIZE_OPTIONS: { value: HandleSize; label: string }[] = [
+  { value: 'compact', label: '精巧' },
+  { value: 'standard', label: '标准' },
+  { value: 'large', label: '醒目' },
+]
+export function HandleStylePopover({
+  anchor,
+  close,
+  hidden,
+  onToggleHidden,
+  prefs,
+  onChange,
+}: {
+  anchor: PopupAnchor
+  close: () => void
+  hidden: boolean
+  onToggleHidden: (hidden: boolean) => void
+  prefs: HandlePrefs
+  onChange: (next: HandlePrefs) => void
+}) {
+  const pct = Math.round(prefs.opacity * 100)
+  const isDefault =
+    !hidden &&
+    prefs.size === DEFAULT_HANDLE_PREFS.size &&
+    pct === Math.round(DEFAULT_HANDLE_PREFS.opacity * 100) &&
+    prefs.fadeOnDrag === DEFAULT_HANDLE_PREFS.fadeOnDrag
+  return (
+    <Popup anchor={anchor} close={close} label="选框手柄外观" className="ed-handle-popover">
+      <div className="ed-property-title">
+        <strong className="ed-help-title">选框手柄</strong>
+        <button
+          type="button"
+          className="btn-secondary"
+          disabled={isDefault}
+          onClick={() => {
+            onToggleHidden(false)
+            onChange({ ...DEFAULT_HANDLE_PREFS })
+          }}
+        >
+          恢复默认
+        </button>
+      </div>
+      <div className="ed-handle-pop-body">
+        <div className="ed-handle-pop-row">
+          <span>显示选框与控制点</span>
+          <Switch checked={!hidden} onChange={(checked) => onToggleHidden(!checked)} label="显示选框与控制点" />
+        </div>
+        <fieldset className="ed-handle-pop-fieldset" disabled={hidden}>
+          <div className={'ed-handle-pop-group' + (hidden ? ' is-disabled' : '')}>
+            <div className="ed-handle-pop-label">
+              <span>控制点大小</span>
+            </div>
+            <Seg
+              label="控制点大小"
+              value={prefs.size}
+              options={HANDLE_SIZE_OPTIONS}
+              onChange={(size) => onChange({ ...prefs, size })}
+            />
+          </div>
+          <div className={'ed-handle-pop-group' + (hidden ? ' is-disabled' : '')}>
+            <div className="ed-handle-pop-label">
+              <span>手柄透明度</span>
+              <span className="ed-handle-pop-val">
+                {pct}%
+                <SliderReset
+                  dirty={pct !== Math.round(DEFAULT_HANDLE_PREFS.opacity * 100)}
+                  disabled={hidden}
+                  label="重置手柄透明度"
+                  onReset={() => onChange({ ...prefs, opacity: DEFAULT_HANDLE_PREFS.opacity })}
+                />
+              </span>
+            </div>
+            <Range
+              min={15}
+              max={100}
+              step={5}
+              value={pct}
+              disabled={hidden}
+              aria-label="手柄透明度"
+              onChange={(e) => onChange({ ...prefs, opacity: clamp(Number(e.target.value) / 100, 0.15, 1) })}
+            />
+          </div>
+          <div className={'ed-handle-pop-row' + (hidden ? ' is-disabled' : '')}>
+            <div className="ed-handle-pop-copy">
+              <span>拖动对齐时自动淡出</span>
+              <small>缩放或旋转期间临时淡化，便于看清边角</small>
+            </div>
+            <Switch
+              checked={prefs.fadeOnDrag}
+              disabled={hidden}
+              onChange={(fadeOnDrag) => onChange({ ...prefs, fadeOnDrag })}
+              label="拖动对齐时自动淡出"
+            />
+          </div>
+        </fieldset>
+      </div>
+    </Popup>
+  )
 }
 
 export function EditorDock({tool,setTool,views,help,bindings}:{tool:Tool;setTool:(tool:Tool)=>void;views:ReactNode;help:ReactNode;

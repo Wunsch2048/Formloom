@@ -39,11 +39,17 @@ export function markFailure(error?: Data) {
   const code = String(error?.code ?? '').toLowerCase()
   if (code === 'engine_disconnected' || code === 'interrupted')
     return '生成引擎已中断。可重试此项；若再次中断，请在设置中导出诊断包。'
-  if (code === 'no_structure_preserving_package' ||
-      (code === 'no_verified_package' && String(error?.message).includes('no real package preserves identifiable source holes and bodies')))
-    return '生成的图组未能保留原图轮廓。可换清晰原图，或缩小选区后再试。'
+  if (code === 'no_structure_preserving_package')
+    return '图组未能保留原图轮廓或字孔。可增加层数，或框选提标后合并。'
+  if (code === 'visible_needle')
+    return '图组仍有明显越界笔画。请尝试框选提标，分块生成后合并。'
+  if (code === 'cpu_fit_failed')
+    return 'CPU 未能拟合有效的图层。请切换到自动生成，或分块生成后合并。'
+  if (['engine_execution_failed', 'module_c_dispatch_failed', 'native_quality_check_failed',
+    'module_c_failed', 'generation_failed', 'quality_arbitration_failed'].includes(code))
+    return '生成引擎执行或校验异常。请重试，若仍失败请在设置中导出诊断包。'
   if (code === 'no_verified_package')
-    return '此项已送入生成引擎，但没有图组通过成品校验。请检查所选图案，或换清晰原图再试。'
+    return '未获得可验证的图组。请切换生成方式重试，若仍失败请在设置中导出诊断包。'
   if (/invalid.*(budget|capacity)|(budget|capacity).*invalid/.test(code))
     return '层数设置超出允许范围，请调整层数后再试。'
   if (/budget|capacity/.test(code))

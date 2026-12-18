@@ -81,8 +81,8 @@ def add_vulkan(starter, manifest, identity, standard, h2_app, staging, runtime, 
                  SERVICE + "face_delivery.py", SERVICE + "backing.py", SERVICE + "project_slots.py",
                  SERVICE + "project_assets.py", SERVICE + "store.py", SERVICE + "storage.py",
                  SERVICE + "art_effect_cache.py", SERVICE + "oneclick_tint.py",
-                 SERVICE + "module_c_routing.py", SERVICE + "module_c_small_pixels.py",
-                 SERVICE + "module_c_extract.py", SERVICE + "portrait_patch.py"):
+                 SERVICE + "module_c_routing.py", SERVICE + "module_c_small_pixels.py", SERVICE + "module_c_undercoat.py",
+                 SERVICE + "module_c_mark21.py", SERVICE + "module_c_compact.py", SERVICE + "module_c_extract.py", SERVICE + "portrait_patch.py"):
         files[name] = standard[name]
     for mod in ("ai-models", "prereq-webview2"):
         wanted = {n: rec for n, (_, rec) in standard.items() if classify_relpath(n) == mod}
@@ -99,8 +99,8 @@ def add_vulkan(starter, manifest, identity, standard, h2_app, staging, runtime, 
                  "face_delivery.py", "backing.py", "project_slots.py",
                  "project_assets.py", "store.py", "storage.py",
                  "art_effect_cache.py", "oneclick_tint.py",
-                 "module_c_routing.py", "module_c_small_pixels.py", "module_c_extract.py",
-                 "portrait_patch.py", "portrait_patch_api.py"):
+                 "module_c_routing.py", "module_c_small_pixels.py", "module_c_extract.py", "module_c_undercoat.py",
+                 "module_c_mark21.py", "module_c_compact.py", "portrait_patch.py", "portrait_patch_api.py"):
         if standard[SERVICE + name][1]["sha256"] != sha256_file(backend / name):
             raise ValueError(f"Re-stage the standard engine with the current {name}")
     stock_shell_source = HERE.parents[1] / "vehicle_geometry" / "stock_shell.py"

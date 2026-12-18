@@ -156,6 +156,10 @@
 .m02-roi-scrim {
   fill: rgba(0, 0, 0, 0.42);
   pointer-events: none;
+  transition: fill-opacity 110ms ease;
+}
+.m02-roi-group.is-fading .m02-roi-scrim {
+  fill-opacity: 0.48;
 }
 .m02-roi-box {
   fill: none;
@@ -163,12 +167,21 @@
   stroke-width: 1.5px;
   stroke-dasharray: 6 3;
   filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.75));
+  transition: stroke-opacity 110ms ease;
+}
+.m02-roi-group.is-fading .m02-roi-box {
+  stroke-opacity: 0.55;
 }
 .m02-roi-handle {
-  fill: #ffffff;
+  fill: var(--surface-solid, #ffffff);
   stroke: var(--nothing-red, #d71921);
-  stroke-width: 1.8px;
-  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.55));
+  stroke-width: 1.4px;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.45));
+  pointer-events: none;
+  transition: opacity 110ms ease;
+}
+.m02-roi-group.is-fading .m02-roi-handle {
+  opacity: 0.16;
 }
 .m02-delete-shape {
   fill: rgba(239, 75, 67, 0.22);
@@ -176,10 +189,40 @@
   stroke-width: 1.8px;
   stroke-dasharray: 6 3;
   filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.65));
+  transition: fill 110ms ease, stroke-width 110ms ease;
+}
+.m02-delete-shape.is-hover {
+  fill: rgba(239, 75, 67, 0.36);
+  stroke-width: 2.6px;
 }
 .m02-delete-shape.is-draft {
   fill: rgba(239, 75, 67, 0.14);
   stroke-dasharray: 4 3;
+}
+.m02-brush-ring {
+  fill: none;
+  stroke-width: 1.5px;
+  filter: drop-shadow(0 0 1.5px rgba(0, 0, 0, 0.85));
+}
+.m02-brush-ring.is-remove {
+  stroke: var(--nothing-red, #ef4b43);
+}
+.m02-brush-ring.is-restore {
+  stroke: var(--ok, #22c55e);
+}
+.m02-brush-center.is-remove {
+  fill: var(--nothing-red, #ef4b43);
+}
+.m02-brush-center.is-restore {
+  fill: var(--ok, #22c55e);
+}
+@media (prefers-reduced-motion: reduce) {
+  .m02-roi-scrim,
+  .m02-roi-box,
+  .m02-roi-handle,
+  .m02-delete-shape {
+    transition: none;
+  }
 }
 .m02-region-outside-preview {
   opacity: 0.78;

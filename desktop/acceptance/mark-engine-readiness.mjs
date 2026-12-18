@@ -163,7 +163,7 @@ try {
     await page.evaluate(data=>window.show(true,data),
       selected==='cuda' ? {result:{layers:59,routing}} : {routing})
     await page.getByText(reason,{exact:true}).waitFor()
-    assert.equal(await title.textContent(),'Mark 2.0 · '+label+' 已完成')
+    assert.equal(await title.textContent(),'Mark 2.1 · '+label+' 已完成')
     assert.ok(await button('Vulkan').isDisabled(),'a past result must not enable the GPU route')
     if(selected==='cpu') {
       for(const theme of ['light','dark']) {
@@ -180,7 +180,7 @@ try {
     assert.equal(await page.locator('.rb-thought-step').first().locator('.rb-thought-step-detail').textContent(),label)
   }
   await page.evaluate(()=>window.show(false,{}))
-  await page.getByText('Mark 2.0 · 已完成求解与回读',{exact:true}).waitFor()
+  await page.getByText('Mark 2.1 · 已完成求解与回读',{exact:true}).waitFor()
   await page.evaluate(()=>window.show(false,{result:{origin:'native_text',glyph_count:2,layers:2}}))
   await page.getByText('游戏字形 · 已完成排版与回读',{exact:true}).waitFor()
   assert.deepEqual(errors,[])

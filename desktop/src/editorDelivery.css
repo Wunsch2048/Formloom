@@ -213,12 +213,17 @@
 }
 .ed-source-badge button {
   pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   font-family: var(--font-sans);
+  line-height: 1;
   color: var(--text-1);
   background: var(--surface-solid);
   border: 1px solid var(--border-strong);
   border-radius: var(--r-pill);
-  padding: 2px 7px;
+  min-height: 22px;
+  padding: 0 8px;
   cursor: pointer;
 }
 .editor-grid fieldset {
@@ -267,9 +272,11 @@
 .ed-shape-filters { display:grid; grid-template-columns: minmax(0,1fr); gap:6px; }
 .ed-shape-filters input { min-width:0; width:100%; }
 .shape-tile img { object-fit:contain; width:34px; height:34px; }
-.ed-handle { fill:var(--surface-solid); stroke:var(--nothing-red); cursor:nwse-resize; stroke-width:1.4; vector-effect:non-scaling-stroke; }
+.ed-handle { fill:var(--surface-solid); stroke:var(--nothing-red); cursor:nwse-resize; stroke-width:1.25; vector-effect:non-scaling-stroke; transition:opacity 110ms ease; }
 .ed-handle.rotate { cursor:grab; }
-.ed-handle-stem { stroke:var(--nothing-red); vector-effect:non-scaling-stroke; pointer-events:none; }
+.ed-handle-stem { stroke:var(--nothing-red); vector-effect:non-scaling-stroke; pointer-events:none; transition:opacity 110ms ease; }
+.ed-selection-gizmo rect { transition:stroke-opacity 110ms ease; }
+@media (prefers-reduced-motion:reduce) { .ed-handle,.ed-handle-stem,.ed-selection-gizmo rect { transition:none; } }
 .ed-marquee { stroke:var(--nothing-red); fill:rgb(220 35 48 / 12%); vector-effect:non-scaling-stroke; }
 .ed-hsv { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px; }
 .editor-grid .layer-row {
@@ -537,12 +544,17 @@ input.ed-row-name { background:var(--surface-solid); color:var(--text-1); font:i
   padding-top: 2px;
 }
 .ed-filter-same-btn {
-  padding: 1px 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 20px;
+  padding: 0 7px;
   border-radius: 999px;
   border: 1px solid var(--border);
   background: var(--surface-subtle);
   color: var(--text-2);
   font-size: 10.5px;
+  line-height: 1;
   cursor: pointer;
 }
 .ed-filter-same-btn:hover,
@@ -687,6 +699,18 @@ input.ed-row-name { background:var(--surface-solid); color:var(--text-1); font:i
 .ed-hit-list button span { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
 .ed-menu-status { padding:7px 9px; color:var(--text-2); font-size:12px; }
 .ed-shortcut-help { width:min(620px,calc(100vw - 16px)); padding:13px 14px; }
+.ed-handle-popover { width:min(268px,calc(100vw - 16px)); padding:12px 13px; }
+.ed-handle-pop-body { display:grid; gap:10px; margin-top:10px; }
+.ed-handle-pop-fieldset { display:grid; gap:10px; margin:0; padding:0; border:0; min-width:0; }
+.ed-handle-pop-row { display:flex; align-items:center; justify-content:space-between; gap:10px; font-size:12px; color:var(--text-1); }
+.ed-handle-pop-copy { display:grid; gap:2px; min-width:0; }
+.ed-handle-pop-copy small { font-size:11px; color:var(--text-2); line-height:1.35; }
+.ed-handle-pop-group { display:grid; gap:6px; transition:opacity 140ms ease; }
+.ed-handle-pop-group.is-disabled,.ed-handle-pop-row.is-disabled { opacity:.45; pointer-events:none; }
+.ed-handle-pop-label { display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:12px; color:var(--text-2); }
+.ed-handle-pop-val { display:inline-flex; align-items:center; gap:5px; font:500 11px "Cascadia Mono",Consolas,monospace; color:var(--text-1); }
+.ed-handle-popover .spring-seg { width:100%; }
+.ed-handle-popover .spring-seg button { flex:1; justify-content:center; }
 .ed-help-title { font-size:13px; }
 .ed-shortcut-columns { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px 14px; margin-top:8px; }
 .ed-shortcut-columns section { min-width:0; border-radius:8px; background:var(--surface-subtle); padding:8px 9px; }

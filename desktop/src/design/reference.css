@@ -180,8 +180,8 @@ button:disabled{ opacity: 0.42; cursor: not-allowed; }
 .spring-seg.accent-pill .spring-thumb{ top: 4px; bottom: 4px; background: var(--accent); }
 .seg-item{
   position: relative; z-index: 1; padding: 5px 12px; border-radius: var(--r-pill);
-  font-size: 12px; font-weight: 500; color: var(--text-2); white-space: nowrap;
-  display: inline-flex; align-items: center; gap: 5px;
+  font-size: 12px; font-weight: 500; line-height: 1; color: var(--text-2); white-space: nowrap;
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
 }
 .seg-item:hover{ color: var(--text-1); }
 .seg-item.active{ color: var(--text-1); font-weight: 600; }
@@ -205,7 +205,7 @@ button:disabled{ opacity: 0.42; cursor: not-allowed; }
 .sys-icon-btn:hover, .sys-icon-btn.active{ color: var(--text-1); border-color: var(--border-strong); background: var(--surface-solid); }
 .car-badge{
   display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 10px; border-radius: var(--r-pill);
-  background: var(--surface); border: 1px solid var(--border); font-size: 11px; color: var(--text-2); white-space: nowrap;
+  background: var(--surface); border: 1px solid var(--border); font-size: 11px; line-height: 1; color: var(--text-2); white-space: nowrap;
 }
 .car-badge:hover{ border-color: var(--border-strong); color: var(--text-1); }
 .car-badge .live-dot{ width: 6px; height: 6px; border-radius: 50%; background: var(--ok); }

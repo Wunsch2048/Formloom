@@ -5,11 +5,10 @@ import {
   useState,
   type CSSProperties,
   type PointerEvent,
-  type WheelEvent,
 } from 'react'
 import { createPortal } from 'react-dom'
 import { api, blobUrl, bytes } from './api'
-import { Range } from './controls'
+import { Range, SliderReset } from './controls'
 import { Seg } from './ui'
 import { useModalFocus } from './useModalFocus'
 import { useApp } from './store'
@@ -30,9 +29,23 @@ type Tool = 'rect' | 'ellipse' | 'brush' | 'eraser'
 type ViewMode = 'result' | 'reference' | 'heatmap' | 'compare'
 type DetailMode = 'standard' | 'fine'
 type Pt = [number, number]
+type NormBox = [number, number, number, number]
+type DraftShape = { kind: 'rect' | 'ellipse'; box: NormBox }
+type DraftHandle = 'move' | 'n' | 's' | 'w' | 'e' | 'nw' | 'ne' | 'sw' | 'se'
 
+const PATCH_MASK_OPACITY_KEY = 'formloom.patch.maskOpacity'
+const DEFAULT_MASK_OPACITY = 0.42
 const clamp = (n: number, min = 0, max = 1) => Math.min(max, Math.max(min, n))
 const activeJob = (j?: Job) => Boolean(j && ['queued', 'running', 'stopping'].includes(j.status))
+function readSavedMaskOpacity(): number {
+  try {
+    const raw = Number(localStorage.getItem(PATCH_MASK_OPACITY_KEY))
+    if (Number.isFinite(raw) && raw >= 0.15 && raw <= 0.85) return Math.round(raw * 100) / 100
+  } catch {
+    // ignore storage failures
+  }
+  return DEFAULT_MASK_OPACITY
+}
 
 function loadImg(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
@@ -80,14 +93,36 @@ export function PortraitPatch({
   // Workspace state
   const [tool, setTool] = useState<Tool>('ellipse')
   const [brushSize, setBrushSize] = useState(34)
+  const [maskOpacity, setMaskOpacity] = useState<number>(() => readSavedMaskOpacity())
+  const [peekMask, setPeekMask] = useState(false)
+  const [draftShape, setDraftShape] = useState<DraftShape | null>(null)
+  const [draftDragging, setDraftDragging] = useState(false)
+  const [hoverPos, setHoverPos] = useState<{ x: number; y: number } | null>(null)
+  const [frameBaseW, setFrameBaseW] = useState(720)
   const [viewMode, setViewMode] = useState<ViewMode>('result')
   const [wipePct, setWipePct] = useState(50)
-  const [zoom, setZoom] = useState(1)
-  const [pan, setPan] = useState<Pt>([0, 0])
+  const [viewport, setViewport] = useState<{ zoom: number; pan: Pt }>({ zoom: 1, pan: [0, 0] })
+  const zoom = viewport.zoom
+  const pan = viewport.pan
+  const setZoom = useCallback((next: number | ((z: number) => number)) => {
+    setViewport((prev) => {
+      const z = typeof next === 'function' ? next(prev.zoom) : next
+      const nz = clamp(Number(z.toFixed(3)), 1, 6)
+      return { zoom: nz, pan: nz <= 1.001 ? [0, 0] : prev.pan }
+    })
+  }, [])
+  const setPan = useCallback((next: Pt | ((p: Pt) => Pt)) => {
+    setViewport((prev) => ({
+      zoom: prev.zoom,
+      pan: typeof next === 'function' ? next(prev.pan) : next,
+    }))
+  }, [])
   const [spaceHeld, setSpaceHeld] = useState(false)
   const [maskPct, setMaskPct] = useState(0)
   const [canUndoStroke, setCanUndoStroke] = useState(false)
   const [leaveConfirm, setLeaveConfirm] = useState<'unsaved' | 'running' | null>(null)
+  const draftShapeRef = useRef<DraftShape | null>(null)
+  draftShapeRef.current = draftShape
 
   // Aligned comparison images (1:1 pixel matched by backend)
   const [refUrl, setRefUrl] = useState('')
@@ -127,10 +162,12 @@ export function PortraitPatch({
   const undoStackRef = useRef<ImageData[]>([])
   const drawStateRef = useRef<{
     pointerId: number
-    mode: 'draw' | 'pan' | 'wipe'
+    mode: 'draw' | 'pan' | 'wipe' | 'draft_edit'
     start: Pt
     last: Pt
     panOrigin: Pt
+    handle?: DraftHandle
+    originBox?: NormBox
   } | null>(null)
   const completedRef = useRef<string | undefined>(undefined)
   const callbacks = useRef({ onVersion, onChanged })
@@ -141,13 +178,23 @@ export function PortraitPatch({
   const maskW = 1000
   const maskH = Math.max(64, Math.round(maskW / safeAspect))
 
+  const updateMaskOpacity = useCallback((next: number) => {
+    const clean = clamp(Math.round(next * 100) / 100, 0.15, 0.85)
+    setMaskOpacity(clean)
+    try {
+      localStorage.setItem(PATCH_MASK_OPACITY_KEY, String(clean))
+    } catch {
+      // ignore storage failures
+    }
+  }, [])
+
   const requestExit = useCallback(() => {
     if (requesting) return
     if (running) {
       setLeaveConfirm('running')
       return
     }
-    if (maskPct > 0) {
+    if (maskPct > 0 || draftShapeRef.current) {
       setLeaveConfirm('unsaved')
       return
     }
@@ -161,18 +208,66 @@ export function PortraitPatch({
   useEffect(() => () => { wipeCleanupRef.current?.() }, [])
 
   useModalFocus(workspaceRef, open && !leaveConfirm, () => {
+    if (draftShapeRef.current) {
+      setDraftShape(null)
+      setDraftDragging(false)
+      return
+    }
     requestExit()
   })
   useModalFocus(leaveDialogRef, Boolean(open && leaveConfirm), () => setLeaveConfirm(null))
 
   useEffect(() => {
-    ;(window as Data).__FORMLOOM_PATCH_DIRTY__ = open && maskPct > 0 && !running
+    ;(window as Data).__FORMLOOM_PATCH_DIRTY__ = open && (maskPct > 0 || Boolean(draftShape)) && !running
     ;(window as Data).__FORMLOOM_PATCH_RUNNING__ = running
     return () => {
       ;(window as Data).__FORMLOOM_PATCH_DIRTY__ = false
       ;(window as Data).__FORMLOOM_PATCH_RUNNING__ = false
     }
-  }, [open, maskPct, running])
+  }, [open, maskPct, draftShape, running])
+
+  // Track unscaled base width of frameRef for exact screen-space brush ring & handle radii
+  useEffect(() => {
+    if (!open) return
+    const el = frameRef.current
+    if (!el) return
+    const measure = () => {
+      if (el.offsetWidth > 0) setFrameBaseW(el.offsetWidth)
+    }
+    measure()
+    const ro = new ResizeObserver(measure)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [open, safeAspect])
+
+  // Cursor-centered native wheel zoom (passive: false)
+  useEffect(() => {
+    if (!open) return
+    const stage = stageRef.current
+    if (!stage) return
+    const onWheel = (e: globalThis.WheelEvent) => {
+      if (!e.deltaY || drawStateRef.current?.mode === 'pan') return
+      e.preventDefault()
+      const sr = stage.getBoundingClientRect()
+      const c0x = sr.left + sr.width / 2
+      const c0y = sr.top + sr.height / 2
+      const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18
+      setViewport((prev) => {
+        const nz = clamp(Number((prev.zoom * factor).toFixed(3)), 1, 6)
+        if (nz <= 1.001) return { zoom: 1, pan: [0, 0] }
+        const ratio = nz / prev.zoom
+        const dx = e.clientX - (c0x + prev.pan[0])
+        const dy = e.clientY - (c0y + prev.pan[1])
+        const maxPanX = Math.max(sr.width * 0.55, frameBaseW * nz * 0.6)
+        const maxPanY = Math.max(sr.height * 0.55, (frameBaseW / safeAspect) * nz * 0.6)
+        const nx = clamp(prev.pan[0] + dx * (1 - ratio), -maxPanX, maxPanX)
+        const ny = clamp(prev.pan[1] + dy * (1 - ratio), -maxPanY, maxPanY)
+        return { zoom: nz, pan: [nx, ny] }
+      })
+    }
+    stage.addEventListener('wheel', onWheel, { passive: false })
+    return () => stage.removeEventListener('wheel', onWheel)
+  }, [open, frameBaseW, safeAspect])
 
   // Fetch patch limits & active version
   const refreshLimits = useCallback(() => {
@@ -582,12 +677,12 @@ export function PortraitPatch({
       if (!ctx) return
       ctx.clearRect(0, 0, maskW, maskH)
 
-      // Draw committed mask tinted coral-red
-      if (mask) {
+      // Draw committed mask tinted coral-red (respects maskOpacity & hold-'\' peek)
+      if (mask && !peekMask) {
         ctx.save()
         ctx.drawImage(mask, 0, 0)
         ctx.globalCompositeOperation = 'source-in'
-        ctx.fillStyle = 'rgba(215, 25, 33, 0.42)'
+        ctx.fillStyle = `rgba(215, 25, 33, ${maskOpacity})`
         ctx.fillRect(0, 0, maskW, maskH)
         ctx.restore()
       }
@@ -599,7 +694,7 @@ export function PortraitPatch({
         const w = Math.abs(previewShape.to[0] - previewShape.from[0]) * maskW
         const h = Math.abs(previewShape.to[1] - previewShape.from[1]) * maskH
         ctx.save()
-        ctx.fillStyle = 'rgba(215, 25, 33, 0.32)'
+        ctx.fillStyle = `rgba(215, 25, 33, ${peekMask ? 0 : Math.min(0.28, maskOpacity * 0.72)})`
         ctx.strokeStyle = 'rgba(255, 70, 78, 0.95)'
         ctx.lineWidth = Math.max(1.5, 2 / zoom)
         ctx.setLineDash([6 / zoom, 4 / zoom])
@@ -614,7 +709,7 @@ export function PortraitPatch({
         ctx.restore()
       }
     },
-    [maskW, maskH, zoom],
+    [maskW, maskH, zoom, maskOpacity, peekMask],
   )
 
   const pushUndoSnapshot = useCallback(() => {
@@ -626,7 +721,48 @@ export function PortraitPatch({
     setCanUndoStroke(true)
   }, [ensureMaskCanvas])
 
+  const commitDraftShape = useCallback(
+    (shape?: DraftShape | null): boolean => {
+      const active = shape === undefined ? draftShapeRef.current : shape
+      if (!active) return false
+      const [bx0, by0, bx1, by1] = active.box
+      const x0 = bx0 * maskW
+      const y0 = by0 * maskH
+      const w = (bx1 - bx0) * maskW
+      const h = (by1 - by0) * maskH
+      draftShapeRef.current = null
+      setDraftShape(null)
+      setDraftDragging(false)
+      if (w < 4 || h < 4) return false
+      pushUndoSnapshot()
+      const mask = ensureMaskCanvas()
+      const ctx = mask.getContext('2d')
+      if (ctx) {
+        ctx.save()
+        ctx.fillStyle = '#ffffff'
+        ctx.beginPath()
+        if (active.kind === 'rect') {
+          ctx.rect(x0, y0, w, h)
+        } else {
+          ctx.ellipse(x0 + w / 2, y0 + h / 2, w / 2, h / 2, 0, 0, Math.PI * 2)
+        }
+        ctx.fill()
+        ctx.restore()
+      }
+      renderOverlay()
+      computeMaskPct()
+      return true
+    },
+    [maskW, maskH, pushUndoSnapshot, ensureMaskCanvas, renderOverlay, computeMaskPct],
+  )
+
   const undoMaskStroke = useCallback(() => {
+    if (draftShapeRef.current) {
+      draftShapeRef.current = null
+      setDraftShape(null)
+      setDraftDragging(false)
+      return
+    }
     const mask = maskCanvasRef.current
     if (!mask || !undoStackRef.current.length) return
     const ctx = mask.getContext('2d')
@@ -639,6 +775,9 @@ export function PortraitPatch({
   }, [computeMaskPct, renderOverlay])
 
   const clearMask = useCallback(() => {
+    draftShapeRef.current = null
+    setDraftShape(null)
+    setDraftDragging(false)
     const mask = maskCanvasRef.current
     if (!mask) return
     const ctx = mask.getContext('2d')
@@ -653,14 +792,19 @@ export function PortraitPatch({
     if (!open) return
     ensureMaskCanvas()
     renderOverlay()
-  }, [open, ensureMaskCanvas, renderOverlay, viewMode])
+  }, [open, ensureMaskCanvas, renderOverlay, viewMode, maskOpacity, peekMask])
 
   renderOverlayRef.current = renderOverlay
 
-  // Keyboard shortcuts inside workspace: Space to pan, Ctrl+Z to undo stroke
+  // Keyboard shortcuts inside workspace:
+  // Space = pan, \ = peek underlying image, [ / ] = brush size, Enter = commit draft, Ctrl+Z = undo
   useEffect(() => {
     if (!open) {
       setSpaceHeld(false)
+      setPeekMask(false)
+      setDraftShape(null)
+      setDraftDragging(false)
+      setHoverPos(null)
       return
     }
     const isInteractiveTarget = (el: EventTarget | null) => {
@@ -678,6 +822,36 @@ export function PortraitPatch({
       if (e.code === 'Space' && !isInteractiveTarget(e.target)) {
         e.preventDefault()
         setSpaceHeld(true)
+        return
+      }
+      if (e.code === 'Backslash' && !e.ctrlKey && !e.metaKey && !e.altKey && !isEditableTarget(e.target)) {
+        e.preventDefault()
+        setPeekMask(true)
+        return
+      }
+      if (
+        (e.key === '[' || e.key === ']') &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !running &&
+        viewMode !== 'compare' &&
+        !isEditableTarget(e.target)
+      ) {
+        e.preventDefault()
+        const delta = (e.shiftKey ? 2 : 6) * (e.key === '[' ? -1 : 1)
+        setBrushSize((s) => clamp(Math.round(s + delta), 10, 96))
+        return
+      }
+      if (
+        e.key === 'Enter' &&
+        draftShapeRef.current &&
+        !running &&
+        !isInteractiveTarget(e.target)
+      ) {
+        e.preventDefault()
+        commitDraftShape()
+        return
       }
       if (
         (e.ctrlKey || e.metaKey) &&
@@ -694,18 +868,23 @@ export function PortraitPatch({
     }
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.code === 'Space') setSpaceHeld(false)
+      if (e.code === 'Backslash') setPeekMask(false)
     }
-    const onBlur = () => setSpaceHeld(false)
+    const onBlur = () => {
+      setSpaceHeld(false)
+      setPeekMask(false)
+    }
     window.addEventListener('keydown', onKeyDown)
     window.addEventListener('keyup', onKeyUp)
     window.addEventListener('blur', onBlur)
     return () => {
       setSpaceHeld(false)
+      setPeekMask(false)
       window.removeEventListener('keydown', onKeyDown)
       window.removeEventListener('keyup', onKeyUp)
       window.removeEventListener('blur', onBlur)
     }
-  }, [open, running, viewMode, leaveConfirm, undoMaskStroke])
+  }, [open, running, viewMode, leaveConfirm, undoMaskStroke, commitDraftShape])
 
   // Poll running patch job
   const jobId = job?.id
@@ -810,6 +989,51 @@ export function PortraitPatch({
     renderOverlay()
   }
 
+  function applyDraftTransform(handle: DraftHandle, origin: NormBox, start: Pt, cur: Pt): NormBox {
+    const [ox0, oy0, ox1, oy1] = origin
+    if (handle === 'move') {
+      const w = ox1 - ox0
+      const h = oy1 - oy0
+      const nx0 = clamp(ox0 + (cur[0] - start[0]), 0, 1 - w)
+      const ny0 = clamp(oy0 + (cur[1] - start[1]), 0, 1 - h)
+      return [nx0, ny0, nx0 + w, ny0 + h]
+    }
+    let x0 = ox0
+    let y0 = oy0
+    let x1 = ox1
+    let y1 = oy1
+    if (handle.includes('w')) x0 = cur[0]
+    if (handle.includes('e')) x1 = cur[0]
+    if (handle.includes('n')) y0 = cur[1]
+    if (handle.includes('s')) y1 = cur[1]
+    const minW = 4 / maskW
+    const minH = 4 / maskH
+    const ax0 = clamp(Math.min(x0, x1), 0, 1 - minW)
+    const ay0 = clamp(Math.min(y0, y1), 0, 1 - minH)
+    const ax1 = clamp(Math.max(x0, x1), ax0 + minW, 1)
+    const ay1 = clamp(Math.max(y0, y1), ay0 + minH, 1)
+    return [ax0, ay0, ax1, ay1]
+  }
+
+  function startDraftEdit(e: PointerEvent<SVGElement>, handle: DraftHandle) {
+    if (e.button !== 0 || spaceHeld || running || requesting || viewMode === 'compare') return
+    const current = draftShapeRef.current
+    if (!current || drawStateRef.current) return
+    e.stopPropagation()
+    const pt = normPoint(e.clientX, e.clientY)
+    drawStateRef.current = {
+      pointerId: e.pointerId,
+      mode: 'draft_edit',
+      start: pt,
+      last: pt,
+      panOrigin: pan,
+      handle,
+      originBox: current.box,
+    }
+    setDraftDragging(true)
+    stageRef.current?.setPointerCapture(e.pointerId)
+  }
+
   function onStagePointerDown(e: PointerEvent<HTMLDivElement>) {
     if (drawStateRef.current) return
     const isPan = e.button === 1 || e.button === 2 || spaceHeld
@@ -826,8 +1050,14 @@ export function PortraitPatch({
       return
     }
     if (e.button !== 0 || running || requesting || viewMode === 'compare') return
+    // Auto-commit any pending editable draft shape when starting a new stroke/shape outside it
+    if (draftShapeRef.current) {
+      commitDraftShape()
+    }
     const pt = normPoint(e.clientX, e.clientY)
-    pushUndoSnapshot()
+    if (tool === 'brush' || tool === 'eraser') {
+      pushUndoSnapshot()
+    }
     drawStateRef.current = {
       pointerId: e.pointerId,
       mode: 'draw',
@@ -839,11 +1069,16 @@ export function PortraitPatch({
     if (tool === 'brush' || tool === 'eraser') {
       stampBrush(pt, pt, tool === 'eraser')
     } else {
+      setDraftDragging(true)
       renderOverlay({ kind: tool, from: pt, to: pt })
     }
   }
 
   function onStagePointerMove(e: PointerEvent<HTMLDivElement>) {
+    const sr = stageRef.current?.getBoundingClientRect()
+    if (sr) {
+      setHoverPos({ x: e.clientX - sr.left, y: e.clientY - sr.top })
+    }
     const st = drawStateRef.current
     if (!st || st.pointerId !== e.pointerId) return
     if (st.mode === 'pan') {
@@ -853,6 +1088,12 @@ export function PortraitPatch({
       return
     }
     const pt = normPoint(e.clientX, e.clientY)
+    if (st.mode === 'draft_edit' && st.handle && st.originBox && draftShapeRef.current) {
+      st.last = pt
+      const nextBox = applyDraftTransform(st.handle, st.originBox, st.start, pt)
+      setDraftShape({ kind: draftShapeRef.current.kind, box: nextBox })
+      return
+    }
     if (tool === 'brush' || tool === 'eraser') {
       stampBrush(st.last, pt, tool === 'eraser')
       st.last = pt
@@ -870,43 +1111,32 @@ export function PortraitPatch({
       e.currentTarget.releasePointerCapture(e.pointerId)
     }
     if (st.mode === 'pan') return
+    if (st.mode === 'draft_edit') {
+      setDraftDragging(false)
+      if (cancelled && st.originBox && draftShapeRef.current) {
+        setDraftShape({ kind: draftShapeRef.current.kind, box: st.originBox })
+      }
+      return
+    }
     if (cancelled) {
-      undoMaskStroke()
+      setDraftDragging(false)
+      if (tool === 'brush' || tool === 'eraser') undoMaskStroke()
+      else renderOverlay()
       return
     }
     if (tool === 'rect' || tool === 'ellipse') {
-      const x0 = Math.min(st.start[0], st.last[0]) * maskW
-      const y0 = Math.min(st.start[1], st.last[1]) * maskH
-      const w = Math.abs(st.last[0] - st.start[0]) * maskW
-      const h = Math.abs(st.last[1] - st.start[1]) * maskH
-      if (w >= 4 && h >= 4) {
-        const mask = ensureMaskCanvas()
-        const ctx = mask.getContext('2d')
-        if (ctx) {
-          ctx.save()
-          ctx.fillStyle = '#ffffff'
-          ctx.beginPath()
-          if (tool === 'rect') {
-            ctx.rect(x0, y0, w, h)
-          } else {
-            ctx.ellipse(x0 + w / 2, y0 + h / 2, w / 2, h / 2, 0, 0, Math.PI * 2)
-          }
-          ctx.fill()
-          ctx.restore()
-        }
-      } else {
-        undoStackRef.current.pop()
-        setCanUndoStroke(undoStackRef.current.length > 0)
-      }
+      setDraftDragging(false)
+      const x0 = Math.min(st.start[0], st.last[0])
+      const y0 = Math.min(st.start[1], st.last[1])
+      const x1 = Math.max(st.start[0], st.last[0])
+      const y1 = Math.max(st.start[1], st.last[1])
       renderOverlay()
+      if ((x1 - x0) * maskW >= 4 && (y1 - y0) * maskH >= 4) {
+        setDraftShape({ kind: tool, box: [x0, y0, x1, y1] })
+      }
+      return
     }
     computeMaskPct()
-  }
-
-  function onStageWheel(e: WheelEvent<HTMLDivElement>) {
-    e.preventDefault()
-    const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18
-    setZoom((z) => clamp(Number((z * factor).toFixed(3)), 1, 6))
   }
 
   function onWipePointerDown(e: PointerEvent<HTMLDivElement>) {
@@ -957,8 +1187,12 @@ export function PortraitPatch({
   }
 
   async function submitPatch() {
+    if (draftShapeRef.current) {
+      commitDraftShape()
+    }
     const mask = maskCanvasRef.current
-    if (!mask || maskPct <= 0) {
+    const activePct = mask ? computeMaskPct() : 0
+    if (!mask || activePct <= 0) {
       notify('请先在画布上圈选或涂抹需要补画的区域')
       return
     }
@@ -995,9 +1229,22 @@ export function PortraitPatch({
     notify('已撤销上次局部补画')
   }
 
+  const draftPct = draftShape
+    ? ((draftShape.box[2] - draftShape.box[0]) * (draftShape.box[3] - draftShape.box[1]) * (draftShape.kind === 'ellipse' ? Math.PI / 4 : 1)) * 100
+    : 0
+  const hasSelection = maskPct > 0 || Boolean(draftShape)
+  const displayPct = Math.min(100, maskPct + draftPct)
+  const showBrushRing =
+    (tool === 'brush' || tool === 'eraser') &&
+    !spaceHeld &&
+    !running &&
+    viewMode !== 'compare' &&
+    Boolean(hoverPos)
+  const brushScreenDiameter = Math.max(6, brushSize * ((frameBaseW * zoom) / maskW))
+  const svgUnitPerPx = maskW / Math.max(160, frameBaseW * zoom)
   const canCompare = Boolean(limits?.version && beforeUrl && afterUrl)
   const ready = Boolean(
-    maskPct > 0 &&
+    hasSelection &&
       limits?.available &&
       Number.isInteger(count) &&
       count >= limits.minimum &&
@@ -1117,12 +1364,13 @@ export function PortraitPatch({
                 className={
                   'studio-refine-stage' +
                   (spaceHeld ? ' is-panning' : '') +
-                  (viewMode === 'compare' ? ' is-comparing' : '')
+                  (viewMode === 'compare' ? ' is-comparing' : '') +
+                  (showBrushRing ? ' is-brush-ring' : '')
                 }
-                onWheel={onStageWheel}
                 onContextMenu={(e) => e.preventDefault()}
                 onPointerDown={onStagePointerDown}
                 onPointerMove={onStagePointerMove}
+                onPointerLeave={() => setHoverPos(null)}
                 onPointerUp={(e) => onStagePointerUp(e)}
                 onPointerCancel={(e) => onStagePointerUp(e, true)}
                 onLostPointerCapture={(e) => onStagePointerUp(e, true)}
@@ -1216,13 +1464,140 @@ export function PortraitPatch({
                         />
                       )}
                       <canvas ref={overlayRef} className="studio-refine-mask" />
+                      {draftShape && !running && (() => {
+                        const [nx0, ny0, nx1, ny1] = draftShape.box
+                        const x0 = nx0 * maskW
+                        const y0 = ny0 * maskH
+                        const bw = (nx1 - nx0) * maskW
+                        const bh = (ny1 - ny0) * maskH
+                        const cx = x0 + bw / 2
+                        const cy = y0 + bh / 2
+                        const handleR = 3.0 * svgUnitPerPx
+                        const hitR = 8.5 * svgUnitPerPx
+                        const edgeHit = 9.0 * svgUnitPerPx
+                        const handleOp = draftDragging ? 0.14 : 0.85
+                        const fillOp = peekMask ? 0 : draftDragging ? Math.min(0.14, maskOpacity * 0.35) : Math.min(0.32, maskOpacity * 0.78)
+                        const corners: { h: DraftHandle; x: number; y: number; cur: string }[] = [
+                          { h: 'nw', x: x0, y: y0, cur: 'nwse-resize' },
+                          { h: 'ne', x: x0 + bw, y: y0, cur: 'nesw-resize' },
+                          { h: 'sw', x: x0, y: y0 + bh, cur: 'nesw-resize' },
+                          { h: 'se', x: x0 + bw, y: y0 + bh, cur: 'nwse-resize' },
+                        ]
+                        const edges: { h: DraftHandle; x1: number; y1: number; x2: number; y2: number; cur: string }[] = [
+                          { h: 'n', x1: x0, y1: y0, x2: x0 + bw, y2: y0, cur: 'ns-resize' },
+                          { h: 's', x1: x0, y1: y0 + bh, x2: x0 + bw, y2: y0 + bh, cur: 'ns-resize' },
+                          { h: 'w', x1: x0, y1: y0, x2: x0, y2: y0 + bh, cur: 'ew-resize' },
+                          { h: 'e', x1: x0 + bw, y1: y0, x2: x0 + bw, y2: y0 + bh, cur: 'ew-resize' },
+                        ]
+                        return (
+                          <svg
+                            className="studio-refine-draft-svg"
+                            viewBox={`0 0 ${maskW} ${maskH}`}
+                            preserveAspectRatio="none"
+                          >
+                            {draftShape.kind === 'rect' ? (
+                              <rect
+                                x={x0}
+                                y={y0}
+                                width={bw}
+                                height={bh}
+                                fill={`rgba(215, 25, 33, ${fillOp})`}
+                                stroke="rgba(255, 70, 78, 0.95)"
+                                strokeOpacity={draftDragging ? 0.55 : 0.95}
+                                strokeWidth={1.6}
+                                strokeDasharray="5 3"
+                                vectorEffect="non-scaling-stroke"
+                                style={{ cursor: spaceHeld ? 'grab' : 'move' }}
+                                onPointerDown={(e) => startDraftEdit(e, 'move')}
+                              />
+                            ) : (
+                              <>
+                                <rect
+                                  x={x0}
+                                  y={y0}
+                                  width={bw}
+                                  height={bh}
+                                  fill="none"
+                                  stroke="rgba(255, 255, 255, 0.55)"
+                                  strokeOpacity={draftDragging ? 0.2 : 0.55}
+                                  strokeWidth={1}
+                                  strokeDasharray="3 3"
+                                  vectorEffect="non-scaling-stroke"
+                                  pointerEvents="none"
+                                />
+                                <ellipse
+                                  cx={cx}
+                                  cy={cy}
+                                  rx={Math.max(1, bw / 2)}
+                                  ry={Math.max(1, bh / 2)}
+                                  fill={`rgba(215, 25, 33, ${fillOp})`}
+                                  stroke="rgba(255, 70, 78, 0.95)"
+                                  strokeOpacity={draftDragging ? 0.55 : 0.95}
+                                  strokeWidth={1.6}
+                                  strokeDasharray="5 3"
+                                  vectorEffect="non-scaling-stroke"
+                                  style={{ cursor: spaceHeld ? 'grab' : 'move' }}
+                                  onPointerDown={(e) => startDraftEdit(e, 'move')}
+                                />
+                              </>
+                            )}
+                            {!spaceHeld && edges.map((ed) => (
+                              <line
+                                key={ed.h}
+                                x1={ed.x1}
+                                y1={ed.y1}
+                                x2={ed.x2}
+                                y2={ed.y2}
+                                stroke="transparent"
+                                strokeWidth={edgeHit}
+                                pointerEvents="stroke"
+                                style={{ cursor: ed.cur }}
+                                onPointerDown={(e) => startDraftEdit(e, ed.h)}
+                              />
+                            ))}
+                            {!spaceHeld && corners.map((c) => (
+                              <g key={c.h}>
+                                <circle
+                                  cx={c.x}
+                                  cy={c.y}
+                                  r={handleR}
+                                  className="studio-refine-draft-handle"
+                                  style={{ opacity: handleOp }}
+                                  pointerEvents="none"
+                                />
+                                <circle
+                                  cx={c.x}
+                                  cy={c.y}
+                                  r={hitR}
+                                  fill="transparent"
+                                  style={{ cursor: c.cur }}
+                                  onPointerDown={(e) => startDraftEdit(e, c.h)}
+                                />
+                              </g>
+                            ))}
+                          </svg>
+                        )
+                      })()}
                     </>
                   )}
                 </div>
 
+                {showBrushRing && hoverPos && (
+                  <div
+                    className={'studio-refine-brush-ring' + (tool === 'eraser' ? ' is-eraser' : '')}
+                    style={{
+                      left: hoverPos.x,
+                      top: hoverPos.y,
+                      width: brushScreenDiameter,
+                      height: brushScreenDiameter,
+                    }}
+                    aria-hidden="true"
+                  />
+                )}
+
                 <div className="studio-refine-stage-tip">
                   {viewMode === 'compare'
-                    ? '左右拖动中线对比补画前后变化 · 滚轮缩放 · 右键/空格拖拽平移'
+                    ? '左右拖动中线对比补画前后变化 · 滚轮以指针为中心缩放 · 右键/空格拖拽平移'
                     : viewMode === 'heatmap'
                       ? (
                         <span className="studio-refine-heat-legend">
@@ -1232,7 +1607,9 @@ export function PortraitPatch({
                           <i className="is-high" /><span>亮红＝偏差大，优先圈选补画</span>
                         </span>
                       )
-                      : '支持多区域叠加圈选（可同时圈住双眼） · 滚轮缩放 · 右键/空格拖拽平移 · Ctrl+Z 撤销笔触'}
+                      : draftShape
+                        ? '可拖动选区边缘/角点微调 · Enter 或继续圈下一处自动落印 · 按住 \\ 瞬隐红膜 · Esc 取消'
+                        : '滚轮以指针为中心缩放 · [ / ] 调笔刷大小 · 按住 \\ 瞬隐红膜 · 右键/空格平移 · Ctrl+Z 撤销'}
                 </div>
               </div>
 
@@ -1241,7 +1618,7 @@ export function PortraitPatch({
                   <div className="section-head">
                     <span className="ctrl-label">圈选工具</span>
                     <span className="dot-num section-meta">
-                      {maskPct > 0 ? `已选 ${maskPct < 0.1 ? '<0.1' : maskPct.toFixed(1)}%` : '未选区'}
+                      {hasSelection ? `已选 ${displayPct < 0.1 ? '<0.1' : displayPct.toFixed(1)}%` : '未选区'}
                     </span>
                   </div>
                   <div className="studio-refine-tool-grid">
@@ -1259,6 +1636,7 @@ export function PortraitPatch({
                         className={tool === id ? 'btn-primary' : 'btn-secondary'}
                         disabled={running || viewMode === 'compare'}
                         onClick={() => {
+                          if (draftShapeRef.current) commitDraftShape()
                           setTool(id)
                           if (viewMode === 'compare') setViewMode('result')
                         }}
@@ -1267,10 +1645,31 @@ export function PortraitPatch({
                       </button>
                     ))}
                   </div>
+                  {draftShape && !running && (
+                    <div className="studio-refine-row-2">
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        onClick={() => commitDraftShape()}
+                      >
+                        确认落印 (Enter)
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={() => {
+                          setDraftShape(null)
+                          setDraftDragging(false)
+                        }}
+                      >
+                        取消当前圈 (Esc)
+                      </button>
+                    </div>
+                  )}
                   {(tool === 'brush' || tool === 'eraser') && (
                     <div className="slider-row">
                       <div className="slider-top">
-                        <span className="section-meta">笔刷粗细</span>
+                        <span className="section-meta">笔刷粗细 ([ / ])</span>
                         <span className="dot-num section-meta">{brushSize} px</span>
                       </div>
                       <Range
@@ -1283,19 +1682,42 @@ export function PortraitPatch({
                       />
                     </div>
                   )}
+                  <div className="slider-row">
+                    <div className="slider-top">
+                      <span className="section-meta">遮罩透明度 (按住 \ 瞬隐)</span>
+                      <span className="fl-slider-val-wrap">
+                        <span className="dot-num section-meta">{Math.round(maskOpacity * 100)}%</span>
+                        <SliderReset
+                          dirty={Math.abs(maskOpacity - DEFAULT_MASK_OPACITY) > 0.005}
+                          disabled={running}
+                          label="重置遮罩透明度"
+                          onReset={() => updateMaskOpacity(DEFAULT_MASK_OPACITY)}
+                        />
+                      </span>
+                    </div>
+                    <Range
+                      aria-label="遮罩透明度"
+                      min={15}
+                      max={85}
+                      step={5}
+                      value={Math.round(maskOpacity * 100)}
+                      disabled={running}
+                      onChange={(e) => updateMaskOpacity(e.currentTarget.valueAsNumber / 100)}
+                    />
+                  </div>
                   <div className="studio-refine-row-2">
                     <button
                       type="button"
                       className="btn-secondary"
-                      disabled={running || !canUndoStroke}
+                      disabled={running || (!canUndoStroke && !draftShape)}
                       onClick={undoMaskStroke}
                     >
-                      撤销笔触
+                      {draftShape ? '撤销当前圈' : '撤销笔触'}
                     </button>
                     <button
                       type="button"
                       className="btn-secondary"
-                      disabled={running || maskPct <= 0}
+                      disabled={running || !hasSelection}
                       onClick={clearMask}
                     >
                       清空选区
@@ -1421,7 +1843,7 @@ export function PortraitPatch({
                     >
                       {viewMode === 'compare'
                         ? '切回「当前成品」继续补画'
-                        : maskPct <= 0
+                        : !hasSelection
                           ? '请先圈选补画区域'
                           : `开始局部补画 (+${count} 层)`}
                     </button>

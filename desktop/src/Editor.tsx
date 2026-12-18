@@ -10,10 +10,10 @@ import { invoke } from '@tauri-apps/api/core'
 import { persist, recall, useApp, type EditorSaveOptions } from './store'
 import { Icon, Seg, Switch } from './ui'
 import { RollingNumber } from './motion/MicroPrimitives'
-import { clamp, colorHex, ColorPanel, ContextMenu, EditorColorPicker, EditorDock, editorChord, keys, ShortcutHelp, imagePixels, KEY_SHAPES, paletteOf,
+import { clamp, colorHex, ColorPanel, ContextMenu, DEFAULT_HANDLE_PREFS, EditorColorPicker, EditorDock, editorChord, HandleStylePopover, keys, normalizeHandlePrefs, ShortcutHelp, imagePixels, KEY_SHAPES, paletteOf,
   referenceColors, relocateLayers, copyTransformTargets, rgbHex, samplePixel, snapGuides, ToolGlyph, tools, visibleSelection, visitLayers, MAX_CANVAS_ZOOM, MIN_CANVAS_ZOOM,
   useShapeVectors, VectorDefs, VectorLayers, VectorHover, FeatherDefs, wheelPixels, wheelSteps } from './editorTools'
-import type { DropMode, EditorKeyBindings, EditorPicker, MenuAction, RGB, Tool } from './editorTools'
+import type { DropMode, EditorKeyBindings, EditorPicker, HandlePrefs, MenuAction, RGB, Tool } from './editorTools'
 import { ShapeBank, ShapePreview, shapeDragType } from './ShapeBank'
 import { getShapeZhName } from './shapeNamesZh'
 import {
@@ -252,6 +252,15 @@ export function Editor() {
   const [peek, setPeek] = useState(false)
   const [stickyPeek,setStickyPeek]=useState(false)
   const [hideHandles, setHideHandles] = useState(false)
+  const [handlePrefs, setHandlePrefs] = useState<HandlePrefs>(() =>
+    normalizeHandlePrefs(recall('editor.handlePrefs', DEFAULT_HANDLE_PREFS)),
+  )
+  const [draggingHandle, setDraggingHandle] = useState(false)
+  const updateHandlePrefs = (next: HandlePrefs) => {
+    const clean = normalizeHandlePrefs(next)
+    setHandlePrefs(clean)
+    persist('editor.handlePrefs', clean)
+  }
   const [selectionLocked, setSelectionLocked] = useState(false)
   const [hotbarPos, setHotbarPos] = useState<{ x: number; y: number; orient: 'v' | 'h' }>(() => {
     try {
@@ -436,10 +445,11 @@ export function Editor() {
   const [colorPreview, setColorPreview] = useState<{ frame: Frame; hex: string } | null>(null)
   const [context,setContext]=useState<EditorMenu|null>(null)
   const [expandedHitList,setExpandedHitList]=useState(false)
-  const [flyout,setFlyout]=useState<'help'|'zoom'|'doc'|null>(null)
+  const [flyout,setFlyout]=useState<'help'|'zoom'|'doc'|'handles'|null>(null)
   const zoomButton=useRef<HTMLButtonElement>(null)
   const helpButton=useRef<HTMLButtonElement>(null)
   const docMenuButton=useRef<HTMLButtonElement>(null)
+  const handlesButton=useRef<HTMLButtonElement>(null)
   const pickerSequence=useRef(0)
   const screenSession=useRef(false)
   const layerTree = useRef<HTMLDivElement>(null)
@@ -2921,6 +2931,7 @@ export function Editor() {
     if (!from) return
     e.stopPropagation()
     svg.current?.setPointerCapture(e.pointerId)
+    setDraggingHandle(true)
     drag.current={
       ...makeDrag(from,model.selected,frame.current),
       handle:{
@@ -3202,7 +3213,8 @@ export function Editor() {
         revealRow(target, false)
       }
     }
-    else if(drag.current?.moved){frame.current=drag.current.undo??drag.current.start;setModel(frame.current);drag.current=null}
+    else if(drag.current){if(drag.current.moved){frame.current=drag.current.undo??drag.current.start;setModel(frame.current)}drag.current=null}
+    setDraggingHandle(false)
     setLiveGeometry(false);setGuides({});setHint(null)
     pan.current=null
     if(e.type==='pointercancel')middleClick.current=null
@@ -3786,7 +3798,7 @@ export function Editor() {
     pickReference,
     (name) => notify(`不支持的图片格式：${name}（支持 PNG / JPG / WEBP / BMP / SVG）`),
   )
-  useEffect(()=>{closeContext();setFlyout(null)},[doc?.id,doc?.revision,page])
+  useEffect(()=>{closeContext();setFlyout(null);setDraggingHandle(false)},[doc?.id,doc?.revision,page])
   const limit = caps?.offline_editor?.max_layers ?? 3000,
     sourceLabels: Record<string, string> = {
       blank: '空白画布',
@@ -3986,12 +3998,13 @@ export function Editor() {
       },
     ],
   ]
-  function toggleFlyout(kind:'help'|'zoom'|'doc') {
+  function toggleFlyout(kind:'help'|'zoom'|'doc'|'handles') {
     closeContext();setFlyout(value=>value===kind?null:kind)
   }
   const zoomRect=flyout==='zoom'?zoomButton.current?.getBoundingClientRect():null
   const helpRect=flyout==='help'?helpButton.current?.getBoundingClientRect():null
   const docRect=flyout==='doc'?docMenuButton.current?.getBoundingClientRect():null
+  const handlesRect=flyout==='handles'?handlesButton.current?.getBoundingClientRect():null
   const bankEnabled=bankAllowed&&restored&&!!caps?.offline_editor?.available
   const bankDisabled=!doc||busy
   const canReplace=leaf&&!transformLocked&&!model.extra?.length&&!bankDisabled
@@ -4297,7 +4310,7 @@ export function Editor() {
               onPointerMove={pointerMove}
               onPointerUp={finishDrag}
               onPointerCancel={finishDrag}
-              onLostPointerCapture={event=>{if(stroke.current?.id===event.pointerId)finishDrag(event)}}
+              onLostPointerCapture={event=>{if(stroke.current?.id===event.pointerId||drag.current)finishDrag(event)}}
               onDoubleClick={enterGroup}
               onAuxClick={event=>{if(event.button===1)event.preventDefault()}}
               shapeRendering="geometricPrecision"
@@ -4379,11 +4392,21 @@ export function Editor() {
                   vectorEffect="non-scaling-stroke"
                 />
               )}
-              {!seeReferenceOnly && !hideHandles && tool==="select" && rect && <g transform={boxTransform}>
+              {!seeReferenceOnly && !hideHandles && tool==="select" && rect && (() => {
+                const fading = draggingHandle && handlePrefs.fadeOnDrag
+                const handleOpacity = fading ? Math.min(handlePrefs.opacity, 0.14) : handlePrefs.opacity
+                const boxOpacity = fading ? Math.min(0.42, Math.max(0.2, handlePrefs.opacity * 0.45)) : Math.max(0.45, handlePrefs.opacity)
+                const sizeSpec = handlePrefs.size === 'compact'
+                  ? { normal: 2.2, tiny: 1.8, rot: 2.8, stroke: 1.15 }
+                  : handlePrefs.size === 'large'
+                    ? { normal: 4.0, tiny: 3.2, rot: 4.8, stroke: 1.4 }
+                    : { normal: 3.0, tiny: 2.4, rot: 3.6, stroke: 1.25 }
+                return <g transform={boxTransform} className="ed-selection-gizmo">
                 <rect
                   {...rect}
                   fill="none"
                   stroke="var(--nothing-red)"
+                  strokeOpacity={boxOpacity}
                   vectorEffect="non-scaling-stroke"
                   strokeDasharray="4 3"
                   pointerEvents="none"
@@ -4393,7 +4416,11 @@ export function Editor() {
                   const showEdgeHit = minScreen >= 18
                   const showMidDots = minScreen >= 22
                   const edgeStroke = Math.max(3, Math.min(9, minScreen * 0.16)) / view.zoom
-                  const handleR = (minScreen < 28 ? 3.2 : 4) / view.zoom
+                  const handleR = (minScreen < 28 ? sizeSpec.tiny : sizeSpec.normal) / view.zoom
+                  const hitBase = minScreen < 14 ? Math.max(2.8, minScreen * 0.24) : (minScreen < 28 ? 4.8 : 5.8)
+                  const handleHitR = Math.max(handleR + 1.6 / view.zoom, hitBase / view.zoom)
+                  const rotHandleR = sizeSpec.rot / view.zoom
+                  const rotHitR = Math.max(rotHandleR + 2 / view.zoom, 6.2 / view.zoom)
                   const rotOffset = (minScreen < 28 ? 11 : 9) / view.zoom
                   const rotR = (minScreen < 28 ? 5.5 : 7) / view.zoom
                   return <>
@@ -4427,21 +4454,40 @@ export function Editor() {
                       onPointerDown={event => handleDown(event, 0, 0, true)}
                     />
                   ))}
-                  {[-1,0,1].flatMap(y=>[-1,0,1].filter(x=>(x||y) && (showMidDots || (x !== 0 && y !== 0))).map(x=>
-                    <circle key={x+':'+y} className="ed-handle"
-                      aria-label={'缩放手柄 '+x+','+y}
-                      cx={rect.x+(x+1)*rect.width/2} cy={rect.y+(1-y)*rect.height/2}
-                      r={handleR}
-                      style={{ cursor: resizeCursor(x, y, activeRotDeg) }}
-                      onPointerDown={event=>handleDown(event,x,y)}/>))}
+                  {[-1,0,1].flatMap(y=>[-1,0,1].filter(x=>(x||y) && (showMidDots || (x !== 0 && y !== 0))).map(x=> {
+                    const cx = rect.x+(x+1)*rect.width/2
+                    const cy = rect.y+(1-y)*rect.height/2
+                    return (
+                      <g key={x+':'+y}>
+                        <circle
+                          className="ed-handle"
+                          cx={cx} cy={cy} r={handleR}
+                          style={{ opacity: handleOpacity, strokeWidth: sizeSpec.stroke }}
+                          pointerEvents="none"
+                        />
+                        <circle
+                          aria-label={'缩放手柄 '+x+','+y}
+                          cx={cx} cy={cy} r={handleHitR}
+                          fill="transparent" stroke="none"
+                          style={{ cursor: resizeCursor(x, y, activeRotDeg) }}
+                          onPointerDown={event=>handleDown(event,x,y)}
+                        />
+                      </g>
+                    )
+                  }))}
                   <line x1={rect.x+rect.width/2} x2={rect.x+rect.width/2}
-                    y1={rect.y} y2={rect.y-19/view.zoom} className="ed-handle-stem"/>
-                  <circle cx={rect.x+rect.width/2} cy={rect.y-19/view.zoom} r={5/view.zoom}
-                    aria-label="旋转手柄" className="ed-handle rotate"
+                    y1={rect.y} y2={rect.y-19/view.zoom} className="ed-handle-stem"
+                    style={{ opacity: handleOpacity }}/>
+                  <circle cx={rect.x+rect.width/2} cy={rect.y-19/view.zoom} r={rotHandleR}
+                    className="ed-handle rotate"
+                    style={{ opacity: handleOpacity, strokeWidth: sizeSpec.stroke }}
+                    pointerEvents="none"/>
+                  <circle cx={rect.x+rect.width/2} cy={rect.y-19/view.zoom} r={rotHitR}
+                    aria-label="旋转手柄" fill="transparent" stroke="none"
                     style={{ cursor: 'grab' }}
                     onPointerDown={event=>handleDown(event,0,0,true)}/>
                 </>})()}
-              </g>}
+              </g>})()}
               {boxDrag && <rect {...boxDrag} className="ed-marquee" pointerEvents="none"/>}
             </svg>
           )}
@@ -4618,7 +4664,22 @@ export function Editor() {
             </button>} views={<>
             {viewToggle('网格吸附','M4 4h16v16H4zM4 12h16M12 4v16',grid,()=>setGrid(!grid),false,'开启后先拖图层，再按 Shift')}
             {viewToggle('对称中轴','M12 2v20M9 6l-6 6 6 6m6-12 6 6-6 6',sym,()=>setSym(!sym))}
-            {viewToggle(hideHandles?'显示选框手柄':'隐藏选框手柄',hideHandles?'M3 3l18 18M9 4H5a1 1 0 0 0-1 1v4m11-5h4a1 1 0 0 1 1 1v4m0 6v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4':'M4 9V5a1 1 0 0 1 1-1h4m6 0h4a1 1 0 0 1 1 1v4m0 6v4a1 1 0 0 1-1 1h-4m-6 0H5a1 1 0 0 1-1-1v-4',hideHandles,()=>setHideHandles(v=>!v),false,'精修小图时隐藏红框与控制点，方向键和属性面板仍可微调')}
+            <button
+              type="button"
+              ref={handlesButton}
+              aria-label="选框手柄设置"
+              aria-haspopup="dialog"
+              aria-expanded={flyout === 'handles'}
+              aria-pressed={hideHandles || flyout === 'handles'}
+              data-tooltip={
+                hideHandles
+                  ? '选框手柄已隐藏 · 点击展开设置或恢复显示'
+                  : `选框手柄 · ${handlePrefs.size === 'compact' ? '精巧' : handlePrefs.size === 'large' ? '醒目' : '标准'} · ${Math.round(handlePrefs.opacity * 100)}%（点击调整大小、透明度或隐藏）`
+              }
+              onClick={() => toggleFlyout('handles')}
+            >
+              <ToolGlyph path={hideHandles ? 'M3 3l18 18M9 4H5a1 1 0 0 0-1 1v4m11-5h4a1 1 0 0 1 1 1v4m0 6v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4' : 'M4 9V5a1 1 0 0 1 1-1h4m6 0h4a1 1 0 0 1 1 1v4m0 6v4a1 1 0 0 1-1 1h-4m-6 0H5a1 1 0 0 1-1-1v-4'} />
+            </button>
             {viewToggle(selectionLocked?'解锁当前选区':'锁定当前选区',selectionLocked?'M6 10h12v11H6zM8 10V7a4 4 0 0 1 8 0v3':'M6 10h12v11H6zM8 10V7a4 4 0 0 1 7-3',selectionLocked,()=>setSelectionLocked(v=>!v),!chosenPaths.length&&!selectionLocked,'开启后画布点击不再切换其他图层，专注精修当前层（Esc 解锁）')}
             {viewToggle('底图置顶半透明','M4 9h16v11H4zM12 2v9m-4-5 4-4 4 4',refTop&&refShown,()=>{setRefTop(!(refTop&&refShown));setReferenceVisible(true)},!refPic)}
             {viewToggle('透视原图 (按住 \\ 瞬切)','M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Zm10-3a3 3 0 1 0 0 6 3 3 0 0 0 0-6Z',stickyPeek,()=>setStickyPeek(!stickyPeek),!refPic)}
@@ -5132,6 +5193,14 @@ export function Editor() {
         label="画布缩放" close={()=>setFlyout(null)} groups={zoomMenu}/>}
       {docRect&&page==='06'&&<ContextMenu anchor={{x:docRect.left,y:docRect.bottom+5,trigger:docMenuButton.current}}
         label="文档操作" close={()=>setFlyout(null)} groups={docMenu}/>}
+      {handlesRect&&page==='06'&&<HandleStylePopover
+        anchor={{x:handlesRect.left+handlesRect.width/2,y:handlesRect.top-8,above:true,trigger:handlesButton.current}}
+        close={()=>setFlyout(null)}
+        hidden={hideHandles}
+        onToggleHidden={setHideHandles}
+        prefs={handlePrefs}
+        onChange={updateHandlePrefs}
+      />}
       {helpRect&&page==='06'&&<ShortcutHelp anchor={{x:helpRect.right,y:helpRect.top-8,fromRight:true,above:true,trigger:helpButton.current}}
         close={()=>setFlyout(null)} bindings={bindings} onChange={(key,chord)=>{
           const next={...bindings}

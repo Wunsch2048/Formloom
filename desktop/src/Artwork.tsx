@@ -41,6 +41,7 @@ const roles: Record<string, string> = {
 }
 type Pixel = [number, number]
 type Rect = [number, number, number, number]
+type ResizeHandle = 'nw' | 'ne' | 'sw' | 'se' | 'n' | 's' | 'w' | 'e'
 type Guide = { p: Pixel; type: 'positive' | 'negative' }
 type StrokeMode = 'pixel' | 'structured'
 type BrushStroke = { action: 'restore' | 'remove'; points: Pixel[]; radius: number; mode: StrokeMode }
@@ -84,6 +85,22 @@ function downsampleLasso(points: Pixel[], maxPts = 256): Pixel[] {
     if (!prev || prev[0] !== pt[0] || prev[1] !== pt[1]) sampled.push(pt)
   }
   return sampled
+}
+
+function pointInDeleteRegion(p: Pixel, reg: DeleteRegion): boolean {
+  if (reg.kind === 'rect') {
+    const [a, b] = reg.points
+    return p[0] >= Math.min(a[0], b[0]) && p[0] <= Math.max(a[0], b[0]) && p[1] >= Math.min(a[1], b[1]) && p[1] <= Math.max(a[1], b[1])
+  }
+  const pts = reg.points
+  let inside = false
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const xi = pts[i][0], yi = pts[i][1]
+    const xj = pts[j][0], yj = pts[j][1]
+    const intersect = (yi > p[1]) !== (yj > p[1]) && p[0] < ((xj - xi) * (p[1] - yi)) / (yj - yi || 1e-6) + xi
+    if (intersect) inside = !inside
+  }
+  return inside
 }
 
 type GuidedCandidate = { kind: 'original' | 'standard' | 'near'; artwork: Data }
@@ -838,14 +855,21 @@ export function Artwork() {
   const displayRev = pendingVisual || rev
   const drawing = useRef<{pointer: number; stroke: BrushStroke} | null>(null),
     boxing = useRef<
-      | { kind: 'draw'; pointer: number; start: Pixel }
-      | { kind: 'resize'; pointer: number; handle: 'nw' | 'ne' | 'sw' | 'se'; origin: Rect }
+      | { kind: 'draw'; pointer: number; start: Pixel; startClient: Pixel; moved: boolean }
+      | { kind: 'resize'; pointer: number; handle: ResizeHandle; origin: Rect }
       | { kind: 'move'; pointer: number; start: Pixel; origin: Rect }
+      | { kind: 'guide'; pointer: number; scope: 'local' | 'subject'; index: number; origin: Pixel; startClient: Pixel; moved: boolean }
       | { kind: 'delete_rect'; pointer: number; start: Pixel }
       | { kind: 'lasso'; pointer: number; points: Pixel[] }
       | null
     >(null),
+    rightPanOrigin = useRef<Pixel | null>(null),
+    rightPanMoved = useRef(false),
     [localCursor, setLocalCursor] = useState<string>('crosshair'),
+    [hoverPixel, setHoverPixel] = useState<Pixel | null>(null),
+    [hoveredPoint, setHoveredPoint] = useState<number | null>(null),
+    [hoveredDeleteIdx, setHoveredDeleteIdx] = useState<number | null>(null),
+    [draggingGuide, setDraggingGuide] = useState(false),
     image = useRef<HTMLImageElement>(null),
     url = useArtImage(displayRev ? '/artwork/' + displayRev + '/image' : undefined, undefined, undefined, true)
   const [dragBox, setDragBox] = useState<Rect | null>(null)
@@ -927,6 +951,10 @@ export function Artwork() {
     boxing.current = null
     drawing.current = null
     setLiveStroke(null)
+    setHoverPixel(null)
+    setHoveredPoint(null)
+    setHoveredDeleteIdx(null)
+    setDraggingGuide(false)
     setShowSource(false)
     if (
       sameSource &&
@@ -1375,44 +1403,64 @@ export function Artwork() {
     return [Math.min(a[0],b[0]), Math.min(a[1],b[1]), Math.max(a[0],b[0])+1, Math.max(a[1],b[1])+1]
   }
   function localMetrics() {
-    const scale = Math.max(0.25, zoom.percent / 100)
-    const base = Math.max(dims[0], dims[1], 400)
-    const unit = base / (900 * scale)
+    const r = image.current?.getBoundingClientRect()
+    const unit = r && r.width > 16 && dims[0] > 1
+      ? dims[0] / r.width
+      : Math.max(dims[0], dims[1], 400) / (900 * Math.max(0.25, zoom.percent / 100))
     return {
-      handleHit: Math.max(6, 14 * unit),
-      edgeHit: Math.max(4, 9 * unit),
-      pointHit: Math.max(6, 12 * unit),
-      handleDraw: Math.max(3, 5.5 * unit),
-      pointDraw: Math.max(3, 5.5 * unit),
+      handleHit: Math.max(3, 9.0 * unit),
+      edgeHit: Math.max(3, 8.0 * unit),
+      pointHit: Math.max(4, 9.5 * unit),
+      handleDraw: Math.max(1.5, 3.0 * unit),
+      pointDraw: Math.max(2.0, 3.6 * unit),
+      unit,
     }
+  }
+  function hitGuideIndex(p: Pixel, list: Guide[]): number {
+    const { pointHit } = localMetrics()
+    for (let i = list.length - 1; i >= 0; i--) {
+      const g = list[i].p
+      if (Math.hypot(p[0] - g[0], p[1] - g[1]) <= pointHit) return i
+    }
+    return -1
   }
   function hitLocalTarget(p: Pixel, box: Rect):
     | { kind: 'point'; index: number }
-    | { kind: 'corner'; handle: 'nw' | 'ne' | 'sw' | 'se' }
-    | { kind: 'edge' }
+    | { kind: 'handle'; handle: ResizeHandle }
     | { kind: 'inside' }
     | { kind: 'outside' } {
-    const { handleHit, edgeHit, pointHit } = localMetrics()
-    for (let i = local.guides.length - 1; i >= 0; i--) {
-      const g = local.guides[i].p
-      if (Math.hypot(p[0] - g[0], p[1] - g[1]) <= pointHit) return { kind: 'point', index: i }
-    }
+    const { handleHit, edgeHit } = localMetrics()
+    const ptIdx = hitGuideIndex(p, local.guides)
+    if (ptIdx >= 0) return { kind: 'point', index: ptIdx }
     const [x0, y0, x1, y1] = box
     const corners: ['nw' | 'ne' | 'sw' | 'se', number, number][] = [
       ['nw', x0, y0], ['ne', x1, y0], ['sw', x0, y1], ['se', x1, y1],
     ]
     for (const [handle, cx, cy] of corners) {
-      if (Math.hypot(p[0] - cx, p[1] - cy) <= handleHit) return { kind: 'corner', handle }
+      if (Math.hypot(p[0] - cx, p[1] - cy) <= handleHit) return { kind: 'handle', handle }
     }
     const nearLeft = Math.abs(p[0] - x0) <= edgeHit && p[1] >= y0 - edgeHit && p[1] <= y1 + edgeHit
     const nearRight = Math.abs(p[0] - x1) <= edgeHit && p[1] >= y0 - edgeHit && p[1] <= y1 + edgeHit
     const nearTop = Math.abs(p[1] - y0) <= edgeHit && p[0] >= x0 - edgeHit && p[0] <= x1 + edgeHit
     const nearBottom = Math.abs(p[1] - y1) <= edgeHit && p[0] >= x0 - edgeHit && p[0] <= x1 + edgeHit
-    if (nearLeft || nearRight || nearTop || nearBottom) return { kind: 'edge' }
+    if (nearLeft) return { kind: 'handle', handle: 'w' }
+    if (nearRight) return { kind: 'handle', handle: 'e' }
+    if (nearTop) return { kind: 'handle', handle: 'n' }
+    if (nearBottom) return { kind: 'handle', handle: 's' }
     if (p[0] >= x0 && p[0] <= x1 && p[1] >= y0 && p[1] <= y1) return { kind: 'inside' }
     return { kind: 'outside' }
   }
+  function handleCursorFor(handle: ResizeHandle): string {
+    if (handle === 'nw' || handle === 'se') return 'nwse-resize'
+    if (handle === 'ne' || handle === 'sw') return 'nesw-resize'
+    if (handle === 'n' || handle === 's') return 'ns-resize'
+    return 'ew-resize'
+  }
   function down(e: React.PointerEvent<SVGSVGElement>) {
+    if (e.button === 2) {
+      rightPanOrigin.current = [e.clientX, e.clientY]
+      rightPanMoved.current = false
+    }
     if (zoom.startPan(e)) return
     if ((mode !== 'subject' && mode !== 'local') || busy || stale || !image.current ||
         !image.current.complete || (!comparing && displayRev && !isArtImageReady('/artwork/' + displayRev + '/image')) ||
@@ -1435,25 +1483,35 @@ export function Artwork() {
         }
         return
       }
-      if (local.box && localTool !== 'box') {
+      if (local.box) {
         const hit = hitLocalTarget(p, local.box)
         if (hit.kind === 'point') {
-          setLocal({ ...local, guides: local.guides.filter((_, idx) => idx !== hit.index) })
+          boxing.current = {
+            kind: 'guide',
+            pointer: e.pointerId,
+            scope: 'local',
+            index: hit.index,
+            origin: local.guides[hit.index].p,
+            startClient: [e.clientX, e.clientY],
+            moved: false,
+          }
+          setDraggingGuide(true)
+          e.currentTarget.setPointerCapture(e.pointerId)
           return
         }
-        if (hit.kind === 'corner') {
+        if (hit.kind === 'handle') {
           boxing.current = { kind: 'resize', pointer: e.pointerId, handle: hit.handle, origin: local.box }
           setDragBox(local.box)
           e.currentTarget.setPointerCapture(e.pointerId)
           return
         }
-        if (hit.kind === 'edge') {
-          boxing.current = { kind: 'move', pointer: e.pointerId, start: p, origin: local.box }
-          setDragBox(local.box)
-          e.currentTarget.setPointerCapture(e.pointerId)
-          return
-        }
         if (hit.kind === 'inside') {
+          if (localTool === 'box') {
+            boxing.current = { kind: 'move', pointer: e.pointerId, start: p, origin: local.box }
+            setDragBox(local.box)
+            e.currentTarget.setPointerCapture(e.pointerId)
+            return
+          }
           const placedType: Guide['type'] =
             e.altKey && regionMode !== 'color'
               ? (localTool === 'positive' ? 'negative' : 'positive')
@@ -1462,13 +1520,34 @@ export function Artwork() {
           return
         }
       }
-      // Outside existing box, no box yet, or explicit box tool -> draw a fresh box directly!
-      boxing.current = { kind: 'draw', pointer: e.pointerId, start: p }
-      setDragBox(bounds(p, p))
+      // Outside existing box or no box yet -> require >= 4px drag before replacing existing box & guides!
+      boxing.current = {
+        kind: 'draw',
+        pointer: e.pointerId,
+        start: p,
+        startClient: [e.clientX, e.clientY],
+        moved: !local.box,
+      }
+      if (!local.box) setDragBox(bounds(p, p))
       e.currentTarget.setPointerCapture(e.pointerId)
       return
     }
     if (tool === 'positive' || tool === 'negative') {
+      const hitIdx = hitGuideIndex(p, points)
+      if (hitIdx >= 0) {
+        boxing.current = {
+          kind: 'guide',
+          pointer: e.pointerId,
+          scope: 'subject',
+          index: hitIdx,
+          origin: points[hitIdx].p,
+          startClient: [e.clientX, e.clientY],
+          moved: false,
+        }
+        setDraggingGuide(true)
+        e.currentTarget.setPointerCapture(e.pointerId)
+        return
+      }
       setMarks((v) => [...v, { p, type: tool }])
       return
     }
@@ -1490,19 +1569,63 @@ export function Artwork() {
       const ny0 = Math.max(0, Math.min(dims[1] - bh, oy0 + (p[1] - op.start[1])))
       return [Math.round(nx0), Math.round(ny0), Math.round(nx0 + bw), Math.round(ny0 + bh)]
     }
-    let [x0, y0, x1, y1] = op.origin
+    let x0 = ox0, y0 = oy0, x1 = ox1 - 1, y1 = oy1 - 1
     if (op.handle.includes('w')) x0 = p[0]
     if (op.handle.includes('e')) x1 = p[0]
     if (op.handle.includes('n')) y0 = p[1]
     if (op.handle.includes('s')) y1 = p[1]
     return bounds([x0, y0], [x1, y1])
   }
+  function onSvgContextMenu(e: React.MouseEvent<SVGSVGElement>) {
+    const zoomed = zoom.percent > 100
+    if (zoomed) e.preventDefault()
+    if (busy || stale || rightPanMoved.current || !image.current?.complete) return
+    const p = coord(e as unknown as React.PointerEvent)
+    if (mode === 'local' && regionMode === 'delete' && deleteRegions.length > 0) {
+      for (let i = deleteRegions.length - 1; i >= 0; i--) {
+        if (pointInDeleteRegion(p, deleteRegions[i])) {
+          e.preventDefault()
+          setDeleteRegions((prev) => prev.filter((_, idx) => idx !== i))
+          setRegionDeleteState(null)
+          setHoveredDeleteIdx(null)
+          return
+        }
+      }
+    }
+    if (mode === 'local' && regionMode !== 'delete' && local.guides.length > 0) {
+      const hitIdx = hitGuideIndex(p, local.guides)
+      if (hitIdx >= 0) {
+        e.preventDefault()
+        setLocal((prev) => ({ ...prev, guides: prev.guides.filter((_, idx) => idx !== hitIdx) }))
+        setHoveredPoint(null)
+        return
+      }
+    }
+    if (mode === 'subject' && points.length > 0) {
+      const hitIdx = hitGuideIndex(p, points)
+      if (hitIdx >= 0) {
+        e.preventDefault()
+        const target = points[hitIdx]
+        setMarks((prev) => prev.filter((m) => m !== target))
+        setHoveredPoint(null)
+      }
+    }
+  }
   function move(e: React.PointerEvent) {
+    if (rightPanOrigin.current) {
+      if (Math.hypot(e.clientX - rightPanOrigin.current[0], e.clientY - rightPanOrigin.current[1]) >= 4) {
+        rightPanMoved.current = true
+      }
+    }
+    if (image.current?.complete) {
+      setHoverPixel(coord(e))
+    }
     if (zoom.movePan(e)) return
     if (boxing.current?.pointer === e.pointerId) {
-      if (boxing.current.kind === 'lasso') {
+      const op = boxing.current
+      if (op.kind === 'lasso') {
         const p = coord(e)
-        const pts = boxing.current.points
+        const pts = op.points
         const prev = pts[pts.length - 1]
         if (Math.hypot(p[0] - prev[0], p[1] - prev[1]) >= 2) {
           pts.push(p)
@@ -1510,20 +1633,75 @@ export function Artwork() {
         }
         return
       }
-      setDragBox(computeBoxTransform(boxing.current, coord(e)))
+      if (op.kind === 'guide') {
+        if (!op.moved && Math.hypot(e.clientX - op.startClient[0], e.clientY - op.startClient[1]) >= 4) {
+          op.moved = true
+        }
+        if (op.moved) {
+          const raw = coord(e)
+          if (op.scope === 'local' && local.box) {
+            const clamped: Pixel = [
+              Math.max(local.box[0], Math.min(local.box[2] - 1, raw[0])),
+              Math.max(local.box[1], Math.min(local.box[3] - 1, raw[1])),
+            ]
+            setLocal((prev) => ({
+              ...prev,
+              guides: prev.guides.map((g, idx) => (idx === op.index ? { ...g, p: clamped } : g)),
+            }))
+          } else if (op.scope === 'subject') {
+            let guideCounter = -1
+            setMarks((prev) =>
+              prev.map((m) => {
+                if ('p' in m) {
+                  guideCounter += 1
+                  if (guideCounter === op.index) return { ...m, p: raw }
+                }
+                return m
+              }),
+            )
+          }
+        }
+        return
+      }
+      if (op.kind === 'draw' && !op.moved) {
+        if (Math.hypot(e.clientX - op.startClient[0], e.clientY - op.startClient[1]) < 4) return
+        op.moved = true
+      }
+      setDragBox(computeBoxTransform(op, coord(e)))
       return
     }
-    if (mode === 'local' && regionMode !== 'delete' && !drawing.current && local.box && localTool !== 'box' && image.current?.complete) {
-      const hit = hitLocalTarget(coord(e), local.box)
-      const next =
-        hit.kind === 'point'
-          ? 'pointer'
-          : hit.kind === 'corner'
-            ? (hit.handle === 'nw' || hit.handle === 'se' ? 'nwse-resize' : 'nesw-resize')
-            : hit.kind === 'edge'
-              ? 'move'
-              : 'crosshair'
-      if (next !== localCursor) setLocalCursor(next)
+    if (!drawing.current && image.current?.complete) {
+      const p = coord(e)
+      if (mode === 'local' && regionMode === 'delete') {
+        let hitDel: number | null = null
+        for (let i = deleteRegions.length - 1; i >= 0; i--) {
+          if (pointInDeleteRegion(p, deleteRegions[i])) { hitDel = i; break }
+        }
+        if (hitDel !== hoveredDeleteIdx) setHoveredDeleteIdx(hitDel)
+        if (hoveredPoint !== null) setHoveredPoint(null)
+      } else if (mode === 'local' && regionMode !== 'delete' && local.box) {
+        if (hoveredDeleteIdx !== null) setHoveredDeleteIdx(null)
+        const hit = hitLocalTarget(p, local.box)
+        const nextPt = hit.kind === 'point' ? hit.index : null
+        if (nextPt !== hoveredPoint) setHoveredPoint(nextPt)
+        const next =
+          hit.kind === 'point'
+            ? 'grab'
+            : hit.kind === 'handle'
+              ? handleCursorFor(hit.handle)
+              : hit.kind === 'inside' && localTool === 'box'
+                ? 'move'
+                : 'crosshair'
+        if (next !== localCursor) setLocalCursor(next)
+      } else if (mode === 'subject' && (tool === 'positive' || tool === 'negative')) {
+        if (hoveredDeleteIdx !== null) setHoveredDeleteIdx(null)
+        const hitIdx = hitGuideIndex(p, points)
+        const nextPt = hitIdx >= 0 ? hitIdx : null
+        if (nextPt !== hoveredPoint) setHoveredPoint(nextPt)
+      } else {
+        if (hoveredPoint !== null) setHoveredPoint(null)
+        if (hoveredDeleteIdx !== null) setHoveredDeleteIdx(null)
+      }
     }
     if (drawing.current?.pointer !== e.pointerId) return
     const pts = drawing.current.stroke.points
@@ -1534,10 +1712,49 @@ export function Artwork() {
   }
   function finish(e: React.PointerEvent, cancel = false) {
     zoom.endPan(e)
+    if (e.button === 2) rightPanOrigin.current = null
     if (boxing.current?.pointer === e.pointerId) {
       const op = boxing.current
       boxing.current = null
-      if (op.kind === 'lasso') {
+      if (op.kind === 'guide') {
+        setDraggingGuide(false)
+        if (cancel) {
+          if (op.scope === 'local') {
+            setLocal((prev) => ({
+              ...prev,
+              guides: prev.guides.map((g, idx) => (idx === op.index ? { ...g, p: op.origin } : g)),
+            }))
+          } else {
+            let guideCounter = -1
+            setMarks((prev) =>
+              prev.map((m) => {
+                if ('p' in m) {
+                  guideCounter += 1
+                  if (guideCounter === op.index) return { ...m, p: op.origin }
+                }
+                return m
+              }),
+            )
+          }
+        } else if (!op.moved) {
+          // Clean click without drag removes the highlighted guide point (preserves muscle memory)
+          if (op.scope === 'local') {
+            setLocal((prev) => ({ ...prev, guides: prev.guides.filter((_, idx) => idx !== op.index) }))
+          } else {
+            let guideCounter = -1
+            setMarks((prev) =>
+              prev.filter((m) => {
+                if ('p' in m) {
+                  guideCounter += 1
+                  return guideCounter !== op.index
+                }
+                return true
+              }),
+            )
+          }
+          setHoveredPoint(null)
+        }
+      } else if (op.kind === 'lasso') {
         const pts = downsampleLasso(op.points, 256)
         setLiveLasso(null)
         if (!cancel) {
@@ -1561,7 +1778,9 @@ export function Artwork() {
               setDeleteRegions((prev) => [...prev, { kind: 'rect', points: [[box[0], box[1]], [rx1, ry1]] }])
             }
           } else if (op.kind === 'draw') {
-            if (box[2] - box[0] <= 3 || box[3] - box[1] <= 3) {
+            if (!op.moved) {
+              // Ignored accidental click outside box (< 4px): keep existing selection & guides intact
+            } else if (box[2] - box[0] <= 3 || box[3] - box[1] <= 3) {
               if (!local.box) notify('请拖出要精修的范围')
             } else {
               setLocal({ box, guides: [] })
@@ -1689,6 +1908,12 @@ export function Artwork() {
       if (document.querySelector('dialog[open], [aria-modal="true"]')) return
       // Return on a focused control belongs to that control, even while a selection is ready.
       if (e.key === 'Enter' && target?.closest?.('button, a, [role="button"], [role="option"], [role="menuitem"]')) return
+      if ((e.key === '[' || e.key === ']') && !e.ctrlKey && !e.metaKey && !e.altKey && s.mode === 'subject') {
+        e.preventDefault()
+        const delta = (e.shiftKey ? 1 : 4) * (e.key === '[' ? -1 : 1)
+        setRadius((r) => Math.max(1, Math.min(80, r + delta)))
+        return
+      }
       if (e.key === 'Escape' && s.mode === 'local' && s.hasLocalDraft) {
         e.preventDefault()
         s.clearLocal()
@@ -1958,21 +2183,30 @@ export function Artwork() {
                 preserveAspectRatio="none"
                 onPointerDown={down}
                 onPointerMove={move}
+                onPointerLeave={() => { setHoverPixel(null); setHoveredPoint(null); setHoveredDeleteIdx(null) }}
                 onPointerUp={e => finish(e)}
                 onPointerCancel={e => finish(e,true)}
                 onLostPointerCapture={e => finish(e,true)}
-                onContextMenu={e => { if (zoom.percent > 100) e.preventDefault() }}
+                onContextMenu={onSvgContextMenu}
                 style={{
                   touchAction: 'none',
                   cursor: zoom.panning
                     ? 'grabbing'
                     : (zoom.percent > 100 && (zoom.spaceDown || !isDrawingMode))
                       ? 'grab'
-                      : mode === 'local'
-                        ? (local.box && localTool !== 'box' ? localCursor : 'crosshair')
-                        : isDrawingMode
-                          ? 'crosshair'
-                          : 'default',
+                      : mode === 'subject' && (tool === 'restore' || tool === 'remove') && hoverPixel && !busy && !stale
+                        ? 'none'
+                        : mode === 'subject' && (tool === 'positive' || tool === 'negative') && hoveredPoint !== null
+                          ? (draggingGuide ? 'grabbing' : 'grab')
+                          : mode === 'local'
+                            ? (regionMode === 'delete'
+                                ? 'crosshair'
+                                : local.box
+                                  ? (draggingGuide ? 'grabbing' : localCursor)
+                                  : 'crosshair')
+                            : isDrawingMode
+                              ? 'crosshair'
+                              : 'default',
                 }}
               >
                 {!isDrawingMode && zoom.percent === 100 && boxes.map((b, i) => (
@@ -2000,14 +2234,14 @@ export function Artwork() {
                           y={reg.points[0][1]}
                           width={Math.max(1, reg.points[1][0] - reg.points[0][0] + 1)}
                           height={Math.max(1, reg.points[1][1] - reg.points[0][1] + 1)}
-                          className="m02-delete-shape"
+                          className={'m02-delete-shape' + (hoveredDeleteIdx === idx ? ' is-hover' : '')}
                           vectorEffect="non-scaling-stroke"
                         />
                       ) : (
                         <polygon
                           key={idx}
                           points={reg.points.map((pt) => pt.join(',')).join(' ')}
-                          className="m02-delete-shape"
+                          className={'m02-delete-shape' + (hoveredDeleteIdx === idx ? ' is-hover' : '')}
                           vectorEffect="non-scaling-stroke"
                         />
                       ),
@@ -2036,11 +2270,12 @@ export function Artwork() {
                   const bw = Math.max(0, bx1 - bx0)
                   const bh = Math.max(0, by1 - by0)
                   const { handleDraw } = localMetrics()
+                  const fading = Boolean(dragBox) || draggingGuide
                   const corners: [number, number][] = [
                     [bx0, by0], [bx1, by0], [bx0, by1], [bx1, by1],
                   ]
                   return (
-                    <g className="m02-roi-group">
+                    <g className={'m02-roi-group' + (fading ? ' is-fading' : '')}>
                       {by0 > 0 && <rect x={0} y={0} width={dims[0]} height={by0} className="m02-roi-scrim" />}
                       {by1 < dims[1] && <rect x={0} y={by1} width={dims[0]} height={dims[1] - by1} className="m02-roi-scrim" />}
                       {bx0 > 0 && bh > 0 && <rect x={0} y={by0} width={bx0} height={bh} className="m02-roi-scrim" />}
@@ -2049,14 +2284,12 @@ export function Artwork() {
                         x={bx0} y={by0} width={bw} height={bh}
                         className="m02-roi-box" vectorEffect="non-scaling-stroke"
                       />
-                      {!dragBox && bw > 4 && bh > 4 && corners.map(([cx, cy], idx) => (
-                        <rect
+                      {bw > 4 && bh > 4 && corners.map(([cx, cy], idx) => (
+                        <circle
                           key={idx}
-                          x={cx - handleDraw}
-                          y={cy - handleDraw}
-                          width={handleDraw * 2}
-                          height={handleDraw * 2}
-                          rx={handleDraw * 0.35}
+                          cx={cx}
+                          cy={cy}
+                          r={handleDraw}
                           className="m02-roi-handle"
                           vectorEffect="non-scaling-stroke"
                         />
@@ -2065,20 +2298,54 @@ export function Artwork() {
                   )
                 })()}
                 {visiblePoints.map(({ p, type }, i) => {
-                  const r = mode === 'local' ? localMetrics().pointDraw : Math.max(2, dims[0] / 120)
+                  const m = localMetrics()
+                  const r = m.pointDraw
+                  const isHov = hoveredPoint === i
+                  const fill = type === 'positive' ? 'var(--ok)' : 'var(--nothing-red)'
                   return (
-                    <circle
-                      key={i}
-                      cx={p[0]}
-                      cy={p[1]}
-                      r={r}
-                      fill={type === 'positive' ? 'var(--ok)' : 'var(--nothing-red)'}
-                      stroke="#ffffff"
-                      strokeWidth={1.6}
-                      vectorEffect="non-scaling-stroke"
-                    />
+                    <g key={i} pointerEvents="none">
+                      {isHov && (
+                        <circle
+                          cx={p[0]}
+                          cy={p[1]}
+                          r={r * 1.9}
+                          fill="none"
+                          stroke={fill}
+                          strokeWidth={1.5}
+                          strokeOpacity={0.9}
+                          vectorEffect="non-scaling-stroke"
+                        />
+                      )}
+                      <circle
+                        cx={p[0]}
+                        cy={p[1]}
+                        r={r}
+                        fill={fill}
+                        stroke="#ffffff"
+                        strokeWidth={1.4}
+                        style={{ opacity: dragBox ? 0.3 : 0.94 }}
+                        vectorEffect="non-scaling-stroke"
+                      />
+                    </g>
                   )
                 })}
+                {mode === 'subject' && (tool === 'restore' || tool === 'remove') && hoverPixel && !busy && !stale && !zoom.panning && !(zoom.percent > 100 && zoom.spaceDown) && (
+                  <g className="m02-brush-cursor" pointerEvents="none" aria-hidden="true">
+                    <circle
+                      cx={hoverPixel[0]}
+                      cy={hoverPixel[1]}
+                      r={radius}
+                      className={'m02-brush-ring ' + (tool === 'restore' ? 'is-restore' : 'is-remove')}
+                      vectorEffect="non-scaling-stroke"
+                    />
+                    <circle
+                      cx={hoverPixel[0]}
+                      cy={hoverPixel[1]}
+                      r={Math.max(1, localMetrics().unit * 1.4)}
+                      className={'m02-brush-center ' + (tool === 'restore' ? 'is-restore' : 'is-remove')}
+                    />
+                  </g>
+                )}
                 {brushPreview && !liveStroke && <BrushPreviewOverlay preview={brushPreview} />}
                 {(mode === 'subject' && draftMatches ? (liveStroke ? [...strokes, liveStroke] : brushPreview ? [] : strokes) : []).map((s, i) => (
                   s.points.length === 1 ? <circle key={i} cx={s.points[0][0]} cy={s.points[0][1]} r={s.radius}

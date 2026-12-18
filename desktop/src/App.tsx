@@ -2254,7 +2254,7 @@ export default function App() {
           aria-label="软件更新详情"
           onClick={() => { if (!launchingUpgrade) setUpdateModalOpen(false) }}
         >
-          <div ref={updateDialogRef} className="fl-hard-alert-card" style={{ width: 'min(480px, 92vw)' }} onClick={(e) => e.stopPropagation()}>
+          <div ref={updateDialogRef} className="fl-hard-alert-card fl-reading-modal" onClick={(e) => e.stopPropagation()}>
             <div className="fl-hard-alert-head">
               <span className="fl-hard-alert-icon" aria-hidden="true">
                 <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -2268,16 +2268,39 @@ export default function App() {
             <div className="fl-update-meta">
               <span className="dot-num">{updateLabels.pairLabel}</span>
             </div>
-            <ul className="fl-hard-alert-list fl-update-changelog">
-              {(updateInfo.changelog && updateInfo.changelog.length > 0
-                ? updateInfo.changelog
-                : updateInfo.notes
-                  ? updateInfo.notes.split(/\r?\n/).filter((s) => s.trim())
-                  : ['包含体验优化与稳定性修复。']
-              ).map((line, i) => (
-                <li key={i}>{line}</li>
-              ))}
-            </ul>
+            <div className="fl-reading-scroll">
+              {(() => {
+                const rawList = updateInfo.changelog && updateInfo.changelog.length > 0
+                  ? updateInfo.changelog
+                  : updateInfo.notes
+                    ? updateInfo.notes.split(/\r?\n/).filter((s) => s.trim())
+                    : ['包含体验优化与稳定性修复。']
+                const lastLine = rawList.length > 1 ? rawList[rawList.length - 1].trim() : ''
+                const closing = lastLine.startsWith('——') ? lastLine : ''
+                const list = closing ? rawList.slice(0, -1) : rawList
+                const lead = updateInfo.changelog && updateInfo.changelog.length > 0 && updateInfo.notes
+                  ? updateInfo.notes.trim()
+                  : ''
+                const showLead = Boolean(lead && lead !== list[0]?.trim())
+                return (
+                  <>
+                    {showLead && <p className="fl-update-lead">{lead}</p>}
+                    <ul className="fl-hard-alert-list fl-update-changelog">
+                      {list.map((line, i) => {
+                        const colon = line.indexOf('：')
+                        const hasLead = colon > 0 && colon <= 24
+                        return (
+                          <li key={i}>
+                            {hasLead ? <><strong>{line.slice(0, colon)}</strong>{line.slice(colon)}</> : line}
+                          </li>
+                        )
+                      })}
+                    </ul>
+                    {closing && <p className="fl-update-closing">{closing}</p>}
+                  </>
+                )
+              })()}
+            </div>
             <p className="fl-hard-alert-body">{updateInfo.native_upgrade && localUpgradeAvailable
               ? '织形将关闭当前窗口并打开升级向导。新版校验并能打开原工程后，才切换开始菜单入口。'
               : '请保存并关闭旧版，再将 Windows 安装包解压到新目录。原数据目录可以继续使用。'}</p>
@@ -2330,7 +2353,7 @@ export default function App() {
           aria-label="使用约定与免责声明"
           onClick={() => setTermsOpen(false)}
         >
-          <div ref={termsDialogRef} className="fl-hard-alert-card" style={{ width: 'min(540px, 92vw)' }} onClick={(e) => e.stopPropagation()}>
+          <div ref={termsDialogRef} className="fl-hard-alert-card fl-reading-modal is-terms" onClick={(e) => e.stopPropagation()}>
             <div className="fl-hard-alert-head">
               <span className="fl-hard-alert-icon" aria-hidden="true">
                 <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -2339,12 +2362,14 @@ export default function App() {
               </span>
               <strong className="fl-hard-alert-title">欢迎使用织形 Formloom · 使用约定与风险提示</strong>
             </div>
-            <p className="fl-hard-alert-body">使用织形前，请知悉以下约定与风险提示：</p>
-            <ul className="fl-hard-alert-list">
-              <li><strong>非商业使用与手绘例外</strong>：本软件永久免费，禁止打包售卖本体。使用<strong>自动生图/拟合功能</strong>生成的结果（含在其基础上二次修图、微调的产物）仅供个人学习、交流与非商业用途，禁止有偿代制、倒卖或商业盈利；若创作者<strong>完全独立使用内置离线编辑器进行人工手绘创作</strong>（不依赖自动生图），其原创作品权益归创作者本人所有，不受本非商用限制。</li>
-              <li><strong>运行方式与账号风险</strong>：织形不挂载、不注入游戏进程，不修改运行内存，也不占用或模拟键鼠（支持后台运行），导出环节仅对本地存档文件进行读写，在机制上区别于传统内存注入或按键脚本类工具。但直接修改本地存档仍属第三方非官方操作，无法完全排除存档损坏、云同步冲突（尤其在游戏运行期间写入时）或官方风控/封禁风险，请务必提前备份并自行承担使用风险。</li>
-              <li><strong>版权尊重与非官方声明</strong>：请仅导入拥有合法使用权的素材，切勿将机绘生成结果冒充纯手绘作品；本软件与 Playground Games / Turn 10 / Microsoft 无任何关联。</li>
-            </ul>
+            <div className="fl-reading-scroll">
+              <p className="fl-hard-alert-body">使用织形前，请知悉以下约定与风险提示：</p>
+              <ul className="fl-hard-alert-list">
+                <li><strong>非商业使用与手绘例外</strong>：本软件永久免费，禁止打包售卖本体。使用<strong>自动生图/拟合功能</strong>生成的结果（含在其基础上二次修图、微调的产物）仅供个人学习、交流与非商业用途，禁止有偿代制、倒卖或商业盈利；若创作者<strong>完全独立使用内置离线编辑器进行人工手绘创作</strong>（不依赖自动生图），其原创作品权益归创作者本人所有，不受本非商用限制。</li>
+                <li><strong>运行方式与账号风险</strong>：织形不挂载、不注入游戏进程，不修改运行内存，也不占用或模拟键鼠（支持后台运行），导出环节仅对本地存档文件进行读写，在机制上区别于传统内存注入或按键脚本类工具。但直接修改本地存档仍属第三方非官方操作，无法完全排除存档损坏、云同步冲突（尤其在游戏运行期间写入时）或官方风控/封禁风险，请务必提前备份并自行承担使用风险。</li>
+                <li><strong>版权尊重与非官方声明</strong>：请仅导入拥有合法使用权的素材，切勿将机绘生成结果冒充纯手绘作品；本软件与 Playground Games / Turn 10 / Microsoft 无任何关联。</li>
+              </ul>
+            </div>
             <div className="fl-hard-alert-actions">
               <button
                 type="button"

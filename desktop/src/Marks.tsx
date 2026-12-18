@@ -1037,7 +1037,7 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                         <div className="fl-mark-progress-wrap">
                           <div className="studio-replay-meta">
                             <span className="studio-replay-label">
-                              <span>Mark 2.0 · {playback.stageCode === 'queued' ? '队列就绪' : '实时过程'}</span>
+                              <span>Mark 2.1 · {playback.stageCode === 'queued' ? '队列就绪' : '实时过程'}</span>
                               {playback.route && <span className="fl-mark-route-tag">{playback.route.toUpperCase()}</span>}
                             </span>
                             <span className="dot-num">
@@ -1254,6 +1254,11 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                   </button>
                 </div>
               )}
+              {deliver && row?.quality?.status === 'needs_review' && (
+                <p role="status" className="section-meta fl-warn">
+                  {row.quality.note || '待复核，请放大预览，必要时进入编辑微调。'}
+                </p>
+              )}
               {row?.status === 'failed' && (
                 <p role="alert">
                   <strong>{row.uiLabel || row.label || '此项'}</strong> · {markFailure(row.error)}
@@ -1316,7 +1321,7 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                     status: deliver || inSolve || inVerify ? 'complete' : inPrepare ? 'running' : noPackage ? 'error' : 'idle',
                   },
                   {
-                    label: 'Mark 2.0 图形求解',
+                    label: 'Mark 2.1 图形求解',
                     detail: solveDetail,
                     status: deliver || inVerify ? 'complete' : inSolve ? 'running' : noPackage ? 'error' : 'idle',
                   },
@@ -1341,10 +1346,10 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                       key={selected.id}
                       title={
                         playback.running
-                          ? `Mark 2.0 · ${playback.stageLabel}`
+                          ? `Mark 2.1 · ${playback.stageLabel}`
                           : deliver
-                            ? routeTag ? `Mark 2.0 · ${routeTag} 已完成` : 'Mark 2.0 · 已完成求解与回读'
-                            : `Mark 2.0 · ${statusLabel}`
+                            ? routeTag ? `Mark 2.1 · ${routeTag} 已完成` : 'Mark 2.1 · 已完成求解与回读'
+                            : `Mark 2.1 · ${statusLabel}`
                       }
                       duration={elapsedLabel}
                       running={playback.running}

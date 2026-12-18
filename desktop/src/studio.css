@@ -325,6 +325,56 @@
 .studio-refine-stage.is-comparing {
   cursor: default;
 }
+.studio-refine-stage.is-brush-ring {
+  cursor: none;
+}
+.studio-refine-draft-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 4;
+  overflow: visible;
+}
+.studio-refine-draft-handle {
+  fill: var(--surface-solid);
+  stroke: var(--nothing-red);
+  stroke-width: 1.3;
+  vector-effect: non-scaling-stroke;
+  transition: opacity 110ms ease;
+}
+.studio-refine-brush-ring {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  border: 1.5px solid rgba(255, 70, 78, 0.95);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55), inset 0 0 0 1px rgba(255, 255, 255, 0.5);
+  pointer-events: none;
+  z-index: 6;
+}
+.studio-refine-brush-ring::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  background: rgba(255, 70, 78, 0.95);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.8);
+}
+.studio-refine-brush-ring.is-eraser {
+  border-style: dashed;
+  border-color: rgba(255, 255, 255, 0.95);
+}
+.studio-refine-brush-ring.is-eraser::after {
+  background: rgba(255, 255, 255, 0.95);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.7);
+}
+@media (prefers-reduced-motion: reduce) {
+  .studio-refine-draft-handle { transition: none; }
+}
 .studio-refine-frame {
   position: relative;
   width: min(92%, calc(78vh * var(--refine-aspect, 1.45)));
@@ -620,8 +670,14 @@
   gap: 6px;
 }
 .studio-pose-actions > button {
-  padding: 5px 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  min-height: 26px;
+  padding: 0 6px;
   font-size: 11px;
+  line-height: 1;
   white-space: nowrap;
 }
 .studio-before,
