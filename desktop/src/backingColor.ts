@@ -59,7 +59,7 @@ export async function applyBackingColor(
           : [101, 103].includes(n.type)),
     )
   )
-    throw Error('当前底影子组已重新编辑，请在离线编辑器内确认颜色')
+    throw Error('当前底影子组已重新编辑，请在贴图编辑器内确认颜色')
   let changed = false
   const recolor = (rows: Data[]) =>
     rows.forEach((layer) => {

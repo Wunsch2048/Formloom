@@ -344,5 +344,5 @@ export function registerShapeCatalog(items: { id: number; name: string }[]) {
 }
 
 export function getShapeZhName(id: number): string {
-  return catalogZh.get(id) || `图元 #${id}`
+  return catalogZh.get(id) || `形状 #${id}`
 }

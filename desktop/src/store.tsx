@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from 'react'
 import { api, ApiError, backendDisconnected, ready } from './api'
+import { openProjectsTab } from './livery3d/liveryApi'
 import { observeDiagnosticResponse, observeModelReadiness } from './diagnostics'
 import { clearProjectFaceEffects, finishFaceEffects, flushFaceEffects, hasPendingFaceEffects } from './effectQueue'
 import { editorDraftKey } from './editorModel'
@@ -42,13 +43,14 @@ export function persist(key: string, value: unknown) {
 const defaults: Settings = {
   theme: 'system',
   accentColor: 'red',
+  customAccent: '#0EA5E9',
   ambientGlow: 'soft',
   startPage: '01',
   canvasBg: 'neutral',
   simpleMode: false,
   splash: true,
   notifications: true,
-  lab: false,
+  ultraLayers: false,
   safeLimit: 3000,
   udpPort: 5500,
   pgsPath: '',
@@ -56,38 +58,317 @@ const defaults: Settings = {
   mediaPath: '',
   psPath: '',
 }
+function parseColorRgb(color: string): [number, number, number] | null {
+  const raw = (color || '').trim()
+  const hexMatch = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.exec(raw)
+  if (hexMatch) {
+    const body = hexMatch[1]
+    const full = body.length === 3 ? body.split('').map((c) => c + c).join('') : body
+    return [
+      parseInt(full.slice(0, 2), 16),
+      parseInt(full.slice(2, 4), 16),
+      parseInt(full.slice(4, 6), 16),
+    ]
+  }
+  const rgbMatch = /^rgba?\(\s*([\d.]+)\s*[,\s]\s*([\d.]+)\s*[,\s]\s*([\d.]+)/i.exec(raw)
+  if (rgbMatch) {
+    const r = Math.max(0, Math.min(255, Math.round(Number(rgbMatch[1]))))
+    const g = Math.max(0, Math.min(255, Math.round(Number(rgbMatch[2]))))
+    const b = Math.max(0, Math.min(255, Math.round(Number(rgbMatch[3]))))
+    if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+      return [r, g, b]
+    }
+  }
+  return null
+}
+
+function relativeLuminance(r: number, g: number, b: number): number {
+  const toLinear = (v: number) => {
+    const c = v / 255
+    return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)
+  }
+  return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b)
+}
+
+function wcagContrastRatio(l1: number, l2: number): number {
+  const hi = Math.max(l1, l2)
+  const lo = Math.min(l1, l2)
+  return (hi + 0.05) / (lo + 0.05)
+}
+
+function rgbToHex(r: number, g: number, b: number): string {
+  const clamp = (v: number) => Math.max(0, Math.min(255, Math.round(v)))
+  return (
+    '#' +
+    [clamp(r), clamp(g), clamp(b)]
+      .map((v) => v.toString(16).padStart(2, '0'))
+      .join('')
+      .toUpperCase()
+  )
+}
+
+function rgbToHsl(r: number, g: number, b: number): [number, number, number] {
+  const rn = r / 255
+  const gn = g / 255
+  const bn = b / 255
+  const max = Math.max(rn, gn, bn)
+  const min = Math.min(rn, gn, bn)
+  const d = max - min
+  const l = (max + min) / 2
+  if (d === 0) return [0, 0, l]
+  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min)
+  let h = 0
+  if (max === rn) h = (gn - bn) / d + (gn < bn ? 6 : 0)
+  else if (max === gn) h = (bn - rn) / d + 2
+  else h = (rn - gn) / d + 4
+  return [h / 6, s, l]
+}
+
+function hslToRgb(h: number, s: number, l: number): [number, number, number] {
+  if (s === 0) {
+    const v = Math.round(l * 255)
+    return [v, v, v]
+  }
+  const q = l < 0.5 ? l * (1 + s) : l + s - l * s
+  const p = 2 * l - q
+  const hue2rgb = (t: number) => {
+    let x = t
+    if (x < 0) x += 1
+    if (x > 1) x -= 1
+    if (x < 1 / 6) return p + (q - p) * 6 * x
+    if (x < 1 / 2) return q
+    if (x < 2 / 3) return p + (q - p) * (2 / 3 - x) * 6
+    return p
+  }
+  return [
+    Math.round(hue2rgb(h + 1 / 3) * 255),
+    Math.round(hue2rgb(h) * 255),
+    Math.round(hue2rgb(h - 1 / 3) * 255),
+  ]
+}
+
+export function contrastForegroundForColor(color: string): '#111317' | '#FFFFFF' {
+  const parsed = parseColorRgb(color)
+  if (!parsed) return '#FFFFFF'
+  const lum = relativeLuminance(parsed[0], parsed[1], parsed[2])
+  return lum > 0.4 ? '#111317' : '#FFFFFF'
+}
+
+/**
+ * Compute a WCAG AA (>= 4.5:1) surface-safe foreground accent ink for text/status cues
+ * sitting on regular card surfaces (`#FFFFFF`/`#F7F8FA` in light, `#16181C`/`#14161B` in dark),
+ * while keeping the user's raw `--nothing-red` intact for solid accent fills.
+ */
+export function surfaceReadableAccentColor(
+  accentColor: string,
+  resolvedTheme: 'light' | 'dark',
+): string {
+  const fallback = resolvedTheme === 'dark' ? '#F4F5F7' : '#111317'
+  const parsed = parseColorRgb(accentColor)
+  if (!parsed) return fallback
+
+  const surfaceLums =
+    resolvedTheme === 'dark'
+      ? [relativeLuminance(0x16, 0x18, 0x1c), relativeLuminance(0x14, 0x16, 0x1b)]
+      : [relativeLuminance(0xff, 0xff, 0xff), relativeLuminance(0xf7, 0xf8, 0xfa)]
+
+  const minContrastFor = (r: number, g: number, b: number) => {
+    const lum = relativeLuminance(r, g, b)
+    return Math.min(...surfaceLums.map((bg) => wcagContrastRatio(lum, bg)))
+  }
+
+  const normalizedHex = rgbToHex(parsed[0], parsed[1], parsed[2])
+  if (minContrastFor(parsed[0], parsed[1], parsed[2]) >= 4.5) {
+    return normalizedHex
+  }
+
+  const chroma = (Math.max(parsed[0], parsed[1], parsed[2]) - Math.min(parsed[0], parsed[1], parsed[2])) / 255
+  const [h, s, l] = rgbToHsl(parsed[0], parsed[1], parsed[2])
+  if (chroma < 0.08 || s < 0.12) {
+    return fallback
+  }
+
+  // Preserve hue & saturation while binary-searching lightness into the >= 4.5:1 readable zone.
+  const targetRatio = 4.6
+  let bestRgb: [number, number, number] | null = null
+  if (resolvedTheme === 'light') {
+    let lo = 0.03
+    let hi = Math.max(lo, l)
+    for (let i = 0; i < 18; i++) {
+      const mid = (lo + hi) / 2
+      const rgb = hslToRgb(h, s, mid)
+      if (minContrastFor(rgb[0], rgb[1], rgb[2]) >= targetRatio) {
+        bestRgb = rgb
+        lo = mid
+      } else {
+        hi = mid
+      }
+    }
+  } else {
+    let lo = Math.min(0.97, l)
+    let hi = 0.97
+    for (let i = 0; i < 18; i++) {
+      const mid = (lo + hi) / 2
+      const rgb = hslToRgb(h, s, mid)
+      if (minContrastFor(rgb[0], rgb[1], rgb[2]) >= targetRatio) {
+        bestRgb = rgb
+        hi = mid
+      } else {
+        lo = mid
+      }
+    }
+  }
+
+  if (bestRgb && minContrastFor(bestRgb[0], bestRgb[1], bestRgb[2]) >= 4.5) {
+    return rgbToHex(bestRgb[0], bestRgb[1], bestRgb[2])
+  }
+  return fallback
+}
+
 export const fullStartupPages: { value: StartPage; label: string }[] = [
   { value: '01', label: '选车' },
   { value: '02', label: '抠图' },
   { value: '03', label: '生图' },
   { value: '04', label: '车标' },
+  { value: '05', label: '导入游戏' },
   { value: 'library', label: '贴图库' },
-  { value: '06', label: '编辑器' },
+  { value: '06', label: '贴图编辑器' },
+  { value: 'liveries', label: '涂装库' },
+  { value: 'livery3d', label: '涂装编辑器' },
+  { value: 'telemetry', label: '车库仪表盘' },
+  { value: 'projects', label: '工程列表' },
 ]
-export const minimalStartupPages = fullStartupPages.filter(({ value }) => value === '03' || value === '04' || value === 'library')
-export const handdrawStartupPages = fullStartupPages.filter(({ value }) => value === '06' || value === 'library')
+
+export const WORKSPACE_MODULE_GROUPS: Array<{
+  title: string
+  items: Array<{ id: Page; label: string }>
+}> = [
+  {
+    title: '创作流程',
+    items: [
+      { id: '01', label: '选车排雷' },
+      { id: '02', label: '抠图配色' },
+      { id: '03', label: '立绘生图' },
+      { id: '04', label: '车标提取' },
+      { id: '05', label: '导入游戏' },
+    ],
+  },
+  {
+    title: '资产与编辑器',
+    items: [
+      { id: 'library', label: '贴图库' },
+      { id: '06', label: '贴图编辑器' },
+      { id: 'liveries', label: '涂装库' },
+      { id: 'livery3d', label: '涂装编辑器' },
+    ],
+  },
+  {
+    title: '车库工具',
+    items: [
+      { id: 'telemetry', label: '车库仪表盘' },
+      { id: 'projects', label: '工程列表' },
+    ],
+  },
+]
+
+export const ALL_CUSTOMIZABLE_PAGES: Page[] = WORKSPACE_MODULE_GROUPS.flatMap((g) => g.items.map((it) => it.id))
+
+const PRESET_PAGES: Record<'full' | 'minimal' | 'handdraw', readonly Page[]> = {
+  full: ALL_CUSTOMIZABLE_PAGES,
+  minimal: ['03', '04', '05', 'library', 'liveries', 'livery3d', 'projects', 'telemetry'],
+  handdraw: ['library', '06', 'liveries', 'livery3d', 'telemetry'],
+}
+
+export const minimalStartupPages = fullStartupPages.filter(({ value }) =>
+  PRESET_PAGES.minimal.includes(value),
+)
+export const handdrawStartupPages = fullStartupPages.filter(({ value }) =>
+  PRESET_PAGES.handdraw.includes(value),
+)
+
+export function presetPagesForMode(mode: 'full' | 'minimal' | 'handdraw'): Page[] {
+  return [...PRESET_PAGES[mode]]
+}
+
+export function normalizeCustomPages(raw: unknown): Page[] {
+  if (!Array.isArray(raw)) return [...ALL_CUSTOMIZABLE_PAGES]
+  const validSet = new Set<Page>(ALL_CUSTOMIZABLE_PAGES)
+  const picked = raw.filter((id): id is Page => typeof id === 'string' && validSet.has(id as Page))
+  const unique = Array.from(new Set(picked))
+  return unique.length > 0 ? unique : [...ALL_CUSTOMIZABLE_PAGES]
+}
+
 export function resolveWorkspaceMode(s: Pick<Settings, 'workspaceMode' | 'simpleMode'>): WorkspaceMode {
-  if (s.workspaceMode === 'full' || s.workspaceMode === 'minimal' || s.workspaceMode === 'handdraw') {
+  if (s.workspaceMode === 'full' || s.workspaceMode === 'minimal' || s.workspaceMode === 'handdraw' || s.workspaceMode === 'custom') {
     return s.workspaceMode
   }
   return s.simpleMode ? 'minimal' : 'full'
 }
-export function pageAvailable(page: Page, modeOrSimple: WorkspaceMode | boolean) {
-  const mode: WorkspaceMode = typeof modeOrSimple === 'boolean' ? (modeOrSimple ? 'minimal' : 'full') : modeOrSimple
-  if (mode === 'handdraw') {
-    return page === '06' || page === 'library' || page === 'settings'
+
+type AvailabilityScope = WorkspaceMode | boolean | Pick<Settings, 'workspaceMode' | 'simpleMode' | 'customPages'>
+
+export function pageAvailable(page: Page, scope: AvailabilityScope, customPages?: Page[]): boolean {
+  if (page === 'settings') return true
+  let mode: WorkspaceMode
+  let custom = customPages
+  if (typeof scope === 'boolean') {
+    mode = scope ? 'minimal' : 'full'
+  } else if (typeof scope === 'string') {
+    mode = scope
+  } else {
+    mode = resolveWorkspaceMode(scope)
+    custom = scope.customPages
   }
-  if (mode === 'minimal') {
-    return page === '03' || page === '04' || page === '05' || page === 'library' || page === 'projects' || page === 'settings'
+  if (mode === 'full') return true
+  if (mode === 'custom') {
+    return normalizeCustomPages(custom).includes(page)
   }
-  return true
+  return PRESET_PAGES[mode].includes(page)
 }
 
-function normalizeStartupPage(startPage: unknown, modeOrSimple: WorkspaceMode | boolean): StartPage {
-  const mode: WorkspaceMode = typeof modeOrSimple === 'boolean' ? (modeOrSimple ? 'minimal' : 'full') : modeOrSimple
-  const options = mode === 'handdraw' ? handdrawStartupPages : mode === 'minimal' ? minimalStartupPages : fullStartupPages
-  const fallback: StartPage = mode === 'handdraw' ? '06' : mode === 'minimal' ? '03' : '01'
-  return options.find(({ value }) => value === startPage)?.value ?? fallback
+export function startupPagesForSettings(s: Pick<Settings, 'workspaceMode' | 'simpleMode' | 'customPages'>) {
+  const available = fullStartupPages.filter(({ value }) => pageAvailable(value, s))
+  if (available.length > 0) return available
+  const fallbackPage = defaultPageForSettings(s)
+  const matched = fullStartupPages.find(({ value }) => value === fallbackPage)
+  return matched ? [matched] : []
+}
+
+export function defaultPageForSettings(s: Pick<Settings, 'workspaceMode' | 'simpleMode' | 'customPages'>): Page {
+  const mode = resolveWorkspaceMode(s)
+  if (mode === 'handdraw') return '06'
+  if (mode === 'minimal') return '03'
+  if (mode === 'full') return '01'
+  const custom = normalizeCustomPages(s.customPages)
+  const firstStart = fullStartupPages.find(({ value }) => custom.includes(value))
+  return firstStart ? firstStart.value : (custom[0] || 'settings')
+}
+
+function normalizeStartupPage(
+  startPage: unknown,
+  scope: Pick<Settings, 'workspaceMode' | 'simpleMode' | 'customPages'> | WorkspaceMode | boolean,
+): StartPage {
+  const s: Pick<Settings, 'workspaceMode' | 'simpleMode' | 'customPages'> =
+    typeof scope === 'boolean'
+      ? { workspaceMode: scope ? 'minimal' : 'full', simpleMode: scope }
+      : typeof scope === 'string'
+        ? { workspaceMode: scope, simpleMode: scope === 'minimal' }
+        : scope
+  const options = startupPagesForSettings(s)
+  const mode = resolveWorkspaceMode(s)
+  const preferred: StartPage =
+    mode === 'handdraw'
+      ? '06'
+      : mode === 'minimal'
+        ? '03'
+        : mode === 'custom'
+          ? (options[0]?.value ?? '01')
+          : '01'
+  const exact = options.find(({ value }) => value === startPage)
+  if (exact) return exact.value
+  const matchedPreferred = options.find(({ value }) => value === preferred)
+  if (matchedPreferred) return matchedPreferred.value
+  return options[0]?.value ?? preferred
 }
 
 function initialSettings(): Settings {
@@ -95,7 +376,7 @@ function initialSettings(): Settings {
   const rawInstall = (window as Window & { __FORMLOOM_INSTALL_MODE__?: string }).__FORMLOOM_INSTALL_MODE__
   const installMode: WorkspaceMode = rawInstall === 'minimal' || rawInstall === 'handdraw' ? rawInstall : 'full'
   const savedMode: WorkspaceMode | undefined =
-    saved.workspaceMode === 'full' || saved.workspaceMode === 'minimal' || saved.workspaceMode === 'handdraw'
+    saved.workspaceMode === 'full' || saved.workspaceMode === 'minimal' || saved.workspaceMode === 'handdraw' || saved.workspaceMode === 'custom'
       ? saved.workspaceMode
       : typeof saved.simpleMode === 'boolean'
         ? (saved.simpleMode ? 'minimal' : 'full')
@@ -104,8 +385,17 @@ function initialSettings(): Settings {
     (savedMode && !(savedMode === installMode && installMode !== 'full') ? 'manual' : 'automatic')
   const workspaceMode: WorkspaceMode = simpleModePreference === 'manual' ? (savedMode ?? 'full') : installMode
   const simpleMode = workspaceMode === 'minimal'
-  const result: Settings = { ...defaults, ...saved, simpleMode, workspaceMode, simpleModePreference,
-    startPage: normalizeStartupPage(saved.startPage, workspaceMode) }
+  const customPages = saved.customPages ? normalizeCustomPages(saved.customPages) : undefined
+  const result: Settings = {
+    ...defaults,
+    ...saved,
+    ultraLayers: saved.ultraLayers === true,
+    simpleMode,
+    workspaceMode,
+    simpleModePreference,
+    ...(customPages ? { customPages } : {}),
+    startPage: normalizeStartupPage(saved.startPage, { workspaceMode, simpleMode, customPages }),
+  }
   const mode = document.documentElement.dataset.themeMode
   if (mode === 'dark' || mode === 'light' || mode === 'system') result.theme = mode
   return result
@@ -144,21 +434,34 @@ function useAppState() {
   const [projectRestoring, setProjectRestoring] = useState(() => !!restoreWorkspace.current?.project)
   const [restorePortraitView, setRestoringPortrait] = useState(() => restoreWorkspace.current?.page === '03')
   const [settings, writeSettings] = useState<Settings>(initialSettings)
+  const settingsRef = useRef<Settings>(settings)
+  settingsRef.current = settings
+  const computeNextSettings = (previous: Settings, patch: Partial<Settings>): Settings => {
+    const next = { ...previous, ...patch }
+    if (patch.workspaceMode) {
+      next.simpleMode = patch.workspaceMode === 'minimal'
+      if (!patch.simpleModePreference) next.simpleModePreference = 'manual'
+    } else if (typeof patch.simpleMode === 'boolean') {
+      next.workspaceMode = patch.simpleMode ? 'minimal' : 'full'
+      if (!patch.simpleModePreference) next.simpleModePreference = 'manual'
+    }
+    const mode = resolveWorkspaceMode(next)
+    next.workspaceMode = mode
+    next.simpleMode = mode === 'minimal'
+    if (patch.customPages) {
+      next.customPages = normalizeCustomPages(patch.customPages)
+    }
+    return { ...next, startPage: normalizeStartupPage(next.startPage, next) }
+  }
   const setSettings = useCallback(
-    (patch: Partial<Settings>) => writeSettings((previous) => {
-      const next = { ...previous, ...patch }
-      if (patch.workspaceMode) {
-        next.simpleMode = patch.workspaceMode === 'minimal'
-        if (!patch.simpleModePreference) next.simpleModePreference = 'manual'
-      } else if (typeof patch.simpleMode === 'boolean') {
-        next.workspaceMode = patch.simpleMode ? 'minimal' : 'full'
-        if (!patch.simpleModePreference) next.simpleModePreference = 'manual'
-      }
-      const mode = resolveWorkspaceMode(next)
-      next.workspaceMode = mode
-      next.simpleMode = mode === 'minimal'
-      return { ...next, startPage: normalizeStartupPage(next.startPage, mode) }
-    }),
+    (patch: Partial<Settings>) => {
+      settingsRef.current = computeNextSettings(settingsRef.current, patch)
+      writeSettings((previous) => {
+        const next = computeNextSettings(previous, patch)
+        settingsRef.current = next
+        return next
+      })
+    },
     [],
   )
   const applyInstallMode = useCallback((mode: string) => {
@@ -168,7 +471,10 @@ function useAppState() {
       const currentMode = resolveWorkspaceMode(previous)
       if (currentMode === mode) return previous
       const simpleMode = mode === 'minimal'
-      return { ...previous, workspaceMode: mode, simpleMode, startPage: normalizeStartupPage(previous.startPage, mode) }
+      const next = { ...previous, workspaceMode: mode as WorkspaceMode, simpleMode }
+      const resolved = { ...next, startPage: normalizeStartupPage(previous.startPage, next) }
+      settingsRef.current = resolved
+      return resolved
     })
   }, [])
   // Make the native decision available before legacy child effects can query
@@ -176,15 +482,14 @@ function useAppState() {
   useLayoutEffect(() => persist('settings', settings), [settings])
   const [page, setPage] = useState<Page>(() => {
     const restored = recovery.page ?? restoreWorkspace.current?.page
-    const mode = resolveWorkspaceMode(settings)
-    if (restored && pageAvailable(restored, mode)) return restored
-    return settings.startPage
+    if (restored && pageAvailable(restored, settings)) return restored
+    return pageAvailable(settings.startPage, settings) ? settings.startPage : defaultPageForSettings(settings)
   })
   const [artworkCue, setArtworkCue] = useState(0)
   const cueArtwork = useCallback(() => setArtworkCue((n) => n + 1), [])
   const leaveArtwork = useRef<(() => void) | null>(null)
   const go = useCallback((next: Page) => {
-    if (!pageAvailable(next, resolveWorkspaceMode(settings))) return false
+    if (!pageAvailable(next, settingsRef.current)) return false
     if (page === '02' && next !== '02') leaveArtwork.current?.()
     if (next !== page) {
       setRestoringPortrait(false)
@@ -194,7 +499,7 @@ function useAppState() {
     }
     setPage(next)
     return true
-  }, [page, settings.simpleMode, settings.workspaceMode])
+  }, [page, settings.simpleMode, settings.workspaceMode, settings.customPages])
   const visibleMark = useRef('')
   const [upgradeDataTarget, setUpgradeDataTarget] = useState<string | null>(null)
   const upgradeTargetOffered = useRef(false)
@@ -559,7 +864,7 @@ function useAppState() {
   )
   const openEditor = useCallback((source: Data) => {
     if (!go('06')) {
-      notify('当前工作区模式未开启离线编辑器，请在「设置」切换为完整工作站或纯手绘模式')
+      notify('当前工作区模式未开启贴图编辑器，请在「设置」切换为完整工作站或纯手绘模式')
       return
     }
     requestEditor((r) => ({ source, key: (r?.key ?? 0) + 1 }))
@@ -567,14 +872,22 @@ function useAppState() {
   const [libraryPicker, setLibraryPicker] = useState<'load'|'insert'|null>(null)
   const [librarySavedRequest, setLibrarySavedRequest] = useState(0)
   const openLibrarySaves = useCallback(() => {
+    if (!pageAvailable('projects', settingsRef.current)) {
+      notify('当前工作区模式未开启「工程列表」，请在「设置」中开启后再管理草稿')
+      return
+    }
     setLibraryPicker(null)
-    setLibrarySavedRequest((n) => n + 1)
-    go('library')
-  }, [go])
+    openProjectsTab('stickers')
+    go('projects')
+  }, [go, notify])
   const pickLibraryGroups = useCallback((insert=false) => {
+    if (!pageAvailable('library', settingsRef.current)) {
+      notify('当前工作区模式未开启「贴图库」，请在「设置」中开启后再挑选图组')
+      return
+    }
     setLibraryPicker(insert?'insert':'load')
     go('library')
-  }, [go])
+  }, [go, notify])
   useEffect(() => {
     if (page !== 'library') setLibraryPicker(null)
   }, [page])
@@ -586,6 +899,7 @@ function useAppState() {
     } else if (groups?.length) openEditor({ kind: 'vinyl_library', groups })
     else go('06')
   }, [libraryPicker,openEditor,go])
+  const wakeAfterTrack = useRef(false)
   const trackJob = useCallback((kind: JobKind, row: Data, newDelivery = false) => {
     const id = String(row.id ?? row.job_id ?? row.job ?? '')
     if (!id) return
@@ -603,6 +917,7 @@ function useAppState() {
         savePortraitRecovery()
       }
     }
+    wakeAfterTrack.current = true
     setJobs((old) => {
       const index = old.findIndex((j) => j.kind === kind && j.id === id)
       const prev = old[index]?.row ?? {}
@@ -612,7 +927,6 @@ function useAppState() {
       next[index] = entry
       return next
     })
-    wakeQueuePoll.current?.()
   }, [])
   const submitStudioSplit = useCallback(async (entries: { request: Data; studio: Data }[]) => {
     await rememberPortraits(entries.map(({request, studio}) => ({ request: request.request_id, studio })))
@@ -626,6 +940,10 @@ function useAppState() {
   }, [])
   useEffect(() => {
     jobsRef.current = jobs
+    if (wakeAfterTrack.current) {
+      wakeAfterTrack.current = false
+      wakeQueuePoll.current?.()
+    }
   }, [jobs])
   useEffect(() => {
     setItems((previous) => {
@@ -642,7 +960,8 @@ function useAppState() {
         const id = 'mark-' + j.id,
           version = r.editor_revision || 0,
           old = next.find((i) => i.id === id)
-        if (old?.layers === r.result.layers && old?.meta?.version === version)
+        const needsReview = r.quality?.status === 'needs_review'
+        if (old?.layers === r.result.layers && old?.meta?.version === version && old?.meta?.needsReview === needsReview)
           continue
         const item: DeliveryItem = {
           id,
@@ -653,7 +972,7 @@ function useAppState() {
           source: { kind: 'module_c', job: j.id },
           download: r.export_url || '/module-c/jobs/' + j.id + '/bundle.zip',
           preview: '/module-c/jobs/' + j.id + '/readback-320.png',
-          meta: { version },
+          meta: { version, needsReview },
         }
         next = [...next.filter((i) => i.id !== id), item]
       }
@@ -690,6 +1009,13 @@ function useAppState() {
     }
     if (bootTicket === bootSequence.current) setModelAttempt(n => n + 1)
   }, [refreshModels])
+  const refreshCapabilities = useCallback(async () => {
+    const ticket = bootSequence.current
+    try {
+      const current = await api('/capabilities')
+      if (ticket === bootSequence.current) setCaps(current)
+    } catch { notify('暂时无法读取计算能力，请稍后重新检测。') }
+  }, [notify])
   const boot = useCallback(async (restart = false) => {
     const ticket = ++bootSequence.current
     setBootAttempt(ticket)
@@ -868,6 +1194,42 @@ function useAppState() {
       clearTimeout(timer)
     }
   }, [bootAttempt, capabilityReady, connectionLost, modelAttempt, refreshModels])
+  // A slow mark must never delay portraits or a sibling mark.
+  const markRequests = useRef(new Set<string>())
+  const retryMark = useCallback(async (id: string) => {
+    if (markRequests.current.has(id)) return
+    const before = jobsRef.current.find(j => j.kind === 'mark' && j.id === id)
+    if (!before) return
+    markRequests.current.add(id)
+    let timeout: number | undefined
+    try {
+      const data = await Promise.race([
+        api('/module-c/jobs/' + encodeURIComponent(id)),
+        new Promise<never>((_, reject) => {
+          timeout = window.setTimeout(() => reject(Error('查询超时')), 12000)
+        }),
+      ])
+      if (!jobState(data)) throw Error('未返回任务状态')
+      if (!jobsRef.current.includes(before)) return
+      if (settings.notifications && !(visibleMark.current === id && document.hasFocus()) &&
+          ['complete', 'completed', 'succeeded', 'finished', 'done'].includes(jobState(data)))
+        notify('图标已生成')
+      setJobs(rows => rows.map(j => j !== before ? j : { ...j, row: {
+        ...j.row, ...data, status: jobState(data), pollFailures: 0, pollHttp: null, pollIssue: null,
+      } }))
+    } catch (error) {
+      const http = error instanceof ApiError ? error.status : null
+      const failures = (before.row.pollFailures ?? 0) + 1
+      const issue = http === 404 ? '已移除或失效' : failures >= 3 || before.row.pollIssue ? '状态失联' : null
+      setJobs(rows => rows.map(j => j !== before ? j : { ...j, row: {
+        ...j.row, pollFailures: failures, pollHttp: http, pollIssue: issue,
+        ...(issue ? { status: http === 404 ? 'interrupted' : 'unreachable' } : {}),
+      } }))
+    } finally {
+      clearTimeout(timeout)
+      markRequests.current.delete(id)
+    }
+  }, [notify, settings.notifications])
   const wakeQueuePoll = useRef<(() => void) | null>(null)
   useEffect(() => {
     if (!caps) return
@@ -906,16 +1268,9 @@ function useAppState() {
         const priorByKey = new Map<string, JobRef>()
         for (const p of prior) priorByKey.set(p.kind + ':' + p.id, p)
         const activeMarks = prior.filter((j) => j.kind === 'mark' && activeJob(jobState(j.row)))
-        const [portraits, ...marks] = await Promise.all([
-          api<Data[]>('/jobs'),
-          ...activeMarks.map(async (j) => {
-            try {
-              return await api('/module-c/jobs/' + j.id)
-            } catch {
-              return null
-            }
-          }),
-        ])
+        hasActive = activeMarks.length > 0
+        for (const mark of activeMarks) void retryMark(mark.id)
+        const portraits = await api<Data[]>('/jobs')
         if (stopped) return
         transportFailures = 0
         setConnectionLost(false)
@@ -928,14 +1283,6 @@ function useAppState() {
             row: { ...recovery.portraits[row.request_key], ...row },
           })
         }
-        for (const row of marks as (Data | null)[]) {
-          if (!row) continue
-          entries.push({
-            id: String(row.id ?? row.job_id),
-            kind: 'mark',
-            row,
-          })
-        }
         for (const j of entries) {
           const st = jobState(j.row)
           if (activeJob(st)) hasActive = true
@@ -943,11 +1290,10 @@ function useAppState() {
             const before = priorByKey.get(j.kind + ':' + j.id)
             if (
               before &&
-              !(j.kind === 'mark' && visibleMark.current === j.id && document.hasFocus()) &&
               activeJob(jobState(before.row)) &&
               (st === 'complete' || st === 'completed' || st === 'succeeded' || st === 'finished' || st === 'done')
             ) {
-              notify((j.kind === 'portrait' ? '立绘' : '图标') + '已生成')
+              notify('立绘已生成')
             }
           }
         }
@@ -1007,7 +1353,7 @@ function useAppState() {
       window.removeEventListener('focus', wake)
       document.removeEventListener('visibilitychange', wake)
     }
-  }, [caps, settings.notifications, notify])
+  }, [caps, settings.notifications, notify, retryMark])
   const freshPortraits = restorePortraitView && page === '03' && project?.id
     ? jobs.filter(j => j.kind === 'portrait' && j.row.studio?.project === project.id && j.row.studio.side === side &&
         recovery.portraits[j.row.request_key])
@@ -1065,6 +1411,8 @@ function useAppState() {
     restoringPortrait,
     clearQueue,
     queueJobs,
+    retryMark,
+    refreshCapabilities,
     removeJob,
     items,
     removedItems,

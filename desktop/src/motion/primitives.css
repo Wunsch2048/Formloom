@@ -253,12 +253,14 @@
   .spring-hover-pill,
   .spring-thumb,
   .switch::after,
-  .rb-sm-arc,
+  .rb-sm-pill,
   .rb-fuse-bar,
   .rb-swipe-front {
     transition: none !important;
     animation: none !important;
   }
+  .rb-sm-pill.is-a { top: var(--pad); left: var(--pad); width: var(--d); height: var(--d); }
+  .rb-sm-pill.is-b { top: var(--far); left: var(--far); width: var(--d); height: var(--d); }
 }
 
 /* 11. React Bits Micro: Status Mark */
@@ -274,11 +276,36 @@
 .rb-status-mark.is-running {
   color: var(--text-1);
 }
-.rb-status-mark.is-running .rb-sm-arc {
-  stroke: currentColor;
-  stroke-dasharray: 18 28;
-  transform-origin: center;
-  animation: rb-sm-spin 820ms linear infinite;
+.rb-sm-crawl {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+  --sz: var(--rb-sm-sz, 14px);
+  --pad: calc(var(--sz) * 0.08);
+  --d: calc(var(--sz) * 0.34);
+  --span: calc(var(--sz) - var(--pad) * 2);
+  --far: calc(var(--sz) - var(--pad) - var(--d));
+}
+.rb-sm-pill {
+  position: absolute;
+  display: block;
+  top: var(--pad);
+  left: var(--pad);
+  width: var(--d);
+  height: var(--d);
+  border-radius: 999px;
+  animation: rb-sm-pill-crawl 1600ms cubic-bezier(0.45, 0, 0.25, 1) infinite;
+}
+.rb-sm-pill.is-a {
+  background: var(--nothing-red);
+}
+.rb-sm-pill.is-b {
+  background: color-mix(in srgb, currentColor 54%, transparent);
+  animation-delay: -800ms;
+}
+.fl-boot-ring.rb-status-mark.is-running .rb-sm-pill.is-a {
+  background: var(--ok);
 }
 .rb-status-mark.is-queued {
   color: var(--text-2);
@@ -307,8 +334,15 @@
 .rb-status-mark.is-error .rb-sm-err {
   stroke: currentColor;
 }
-@keyframes rb-sm-spin {
-  to { transform: rotate(360deg); }
+@keyframes rb-sm-pill-crawl {
+  0%, 100% { top: var(--pad); left: var(--pad); width: var(--d); height: var(--d); }
+  12.5%    { top: var(--pad); left: var(--pad); width: var(--span); height: var(--d); }
+  25%      { top: var(--pad); left: var(--far); width: var(--d); height: var(--d); }
+  37.5%    { top: var(--pad); left: var(--far); width: var(--d); height: var(--span); }
+  50%      { top: var(--far); left: var(--far); width: var(--d); height: var(--d); }
+  62.5%    { top: var(--far); left: var(--pad); width: var(--span); height: var(--d); }
+  75%      { top: var(--far); left: var(--pad); width: var(--d); height: var(--d); }
+  87.5%    { top: var(--pad); left: var(--pad); width: var(--d); height: var(--span); }
 }
 @keyframes rb-sm-draw {
   from { stroke-dashoffset: 18; }
@@ -440,11 +474,62 @@
 
 /* 13. React Bits Micro: Thought Line */
 .rb-thought-line {
+  position: relative;
+  overflow: hidden;
   border: 1px solid var(--border);
   border-radius: 12px;
   background: color-mix(in srgb, var(--surface-solid) 82%, transparent);
   padding: 8px 10px;
   font-size: 12px;
+  transition: border-color 220ms ease, background-color 220ms ease;
+}
+.rb-thought-line.is-running {
+  border-color: color-mix(in srgb, var(--nothing-red) 24%, var(--border-strong));
+}
+.rb-thought-line.is-running::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 14px;
+  right: 14px;
+  height: 1px;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--nothing-red) 62%, transparent), transparent);
+  animation: rb-thought-rail-pulse 2.2s ease-in-out infinite;
+}
+.rb-thought-line.is-ultra {
+  border-color: color-mix(in srgb, var(--nothing-red) 28%, var(--border-strong));
+  background: color-mix(in srgb, var(--nothing-red) 3.5%, color-mix(in srgb, var(--surface-solid) 88%, transparent));
+}
+.rb-thought-line.is-ultra::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 14px;
+  right: 14px;
+  height: 1px;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--nothing-red) 55%, transparent), transparent);
+}
+.rb-thought-line.is-ultra.is-running::before {
+  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--nothing-red) 82%, transparent), transparent);
+  animation: rb-thought-rail-pulse 2.2s ease-in-out infinite;
+}
+@keyframes rb-thought-rail-pulse {
+  0%, 100% { opacity: 0.42; }
+  50% { opacity: 1; }
+}
+@keyframes rb-thought-spark-pulse {
+  0%, 100% {
+    opacity: 0.62;
+    transform: scale(0.92);
+    text-shadow: 0 0 0 transparent;
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.08);
+    text-shadow: 0 0 8px color-mix(in srgb, currentColor 60%, transparent);
+  }
 }
 .rb-thought-head {
   width: 100%;
@@ -459,13 +544,140 @@
   cursor: pointer;
   text-align: left;
 }
+.rb-thought-line.has-prefix .rb-thought-head {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+}
+.rb-thought-head-top {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.rb-thought-head-top .rb-thought-chev {
+  margin-left: auto;
+}
+.rb-thought-head-sub {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding-left: 17px;
+}
 .rb-thought-spark {
   font-size: 12px;
+  line-height: 1;
   color: var(--text-2);
   flex: none;
+  display: inline-block;
+  width: 11px;
+  text-align: center;
 }
 .rb-thought-line.is-running .rb-thought-spark {
-  color: var(--accent);
+  color: var(--nothing-red);
+  animation: rb-thought-spark-pulse 1.8s ease-in-out infinite;
+}
+.rb-thought-line.is-ultra .rb-thought-spark {
+  color: var(--nothing-red);
+}
+.rb-thought-prefix {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 600;
+  color: var(--text-1);
+  line-height: 1;
+  flex: none;
+  white-space: nowrap;
+}
+.rb-thought-robo {
+  display: inline-flex;
+  align-items: center;
+  line-height: 0;
+  font-size: 0;
+  color: var(--text-1);
+  flex: none;
+}
+.rb-thought-line.is-standby {
+  padding: 7px 10px;
+}
+.rb-thought-line.is-standby.is-ultra {
+  padding: 7px 9px;
+}
+.rb-thought-line.is-ultra .rb-thought-head,
+.rb-thought-line.is-ultra .rb-thought-head-top {
+  gap: 5px;
+}
+.rb-thought-line.is-ultra .rb-thought-head-sub {
+  padding-left: 16px;
+}
+@media (max-width: 1280px) {
+  .rb-thought-line.is-ultra {
+    --fl-robo-h: 6.4px;
+  }
+  .rb-thought-line.is-ultra .rb-thought-head,
+  .rb-thought-line.is-ultra .rb-thought-head-top {
+    gap: 4px;
+  }
+  .rb-thought-line.is-ultra .rb-thought-sep {
+    height: 8px;
+  }
+}
+@media (max-width: 1040px) {
+  .rb-thought-line.is-ultra {
+    --fl-robo-h: 5.8px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .rb-thought-line.is-running::before,
+  .rb-thought-line.is-running .rb-thought-spark {
+    animation: none !important;
+  }
+}
+.rb-thought-line.is-standby .rb-thought-head {
+  cursor: default;
+}
+.rb-thought-standby-status {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  line-height: 1;
+  color: var(--text-2);
+  white-space: nowrap;
+  flex: none;
+}
+.rb-thought-dot {
+  width: 5.5px;
+  height: 5.5px;
+  border-radius: 50%;
+  background: var(--ok, #22c55e);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--ok, #22c55e) 55%, transparent);
+  flex: none;
+}
+.rb-thought-standby-status.is-warn .rb-thought-dot {
+  background: var(--nothing-red);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--nothing-red) 55%, transparent);
+}
+.rb-thought-standby-status.is-warn {
+  color: var(--nothing-red);
+}
+.rb-thought-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  line-height: 0;
+  flex: none;
+}
+.rb-thought-sep {
+  width: 1px;
+  height: 9px;
+  background: var(--border-strong);
+  flex: none;
 }
 .rb-thought-title {
   flex: 1;
@@ -475,10 +687,27 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.rb-thought-line.has-prefix .rb-thought-title {
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--text-2);
+}
+.rb-thought-line.has-prefix.is-running .rb-thought-title {
+  font-weight: 600;
+}
 .rb-thought-dur {
   color: var(--text-2);
   font-size: 11px;
+  line-height: 1.2;
+  white-space: nowrap;
   flex: none;
+}
+.rb-thought-head-sub .rb-thought-dur {
+  margin-left: auto;
+}
+.rb-thought-line.is-ultra .rb-thought-dur {
+  color: var(--nothing-red);
 }
 .rb-thought-chev {
   flex: none;
@@ -1016,4 +1245,400 @@
   .fl-morph-height {
     transition: none !important;
   }
+}
+
+/* ── React Bits Micro: Lattice Loader (3×3 Nothing Dot-Matrix) ──────── */
+.rb-lattice {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-2);
+  font-size: 12.5px;
+  line-height: 1.3;
+  vertical-align: middle;
+}
+.rb-lattice.is-inline {
+  gap: 6px;
+  font-size: 12px;
+}
+.rb-lattice-grid {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+}
+.rb-lattice-layer {
+  grid-area: 1 / 1;
+  display: grid;
+  grid-template-columns: repeat(3, var(--rb-lat-cell, 5px));
+  grid-template-rows: repeat(3, var(--rb-lat-cell, 5px));
+  gap: var(--rb-lat-gap, 2px);
+  transition: opacity 200ms ease, transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.rb-lattice-dot {
+  display: block;
+  width: var(--rb-lat-cell, 5px);
+  height: var(--rb-lat-cell, 5px);
+  border-radius: 50%;
+  background: currentColor;
+  will-change: transform, opacity;
+}
+.rb-lattice.is-running .rb-lattice-layer.is-run {
+  opacity: 1;
+  transform: none;
+}
+.rb-lattice.is-running .rb-lattice-layer.is-mark {
+  opacity: 0;
+  transform: scale(0.88);
+}
+.rb-lattice:not(.is-running) .rb-lattice-layer.is-run {
+  opacity: 0;
+  transform: scale(0.88);
+}
+.rb-lattice:not(.is-running) .rb-lattice-layer.is-mark {
+  opacity: 1;
+  transform: none;
+}
+.rb-lattice-layer.is-run .rb-lattice-dot {
+  opacity: 0.16;
+  animation: rb-lattice-on var(--rb-lat-cycle, 816ms) cubic-bezier(0.4, 0, 0.3, 1) infinite;
+}
+.rb-lattice-layer.is-run.lit-45 .rb-lattice-dot {
+  animation-name: rb-lattice-on-45;
+}
+.rb-lattice-layer.is-run.lit-35 .rb-lattice-dot {
+  animation-name: rb-lattice-on-35;
+}
+.rb-lattice-layer.is-run .rb-lattice-dot.is-hole {
+  animation: none;
+  opacity: 0.1;
+  transform: scale(0.72);
+}
+.rb-lattice-layer.is-mark .rb-lattice-dot {
+  opacity: 0.12;
+  transform: scale(0.78);
+}
+.rb-lattice-layer.is-mark .rb-lattice-dot.is-mark-lit {
+  opacity: 1;
+  transform: scale(1);
+}
+.rb-lattice.is-error .rb-lattice-layer.is-mark .rb-lattice-dot.is-mark-lit {
+  color: var(--nothing-red);
+}
+.rb-lattice-label {
+  color: var(--text-2);
+  font-weight: 500;
+}
+.rb-lattice-timer {
+  padding: 2px 6px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-2);
+  background: color-mix(in srgb, var(--text-1) 7%, transparent);
+  font-variant-numeric: tabular-nums;
+}
+@keyframes rb-lattice-on {
+  0%, 100% { opacity: 0.16; transform: scale(0.76); }
+  18%, 42% { opacity: 1; transform: scale(1); }
+  62% { opacity: 0.16; transform: scale(0.76); }
+}
+@keyframes rb-lattice-on-45 {
+  0%, 100% { opacity: 0.16; transform: scale(0.76); }
+  13%, 31% { opacity: 1; transform: scale(1); }
+  45% { opacity: 0.16; transform: scale(0.76); }
+}
+@keyframes rb-lattice-on-35 {
+  0%, 100% { opacity: 0.16; transform: scale(0.76); }
+  10%, 24% { opacity: 1; transform: scale(1); }
+  35% { opacity: 0.16; transform: scale(0.76); }
+}
+
+/* ── React Bits Micro: Scrub Field ──────────────────────────────────── */
+.rb-scrub-field {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  cursor: ew-resize;
+  user-select: none;
+  touch-action: none;
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+  will-change: transform;
+}
+.rb-scrub-field:hover:not(.is-disabled) {
+  border-color: var(--border-strong);
+  background: var(--surface-hover);
+}
+.rb-scrub-field.is-scrubbing,
+.rb-scrub-field.is-editing {
+  border-color: var(--text-1);
+  background: var(--surface-solid);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--text-1) 18%, transparent);
+}
+.rb-scrub-field.is-editing {
+  cursor: text;
+}
+.rb-scrub-field.is-disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.rb-scrub-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: inherit;
+  background: color-mix(in srgb, var(--text-1) 7%, transparent);
+  pointer-events: none;
+  transition: width 60ms linear;
+}
+.rb-scrub-label {
+  position: relative;
+  z-index: 1;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-3);
+  white-space: nowrap;
+  flex: none;
+}
+.rb-scrub-val {
+  position: relative;
+  z-index: 1;
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-1);
+  text-align: right;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: opacity 120ms ease;
+}
+.rb-scrub-field[data-over='true'] .rb-scrub-val {
+  opacity: 0.55;
+}
+.rb-scrub-input {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  min-width: 0;
+  height: 22px;
+  padding: 0 2px;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text-1);
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: right;
+}
+.rb-scrub-ghost {
+  position: absolute;
+  top: -7px;
+  left: 0;
+  z-index: 40;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--text-1);
+  color: var(--bg-base, #14161a);
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.3;
+  white-space: nowrap;
+  pointer-events: none;
+  transform-origin: 50% 100%;
+  opacity: 0;
+  scale: 0.92;
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.28);
+  transition: opacity 125ms cubic-bezier(0.23, 1, 0.32, 1), scale 125ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+.rb-scrub-field.is-scrubbing .rb-scrub-ghost {
+  opacity: 1;
+  scale: 1;
+}
+
+/* ── Restrained Warm Peek Card (3D/2D Layer Tree Quick-Peek) ────────── */
+.rb-warm-peek-shell {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 1240;
+  pointer-events: none;
+  will-change: transform;
+}
+.rb-warm-peek-card {
+  transform-origin: left center;
+  will-change: transform;
+}
+
+/* ── Shredder Layer-Tree Drag Reorder (Lift + Velocity Tilt + Sibling Parting) ── */
+body.fl-shredder-grabbing,
+body.fl-shredder-grabbing * {
+  cursor: grabbing !important;
+  user-select: none !important;
+}
+body.fl-shredder-grabbing .fl-tooltip,
+body.fl-shredder-grabbing .fl-tooltip-shell,
+body.fl-shredder-grabbing .rb-warm-peek-shell {
+  opacity: 0 !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+.fl-shredder-float {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 1290;
+  pointer-events: none;
+  transform-origin: 50% 50%;
+  will-change: transform;
+}
+.fl-shredder-card {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  height: 100%;
+  padding: 0 10px 0 8px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--nothing-red) 44%, var(--border-strong));
+  background: color-mix(in srgb, var(--surface-solid) 96%, var(--bg-base, #14161a));
+  color: var(--text-1);
+  box-shadow:
+    0 14px 28px rgba(0, 0, 0, 0.34),
+    0 3px 8px rgba(0, 0, 0, 0.18),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+:root[data-theme="light"] .fl-shredder-card {
+  box-shadow:
+    0 12px 24px rgba(15, 18, 26, 0.16),
+    0 2px 6px rgba(15, 18, 26, 0.08);
+}
+.fl-shredder-grip {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-3);
+  flex-shrink: 0;
+  opacity: 0.85;
+}
+.fl-shredder-swatch {
+  width: 12px;
+  height: 12px;
+  border-radius: 3.5px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  flex-shrink: 0;
+}
+.fl-shredder-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface-subtle) 88%, transparent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.fl-shredder-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+.fl-shredder-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fl-shredder-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--nothing-red);
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  flex-shrink: 0;
+}
+.fl-shredder-sub {
+  font-size: 10px;
+  color: var(--text-3);
+  flex-shrink: 0;
+}
+.fl-shredder-row-ghost {
+  opacity: 0 !important;
+  pointer-events: none;
+}
+.fl-shredder-drop-inside .fl-bm-pill,
+.fl-shredder-drop-inside .layer-row {
+  border-color: color-mix(in srgb, var(--nothing-red) 62%, var(--border-strong)) !important;
+  background: color-mix(in srgb, var(--nothing-red) 10%, var(--surface-subtle)) !important;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--nothing-red) 28%, transparent);
+}
+.fl-shredder-nest-tag {
+  margin-left: auto;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--nothing-red) 16%, transparent);
+  color: var(--nothing-red);
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.fl-shredder-slot-guide {
+  position: absolute;
+  left: 14px;
+  right: 8px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--nothing-red);
+  pointer-events: none;
+  z-index: 6;
+  box-shadow: 0 0 8px color-mix(in srgb, var(--nothing-red) 55%, transparent);
+  transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.fl-shredder-slot-guide::before {
+  content: '';
+  position: absolute;
+  left: -3px;
+  top: -2px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--nothing-red);
+}
+.fl-bm-root.is-reordering .fl-bm-hover-track,
+.ed-bm-tree.is-reordering .ed-bm-hover-track {
+  opacity: 0 !important;
+}
+.fl-bm-root.is-reordering .fl-bm-row,
+.ed-bm-tree.is-reordering .ed-bm-row {
+  will-change: transform;
+}
+@media (prefers-reduced-motion: reduce) {
+  .rb-lattice-dot { animation: none !important; opacity: 0.65 !important; }
+  .rb-scrub-ghost { transition: none !important; }
+  .fl-shredder-slot-guide { transition: none !important; }
 }

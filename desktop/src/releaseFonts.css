@@ -4,14 +4,20 @@
   font-style: normal;
   font-display: swap;
   font-weight: 400 500;
-  src: url(./design/SarasaUiSC-Regular.ttf) format('truetype');
+  ascent-override: 102%;
+  descent-override: 19%;
+  line-gap-override: 0%;
+  src: url(./design/SarasaUiSC-Regular.woff2) format('woff2');
 }
 @font-face {
   font-family: 'Sarasa UI SC';
   font-style: normal;
   font-display: swap;
   font-weight: 600 900;
-  src: url(./design/SarasaUiSC-SemiBold.ttf) format('truetype');
+  ascent-override: 102%;
+  descent-override: 19%;
+  line-gap-override: 0%;
+  src: url(./design/SarasaUiSC-SemiBold.woff2) format('woff2');
 }
 
 /* inter-cyrillic-ext-wght-normal */
@@ -109,6 +115,9 @@
   font-style: normal;
   font-display: swap;
   font-weight: 400 900;
+  ascent-override: 89%;
+  descent-override: 11%;
+  line-gap-override: 0%;
   src: url(./design/FormloomNdot.ttf) format('truetype');
   unicode-range: U+0025,U+002B-003A,U+00B0,U+00D7,U+2212;
 }

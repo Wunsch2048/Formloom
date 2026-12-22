@@ -1,6 +1,7 @@
 import { Check, Choice, Info, SelectMenu } from './controls'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { flushSync } from 'react-dom'
+import { createPortal, flushSync } from 'react-dom'
+import { HsvControls, colorHex, rgbHex, type RGB } from './editorTools'
 import { api, launchWorkingCopy, pickFile, workingCopyEditor } from './api'
 import { runInstallAiModels, type AiModelsProgress } from './aiModels'
 import { prepareArtwork, useImageDrop } from './imageDrop'
@@ -647,13 +648,90 @@ function PalettePanel({
   onSave: (env?: string, overrides?: Data) => Promise<void>
   busy: boolean
 }) {
-  const { project, side, faceOptions, setFaceOptions, notify } = useApp()
+  const { project, side, faceOptions, setFaceOptions, notify, page } = useApp()
   const hasShell = Boolean(project?.vehicle?.ordinal)
   const roleLabel = (k: string) => (!hasShell && k === 'paint' ? '底色' : roles[k])
   const colors = project?.palette?.colors || {}
   const [open, setOpen] = useState(''),
-    [hex, setHex] = useState('#000000')
-  useEffect(() => setOpen(''), [project?.id, side])
+    [hex, setHex] = useState('#000000'),
+    [previewHex, setPreviewHex] = useState<string | null>(null),
+    [pickerOpen, setPickerOpen] = useState(false),
+    [popPos, setPopPos] = useState<{ left: number; top: number }>({ left: 16, top: 16 })
+  const swatchBtnRef = useRef<HTMLButtonElement>(null)
+  const popRef = useRef<HTMLDivElement>(null)
+  const toRgb = (value: string): RGB => {
+    const clean = value.trim().replace(/^#/, '')
+    if (/^[\da-f]{6}$/i.test(clean)) return rgbHex('#' + clean)
+    if (/^[\da-f]{3}$/i.test(clean)) return rgbHex('#' + [...clean].map((c) => c + c).join(''))
+    return [0, 0, 0]
+  }
+  useEffect(() => {
+    setOpen('')
+    setPickerOpen(false)
+    setPreviewHex(null)
+  }, [project?.id, side])
+  useEffect(() => {
+    if (!open) {
+      setPickerOpen(false)
+      setPreviewHex(null)
+    }
+  }, [open])
+  useEffect(() => {
+    if (page !== '02') {
+      setPickerOpen(false)
+      setPreviewHex(null)
+    }
+  }, [page])
+  useLayoutEffect(() => {
+    if (!pickerOpen || page !== '02') return
+    const place = () => {
+      const btn = swatchBtnRef.current
+      const pop = popRef.current
+      if (!btn || !pop) return
+      const rect = btn.getBoundingClientRect()
+      const w = pop.offsetWidth || 240
+      const h = pop.offsetHeight || 320
+      const gap = 8
+      const left = Math.max(gap, Math.min(rect.left, window.innerWidth - w - gap))
+      const below = rect.bottom + gap
+      const top = below + h <= window.innerHeight - gap
+        ? below
+        : Math.max(gap, rect.top - h - gap)
+      setPopPos({ left, top })
+    }
+    place()
+    window.addEventListener('resize', place)
+    window.addEventListener('scroll', place, true)
+    return () => {
+      window.removeEventListener('resize', place)
+      window.removeEventListener('scroll', place, true)
+    }
+  }, [pickerOpen, open, page])
+  useEffect(() => {
+    if (!pickerOpen || page !== '02') return
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node
+      if (!popRef.current?.contains(target) && !swatchBtnRef.current?.contains(target)) {
+        setPickerOpen(false)
+        setPreviewHex(null)
+      }
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        setPickerOpen(false)
+        setPreviewHex(null)
+      }
+    }
+    window.addEventListener('pointerdown', onPointerDown, true)
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true)
+      window.removeEventListener('keydown', onKeyDown, true)
+    }
+  }, [pickerOpen, page])
+  const liveHex = previewHex || hex
   return (
     <div className="ctrl-card fl-palette">
       <div className="ctrl-head">
@@ -704,7 +782,7 @@ function PalettePanel({
           <span
             key={k}
             style={{
-              background: colors[k]?.hex || 'var(--line)',
+              background: (open === k ? liveHex : colors[k]?.hex) || 'var(--line)',
               flex: Math.max(0.1, colors[k]?.area_fraction || 0.2),
             }}
           />
@@ -718,12 +796,14 @@ function PalettePanel({
             disabled={!colors[k] || busy}
             onClick={() => {
               setHex(colors[k].hex)
+              setPreviewHex(null)
+              setPickerOpen(false)
               setOpen(open === k ? '' : k)
             }}
           >
-            <i style={{ background: colors[k]?.hex }} />
+            <i style={{ background: open === k ? liveHex : colors[k]?.hex }} />
             <span>{roleLabel(k)}</span>
-            <code>{colors[k]?.hex ?? '—'}</code>
+            <code>{(open === k ? liveHex : colors[k]?.hex) ?? '—'}</code>
             <small>
               {colors[k]?.area_fraction != null
                 ? Math.round(colors[k].area_fraction * 100) + '%'
@@ -734,23 +814,104 @@ function PalettePanel({
       </div>
       {open && (
         <div className="fl-inline">
-          <input
-            type="color"
-            aria-label={roleLabel(open) + '颜色'}
-            value={hex}
-            onChange={(e) => setHex(e.target.value)}
-          />
           <button
+            ref={swatchBtnRef}
+            type="button"
             className="btn-secondary"
             disabled={busy}
+            aria-label={roleLabel(open) + '拾色器'}
+            aria-haspopup="dialog"
+            aria-expanded={pickerOpen}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+            onClick={() => setPickerOpen((v) => !v)}
+          >
+            <span
+              aria-hidden="true"
+              style={{
+                width: 14,
+                height: 14,
+                borderRadius: '50%',
+                background: liveHex,
+                border: '1px solid var(--line-strong)',
+                flex: 'none',
+              }}
+            />
+            <code className="dot-num" style={{ fontSize: 11 }}>{liveHex.toUpperCase()}</code>
+          </button>
+          <button
+            type="button"
+            className="btn-primary"
+            disabled={busy}
             onClick={() => {
-              void onSave(project?.palette?.asset, { [open]: hex })
+              void onSave(project?.palette?.asset, { [open]: liveHex })
+              setPickerOpen(false)
+              setPreviewHex(null)
               setOpen('')
             }}
           >
             应用{roleLabel(open)}
           </button>
         </div>
+      )}
+      {page === '02' && open && pickerOpen && createPortal(
+        <div
+          ref={popRef}
+          role="dialog"
+          aria-label={roleLabel(open) + ' HSV 拾色器'}
+          className="ed-popup ed-hsv-popup"
+          style={{ left: popPos.left, top: popPos.top }}
+        >
+          <div className="ed-hsv-head">
+            <span className="ctrl-label">{roleLabel(open)} · {liveHex.toUpperCase()}</span>
+            <button
+              type="button"
+              className="ed-icon-action"
+              aria-label="关闭拾色器"
+              onClick={() => {
+                setPickerOpen(false)
+                setPreviewHex(null)
+              }}
+            >
+              ×
+            </button>
+          </div>
+          <HsvControls
+            key={open}
+            value={toRgb(hex)}
+            disabled={busy}
+            onPreview={(rgb) => setPreviewHex(rgb ? colorHex(rgb) : null)}
+            apply={(rgb) => {
+              setPreviewHex(null)
+              setHex(colorHex(rgb))
+            }}
+          />
+          <div className="fl-ed-actions" style={{ justifyContent: 'flex-end', marginTop: 8 }}>
+            <button
+              type="button"
+              className="btn-secondary btn-compact"
+              onClick={() => {
+                setPickerOpen(false)
+                setPreviewHex(null)
+              }}
+            >
+              关闭
+            </button>
+            <button
+              type="button"
+              className="btn-primary btn-compact"
+              disabled={busy}
+              onClick={() => {
+                void onSave(project?.palette?.asset, { [open]: liveHex })
+                setPickerOpen(false)
+                setPreviewHex(null)
+                setOpen('')
+              }}
+            >
+              应用{roleLabel(open)}
+            </button>
+          </div>
+        </div>,
+        document.body,
       )}
     </div>
   )
@@ -817,6 +978,18 @@ export function Artwork() {
   const faceDetectorReady = modelState(app.models, 'face') === 'available'
   const operationScope = useRef<object | null>(null)
   const faceScope = useRef<object | null>(null)
+  const activeFaceRef = useRef({
+    projectId: project?.id ?? null,
+    side,
+    page: app.page,
+    bootAttempt: app.bootAttempt,
+  })
+  activeFaceRef.current = {
+    projectId: project?.id ?? null,
+    side,
+    page: app.page,
+    bootAttempt: app.bootAttempt,
+  }
   useLayoutEffect(() => {
     faceScope.current = {}
     return () => { faceScope.current = null }
@@ -1170,11 +1343,31 @@ export function Artwork() {
   }
   async function importArt(dropped?: File, targetSide: typeof side = side) {
     if (protectDraft()) return
+    const originProjectId = project?.id ?? null
+    const originBootAttempt = app.bootAttempt
+    const originFaceScope = targetSide === side ? faceScope.current : null
+    const scopeChanged = () => {
+      if (faceScope.current === null) return true
+      if (originFaceScope !== null) return faceScope.current !== originFaceScope
+      return (
+        activeFaceRef.current.projectId !== originProjectId ||
+        activeFaceRef.current.side !== targetSide ||
+        activeFaceRef.current.page !== '02' ||
+        activeFaceRef.current.bootAttempt !== originBootAttempt
+      )
+    }
     const prepared = await prepareArtwork(dropped)
-    if (!prepared) return
+    if (!prepared || scopeChanged()) return
     const { assetId, artwork: r, size } = prepared
-    const current = await app.ensureProject(),
-      face = current.faces[targetSide],
+    const current = await app.ensureProject()
+    if (
+      faceScope.current === null ||
+      activeFaceRef.current.page !== '02' ||
+      activeFaceRef.current.side !== targetSide ||
+      activeFaceRef.current.bootAttempt !== originBootAttempt ||
+      (originProjectId !== null && activeFaceRef.current.projectId !== originProjectId)
+    ) return
+    const face = current.faces[targetSide],
       path = '/projects/' + current.id + '/faces/' + targetSide
     let placement = face.placement
     if (
@@ -1191,9 +1384,11 @@ export function Artwork() {
       }
     }
     const marks = (face.marks || []).reduce((sum: number, mark: Data) => sum + Number(mark.layers || 0), 0)
+    const ultraActive = Boolean(settings.ultraLayers && caps?.ultra_layers?.supported)
+    const effectiveSafeLimit = ultraActive ? 3000 : settings.safeLimit
     const max = Math.min(
       faceLimit(targetSide) - (face.occupied_layers || 0) - marks,
-      settings.safeLimit, caps?.modes?.quality?.max_capacity || 2500,
+      effectiveSafeLimit, caps?.modes?.quality?.max_capacity || 2500,
     )
     if (max < 3) throw Error('当前车面不足 3 层，请先空出一些车面预算')
     clearFaceEffects(current.id + '/' + targetSide)
@@ -1330,7 +1525,7 @@ export function Artwork() {
       await launchWorkingCopy(editor, w.id)
     } else {
       await navigator.clipboard.writeText(w.path)
-      notify('已复制 PNG 工作副本路径')
+      notify('已复制 PNG 编辑原图路径')
     }
   }
   async function loadExternal(choice: WorkingCopyChoice, replace: boolean) {
@@ -1995,7 +2190,7 @@ export function Artwork() {
                           const used = markLayers + occ
                           const limit = faceLimit(f.value)
                           const tip = used > 0
-                            ? `本面物理上限 ${limit} 层；${[markLayers > 0 ? `已挂载贴图 ${markLayers} 层` : '', occ > 0 ? `已有图层 ${occ} 层` : ''].filter(Boolean).join('、')}，剩余可用 ${Math.max(0, limit - used)} 层。可在立绘生图或打包导出中移除多余贴图。`
+                            ? `本面层数上限 ${limit} 层；${[markLayers > 0 ? `已叠加贴图 ${markLayers} 层` : '', occ > 0 ? `已有图层 ${occ} 层` : ''].filter(Boolean).join('、')}，剩余可用 ${Math.max(0, limit - used)} 层。可在立绘生图或导入游戏中移除多余贴图。`
                             : undefined
                           return (
                             <span className="section-meta dot-num" data-tooltip={tip}>
@@ -2443,7 +2638,7 @@ export function Artwork() {
                 type="button"
                 className="btn-secondary"
                 data-tooltip={checkout ? '读取你在外部修图软件保存后的最新图片' : '导出临时 PNG 用 Photoshop 等软件精修，修完保存后再点此重新载入'}
-                onClick={() => run(external, checkout ? '正在读取外部精修图片' : '正在导出工作副本')}
+                onClick={() => run(external, checkout ? '正在读取外部精修图片' : '正在导出编辑原图')}
               >
                 {checkout ? '载入 PS 修改' : 'PS 精修'}
               </button>

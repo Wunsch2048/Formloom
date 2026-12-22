@@ -53,19 +53,19 @@ namespace Formloom.Portable
 
         internal string Explain(string selected)
         {
-            string vk = Portrait.PortraitIssue.Length == 0 ? "" : "03 " + Portrait.PortraitIssue;
+            string vk = Portrait.PortraitIssue.Length == 0 ? "" : "立绘生图" + Portrait.PortraitIssue;
             if (Mark.MarkIssue.Length > 0)
                 vk = Portrait.PortraitIssue == Mark.MarkIssue ? Mark.MarkIssue :
-                    (vk.Length > 0 ? vk + "，" : "") + "04 " + Mark.MarkIssue;
+                    (vk.Length > 0 ? vk + "，" : "") + "车标字标" + Mark.MarkIssue;
             if (selected == "none")
-                return Cuda.PortraitIssue + "。" + vk + "。\n完整模式仍可使用 01 选车、02 抠图、04 CPU 图标、05 导出、06 编辑。";
+                return Cuda.PortraitIssue + "。" + vk + "。\n完整模式仍可使用选车排雷、抠图配色、CPU 车标、打包导出与贴图/涂装编辑。";
             if (selected == "cuda" && !HasCuda)
                 return "当前目录使用标准引擎。" + Cuda.PortraitIssue + "。切换引擎请选择新目录。";
             if (selected == "vulkan" && !HasVulkan)
-                return "当前目录使用通用引擎。" + vk + "。\n完整模式仍可使用 01 选车、02 抠图、04 CPU 图标、05 导出、06 编辑。";
-            string first = HasCuda ? "标准版画质更稳定。" : Cuda.PortraitIssue + "。";
+                return "当前目录使用通用引擎。" + vk + "。\n完整模式仍可使用选车排雷、抠图配色、CPU 车标、打包导出与贴图/涂装编辑。";
+            string first = HasCuda ? "标准版画质与速度更佳。" : Cuda.PortraitIssue + "。";
             if (!HasVulkan) return first + vk + "。";
-            string text = first + "通用版跨显卡、可省显存，画质仍在验证。";
+            string text = first + "通用版跨显卡支持（AMD / Intel / NVIDIA）且更省显存。";
             if (vk.Length > 0) text += "\n通用版 " + vk + "。";
             if (Portrait.Type == 1 || Mark.Type == 1)
                 text += (vk.Length == 0 ? "\n" : "") + "核显可运行但耗时较长。";

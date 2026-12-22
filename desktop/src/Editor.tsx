@@ -3,19 +3,21 @@ import { EXPORT_FORMAT_LABELS, saveFormattedBundle, useExportFormat } from './ex
 import { droppedImage, useImageDrop } from './imageDrop'
 import { useModalFocus } from './useModalFocus'
 import { useLibraryTarget } from './libraryTargets'
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { api, bytes, blobUrl, inHost, pickGroupSource } from './api'
 import { invoke } from '@tauri-apps/api/core'
-import { persist, recall, useApp, type EditorSaveOptions } from './store'
+import { pageAvailable, persist, recall, useApp, type EditorSaveOptions } from './store'
 import { Icon, Seg, Switch } from './ui'
-import { RollingNumber } from './motion/MicroPrimitives'
+import { RollingNumber, WarmPeekCard } from './motion/MicroPrimitives'
+import { useShredderReorder, type ShredderDropMode } from './motion/useShredderReorder'
 import { clamp, colorHex, ColorPanel, ContextMenu, DEFAULT_HANDLE_PREFS, EditorColorPicker, EditorDock, editorChord, HandleStylePopover, keys, normalizeHandlePrefs, ShortcutHelp, imagePixels, KEY_SHAPES, paletteOf,
   referenceColors, relocateLayers, copyTransformTargets, rgbHex, samplePixel, snapGuides, ToolGlyph, tools, visibleSelection, visitLayers, MAX_CANVAS_ZOOM, MIN_CANVAS_ZOOM,
   useShapeVectors, VectorDefs, VectorLayers, VectorHover, FeatherDefs, wheelPixels, wheelSteps } from './editorTools'
 import type { DropMode, EditorKeyBindings, EditorPicker, HandlePrefs, MenuAction, RGB, Tool } from './editorTools'
 import { ShapeBank, ShapePreview, shapeDragType } from './ShapeBank'
 import { getShapeZhName } from './shapeNamesZh'
+import { getCachedNodePreview, renderLayerNodePreview } from './livery3d/liveryAtlasBaker'
 import {
   clearDocSnapshots,
   deleteDocSnapshot,
@@ -53,6 +55,7 @@ import {
   validName,
 } from './editorModel'
 import type { Box, CanvasView, HitMap, Layer, Path, Point } from './editorModel'
+import { dispatchLivery3DTransfer, sideToSectionId } from './livery3d/liveryApi'
 import './editorDelivery.css'
 
 type Frame = {
@@ -118,7 +121,6 @@ const alignments = [
   ['居中','垂直居中','v','M3 12h18M8 6v12m8-9v6'],
   ['下','底对齐','s','M4 20h16M8 17V6m8 11v-7'],
 ] as const
-const layerDragType = 'application/x-formloom-layer'
 type LayerHit = {path: Path; ordinal: number}
 type EditorMenu = {anchor:Point; kind:'canvas'|'layer'|'picking'|'pick_only'; hits?:LayerHit[]; error?:string}
 const TREE_ROW_HEIGHT = 38
@@ -127,6 +129,79 @@ const numericProps = ['x','y','sx','sy','rot','skew'] as const
 type NumericProp = typeof numericProps[number]
 const scrubStep: Record<NumericProp,number> = {x:1,y:1,sx:.01,sy:.01,rot:.5,skew:.005}
 const transformLabel: Record<NumericProp,string> = {x:'水平位置',y:'垂直位置',sx:'水平缩放',sy:'垂直缩放',rot:'旋转角度',skew:'斜切'}
+
+function sampleGroupTopColors(node: Layer, max = 5): string[] {
+  const counts = new Map<string, number>()
+  const walk = (n: Layer, budget: { left: number }) => {
+    if (budget.left <= 0 || !n || n.hidden) return
+    if (n.type === 'group' && Array.isArray(n.children)) {
+      const step = Math.max(1, Math.floor(n.children.length / 80))
+      for (let i = 0; i < n.children.length && budget.left > 0; i += step) {
+        walk(n.children[i], budget)
+      }
+      return
+    }
+    if (n.is_mask || (n.alpha ?? 255) < 20) return
+    budget.left -= 1
+    const c = Array.isArray(n.color) ? n.color : [255, 255, 255]
+    const hex = '#' + [c[0], c[1], c[2]].map((v) => Math.max(0, Math.min(255, Math.round(v ?? 255))).toString(16).padStart(2, '0')).join('')
+    counts.set(hex, (counts.get(hex) || 0) + 1)
+  }
+  walk(node, { left: 160 })
+  return [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, max).map(([hex]) => hex)
+}
+
+function GroupPreviewThumb({
+  node,
+  onPeekStart,
+  onPeekEnd,
+}: {
+  node: Layer
+  onPeekStart: (node: Layer, rect: DOMRect, paneRight: number) => void
+  onPeekEnd: () => void
+}) {
+  const [src, setSrc] = useState<string | null>(() => getCachedNodePreview(node, false))
+  useEffect(() => {
+    const hit = getCachedNodePreview(node, false)
+    if (hit) {
+      setSrc(hit)
+      return
+    }
+    let alive = true
+    const raf = requestAnimationFrame(() => {
+      void renderLayerNodePreview(node, 48).then((url) => {
+        if (alive && url) setSrc(url)
+      })
+    })
+    return () => {
+      alive = false
+      cancelAnimationFrame(raf)
+    }
+  }, [node])
+
+  return (
+    <span
+      className="ed-group-thumb"
+      aria-hidden="true"
+      onMouseEnter={(e) => {
+        const el = e.currentTarget
+        const r = el.getBoundingClientRect()
+        const pane = el.closest('aside, .layer-list')?.getBoundingClientRect()
+        onPeekStart(node, r, pane ? pane.right : r.right)
+      }}
+      onMouseLeave={onPeekEnd}
+    >
+      {src ? (
+        <img src={src} alt="" draggable={false} />
+      ) : (
+        <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z" />
+        </svg>
+      )}
+      <span className="ed-group-stack-pip" />
+    </span>
+  )
+}
 
 function LayerSilhouette({node,catalog,vector,definition,soft}: {
   node:Layer;catalog:HitMap;vector?:string;definition?:string;soft?:string
@@ -206,6 +281,7 @@ export function Editor() {
     openLibrarySaves,
     openProject,
     caps,
+    settings,
     project,
     trackJob,
     addItem,
@@ -216,6 +292,12 @@ export function Editor() {
     saveWorkspace,
     saveEditor,
   } = useApp()
+  const canLivery3D = pageAvailable('livery3d', settings)
+  const canLibrary = pageAvailable('library', settings)
+  const pageRef = useRef(page)
+  pageRef.current = page
+  const projectIdRef = useRef(project?.id)
+  projectIdRef.current = project?.id
   const [doc, setDoc] = useState<Data | null>(null),
     [model, setModel] = useState<Frame>({ layers: [], selected: null }),
     [catalog, setCatalog] = useState<HitMap>({})
@@ -462,9 +544,12 @@ export function Editor() {
   const [referenceReload, setReferenceReload] = useState(0)
   const [aspect, setAspect] = useState(false)
   const [tool,setTool]=useState<Tool>('select')
+  const toolRef = useRef<Tool>(tool)
+  toolRef.current = tool
   const [rightTab, setRightTab] = useState<'props' | 'shapes'>('shapes')
   const selectedPathKey = model.selected?.join('.') || ''
   useEffect(() => {
+    if (toolRef.current === 'draw' || toolRef.current === 'mask') return
     setRightTab(selectedPathKey ? 'props' : 'shapes')
   }, [selectedPathKey])
   useEffect(() => {
@@ -561,6 +646,73 @@ export function Editor() {
   const [isolation,setIsolation]=useState<Path[]|null>(null)
   const [scopePreview,setScopePreview]=useState<Readback|null>(null)
   const [hovered,setHovered]=useState<Path|null>(null)
+  const [groupPeek, setGroupPeek] = useState<{ node: Layer; x: number; y: number; src: string | null; colors: string[] } | null>(null)
+  const groupPeekTimer = useRef<number | null>(null)
+  const groupPeekLeave = useRef<number | null>(null)
+  const groupPeekOpen = useRef(false)
+  const startGroupPeek = useCallback((node: Layer, rect: DOMRect, paneRight: number) => {
+    if (groupPeekTimer.current !== null) window.clearTimeout(groupPeekTimer.current)
+    if (groupPeekLeave.current !== null) {
+      window.clearTimeout(groupPeekLeave.current)
+      groupPeekLeave.current = null
+    }
+    const openNow = () => {
+      const cached = getCachedNodePreview(node, true) || getCachedNodePreview(node, false)
+      const x = Math.min(window.innerWidth - 240, Math.max(rect.right + 16, paneRight + 10))
+      const y = Math.max(14, Math.min(window.innerHeight - 256, rect.top - 48))
+      groupPeekOpen.current = true
+      setGroupPeek({ node, x, y, src: cached, colors: sampleGroupTopColors(node, 5) })
+      void renderLayerNodePreview(node, 416).then((hd) => {
+        if (!hd) return
+        setGroupPeek((cur) => (cur && cur.node === node ? { ...cur, src: hd } : cur))
+      })
+    }
+    if (groupPeekOpen.current) openNow()
+    else groupPeekTimer.current = window.setTimeout(openNow, 130)
+  }, [])
+  const endGroupPeek = useCallback(() => {
+    if (groupPeekTimer.current !== null) {
+      window.clearTimeout(groupPeekTimer.current)
+      groupPeekTimer.current = null
+    }
+    if (groupPeekLeave.current !== null) window.clearTimeout(groupPeekLeave.current)
+    groupPeekLeave.current = window.setTimeout(() => {
+      groupPeekLeave.current = null
+      groupPeekOpen.current = false
+      setGroupPeek(null)
+    }, 85)
+  }, [])
+  const clearGroupPeekNow = useCallback(() => {
+    if (groupPeekTimer.current !== null) {
+      window.clearTimeout(groupPeekTimer.current)
+      groupPeekTimer.current = null
+    }
+    if (groupPeekLeave.current !== null) {
+      window.clearTimeout(groupPeekLeave.current)
+      groupPeekLeave.current = null
+    }
+    groupPeekOpen.current = false
+    setGroupPeek(null)
+  }, [])
+  useEffect(() => () => {
+    clearGroupPeekNow()
+  }, [clearGroupPeekNow])
+  useEffect(() => {
+    setGroupPeek((cur) => {
+      if (!cur) return cur
+      const contains = (list: Layer[] | undefined): boolean => {
+        if (!list) return false
+        for (const item of list) {
+          if (item === cur.node) return true
+          if (item.type === 'group' && contains(item.children)) return true
+        }
+        return false
+      }
+      if (contains(model.layers) || contains(doc?.layers)) return cur
+      groupPeekOpen.current = false
+      return null
+    })
+  }, [doc?.layers, model.layers])
   type CanvasHoverInfo = {
     path: Path | null
     key: string
@@ -585,16 +737,23 @@ export function Editor() {
   const [focusMode,setFocusMode]=useState(false)
   const clickAnchor=useRef<Path|null>(null)
   const [treeViewport,setTreeViewport] = useState({top:0,height:650})
-  const draggedPaths=useRef<Path[]>([])
   const lastTreeDragEnd=useRef(0)
   const [dropMark,setDropMark]=useState<{key:string;mode:DropMode}|null>(null)
   const flagSweep=useRef<{before:Frame;draft:Frame;field:LayerFlag;value:boolean;pointer:number;seen:Set<string>;lastY:number;rows:{path:Path;left:number;right:number;top:number;bottom:number}[]}|null>(null)
   const [sweeping,setSweeping]=useState(false)
   const [insertMenu,setInsertMenu]=useState(false)
+  const [confirmModal, setConfirmModal] = useState<{
+    title: string
+    message: string
+    confirmLabel: string
+    onConfirm: () => void
+  } | null>(null)
   const insertDialog=useRef<HTMLDivElement>(null)
   const snapshotsDialog=useRef<HTMLDivElement>(null)
+  const confirmDialog=useRef<HTMLDivElement>(null)
   useModalFocus(insertDialog, page === '06' && insertMenu, () => setInsertMenu(false))
-  useModalFocus(snapshotsDialog, page === '06' && snapshotsOpen && !!doc, () => setSnapshotsOpen(false))
+  useModalFocus(snapshotsDialog, page === '06' && snapshotsOpen && !!doc && !confirmModal, () => setSnapshotsOpen(false))
+  useModalFocus(confirmDialog, page === '06' && !!confirmModal, () => setConfirmModal(null))
   const [guides,setGuides]=useState<{x?:number;y?:number}>({})
   const [hint,setHint]=useState<{at:Point;text:string}|null>(null)
   const [loupe,setLoupe]=useState<{at:Point;rgb:RGB;pixels:string[]}|null>(null)
@@ -771,19 +930,46 @@ export function Editor() {
       if(!match || !colorOk || (needle && !label(layer).toLocaleLowerCase().includes(needle)))return
       for(let i=1;i<=path.length;i++)matches.add(path.slice(0,i).join('.'))
     })
-    const rows:{node:Layer;path:Path;key:string;closed:boolean}[]=[]
-    function append(nodes:Layer[],parent:Path){
+    const rows:{node:Layer;path:Path;key:string;closed:boolean;rootKey:string;hasMoreAtDepth:boolean[]}[]=[]
+    function append(nodes:Layer[],parent:Path,rootKey:string,ancMore:boolean[]){
+      const visibleIndices:number[]=[]
       for(let i=nodes.length-1;i>=0;i--){
-        const path=[...parent,i],key=path.join('.'),node=nodes[i]
-        if(hasFilter&&!matches.has(key))continue
-        const closed=hasFilter?filterClosed.has(key):!fold.has(key)
-        rows.push({node,path,key,closed})
-        if(node.type==='group'&&!closed)append(node.children,path)
+        const k=[...parent,i].join('.')
+        if(!hasFilter||matches.has(k))visibleIndices.push(i)
       }
+      visibleIndices.forEach((i,pos)=>{
+        const path=[...parent,i],key=path.join('.'),node=nodes[i]
+        const closed=hasFilter?filterClosed.has(key):!fold.has(key)
+        const depth=path.length-1
+        const hasMore=pos<visibleIndices.length-1
+        const nextMore=depth>0?[...ancMore,hasMore]:[]
+        const effRoot=depth===0?key:rootKey
+        rows.push({node,path,key,closed,rootKey:effRoot,hasMoreAtDepth:nextMore})
+        if(node.type==='group'&&!closed)append(node.children,path,effRoot,nextMore)
+      })
     }
-    append(treeLayers,[])
+    append(treeLayers,[],'',[])
     return rows
   },[treeLayers,matchingLayers,hasFilter,filterMode,filterColor,needle,fold,filterClosed])
+  const activeTreeTrace=useMemo(()=>{
+    const selKey=model.selected?.join('.')||''
+    if(!selKey)return null
+    const idx=treeRows.findIndex(r=>r.key===selKey)
+    if(idx<0)return null
+    const row=treeRows[idx]
+    const rootIdx=treeRows.findIndex(r=>r.key===row.rootKey)
+    const anc=new Set<string>()
+    for(let d=1;d<row.path.length;d++)anc.add(row.path.slice(0,d).join('.'))
+    return {visualIdx:idx,rootIdx,key:row.key,path:row.path,rootKey:row.rootKey,anc}
+  },[treeRows,model.selected])
+  const hoveredTreeTrace=useMemo(()=>{
+    const hKey=hovered?.join('.')||''
+    if(!hKey)return null
+    const idx=treeRows.findIndex(r=>r.key===hKey)
+    if(idx<0)return null
+    const depth=Math.min(treeRows[idx].path.length-1,6)
+    return {visualIdx:idx,key:hKey,depth}
+  },[treeRows,hovered])
   const treeStart=Math.min(Math.max(0,treeRows.length-1),Math.max(0,Math.floor(treeViewport.top/TREE_ROW_HEIGHT)-TREE_OVERSCAN))
   const treeEnd=Math.min(treeRows.length,Math.ceil((treeViewport.top+treeViewport.height)/TREE_ROW_HEIGHT)+TREE_OVERSCAN)
   const selectionPalette=useMemo(()=>!chosenPaths.length || leaf && chosenPaths.length===1 ? [] :
@@ -1132,7 +1318,7 @@ export function Editor() {
     setRename(null)
     setTreeFilter(null)
     setFilterMode('all');setFilterColor(null);setFilterClosed(new Set())
-    clickAnchor.current=null;draggedPaths.current=[];setDropMark(null)
+    clickAnchor.current=null;setDropMark(null)
     setTool('select')
     setRevisionError('')
     setPending(null)
@@ -1163,6 +1349,10 @@ export function Editor() {
     section === 'Top' && (side === 'left' || side === 'right') ? '共享顶部' : /glass/i.test(section) ? '车窗' : '车漆主面'
   async function loadProjectSplitPieces(targetSide?: string) {
     if (!project?.id || !project.vehicle?.ordinal || splitLoading) return
+    const originProjectId = project.id
+    const originPage = pageRef.current
+    const stillInContext = () =>
+      originPage === '06' && pageRef.current === '06' && projectIdRef.current === originProjectId
     const chosenSide = targetSide || splitEligibleFaces[0]
     if (!chosenSide) {
       notify('请先在抠图配色或立绘生图为当前工程车面导入立绘')
@@ -1170,7 +1360,8 @@ export function Editor() {
     }
     setSplitLoading(true)
     try {
-      const fresh = await api<Data>('/projects/' + project.id)
+      const fresh = await api<Data>('/projects/' + originProjectId)
+      if (!stillInContext()) return
       const faceData = fresh.faces?.[chosenSide]
       if (!faceData?.asset_id) throw Error('当前车面尚未载入立绘')
       if (faceData.backing) throw Error('当前车面启用了底影，请先在立绘生图关闭底影后再导入裁切底图')
@@ -1179,6 +1370,7 @@ export function Editor() {
       const cap = await api<Data>(
         '/projects/' + fresh.id + '/vehicle-split?face=' + chosenSide + '&include_top=' + includeTop,
       )
+      if (!stillInContext()) return
       if (!cap?.available) throw Error(String(cap?.detail || '当前车型或车面没有可用的车壳裁切分区'))
       const bodySection = String(
         cap.body_section ||
@@ -1213,6 +1405,7 @@ export function Editor() {
           budgets: fullBudgets,
         })
       } catch (err) {
+        if (!stillInContext()) return
         if (!crossWindow || (err as { status?: number })?.status !== 409) throw err
         plan = await api<Data>('/projects/' + fresh.id + '/vehicle-split', {
           revision: fresh.revision,
@@ -1221,6 +1414,7 @@ export function Editor() {
           budgets: { [bodySection]: { capacity: bodyBudget, mode: 'quality' } },
         })
       }
+      if (!stillInContext()) return
       const items = Object.entries((plan.sections || {}) as Record<string, Data>)
         .filter(([, spec]) => Boolean(spec?.asset_id) && spec?.state !== 'empty')
         .map(([section, spec]) => ({
@@ -1243,7 +1437,7 @@ export function Editor() {
         notify(`已生成 ${items.length} 个车壳裁切分片，点击下方分区即可导入作参考底图`)
       }
     } catch (e) {
-      notify(message(e))
+      if (stillInContext()) notify(message(e))
     } finally {
       setSplitLoading(false)
     }
@@ -1753,6 +1947,14 @@ export function Editor() {
       setSwitchingDocument(false)
     }
   }
+  const [lastSave, setLastSave] = useState<{ id: string; time: string }>()
+  const origin = doc?.source_kind === 'project_face'
+    ? '工程 · ' + (({ left: '左车身', right: '右车身', front: '前部', rear: '后部', top_rear: '车顶' } as Data)[doc.binding?.side] || '车面')
+    : ({ blank: '空白图组', vinyl_library: '图库副本', portrait_job: '立绘成品',
+        module_c: '车标成品', split_reference: '裁切底图', c_group: '本地图组' } as Data)[doc?.source_kind] || '图组'
+  function recordSave(id: string) {
+    setLastSave({ id, time: new Date().toLocaleString('zh-CN', { hour12: false }) })
+  }
   async function saveCurrent(allowConflict = false) {
     const d = docRef.current
     if (!d) throw Error('编辑文档尚未打开')
@@ -1761,6 +1963,7 @@ export function Editor() {
       throw Error('请先核对较新的版本，再选择保存草稿')
     if (!dirtyRef.current) {
       const next = await api('/editor/documents/' + d.id + '/save-draft', { revision: d.revision })
+      recordSave(next.id)
       docRef.current = next
       setDoc(next)
       return next
@@ -1771,6 +1974,7 @@ export function Editor() {
       canvas: d.canvas,
       reference: {...referenceAsset.current,...referencePose,opacity:refAlpha,visible:referenceVisible},
     })
+    recordSave(next.id)
     setDoc(next)
     docRef.current = next
     setModel((v) => ({ ...v, layers: next.layers }))
@@ -1778,6 +1982,57 @@ export function Editor() {
     dirtyRef.current = false
     setConflict(false)
     return next
+  }
+  async function sendToLivery3D() {
+    if (!pageAvailable('livery3d', settings)) {
+      notify('当前工作区模式未开启「涂装编辑器」，请在「设置」中开启后再使用')
+      return
+    }
+    const current = docRef.current
+    if (!current || busy) return
+    if (!count) {
+      notify('当前画布还没有图层，无法贴到涂装编辑器')
+      return
+    }
+    setBusy(true)
+    try {
+      const saved = await saveCurrent()
+      if (saved.source_kind === 'livery_layers' && saved.livery_source?.document_id) {
+        await api('/editor/documents/' + saved.id + '/writeback-livery', {
+          revision: saved.revision,
+          allow_ultra_layers: Boolean(settings.ultraLayers && caps?.ultra_layers?.supported),
+        })
+        await refreshAfterWrite(saved.id)
+        if (pageAvailable('livery3d', settings)) {
+          notify('已原位回写到 3D 涂装编辑器')
+          dispatchLivery3DTransfer({
+            kind: 'open_document',
+            documentId: String(saved.livery_source.document_id),
+          })
+          go('livery3d')
+        } else {
+          notify('已原位回写到 3D 涂装草稿')
+        }
+        return
+      }
+      if (!pageAvailable('livery3d', settings)) return
+      const sideHint = saved.binding?.side || current.binding?.side
+      dispatchLivery3DTransfer({
+        kind: 'insert_vinyl',
+        vinylSource: {
+          kind: 'editor_document',
+          id: saved.id,
+          revision: saved.revision,
+        },
+        vinylName: saved.name || current.name || '贴图编辑器草稿',
+        targetSection: sideHint ? sideToSectionId(sideHint) : undefined,
+      })
+      go('livery3d')
+    } catch (error) {
+      notify(message(error))
+    } finally {
+      setBusy(false)
+    }
   }
   const { registerEditorSave, registerEditorReload } = useApp()
   const latestSave = useRef<(options: EditorSaveOptions) => Promise<Data | null>>(async () => null)
@@ -1795,6 +2050,7 @@ export function Editor() {
           reference: { ...referenceAsset.current, ...referencePose, opacity: refAlpha, visible: referenceVisible } } : undefined,
       })
       const next = result.document
+      recordSave(next.id)
       docRef.current = next
       setDoc(next)
       setModel(previous => ({ ...previous, layers: next.layers }))
@@ -2337,7 +2593,7 @@ export function Editor() {
     }
     if (!paths.length || paths.some(path => lockedPath(current.layers, path))) return
     const common = paths[0].slice(0,-1)
-    if (paths.some(path => !same(path.slice(0,-1), common))) return notify('请在同一原生组内编组')
+    if (paths.some(path => !same(path.slice(0,-1), common))) return notify('请选择同一层级的图层进行编组')
     const nodes = structuredClone(current.layers)
     const refs = captureScopeRefs(nodes)
     const siblingsList = siblings(nodes, paths[0])
@@ -2647,6 +2903,10 @@ export function Editor() {
       if(k==='l'&&!e.shiftKey)action=collapseAll
       else if(k==='d'&&e.shiftKey)action=()=>duplicate(true)
       else if(alignment&&!e.shiftKey&&bound)action=()=>align(alignment[0])
+      else if(n&&!e.shiftKey&&k.startsWith('arrow'))action=()=>{
+        const v=0.2
+        shift(k==='arrowright'?v:k==='arrowleft'?-v:0,k==='arrowup'?v:k==='arrowdown'?-v:0)
+      }
     }else{
       if(k==='f2')action=renameSelected
       else if(k==='escape'&&(selectionLocked||groupScope||isolation||model.selected))action=()=>{
@@ -3384,57 +3644,10 @@ export function Editor() {
   function toggleFilterPanel(){
     setTreeFilter(treeFilter===null?'':null);setFilterMode('all');setFilterColor(null);setFilterClosed(new Set())
   }
-  function clearDrop(){
-    if(draggedPaths.current.length || draggingTree) lastTreeDragEnd.current = performance.now()
-    draggedPaths.current=[];setDropMark(null);setDraggingTree(false)
-  }
-  function dropPosition(event:React.DragEvent,group:boolean):DropMode {
-    const box=event.currentTarget.getBoundingClientRect()
-    const fraction=(event.clientY-box.top)/Math.max(1,box.height)
-    return group&&fraction>.25&&fraction<.75?'inside':fraction<.5?'above':'below'
-  }
   function validDrop(paths:Path[],target:Path|null) {
     const layers=frame.current.layers
     return paths.length>0&&paths.every(p=>{const layer=lookup(layers,p);return layer&&!layer.root&&!lockedPath(layers,p)})&&
       (!target||!lockedPath(layers,target)&&!paths.some(p=>covers(p,target)))
-  }
-  function dragTreeStart(event:React.DragEvent,path:Path){
-    const current=frame.current
-    const list=selections(current)
-    const paths=independent(list.some(p=>same(p,path))?list:[path])
-    if(!validDrop(paths,null)||flagSweep.current||rename){event.preventDefault();return}
-    event.stopPropagation()
-    endWheelRotation()
-    if(!list.some(p=>same(p,path)))choose(path)
-    draggedPaths.current=paths
-    setDraggingTree(true)
-    event.dataTransfer.setData(layerDragType,JSON.stringify(paths))
-    event.dataTransfer.effectAllowed='move'
-  }
-  function dragTreeOver(event:React.DragEvent,target:Path|null,mode:DropMode){
-    if(!event.dataTransfer.types.includes(layerDragType))return
-    event.stopPropagation()
-    if(!validDrop(draggedPaths.current,target)){setDropMark(null);return}
-    event.preventDefault()
-    event.dataTransfer.dropEffect='move'
-    const key=target?.join('.')??'root'
-    setDropMark(old=>old?.key===key&&old.mode===mode?old:{key,mode})
-  }
-  function dragTreeLeave(event:React.DragEvent,key:string){
-    if(event.relatedTarget instanceof Node&&event.currentTarget.contains(event.relatedTarget))return
-    setDropMark(old=>old?.key===key?null:old)
-  }
-  function dropTree(event:React.DragEvent,target:Path|null,mode:DropMode){
-    const paths=draggedPaths.current
-    clearDrop()
-    if(!event.dataTransfer.types.includes(layerDragType)||!validDrop(paths,target))return
-    event.preventDefault();event.stopPropagation()
-    const base=frame.current,nodes=structuredClone(base.layers)
-    const moved=relocateLayers(nodes,paths,target,mode)
-    if(!moved.length)return
-    setGroupScope(null);setIsolation(null);clickAnchor.current=moved[0]
-    revealRow(moved[0])
-    change({layers:nodes,selected:moved[0],extra:moved.slice(1)},base)
   }
   function applySweep(path:Path){
     const entry=flagSweep.current,key=path.join('.')
@@ -3486,12 +3699,240 @@ export function Editor() {
     if(apply&&entry.draft!==entry.before)change(entry.draft,entry.before)
     else {frame.current=entry.before;setModel(entry.before)}
   }
+  const treeRowByKey = useMemo(() => {
+    const map = new Map<string, (typeof treeRows)[number]>()
+    for (const r of treeRows) map.set(r.key, r)
+    return map
+  }, [treeRows])
+  const treeSpaceRef = useRef<HTMLDivElement | null>(null)
+  const treeRootDropRef = useRef<HTMLDivElement | null>(null)
+  const treeCollapsedDuringDragRef = useRef<string[]>([])
+
+  const treeShredderItems = useMemo(
+    () =>
+      treeRows.map((r) => {
+        const anc: string[] = []
+        for (let d = 1; d < r.path.length; d++) anc.push(r.path.slice(0, d).join('.'))
+        const locked = lockedPath(treeLayers, r.path)
+        return {
+          key: r.key,
+          isGroup: r.node.type === 'group',
+          isExpanded: r.node.type === 'group' && !r.closed,
+          canDrag: !locked && !busy && !sweeping && !rename && !r.node.root,
+          canDropInside: r.node.type === 'group' && !locked,
+          ancestorKeys: anc,
+        }
+      }),
+    [busy, rename, sweeping, treeLayers, treeRows],
+  )
+
+  const resolveTreeDragKeys = useCallback(
+    (sourceKey: string) => {
+      const current = frame.current
+      const list = selections(current)
+      const srcPath = treeRowByKey.get(sourceKey)?.path
+      if (!srcPath) return []
+      const paths = independent(list.some((p) => same(p, srcPath)) ? list : [srcPath])
+      if (!validDrop(paths, null) || flagSweep.current || rename) return []
+      return paths.map((p) => p.join('.'))
+    },
+    [rename, treeRowByKey],
+  )
+
+  const canTreeShredderDrop = useCallback(
+    (dragKeys: string[], targetKey: string | null) => {
+      const paths = dragKeys
+        .map((k) => treeRowByKey.get(k)?.path)
+        .filter((p): p is Path => Boolean(p && p.length))
+      const target = targetKey ? treeRowByKey.get(targetKey)?.path ?? null : null
+      return validDrop(paths, target)
+    },
+    [treeRowByKey],
+  )
+
+  const handleTreeShredderActivate = useCallback(
+    (sourceKey: string, dragKeys: string[]) => {
+      endWheelRotation()
+      setGroupPeek(null)
+      const srcRow = treeRowByKey.get(sourceKey)
+      if (srcRow && !selections(frame.current).some((p) => same(p, srcRow.path))) {
+        choose(srcRow.path)
+      }
+      setDraggingTree(true)
+      // Temporarily collapse all expanded dragged groups so siblings part cleanly
+      const toCollapse: string[] = []
+      for (const k of dragKeys) {
+        const r = treeRowByKey.get(k)
+        if (r && r.node.type === 'group' && !r.closed && !toCollapse.includes(k)) {
+          toCollapse.push(k)
+        }
+      }
+      if (srcRow && srcRow.node.type === 'group' && !srcRow.closed && !toCollapse.includes(sourceKey)) {
+        toCollapse.push(sourceKey)
+      }
+      treeCollapsedDuringDragRef.current = toCollapse
+      if (toCollapse.length > 0) {
+        if (hasFilter) {
+          setFilterClosed((old) => {
+            const next = new Set(old)
+            for (const k of toCollapse) next.add(k)
+            return next
+          })
+        } else {
+          setFold((old) => {
+            const next = new Set(old)
+            for (const k of toCollapse) next.delete(k)
+            return next
+          })
+        }
+      }
+    },
+    [hasFilter, treeRowByKey],
+  )
+
+  const handleTreeShredderCommit = useCallback(
+    (dragKeys: string[], targetKey: string | null, mode: ShredderDropMode) => {
+      const paths = dragKeys
+        .map((k) => treeRowByKey.get(k)?.path)
+        .filter((p): p is Path => Boolean(p && p.length))
+      const target = targetKey ? treeRowByKey.get(targetKey)?.path ?? null : null
+      if (!validDrop(paths, target)) return
+      const base = frame.current
+      const nodes = structuredClone(base.layers)
+      const moved = relocateLayers(nodes, paths, target, mode)
+      if (!moved.length) return
+      setGroupScope(null)
+      setIsolation(null)
+      clickAnchor.current = moved[0]
+      revealRow(moved[0])
+      change({ layers: nodes, selected: moved[0], extra: moved.slice(1) }, base)
+    },
+    [treeRowByKey],
+  )
+
+  const handleTreeShredderFinish = useCallback(
+    (committed: boolean) => {
+      lastTreeDragEnd.current = performance.now()
+      setDraggingTree(false)
+      setDropMark(null)
+      const restoreKeys = treeCollapsedDuringDragRef.current
+      treeCollapsedDuringDragRef.current = []
+      if (!committed && restoreKeys.length > 0) {
+        if (hasFilter) {
+          setFilterClosed((old) => {
+            const next = new Set(old)
+            for (const k of restoreKeys) next.delete(k)
+            return next
+          })
+        } else {
+          setFold((old) => {
+            const next = new Set(old)
+            for (const k of restoreKeys) next.add(k)
+            return next
+          })
+        }
+      }
+    },
+    [hasFilter],
+  )
+
+  const treeShredder = useShredderReorder({
+    items: treeShredderItems,
+    rowHeight: TREE_ROW_HEIGHT,
+    scrollContainerRef: layerTree,
+    listContentRef: treeSpaceRef,
+    rootDropRef: treeRootDropRef,
+    disabled: busy || sweeping || Boolean(rename),
+    allowNestIntoGroup: true,
+    resolveDragKeys: resolveTreeDragKeys,
+    canDropOn: canTreeShredderDrop,
+    onDragActivate: handleTreeShredderActivate,
+    onCommitDrop: handleTreeShredderCommit,
+    onDragFinish: handleTreeShredderFinish,
+  })
+  const treeDraggedKeySet = useMemo(
+    () => new Set(treeShredder.dragPreview?.dragKeys || []),
+    [treeShredder.dragPreview],
+  )
+  const treeIsReordering = Boolean(treeShredder.draggingKey)
+  function clearDrop(){
+    treeShredder.cancelDrag()
+    setDropMark(null);setDraggingTree(false)
+  }
+
   function tree(){
-    return treeRows.slice(treeStart,treeEnd).map(({node:v,path:p,key,closed},offset)=>{
+    return treeRows.slice(treeStart,treeEnd).map(({node:v,path:p,key,closed,rootKey,hasMoreAtDepth},offset)=>{
+        const visualIdx = treeStart + offset
         const group = v.type==='group', selected=selectedKeys.has(key), locked=lockedPath(treeLayers,p)
         const depth = Math.min(p.length - 1, 6)
+        const railW = depth === 0 ? 10 : 10 + depth * 12 + 3
+        const midY = (TREE_ROW_HEIGHT - 4) / 2
+        const radius = 5.5
+        const isInActiveBranch =
+          !!activeTreeTrace &&
+          depth > 0 &&
+          activeTreeTrace.rootKey === rootKey &&
+          visualIdx <= activeTreeTrace.visualIdx
+        const isDragGhost = treeIsReordering && treeDraggedKeySet.has(key)
+        const isDropInside =
+          treeIsReordering &&
+          treeShredder.dropIntent?.mode === 'inside' &&
+          !treeShredder.dropIntent.toRoot &&
+          treeShredder.dropIntent.targetKey === key
         return (
-          <div key={key} className={'ed-tree-virtual-row' + (depth > 0 ? ' is-nested' : '')} style={{top:(treeStart+offset)*TREE_ROW_HEIGHT,height:TREE_ROW_HEIGHT,['--tree-depth' as string]:depth}}>
+          <div
+            key={key}
+            ref={(el) => treeShredder.registerRowEl(key, el)}
+            className={
+              'ed-tree-virtual-row ed-bm-row' +
+              (depth > 0 ? ' is-nested' : '') +
+              (isDragGhost ? ' fl-shredder-row-ghost' : '') +
+              (isDropInside ? ' fl-shredder-drop-inside' : '')
+            }
+            style={{top:visualIdx*TREE_ROW_HEIGHT,height:TREE_ROW_HEIGHT,['--tree-depth' as string]:depth}}
+          >
+            <svg
+              className="ed-bm-svg"
+              width={railW}
+              height={TREE_ROW_HEIGHT}
+              viewBox={`0 0 ${railW} ${TREE_ROW_HEIGHT}`}
+              aria-hidden="true"
+            >
+              <line x1="4" y1="0" x2="4" y2={TREE_ROW_HEIGHT} className="ed-bm-rail" />
+              {depth > 0 &&
+                Array.from({ length: depth }, (_, dIdx) => {
+                  const d = dIdx + 1
+                  const tx = 11.5 + (d - 1) * 12
+                  const hasMore = !!hasMoreAtDepth[dIdx]
+                  const isSelfDepth = d === depth
+                  const sameParent =
+                    !!activeTreeTrace &&
+                    activeTreeTrace.path.length > d &&
+                    p.length > d &&
+                    p.slice(0, d).every((seg, sIdx) => activeTreeTrace.path[sIdx] === seg)
+                  const activePasses = isInActiveBranch && sameParent && activeTreeTrace!.path[d] < p[d]
+                  const isSelfActive = isSelfDepth && !!activeTreeTrace && (activeTreeTrace.key === key || activeTreeTrace.anc.has(key))
+                  const isSelfHover = isSelfDepth && !isSelfActive && hoveredTreeTrace?.key === key
+                  if (!isSelfDepth) {
+                    return hasMore ? (
+                      <g key={d}>
+                        <line x1={tx} y1="0" x2={tx} y2={TREE_ROW_HEIGHT} className="ed-bm-branch" />
+                        {activePasses && <line x1={tx} y1="0" x2={tx} y2={TREE_ROW_HEIGHT} className="ed-bm-branch-active" />}
+                      </g>
+                    ) : null
+                  }
+                  const elbow = `M ${tx} 0 V ${midY - radius} Q ${tx} ${midY} ${tx + radius} ${midY} H ${railW - 1}`
+                  return (
+                    <g key={d}>
+                      {hasMore && <line x1={tx} y1={midY - radius} x2={tx} y2={TREE_ROW_HEIGHT} className="ed-bm-branch" />}
+                      <path d={elbow} className="ed-bm-branch" />
+                      {activePasses && hasMore && <line x1={tx} y1="0" x2={tx} y2={TREE_ROW_HEIGHT} className="ed-bm-branch-active" />}
+                      {isSelfHover && <path d={elbow} className="ed-bm-branch-hover" />}
+                      {isSelfActive && <path d={elbow} className="ed-bm-branch-active" />}
+                    </g>
+                  )
+                })}
+            </svg>
             <div
               role="treeitem"
               data-layer-path={key}
@@ -3503,16 +3944,11 @@ export function Editor() {
               className={
                 'layer-row' + (group?' is-group':'') + (selected?' active':'') + (v.hidden?' is-hidden':'') + (locked?' is-locked':'') + (!selected && canvasHover?.path && canvasHover.key === key ? ' is-canvas-hover' : '')
               }
-              style={{ marginInlineStart: depth * 14 }}
-              onClick={event=>treeClick(event,p)}
+              onClick={event=>{if(!treeShredder.recentlyDragged())treeClick(event,p)}}
               onContextMenu={event => openLayerMenu(event, p)}
-              onPointerEnter={()=>setHovered(p)} onPointerLeave={()=>setHovered(null)}
+              onPointerDown={event=>treeShredder.handleRowPointerDown(key,event)}
+              onPointerEnter={()=>{if(!treeIsReordering)setHovered(p)}} onPointerLeave={()=>setHovered(null)}
               onDoubleClick={event=>{event.stopPropagation();renameRow(p)}}
-              draggable={!locked&&!busy&&!sweeping&&!rename}
-              onDragStart={event=>dragTreeStart(event,p)} onDragEnd={clearDrop}
-              onDragOver={event=>dragTreeOver(event,p,dropPosition(event,group))}
-              onDragLeave={event=>dragTreeLeave(event,key)}
-              onDrop={event=>dropTree(event,p,dropPosition(event,group))}
               onKeyDown={(e) => {
                 if(e.target!==e.currentTarget||!(e.key==='Enter'||e.key===' '))return
                 e.preventDefault();e.stopPropagation()
@@ -3522,17 +3958,22 @@ export function Editor() {
               }}
             >
               {group ? (
-                <button
-                  className="ed-twisty"
-                  data-tooltip={closed ? '展开子组' : '收起子组'}
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    if(hasFilter)setFilterClosed(old=>{const next=new Set(old);if(closed)next.delete(key);else next.add(key);return next})
-                    else setFold(old=>{const next=new Set(old);if(closed)next.add(key);else next.delete(key);return next})
-                  }}
-                >
-                  {closed ? '▸' : '▾'}
-                </button>
+                <span className="ed-group-lead">
+                  <button
+                    className={'ed-twisty' + (!closed ? ' is-open' : '')}
+                    data-tooltip={closed ? '展开子组' : '收起子组'}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      if(hasFilter)setFilterClosed(old=>{const next=new Set(old);if(closed)next.delete(key);else next.add(key);return next})
+                      else setFold(old=>{const next=new Set(old);if(closed)next.add(key);else next.delete(key);return next})
+                    }}
+                  >
+                    <svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M6 4.5 10 8l-4 3.5" />
+                    </svg>
+                  </button>
+                  <GroupPreviewThumb node={v} onPeekStart={startGroupPeek} onPeekEnd={endGroupPeek} />
+                </span>
               ) : (
                 <LayerSilhouette node={v} catalog={catalog} definition={'#'+vectorPrefix+'-path-'+v.type}
                   soft={vectors[v.type]?.coverage?vectorPrefix+'-soft-'+v.type:undefined}/>
@@ -3563,7 +4004,9 @@ export function Editor() {
                     </span>
                   }
                   if (group) {
-                    return <span className="ed-row-name is-muted" data-tooltip="双击可重命名编组">编组</span>
+                    return <span className="ed-row-name is-muted" data-tooltip="双击可重命名编组">
+                      编组{isDropInside && <em className="fl-shredder-nest-tag" style={{ marginLeft: 6 }}>放入组内</em>}
+                    </span>
                   }
                   const hex = colorHex(v.color).toUpperCase()
                   return <span className="ed-row-name ed-row-tags" data-tooltip={`${label(v)} · ${hex} · 双击可重命名`}>
@@ -3637,12 +4080,27 @@ export function Editor() {
   }
   async function deliver(write: boolean) {
     if (!validName(name)) {
-      setNameError('须为 1–11 个 UTF-16 单元')
+      setNameError('须为 1–11 个字符')
       return
     }
     await perform(async () => {
       if (write) {
         const saved = await saveCurrent()
+        if (saved.source_kind === 'livery_layers') {
+          await api('/editor/documents/' + saved.id + '/writeback-livery', {
+            revision: saved.revision,
+            allow_ultra_layers: Boolean(settings.ultraLayers && caps?.ultra_layers?.supported),
+          })
+          await refreshAfterWrite(saved.id)
+          if (saved.livery_source?.document_id && pageAvailable('livery3d', settings)) {
+            dispatchLivery3DTransfer({
+              kind: 'open_document',
+              documentId: String(saved.livery_source.document_id),
+            })
+          }
+          notify(pageAvailable('livery3d', settings) ? '已原位回写到 3D 涂装编辑器' : '已原位回写到 3D 涂装草稿')
+          return
+        }
         await api('/editor/documents/' + saved.id + '/writeback', {
           revision: saved.revision,
           name,
@@ -3672,7 +4130,7 @@ export function Editor() {
             meta: { version: row.editor_revision ?? 0 },
           })
         }
-        notify('已回写来源，独立读回已校验')
+        notify('已保存并检查通过')
       } else {
         const current = docRef.current
         if (!current) throw Error('编辑文档尚未打开')
@@ -3690,7 +4148,7 @@ export function Editor() {
   async function saveToLibrary(mode: 'overwrite' | 'save_as') {
     if (!libraryReady || !saveAccount) return
     if (!validName(name)) {
-      setNameError('须为 1–11 个 UTF-16 单元')
+      setNameError('须为 1–11 个字符')
       return
     }
     await perform(async () => {
@@ -3802,7 +4260,7 @@ export function Editor() {
   const limit = caps?.offline_editor?.max_layers ?? 3000,
     sourceLabels: Record<string, string> = {
       blank: '空白画布',
-      module_c: '模块 C 产物',
+      module_c: '车标成品',
       portrait_job: '立绘任务',
       project_face: '工程车面',
       c_group: '原生图组',
@@ -3918,7 +4376,7 @@ export function Editor() {
     })
   },[page,seeReferenceOnly,liveGeometry,selectedKeys,scopedRows])
   const canvasHoverKey = canvasHover?.path ? canvasHover.key : ''
-  const treeBody=useMemo(()=>tree(),[treeRows,treeStart,treeEnd,selectedKeys,catalog,rename,groupScope,busy,dropMark,sweeping,canvasHoverKey])
+  const treeBody=useMemo(()=>tree(),[treeRows,treeStart,treeEnd,selectedKeys,catalog,rename,groupScope,busy,dropMark,sweeping,canvasHoverKey,treeIsReordering,treeDraggedKeySet,treeShredder.dropIntent])
   function shortcutLabel(key:string) {return bindings[key]||key}
   function viewToggle(label:string,path:string,on:boolean,action:()=>void,disabled=false,shortcut?:string) {
     return <button type="button" aria-label={label} aria-pressed={on} data-tooltip={shortcut?label+" · "+shortcutLabel(shortcut):label}
@@ -3976,22 +4434,29 @@ export function Editor() {
   const docMenu = [
     [
       action('载入本地图组', () => importLocal(false), undefined, busy),
-      action('从贴图库载入', () => pickLibraryGroups(), undefined, busy),
+      ...(canLibrary ? [action('从贴图库载入', () => pickLibraryGroups(), undefined, busy)] : []),
       action('插入图组…', () => setInsertMenu(true), undefined, !doc || busy),
     ],
-    [
+    ...(canLibrary ? [[
       action('前往贴图库管理', () => go('library'), undefined, busy),
-    ],
+    ]] : []),
     [
       {
         ...action('删除当前工程', () => {
           if (!doc) return
-          if (!window.confirm('确定删除当前编辑工程并放弃所有未保存修改吗？')) return
-          void perform(async () => {
-            await api('/editor/documents/' + doc.id + '/delete', {}).catch(() => {})
-            try { localStorage.removeItem(draftKey) } catch {}
-            await load(emptySource)
-            notify('已删除当前编辑工程')
+          const targetId = doc.id
+          setConfirmModal({
+            title: '删除当前编辑工程',
+            message: '确定删除当前编辑工程并放弃所有未保存修改吗？',
+            confirmLabel: '确认删除',
+            onConfirm: () => {
+              void perform(async () => {
+                await api('/editor/documents/' + targetId + '/delete', {}).catch(() => {})
+                try { localStorage.removeItem(draftKey) } catch {}
+                await load(emptySource)
+                notify('已删除当前编辑工程')
+              })
+            },
           })
         }, undefined, !doc || busy),
         danger: true,
@@ -4179,16 +4644,135 @@ export function Editor() {
               </div>
             )}
           </div>}
-          <div role="tree" aria-label="图层" className={'layer-stack'+(sweeping?' is-sweeping':'')} ref={layerTree}
+          <div role="tree" aria-label="图层" className={'layer-stack ed-bm-tree'+(sweeping?' is-sweeping':'')+(treeIsReordering?' is-reordering':'')} ref={layerTree}
+            onScroll={clearGroupPeekNow}
             onPointerMove={moveFlagSweep} onPointerUp={event=>finishFlagSweep(true,event)}
             onPointerCancel={event=>finishFlagSweep(false,event)} onLostPointerCapture={event=>finishFlagSweep(false,event)}>
-            {treeRows.length>0 && <div className="ed-tree-virtual-space" style={{height:treeRows.length*TREE_ROW_HEIGHT}}>
+            {treeRows.length>0 && <div ref={treeSpaceRef} className="ed-tree-virtual-space" style={{height:treeRows.length*TREE_ROW_HEIGHT}}>
+              {(() => {
+                if (!treeIsReordering || !treeShredder.dropIntent || treeShredder.dropIntent.mode === 'inside' || treeShredder.dropIntent.toRoot) return null
+                const srcIdx = treeShredder.dragPreview ? treeRows.findIndex((r) => r.key === treeShredder.dragPreview!.sourceKey) : -1
+                if (srcIdx < 0 || treeShredder.dropIntent.slotIndex === srcIdx) return null
+                const guideY =
+                  treeShredder.dropIntent.slotIndex * TREE_ROW_HEIGHT +
+                  (treeShredder.dropIntent.slotIndex > srcIdx ? TREE_ROW_HEIGHT - 4 : -1)
+                return (
+                  <div
+                    className="fl-shredder-slot-guide"
+                    aria-hidden="true"
+                    style={{ transform: `translate3d(0, ${guideY}px, 0)` }}
+                  />
+                )
+              })()}
+              {activeTreeTrace && activeTreeTrace.rootIdx >= 0 && (
+                <div
+                  className="ed-bm-gliding-rail"
+                  aria-hidden="true"
+                  style={{
+                    transform: `translate3d(0, ${activeTreeTrace.rootIdx * TREE_ROW_HEIGHT + 5}px, 0)`,
+                    height: TREE_ROW_HEIGHT - 14,
+                  }}
+                />
+              )}
+              <div
+                className={'ed-bm-hover-track' + (hoveredTreeTrace && hoveredTreeTrace.key !== activeTreeTrace?.key ? ' is-visible' : '')}
+                aria-hidden="true"
+                style={
+                  hoveredTreeTrace
+                    ? {
+                        transform: `translate3d(0, ${hoveredTreeTrace.visualIdx * TREE_ROW_HEIGHT}px, 0)`,
+                        left: hoveredTreeTrace.depth === 0 ? 10 : 10 + hoveredTreeTrace.depth * 12 + 3,
+                        height: TREE_ROW_HEIGHT - 4,
+                      }
+                    : undefined
+                }
+              />
               {treeBody}
             </div>}
-            {draggingTree && (
-              <div className="ed-tree-root-drop" aria-label="移到根层" data-drop={dropMark?.key==='root'?'inside':undefined}
-                onDragOver={event=>dragTreeOver(event,null,'inside')} onDragLeave={event=>dragTreeLeave(event,'root')}
-                onDrop={event=>dropTree(event,null,'inside')}>松开以移到根层</div>
+            {draggingTree && [...treeDraggedKeySet].some((k) => k.includes('.')) && (
+              <div
+                ref={treeRootDropRef}
+                className="ed-tree-root-drop"
+                aria-label="移到根层"
+                data-drop={treeShredder.dropIntent?.toRoot || dropMark?.key === 'root' ? 'inside' : undefined}
+              >
+                松开以移到根层
+              </div>
+            )}
+            {treeShredder.dragPreview && (() => {
+              const srcRow = treeRowByKey.get(treeShredder.dragPreview.sourceKey)
+              if (!srcRow) return null
+              const isGrp = srcRow.node.type === 'group'
+              const cachedThumb = isGrp ? getCachedNodePreview(srcRow.node, false) : null
+              const customName = typeof srcRow.node.name === 'string' ? srcRow.node.name.trim() : ''
+              const title = customName || (isGrp ? '编组' : label(srcRow.node))
+              return createPortal(
+                <div
+                  ref={treeShredder.floatingElRef}
+                  className="fl-shredder-float"
+                  style={{
+                    left: treeShredder.dragPreview.initialLeft + 8,
+                    top: treeShredder.dragPreview.initialTop + 1,
+                    width: Math.max(120, treeShredder.dragPreview.width - 12),
+                    height: Math.max(28, treeShredder.dragPreview.height - 6),
+                  }}
+                >
+                  <div className="fl-shredder-card">
+                    <span className="fl-shredder-grip" aria-hidden="true">
+                      <svg width="10" height="14" viewBox="0 0 10 14" fill="currentColor">
+                        <circle cx="3" cy="3" r="1.1" /><circle cx="7" cy="3" r="1.1" />
+                        <circle cx="3" cy="7" r="1.1" /><circle cx="7" cy="7" r="1.1" />
+                        <circle cx="3" cy="11" r="1.1" /><circle cx="7" cy="11" r="1.1" />
+                      </svg>
+                    </span>
+                    {isGrp ? (
+                      <span className="fl-shredder-thumb">
+                        {cachedThumb ? (
+                          <img src={cachedThumb} alt="" draggable={false} />
+                        ) : (
+                          <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6">
+                            <path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z" />
+                          </svg>
+                        )}
+                      </span>
+                    ) : (
+                      <span
+                        className="fl-shredder-swatch"
+                        style={{ background: colorHex(srcRow.node.color).toUpperCase() }}
+                      />
+                    )}
+                    <span className="fl-shredder-name">{title}</span>
+                    {treeShredder.dragPreview.count > 1 ? (
+                      <span className="fl-shredder-count dot-num">+{treeShredder.dragPreview.count}</span>
+                    ) : isGrp ? (
+                      <span className="fl-shredder-sub dot-num">{countLayers(srcRow.node.children)} 层</span>
+                    ) : null}
+                  </div>
+                </div>,
+                document.body,
+              )
+            })()}
+            {groupPeek && (
+              <WarmPeekCard x={groupPeek.x} y={groupPeek.y} className="ed-bm-peek-pop">
+                <div className="ed-bm-peek-stage">
+                  {groupPeek.src ? (
+                    <img src={groupPeek.src} alt="" draggable={false} />
+                  ) : (
+                    <span className="section-meta">合成中…</span>
+                  )}
+                </div>
+                <div className="ed-bm-peek-meta">
+                  <strong>{typeof groupPeek.node.name === 'string' && groupPeek.node.name.trim() ? groupPeek.node.name.trim() : '编组'}</strong>
+                  <span className="dot-num">{countLayers(groupPeek.node.type === 'group' ? groupPeek.node.children : [groupPeek.node])} 层</span>
+                </div>
+                {groupPeek.colors.length > 0 && (
+                  <div className="ed-bm-peek-colors">
+                    {groupPeek.colors.map((c, i) => (
+                      <span key={`${c}-${i}`} className="ed-bm-peek-dot" style={{ background: c }} />
+                    ))}
+                  </div>
+                )}
+              </WarmPeekCard>
             )}
           </div>
       </aside>
@@ -4227,7 +4811,18 @@ export function Editor() {
             </Button>
           </div>
           <div className="fl-ed-actions ed-toolbar-right">
+            {doc && <span className="section-meta ed-source-tag"
+              data-tooltip={origin + (lastSave?.id === doc.id ? ' · 本次保存于 ' + lastSave?.time : '')}>{origin}</span>}
             <span className="dot-num ed-layer-cap" aria-label="已用图层与上限">{count} / {limit}</span>
+            {canLivery3D && (
+              <Button
+                disabled={!doc || busy || !count}
+                data-tooltip="自动保存当前草稿并直接贴到 3D 涂装编辑器"
+                onClick={() => void sendToLivery3D()}
+              >
+                贴到 3D 涂装
+              </Button>
+            )}
             <button className="btn-primary" disabled={!doc||busy} data-tooltip="打开导出、入库与写回游戏面板 · Ctrl+Shift+S" onClick={openDelivery}>导出与采用</button>
           </div>
         </div>
@@ -4238,7 +4833,7 @@ export function Editor() {
               <span className="section-meta">支持直接拖入图片作为参考底图临摹，或选择下方入口</span>
               <div className="fl-ed-actions">
                 <Button onClick={() => importLocal(false)}>打开本地图组</Button>
-                <Button onClick={() => pickLibraryGroups()}>从贴图库载入</Button>
+                {canLibrary && <Button onClick={() => pickLibraryGroups()}>从贴图库载入</Button>}
                 <Button onClick={() => refInput.current?.click()}>导入参考底图</Button>
                 {splitEligibleFaces.length > 0 && (
                   <Button disabled={splitLoading} onClick={() => void loadProjectSplitPieces()}>
@@ -4298,7 +4893,7 @@ export function Editor() {
                 <path d="M3 4.5 6 7.5 9 4.5" />
               </svg>
             </button>
-            {rendering&&<span role="status">回读中</span>}
+            {rendering&&<span role="status">渲染中</span>}
           </div>}
           {canvas && (
             <svg
@@ -4633,7 +5228,14 @@ export function Editor() {
                   commitHotbarPos({ x: 0, y: 0.5, orient: 'v' })
                 }}
               >
-                <span aria-hidden="true" />
+                <svg width="14" height="8" viewBox="0 0 14 8" fill="currentColor" aria-hidden="true">
+                  <circle cx="2" cy="2" r="1.15" />
+                  <circle cx="7" cy="2" r="1.15" />
+                  <circle cx="12" cy="2" r="1.15" />
+                  <circle cx="2" cy="6" r="1.15" />
+                  <circle cx="7" cy="6" r="1.15" />
+                  <circle cx="12" cy="6" r="1.15" />
+                </svg>
               </button>
               {pins.slice(0, 9).map((id, idx) => {
                 const vec = pinnedPaths[id]
@@ -4655,6 +5257,36 @@ export function Editor() {
                   </button>
                 )
               })}
+              <span
+                className="ed-hotbar-sep"
+                aria-hidden="true"
+                style={{
+                  display: 'block',
+                  flex: 'none',
+                  width: activeHotbarOrient === 'h' ? 1 : 22,
+                  height: activeHotbarOrient === 'h' ? 22 : 1,
+                  margin: activeHotbarOrient === 'h' ? 'auto 2px' : '2px auto',
+                  background: 'var(--border)',
+                }}
+              />
+              <button
+                type="button"
+                className={'ed-hotbar-btn' + (!focusMode && rightTab === 'shapes' ? ' active' : '')}
+                disabled={busy}
+                aria-label="打开形状库"
+                data-tooltip="打开形状库"
+                onClick={() => {
+                  setFocusMode(false)
+                  setRightTab('shapes')
+                }}
+              >
+                <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <rect x="2.5" y="2.5" width="5.5" height="5.5" rx="1.2" />
+                  <rect x="11" y="2.5" width="5.5" height="5.5" rx="1.2" />
+                  <rect x="2.5" y="11" width="5.5" height="5.5" rx="1.2" />
+                  <path d="M13.75 11v5.5M11 13.75h5.5" />
+                </svg>
+              </button>
             </div>
           )}
           <EditorDock tool={tool} setTool={setTool} bindings={bindings} help={
@@ -4727,8 +5359,8 @@ export function Editor() {
           className="full ed-right-tabs"
           value={rightTab}
           options={[
-            { value: 'shapes', label: '原生图元' },
             { value: 'props', label: n && tool !== 'reference' ? '图层属性' : '画布与参考' },
+            { value: 'shapes', label: '形状库' },
           ]}
           onChange={(next) => setRightTab(next as 'props' | 'shapes')}
         />
@@ -4873,7 +5505,7 @@ export function Editor() {
                       data-tooltip="保持组内原有深浅层次，按比例整体缩放透明度"
                       onClick={() => setOpacityMode('scale')}>比例</button>
                     <button type="button" className={opacityMode === 'uniform' ? 'is-active' : ''}
-                      data-tooltip="将选区内所有子图元直接设为同一透明度"
+                      data-tooltip="将选区内所有子图层直接设为同一透明度"
                       onClick={() => setOpacityMode('uniform')}>统一</button>
                   </div>
                 </div>
@@ -4882,7 +5514,7 @@ export function Editor() {
                 <div className="ed-group-preview-row">
                   <span className="ed-group-preview-label">
                     组均匀预览
-                    <Info text="仅预览效果（类似 PS / VE 离屏组透明）：让编组内重叠的半透明图元看起来均匀不加深。注意：FH6 进游戏实际仍按逐层叠加渲染（重叠处会变深），导出前请关掉核对真实游戏效果。" />
+                    <Info text="仅预览效果（类似 PS / VE 离屏组透明）：让编组内重叠的半透明形状看起来均匀不加深。注意：FH6 进游戏实际仍按逐层叠加渲染（重叠处会变深），导出前请关掉核对真实游戏效果。" />
                   </span>
                   <button type="button" className={'switch' + (uniformGroupPreview ? ' on' : '')} role="switch"
                     aria-label="组均匀预览" aria-checked={uniformGroupPreview}
@@ -4934,7 +5566,7 @@ export function Editor() {
         </div>
         )}
         {rightTab === 'shapes' && (
-          <section className="ed-right-shapes" aria-label="原生图元">
+          <section className="ed-right-shapes" aria-label="游戏形状">
             <div className="ed-shapes-quickbar">
               <button
                 type="button"
@@ -5002,8 +5634,8 @@ export function Editor() {
         <div ref={insertDialog} className="panel fl-ed-modal" role="dialog" aria-modal="true" aria-label="插入图组" onClick={e=>e.stopPropagation()}>
           <div className="section-head"><span className="section-title">插入图组</span><Button onClick={()=>setInsertMenu(false)}>关闭</Button></div>
           <div className="fl-ed-actions">
-            <Button onClick={()=>importLocal(true)}>本地 C_group</Button>
-            <Button onClick={()=>{setInsertMenu(false);pickLibraryGroups(true)}}>贴图库</Button>
+            <Button onClick={()=>importLocal(true)}>本地贴图组</Button>
+            {canLibrary && <Button onClick={()=>{setInsertMenu(false);pickLibraryGroups(true)}}>贴图库</Button>}
           </div>
           {insertJobs.length>0&&<div className="ed-insert-jobs"><span className="ctrl-label">已生成车标</span>
             {insertJobs.map(job=><Button key={job.id} onClick={()=>{setInsertMenu(false);void insertGroup({kind:'module_c',job:job.id})}}>
@@ -5135,8 +5767,7 @@ export function Editor() {
           >
             <span className="fl-ed-ref-float-title">参考悬浮窗</span>
             <label className="fl-ed-ref-float-alpha" data-tooltip="调整悬浮窗不透明度">
-              <input
-                type="range"
+              <Range
                 min={35}
                 max={100}
                 value={refFloatAlpha}
@@ -5208,7 +5839,7 @@ export function Editor() {
           else delete next[key]
           setBindings(next);persist('editor.keyBindings',next)
         }}/>}
-      {(publish || pending || (sessionDraft && page === '06')) && createPortal(
+      {page === '06' && (publish || pending || sessionDraft) && createPortal(
         <div className="fl-ed-scrim">
           <div
             ref={saveDialog}
@@ -5263,6 +5894,7 @@ export function Editor() {
                   <span className="section-title">导出与采用</span>
                   <Button onClick={() => setPublish(false)}>关闭</Button>
                 </div>
+                <span className="section-meta">采用会更新对应工程或成品，另存会新增图库副本，覆盖会替换原贴图。</span>
                 <label className="fl-ed-field">
                   容器名称
                   <input
@@ -5289,10 +5921,10 @@ export function Editor() {
                     可直接拖入 FH4 / FH5 原版 forza-painter.exe 导入；已自动居中并保留镜像、斜切与蒙版
                   </span>
                 )}
-                <span className="section-meta">交付 {deliveryCount} 层{deliveryCount !== count && `（文档共 ${count} 层）`} · {name.length}/11</span>
+                <span className="section-meta">导出 {deliveryCount} 层{deliveryCount !== count && `（文档共 ${count} 层）`} · {name.length}/11</span>
                 {(nameError || revisionError || layerError || !validName(name)) && (
                   <div className="fl-ed-note" role="alert">
-                    {nameError || revisionError || layerError || '名称须为 1–11 个 UTF-16 单元'}
+                    {nameError || revisionError || layerError || '名称须为 1–11 个字符'}
                   </div>
                 )}
                 {doc && (
@@ -5586,11 +6218,18 @@ export function Editor() {
                       type="button"
                       className="fl-ed-snap-clear"
                       onClick={() => {
-                        if (!window.confirm(`确定清空本文档的全部 ${snapshots.length} 份历史快照吗？`)) return
                         const targetId = doc.id
-                        void clearDocSnapshots(targetId).then((res) => {
-                          if (res.error) { notify('清空快照失败'); return }
-                          if (docRef.current?.id === targetId) setSnapshots(res.items)
+                        const total = snapshots.length
+                        setConfirmModal({
+                          title: '清空全部历史快照',
+                          message: `确定清空本文档的全部 ${total} 份历史快照吗？清空后将无法恢复这些节点。`,
+                          confirmLabel: '确认清空',
+                          onConfirm: () => {
+                            void clearDocSnapshots(targetId).then((res) => {
+                              if (res.error) { notify('清空快照失败'); return }
+                              if (docRef.current?.id === targetId) setSnapshots(res.items)
+                            })
+                          },
                         })
                       }}
                     >
@@ -5603,6 +6242,44 @@ export function Editor() {
             </div>
           )
         })(),
+        document.body,
+      )}
+      {confirmModal && page === '06' && createPortal(
+        <div
+          className="fl-hard-alert-backdrop"
+          style={{ zIndex: 10020 }}
+          onClick={() => setConfirmModal(null)}
+        >
+          <div
+            ref={confirmDialog}
+            className="fl-hard-alert-card"
+            role="alertdialog"
+            aria-modal="true"
+            aria-label={confirmModal.title}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <strong style={{ fontSize: 15 }}>{confirmModal.title}</strong>
+            <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-2)', lineHeight: 1.55 }}>
+              {confirmModal.message}
+            </p>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button type="button" className="btn-secondary" onClick={() => setConfirmModal(null)}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn-primary fl-btn-danger"
+                onClick={() => {
+                  const run = confirmModal.onConfirm
+                  setConfirmModal(null)
+                  run()
+                }}
+              >
+                {confirmModal.confirmLabel}
+              </button>
+            </div>
+          </div>
+        </div>,
         document.body,
       )}
     </div>

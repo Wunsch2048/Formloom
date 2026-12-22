@@ -32,11 +32,13 @@ export function apiErrorMessage(status: number, detail: unknown): string {
   if (status === 404) return '未找到所选文件或记录，请重新选择。'
   if (status === 409) return '当前状态无法完成操作，请刷新后再试。'
   if (status === 403) return '没有执行此操作的权限，请检查当前账号和目录设置。'
-  return '本机服务未能完成操作。请重试；若再次出现，请在设置中导出诊断包。'
+  return '本地引擎未能完成操作。请重试；若再次出现，请在设置中导出诊断包。'
 }
 
 export function markFailure(error?: Data) {
   const code = String(error?.code ?? '').toLowerCase()
+  if (code === 'engine_runtime_corrupted')
+    return '车标引擎运行组件缺失或已损坏（可能被杀毒软件拦截或解压不完整）。请检查拦截记录、重新解压覆盖，或在设置中导出诊断包。'
   if (code === 'engine_disconnected' || code === 'interrupted')
     return '生成引擎已中断。可重试此项；若再次中断，请在设置中导出诊断包。'
   if (code === 'no_structure_preserving_package')
@@ -44,12 +46,12 @@ export function markFailure(error?: Data) {
   if (code === 'visible_needle')
     return '图组仍有明显越界笔画。请尝试框选提标，分块生成后合并。'
   if (code === 'cpu_fit_failed')
-    return 'CPU 未能拟合有效的图层。请切换到自动生成，或分块生成后合并。'
+    return 'CPU 未能生成有效的图层。请切换到自动生成，或分块生成后合并。'
   if (['engine_execution_failed', 'module_c_dispatch_failed', 'native_quality_check_failed',
     'module_c_failed', 'generation_failed', 'quality_arbitration_failed'].includes(code))
-    return '生成引擎执行或校验异常。请重试，若仍失败请在设置中导出诊断包。'
+    return '生成引擎执行或检查异常。请重试，若仍失败请在设置中导出诊断包。'
   if (code === 'no_verified_package')
-    return '未获得可验证的图组。请切换生成方式重试，若仍失败请在设置中导出诊断包。'
+    return '未能生成合格的贴图组。请切换计算方式重试，若仍失败请在设置中导出诊断包。'
   if (/invalid.*(budget|capacity)|(budget|capacity).*invalid/.test(code))
     return '层数设置超出允许范围，请调整层数后再试。'
   if (/budget|capacity/.test(code))

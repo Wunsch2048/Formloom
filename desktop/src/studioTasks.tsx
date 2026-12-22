@@ -2,8 +2,7 @@ import { useEffect, useRef } from 'react'
 import { api, ApiError } from './api'
 import { useApp } from './store'
 import { applyBackingColor } from './backingColor'
-import { sideNames } from './Scene'
-import type { Data, DeliveryItem, JobRef, Side } from './types'
+import { sideNames, type Data, type DeliveryItem, type JobRef, type Side } from './types'
 
 const finishing = new Set<string>()
 
@@ -109,7 +108,7 @@ export function StudioTasks() {
               result.layers,
           )
           if (!Number.isInteger(layers) || layers < 3)
-            throw Error('正式交付缺少可编辑组实测层数')
+            throw Error('导出成品缺少有效的图层数')
           current.current.addItem({
             id: pid + '-' + side,
             kind: 'face',
@@ -127,7 +126,7 @@ export function StudioTasks() {
             id: r.id,
             deliveryState: 'ready',
           })
-        current.current.notify(sideNames[side] + '已通过回读并加入导出')
+        current.current.notify(sideNames[side] + '成品检查通过，已加入导出')
       })()
         .catch(async (e) => {
           if (
@@ -146,7 +145,7 @@ export function StudioTasks() {
               deliveryIssue: String(e),
             })
           current.current.notify(
-            '成品保留，交付待复核 · ' + (e.message || String(e)),
+            '成品已保留，建议检查预览 · ' + (e.message || String(e)),
           )
         })
         .finally(() => finishing.delete(key))

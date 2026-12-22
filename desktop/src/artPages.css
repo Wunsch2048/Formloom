@@ -100,7 +100,7 @@
 }
 .fl-palette-row small {
   text-align: right;
-  font-size: 10px;
+  font-size: 11px;
 }
 .art-slot,
 .fl-vinyl-grid > button.art-slot {
@@ -343,35 +343,17 @@
   gap: 4px;
 }
 .fl-mark-route-tag {
-  padding: 1px 6px;
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
   border-radius: 999px;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
+  line-height: 1;
   letter-spacing: 0.04em;
   background: color-mix(in srgb, var(--nothing-red) 16%, transparent);
   color: var(--nothing-red);
-}
-.studio-replay-dots.is-scanning i {
-  transition: background-color 110ms ease-out, opacity 110ms ease-out, transform 110ms ease-out, box-shadow 110ms ease-out;
-}
-.studio-replay-dots.is-scanning > span[data-scan='head'] i {
-  background: var(--nothing-red);
-  opacity: 1;
-  transform: scale(1.24);
-  box-shadow: 0 0 6px color-mix(in srgb, var(--nothing-red) 60%, transparent);
-}
-.studio-replay-dots.is-scanning > span[data-scan='t1'] i {
-  background: var(--dot-active);
-  opacity: 0.92;
-  transform: scale(1.08);
-}
-.studio-replay-dots.is-scanning > span[data-scan='t2'] i {
-  background: var(--dot-active);
-  opacity: 0.6;
-}
-.studio-replay-dots.is-scanning > span[data-scan='t3'] i {
-  background: var(--dot-active);
-  opacity: 0.34;
 }
 .fl-pack .pack-list {
   overflow: auto;
@@ -1161,9 +1143,9 @@
   border-color: var(--nothing-red);
 }
 .fl-btn-danger {
-  background: var(--nothing-red) !important;
-  color: #fff !important;
-  border-color: var(--nothing-red) !important;
+  background: #dc2626 !important;
+  color: #ffffff !important;
+  border-color: #dc2626 !important;
 }
 .is-disabled-hint {
   opacity: 0.46;

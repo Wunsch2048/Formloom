@@ -370,12 +370,12 @@ const reservedEditorKeys=new Set([
 ])
 const shortcuts = [
   {title:'工具', rows:[...Object.values(tools).map(([name,key])=>[name,key]),
-    ['临时抓手（选择工具）','Space + 拖动'],['临时取色（选择工具）','Alt+单击'],['常用图元','1–9'],
-    ['等比落笔','Shift+拖动'],['中心落笔','Alt+拖动'],['替换图元','图元库右键 / Shift+点击']]},
+    ['临时抓手（选择工具）','Space + 拖动'],['临时取色（选择工具）','Alt+单击'],['常用形状','1–9'],
+    ['等比落笔','Shift+拖动'],['中心落笔','Alt+拖动'],['替换形状','形状库右键 / Shift+点击']]},
   {title:'编辑与复制', rows:[['保存工程 / 贴图',keys.save],['复制图层',keys.duplicate],['镜像复制',keys.mirror],
     ['拷贝到剪贴板',keys.copy],['粘贴',keys.paste],['拖出副本（选择工具）','Alt+拖动图层'],
     ['撤销',keys.undo],['重做',keys.redo,'Ctrl+Shift+Z'],['删除',keys.remove],['水平翻转',keys.flipH],['垂直翻转',keys.flipV],
-    ['移动 / 快移','方向键 / Shift+方向键'],
+    ['移动 / 快移 / 精调 0.2','方向键 / Shift+方向键 / Alt+方向键'],
     ['旋转 1° / 15°','Q / E','Shift+Q / Shift+E'],['滚轮旋转 1° / 15°','Alt+滚轮','Alt+Shift+滚轮'],
     ['按 15° 旋转','Shift+拖外角手柄'],['斜切','Ctrl+拖边侧手柄'],
     ['网格吸附（开启后）','先拖图层，再按 Shift']]},
@@ -713,7 +713,7 @@ export function PaletteSwatches({palettes,apply,replace,setReplace}:{
           onClick={()=>p.selection?setReplace?.(replace===hex?null:hex):apply(rgbHex(hex))}/>)}</div>
     </div>)}</div>
 }
-function HsvControls({value,apply,onPreview,disabled}:{value:RGB;apply:(value:RGB)=>void;onPreview?:(value:RGB|null)=>void;disabled:boolean}) {
+export function HsvControls({value,apply,onPreview,disabled}:{value:RGB;apply:(value:RGB)=>void;onPreview?:(value:RGB|null)=>void;disabled:boolean}) {
   const previewListener=useRef(onPreview)
   previewListener.current=onPreview
   useLayoutEffect(()=>()=>previewListener.current?.(null),[])

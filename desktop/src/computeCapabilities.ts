@@ -21,9 +21,9 @@ export function installedEngine(caps?: Data | null) {
       : legacyVk
         ? 'vulkan'
         : 'cuda'
-  const experimental = typeof engine?.experimental === 'boolean' ? engine.experimental : profile === 'vulkan'
-  const label = profile === 'vulkan' ? '通用引擎（Vulkan · 实验性）' : '标准引擎（CUDA · 推荐）'
-  const shortLabel = profile === 'vulkan' ? 'Vulkan 实验包' : 'CUDA 标准包'
+  const experimental = typeof engine?.experimental === 'boolean' ? engine.experimental : false
+  const label = profile === 'vulkan' ? '通用引擎（Vulkan）' : '标准引擎（CUDA · 推荐）'
+  const shortLabel = profile === 'vulkan' ? 'Vulkan 通用包' : 'CUDA 标准包'
   const activeBackend: 'cuda' | 'vulkan' | 'none' =
     engine?.backend === 'vulkan' || engine?.backend === 'cuda' || engine?.backend === 'none'
       ? engine.backend
@@ -49,10 +49,10 @@ export function portraitDevice(caps?: Data | null) {
         : mod03.backend === 'cuda'
           ? 'CUDA'
           : '显卡'
-    const experimental = ready && backend === 'Vulkan'
+    const experimental = false
     const badge = ready
       ? backend === 'Vulkan'
-        ? 'Vulkan 实验'
+        ? 'Vulkan'
         : backend === 'CUDA'
           ? 'CUDA'
           : '已就绪'
@@ -76,10 +76,10 @@ export function portraitDevice(caps?: Data | null) {
       : gpu?.backend === 'cuda' || active?.compute
         ? 'CUDA'
         : '显卡'
-  const experimental = ready && backend === 'Vulkan'
+  const experimental = false
   const badge = ready
     ? backend === 'Vulkan'
-      ? 'Vulkan 实验'
+      ? 'Vulkan'
       : backend === 'CUDA'
         ? 'CUDA'
         : '已就绪'
@@ -125,7 +125,7 @@ export function markRoutes(caps?: Data | null) {
   }))
   const badge = gpuAvailable
     ? vk
-      ? 'Vulkan 实验'
+      ? 'Vulkan'
       : 'CUDA'
     : imageWorkerAvailable
       ? '车标自动使用 CPU'
@@ -134,13 +134,13 @@ export function markRoutes(caps?: Data | null) {
     mod04?.device_name ||
     (gpuAvailable ? matchDefaultDevice(mark?.gpu_platform)?.name || null : null)
   const help = !imageWorkerAvailable
-    ? mod04?.message || '车标图片工作器不可用。'
+    ? mod04?.message || '车标图片生成组件不可用。'
     : options[2].disabled
       ? mod04?.message || label + ' 不可用，自动模式使用 CPU。'
-      : '自动按图形选择引擎。CPU 适合规整字形和图标，' + label + (vk ? '（实验性）' : '') + '适合较复杂的轮廓。'
+      : '自动按图形特征选择计算方式。CPU 适合规整字形和简单图标，' + label + ' 适合复杂图形。'
   function requireRoute(value: string) {
     if (!options.some((option) => option.value === value && !option.disabled)) {
-      throw Error('原执行方式不可用，请重新选择引擎路由后生成。')
+      throw Error('原计算方式不可用，请重新选择后再生成。')
     }
     return value
   }
@@ -153,7 +153,7 @@ export function markRoutes(caps?: Data | null) {
     gpuAvailable,
     imageWorkerAvailable,
     deviceName,
-    experimental: vk && gpuAvailable,
+    experimental: false,
     requireRoute,
   }
 }

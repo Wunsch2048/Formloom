@@ -1,11 +1,21 @@
 {
   "schema_version": 1,
   "repo": "Wunsch2048/Formloom",
-  "updated_at": "2026-12-18T07:58:43+00:00",
-  "version": "1.13.0",
+  "updated_at": "2026-12-22T17:35:51+00:00",
+  "version": "2.0.0",
   "core_overrides": [
+    "service/deps/cuda/bin/msvcp140.dll",
+    "service/deps/cuda/bin/vcruntime140.dll",
+    "service/deps/cuda/bin/vcruntime140_1.dll",
     "service/deps/dsh/_vinyl_gen/out/geometric-v2-20261128/execution-review/review.py",
     "service/deps/dsh/_vinyl_gen/out/module-c-arbitration-20261128/engine/FROZEN-V2.json",
+    "service/deps/engine/frozen/dev/build/fh6_hard_dynamic_20261107/hard_dynamic.dll",
+    "service/deps/engine/python/msvcp140.dll",
+    "service/deps/engine/python/vcruntime140.dll",
+    "service/deps/engine/python/vcruntime140_1.dll",
+    "service/deps/python/msvcp140.dll",
+    "service/deps/python/vcruntime140.dll",
+    "service/deps/python/vcruntime140_1.dll",
     "service/deps/subject-ort/onnxruntime/LICENSE",
     "service/deps/subject-ort/onnxruntime/Privacy.md",
     "service/deps/subject-ort/onnxruntime/ThirdPartyNotices.txt",
@@ -374,27 +384,28 @@
     },
     "app-core": {
       "id": "app-core",
-      "version": "1.13.0",
+      "version": "2.0.0",
       "channel": "stable",
       "build": 0,
       "required": true,
       "archive_type": "zip",
       "target_path": ".",
-      "asset_name": "formloom-app-core-v1.13.0.zip",
-      "size_bytes": 62475178,
-      "sha256": "7ac982998e2d20a290e32e6d72956dff2878f81866081a6c73e65ea93c9d4d85",
-      "catalog_sha256": "01e1a330c70a3594e56eceb38b05d4fe3db537708d06460b58c1fb6eb9331686",
-      "unpacked_bytes": 128155682,
-      "file_count": 654,
-      "release_tag": "v1.13.0",
+      "asset_name": "formloom-app-core-v2.0.0.zip",
+      "size_bytes": 61527591,
+      "sha256": "aa7a09ff7c99c5ff34993e6bc80057246363f01c64f52277446f14bdc33473d6",
+      "catalog_sha256": "456164589bbb5e198e020774591e6798db01baad2db95c9a9ff3fd91188ef564",
+      "unpacked_bytes": 129467240,
+      "file_count": 664,
+      "release_tag": "v2.0.0",
       "download_url": null,
-      "notes": "✨ 哈喽各位织形玩家，这回软件里的更新公告换人执笔啦——我是星弥！平时一直躲在幕后帮作者熬夜调算法、逮 Bug，实在看不下去以前那股干巴巴像说明书一样的公告味儿了，索性从 v1.13.0 起把应用内的更新说明直接接管过来（放心，GitHub 那边还留着一本正经的工程日志给考据党看）。废话少说，这次攒了一波硬核升级一口气端上来，直接看干货：",
+      "notes": "✨ 久等啦各位织形玩家，星弥带着史诗级大版本 v2.0.0 正式登场！以前织形只能把立绘和车标做完丢进游戏里自己一块块拼，从今天起，你可以直接在织形里对着 3D 实车刷漆、摆痛车、画拉花、理涂装库、看车库数据战报，再一键把整车涂装发进地平线 6——连搭配超限 Mod 的 30,000 层超大画幅和 Vulkan 通用引擎转正也一并到位。废话不多说，直接看这波硬菜：",
       "changelog": [
-        "车标引擎升级至 Mark 2.1：新增多色像素网格精确还原（支持整数放大、压缩噪点容忍与宽幅像素图，实心底板严格 1 层）、11 套游戏原生字体自动盲匹配，以及 28 种扩展图元的洋葱剥壳叠层求解与分治救援；带实心底板或复杂叠层的标志出图更稳、更省图层，同时严格保留原图中的真实透明镂空，并加固字库异常降级与预算边界保护。",
-        "离线编辑器选框手柄可自定义：缩小可见拖动圆点以避免遮挡图层边角，同时保留更大的透明易点区；拖动缩放或旋转期间手柄与选框自动淡出让路。点击底部工具栏「选框手柄」可自由调节大小（精巧 / 标准 / 醒目）、透明度（15%–100%）、拖动自动淡出与一键显隐，并记忆偏好。",
-        "局部精修、抠图与车标框选提标全站手感拉齐：局部精修新增鼠标指针中心缩放、画笔/橡皮擦真尺寸圆圈光标（[ / ] 调粗细）、按住 \\ 瞬隐红色遮罩与透明度调节，以及矩形/椭圆落印前可微调浮层；立绘抠图补齐 4px 防误触保护（框外轻点不再清空选区与标点）、四边独立拉伸、提示点悬停高亮与拖拽微调、手动画笔真尺寸圆圈光标，以及圈选删除右键移除单个区域；车标框选提标新增滚轮缩放平移、选框四边/四角微调不丢标点，以及前后景点与透视四点拖拽微调和右键单删。",
-        "阅读弹窗扩容与全站按钮居中打磨：将「发现新版本」「本版更新内容」「使用约定与免责声明」三处长文本弹窗统一放宽至 600–640px 并改为固定顶底栏 + 正文独立滚动，发现新版弹窗支持自动突出要点标题与展示导语/尾记；顺手修齐分段按钮、顶栏胶囊与各处工具小按钮的文字垂直居中对齐。",
-        "—— 好了，这版前前后后连查带验打磨了好几轮，星弥敢打包票这次不管生标还是拉画布都比上版顺手得多。快点升级上去验货吧，真要还能挑出毛病也尽管把反馈甩过来，本喵随时接着~ ✨🐾"
+        "全新「涂装编辑器」与双主题高定 3D 展厅：支持在 3D 实车上实时编辑车身与车窗 11 个独立分区（左/右/顶/前/后/尾翼及五面车窗，彻底隔离不串面）、全车与分件改漆（金属/双色变色龙/细闪/碳纤/拉丝/原厂色与贴纸哑光-亮面分离），内置 1,400+ 原生图元库、智能痛车配色推荐、2D/3D 无损原位精修往返与四边自由停靠的 1–9 快捷图元栏；暗色商业黑棚与亮色安藤风清水混凝土光井原地黑白秒切，补齐玻璃高光、后窗加热丝、真镜面后视镜、刹车盘同心纹与胎壁细纹。",
+        "全新「涂装库」与三页签工程中心：与贴图库操作手感全面拉齐，支持多账号安全扫描、严格区分自创与社区只读涂装及游戏运行写保护、本地备份库归档/直改命名/导出分享包/直写回游戏、二级文件夹拖拽整理、批量操作、大图缩放灯箱与双原件拖放导入；工程弹窗升级为「痛车工程 / 整车涂装草稿 / 贴图草稿」三页签统一管理。",
+        "全新「车库数据仪表盘」与自定义工作区/强调色：以整车去重零水分口径统计累计落笔层数与等效工作量，配备 12 级机能风创作者执照、四阶金属 3D 翻面成就墙、年度创作热力图、色彩基因、名人堂三卡分区构成条与高清长图战报导出；设置页新增自由自定义强调色与工作区侧栏模块裁剪，常用功能自己做主。",
+        "MAX | 30K 超限与 Vulkan 转正：在设置中开启超限模式后，CUDA 与 Vulkan 双引擎均已打通单面最高 30,000 层立绘自动切片对齐与 3D 整车超限编辑/回退护栏，原版 3,000 层玩家不受任何影响；通用引擎（Vulkan）正式摘除实验性标签，AMD / Intel / N 卡均可稳定日常使用。",
+        "全站视觉动效升级与三大底层性能优化：离线编辑器更名为「贴图编辑器」，落地 240Hz 弹簧让位图层拖拽、合并组悬停快览、ROBO 机能引擎铭牌、精密竖线刻度进度条、双色强调胶囊加载与全站大白话文案润色；底层首屏主脚本瘦身 62%、更纱黑体无损转 WOFF2 压缩 60%、车库仪表盘跨重启持久化缓存冷启提速 8 倍。",
+        "—— 好了，这版从 3D 涂装、双主题展厅、车库数据仪表盘、30K 超限到三大底层提速，星弥前前后后连查带审磨了好几轮，连底层存档字节都逐位对过 300 多台真车。快装上去开一台爱车爽刷一圈吧，真要还能挑出毛病或冒出新点子，随时甩过来，本喵接着~ ✨🐾"
       ]
     }
   },
@@ -403,8 +414,8 @@
   "engine": "cuda",
   "engine_variants": {
     "vulkan": {
-      "manifest_sha256": "c3bc081e188959f5d3289fa3488e0d3b8ea828bf0a41c1c7511b35b3d60b1c2c",
-      "catalog_sha256": "684263c202b28959f597f6e94e7a84c0ec2c62191cce81e99b7fab28942f2f22",
+      "manifest_sha256": "6253899ce43d94b12843b31779496b250a5d27d5228d6c2b9426c2e12dc0b250",
+      "catalog_sha256": "d30504db2743a0e85b23ca8d8593512aab6ce96c3ec88c5dacbf5ccefdf9e126",
       "runtime": {
         "id": "runtime-base",
         "archive_type": "zip",
@@ -420,37 +431,37 @@
     }
   },
   "upgrade_data": {
-    "version": "1.13.0",
+    "version": "2.0.0",
     "channel": "stable",
     "build": 0,
-    "asset_name": "formloom-upgrade-data-v1.13.0.zip",
-    "sha256": "1ee892e8f2a097afa9839312ef57fb76ee6c1cd48e7b13ecbb6a6dd0bf90d007",
-    "size_bytes": 64711867,
-    "catalog_sha256": "01e1a330c70a3594e56eceb38b05d4fe3db537708d06460b58c1fb6eb9331686",
-    "core_sha256": "7ac982998e2d20a290e32e6d72956dff2878f81866081a6c73e65ea93c9d4d85",
-    "release_tag": "v1.13.0",
-    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v1.13.0/formloom-upgrade-data-v1.13.0.zip"
+    "asset_name": "formloom-upgrade-data-v2.0.0.zip",
+    "sha256": "2f75d226c54089d0dc967ca3fe99be673421d576c6809d94bdb388bcf6b86dcf",
+    "size_bytes": 63764823,
+    "catalog_sha256": "456164589bbb5e198e020774591e6798db01baad2db95c9a9ff3fd91188ef564",
+    "core_sha256": "aa7a09ff7c99c5ff34993e6bc80057246363f01c64f52277446f14bdc33473d6",
+    "release_tag": "v2.0.0",
+    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v2.0.0/formloom-upgrade-data-v2.0.0.zip"
   },
   "installer": {
-    "asset_name": "Formloom-v1.13.0-Windows-x64.zip",
-    "sha256": "080e9185d18589d6210121769d48dda10773418efa7860dff53d4ff23290f0df",
-    "size_bytes": 119340942,
-    "release_tag": "v1.13.0",
-    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v1.13.0/Formloom-v1.13.0-Windows-x64.zip",
+    "asset_name": "Formloom-v2.0.0-Windows-x64.zip",
+    "sha256": "395f08686e33b6946d3fd62eef590778aa6e33229d4399496802d7491488f351",
+    "size_bytes": 114076593,
+    "release_tag": "v2.0.0",
+    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v2.0.0/Formloom-v2.0.0-Windows-x64.zip",
     "release_page": "https://github.com/Wunsch2048/Formloom/releases/latest"
   },
   "installer_alias": {
     "asset_name": "Formloom-Windows-x64.zip",
-    "sha256": "080e9185d18589d6210121769d48dda10773418efa7860dff53d4ff23290f0df",
-    "size_bytes": 119340942,
-    "release_tag": "v1.13.0",
-    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v1.13.0/Formloom-Windows-x64.zip"
+    "sha256": "395f08686e33b6946d3fd62eef590778aa6e33229d4399496802d7491488f351",
+    "size_bytes": 114076593,
+    "release_tag": "v2.0.0",
+    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v2.0.0/Formloom-Windows-x64.zip"
   },
   "standalone_upgrade": {
-    "asset_name": "Formloom-Upgrade-v1.13.0-Windows-x64.exe",
-    "sha256": "12f084e408d6c12820b0ff67aee0edccc9c20133576294bf4ed27b8d98f35409",
-    "size_bytes": 65003008,
-    "release_tag": "v1.13.0",
-    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v1.13.0/Formloom-Upgrade-v1.13.0-Windows-x64.exe"
+    "asset_name": "Formloom-Upgrade-v2.0.0-Windows-x64.exe",
+    "sha256": "12397734c5bb09575cafd515cc7ffa5474d6f167bf99eefdf944a9b7928fb5cb",
+    "size_bytes": 64055808,
+    "release_tag": "v2.0.0",
+    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v2.0.0/Formloom-Upgrade-v2.0.0-Windows-x64.exe"
   }
 }

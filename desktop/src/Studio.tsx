@@ -1,5 +1,5 @@
 import { Choice, Info, Range, SelectMenu, SliderReset } from './controls'
-import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type WheelEvent as ReactWheelEvent } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { api, blobUrl, bytes } from './api'
 import { prepareArtwork, useImageDrop } from './imageDrop'
@@ -15,12 +15,14 @@ import { ResourceImage, useImage } from './sceneAssets'
 import { useArtImage } from './artTools'
 import { EffectsPanel, useFaceEffects } from './Artwork'
 import { faceLimit, initialFaceBudget, recommendedFaceBudget } from './faceBudget'
-import { portraitDevice } from './computeCapabilities'
+import { installedEngine, portraitDevice } from './computeCapabilities'
 import { clearFaceEffects, flushFaceEffects } from './effectQueue'
 import { useReplay } from './useReplay'
 import { PortraitPatch } from './PortraitPatch'
 import { refreshSplitDelivery, splitDeliveryState } from './studioTasks'
 import { fitArtworkWidth, placementFrame } from './studioPlacement'
+import { RoboMaxMark, RoboText } from './RoboMaxBadge'
+import { TICK_GAUGE_COUNT, TickProgressBar } from './TickProgressBar'
 import './studio.css'
 export { Garage } from './Garage'
 export { StudioTasks } from './studioTasks'
@@ -258,11 +260,6 @@ function useLivePreview(jobId?: string, enabled?: boolean) {
   return state
 }
 const opts = (v: string[][]) => v.map(([value, label]) => ({ value, label }))
-const replayDots = [
-  1, 1, 2, 2, 3, 2, 3, 4, 3, 2, 3, 4, 5, 4, 3, 2,
-  3, 4, 3, 2, 3, 4, 5, 4, 5, 4, 3, 2, 3, 4, 3, 2,
-  3, 4, 5, 4, 3, 2, 3, 4, 3, 2, 3, 2, 2, 2, 1, 1,
-]
 const paintPresets = [800, 1000, 1500, 2000, 2500]
 const paintHistoryKey = 'paint-budget-history'
 const paintHistoryLimit = 7
@@ -402,7 +399,7 @@ function Slot({
   safe: number
   onClick: () => void
 }) {
-  const available = Math.min(safe, faceLimit(side)),
+  const available = safe > 3000 && faceLimit(side) === 3000 ? safe : Math.min(safe, faceLimit(side)),
     used =
       (face.accepted?.editor_artifact?.layers ??
         ((face.accepted?.layers || splitLayers || 0) + (face.backing?.layers || 0))) +
@@ -528,7 +525,7 @@ function RunMetrics({
           <div className="dot-num v" data-readback={percent == null ? undefined : readbackStage} data-pixel-match={percent}>
             {percent == null ? '—' : <CountUp value={percent} decimals={1} suffix="%" />}
           </div>
-          <div className="k fl-help-label">拟合度 <Info text="与原图对齐后，比较成品的颜色和透明度。"/></div>
+          <div className="k fl-help-label">还原度 <Info text="与原图对齐后，比较成品的颜色和透明度。"/></div>
         </div>
         <div className="metric-cell">
           <div className="dot-num v">{liveEta || duration}</div>
@@ -629,6 +626,9 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
   const preGenCheckingRef = useRef(false)
   useModalFocus(preGenAlertRef, app.page === '03' && !!preGenAlert, () => setPreGenAlert(null))
   useEffect(() => {
+    setPreGenAlert(null)
+  }, [project?.id, side])
+  useEffect(() => {
     setShellFailure('')
     setPreferManual(false)
   }, [project?.id, project?.vehicle?.ordinal, side, appearance])
@@ -696,8 +696,13 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
   const pre = preflight?.key === preflightKey ? preflight.face : {}
   const mode = 'quality',
     { ready: gpuReady, warning: gpuWarning } = portraitDevice(caps),
-    hardware = Number(caps?.modes?.[mode]?.max_capacity || 0),
-    limit = Math.min(settings.safeLimit, faceLimit(side)),
+    ultraActive = Boolean(settings.ultraLayers && caps?.ultra_layers?.supported),
+    ultraCap = ultraActive ? Math.min(30000, Number(caps?.ultra_layers?.max_capacity || 30000)) : 0,
+    effectiveSafeLimit = ultraActive ? 3000 : settings.safeLimit,
+    ultraMax = ultraActive && faceLimit(side) === 3000 ? ultraCap : 0,
+    ultra = ultraMax > 3000,
+    hardware = ultra ? ultraMax : Number(caps?.modes?.[mode]?.max_capacity) || 0,
+    limit = ultra ? ultraMax : Math.min(effectiveSafeLimit, faceLimit(side)),
     backing = face.backing?.layers || 0
   const max = Math.max(
       0,
@@ -810,14 +815,16 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
   const latestWantsCropPending = useRef(wantsCropPending)
   latestWantsCropPending.current = wantsCropPending
   const bodySection = activeSplit?.body_section || 'Right'
-  const topMax = Math.min(activeSplit?.top_limit ?? 0, hardware, settings.safeLimit, 3000)
+  const topMax = ultra
+    ? Math.min(activeSplit?.ultra_top_limit ?? activeSplit?.top_limit ?? 0, hardware)
+    : Math.min(activeSplit?.top_limit ?? 0, hardware, effectiveSafeLimit, 3000)
   const topCan = !!activeSplit?.top_available && topMax >= 3
   const crossAvailable = !!activeSplit?.glass_available || topCan
   const crop = canSplit && !!activeSplit?.available && !!o.crop,
     crossBody = crop && crossAvailable && !!o.glass,
     glass = crossBody && !!activeSplit?.glass_available,
     adjacentTop = crossBody && topCan,
-    glassMax = Math.min(1000, hardware, settings.safeLimit),
+    glassMax = Math.min(1000, hardware, effectiveSafeLimit),
     glassDefault = clamp(400, 3, Math.max(3, glassMax)),
     glassBudget = clamp(Number(o.glassBudget ?? glassDefault), 3, Math.max(3, glassMax)),
     topDefault = clamp(1000, 3, Math.max(3, topMax)),
@@ -881,6 +888,10 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
       setBudget(budgetValue.current)
       setPlace({ ...basePlacement, ...face.placement })
       setDirty(false)
+    } else if (max >= min && budgetValue.current > max) {
+      setBudgetText(null)
+      budgetValue.current = max
+      setBudget(max)
     }
   }, [identity, face.asset_id, face.budget, face.placement, max, min, dirty])
   useEffect(() => {
@@ -964,6 +975,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     const response = await mutateProject(faceUrl, {
       asset_id: face.asset_id || null,
       placement: p,
+      allow_ultra_layers: ultra,
       budget: requestedBudget,
       occupied_layers: face.occupied_layers || 0,
     })
@@ -1006,6 +1018,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     clearFaceEffects(targetIdentity)
     await mutateProject(faceUrl, {
       asset_id: assetId,
+      allow_ultra_layers: ultra,
       budget: clamp(wasDirty ? startBudget : initialFaceBudget(side, target, importMax), importMin, importMax),
       placement,
       occupied_layers: target.occupied_layers || 0,
@@ -1027,13 +1040,14 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     if (window.__FORMLOOM_ARTWORK_DIRTY__) throw Error('请先回到「抠图配色」应用或清空修改，再移除立绘。')
     const targetIdentity = identity
     const marks = (face.marks || []).reduce((sum: number, mark: Data) => sum + Number(mark.layers || 0), 0)
-    const physicalMax = Math.max(3, faceLimit(side) - (face.occupied_layers || 0) - marks)
+    const physicalMax = Math.max(3, (ultra ? ultraMax : faceLimit(side)) - (face.occupied_layers || 0) - marks)
     const rawBudget = dirty ? budgetValue.current : (face.budget ?? budgetValue.current)
     const preservedBudget = clamp(Math.round(Number(rawBudget) || recommendedFaceBudget(side)), 3, physicalMax)
     clearFaceEffects(targetIdentity)
     const faceUrl = '/projects/' + project.id + '/faces/' + side
     await mutateProject(faceUrl, {
       asset_id: null,
+      allow_ultra_layers: ultra,
       budget: preservedBudget,
       placement: basePlacement,
       occupied_layers: face.occupied_layers || 0,
@@ -1050,11 +1064,15 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     if (glass) budgets[activeSplit.glass_section] = { capacity: glassBudget, mode }
     if (adjacentTop) budgets.Top = { capacity: topBudget, mode }
     return api('/projects/' + doc.id + '/vehicle-split', {
-      revision: doc.revision, face: side, cross_window: crossBody, budgets,
+      revision: doc.revision, face: side, cross_window: crossBody, budgets, allow_ultra_layers: ultra,
       ...(retryOf && { retry_of: retryOf }),
     })
   }
   async function sendSplitReference() {
+    if (!pageAvailable('06', settings)) {
+      notify('当前工作区模式未开启「贴图编辑器」，请在「设置」中开启后再送往编辑器')
+      return
+    }
     if (!project?.id || !face.asset_id || !crop) return
     const targetIdentity = identity
     const targetScope = referenceScope
@@ -1108,6 +1126,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
       notify('正在核对车壳投影，请稍候片刻再开始生成')
       return
     }
+    const targetIdentity = identity
     preGenCheckingRef.current = true
     try {
       const artworkKey = `${face.asset_id || ''}:${face.artwork_revision || ''}`
@@ -1120,6 +1139,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
       } catch {
         gameRunning = false
       }
+      if (expected.current !== targetIdentity) return
       const unmatted = Boolean(imgCheck?.unmatted)
       const lowRes = Boolean(imgCheck?.lowRes)
       if (gameRunning || unmatted || lowRes) {
@@ -1178,6 +1198,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
       const rows = await app.submitStudioSplit(sections.map(s => ({
         request: {
           ...plan.generation_requests[s],
+          allow_ultra_layers: ultra,
           request_id: 'desktop-split/' + plan.id + '/' + s,
           split_project: doc.id,
           record: true,
@@ -1194,6 +1215,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
       setSection(sections.includes(bodySection) ? bodySection : sections[0])
     } else {
       const row = await mutateProject(faceUrl + '/jobs', {
+        allow_ultra_layers: ultra,
         mode,
         record: true,
         request_id: crypto.randomUUID(),
@@ -1297,16 +1319,19 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     (event) => Number(event.stage_progress?.total) > 0,
   )?.stage_progress as { completed?: number; total?: number } | undefined
   const replayPosition = runningJob && livePreview.meta?.total_steps
-    ? Math.max(1, Math.min(replayDots.length, Math.ceil((livePreview.meta.step / livePreview.meta.total_steps) * replayDots.length)))
+    ? Math.max(1, Math.min(TICK_GAUGE_COUNT, Math.ceil((livePreview.meta.step / livePreview.meta.total_steps) * TICK_GAUGE_COUNT)))
     : runningJob && roundProgress?.total
-      ? Math.max(1, Math.min(replayDots.length, Math.ceil((Number(roundProgress.completed || 0) / roundProgress.total) * replayDots.length)))
+      ? Math.max(1, Math.min(TICK_GAUGE_COUNT, Math.ceil((Number(roundProgress.completed || 0) / roundProgress.total) * TICK_GAUGE_COUNT)))
       : replay.isLayerBuildup && replay.totalLayers
-        ? Math.min(
-            replayDots.length,
-            Math.round(((replay.currentLayers ?? replay.totalLayers) / replay.totalLayers) * replayDots.length),
+        ? Math.max(
+            replay.frames > 0 ? 1 : 0,
+            Math.min(
+              TICK_GAUGE_COUNT,
+              Math.round(((replay.currentLayers ?? replay.totalLayers) / replay.totalLayers) * TICK_GAUGE_COUNT),
+            ),
           )
         : replay.frames
-          ? Math.ceil((Math.max(0, replay.index) + 1) / replay.frames * replayDots.length) : 0
+          ? Math.ceil((Math.max(0, replay.index) + 1) / replay.frames * TICK_GAUGE_COUNT) : 0
   const manualPreview = useArtImage(manualMode ? placementPreview : undefined, placementPreview, undefined, !!face.asset_id)
   const placementAsset = face.asset_id ? faceUrl + '/placement-preview?layer=source&revision=' + project?.revision : undefined
   const placementSource = face.asset_id && (imagePath(face.artwork_revision) || placementAsset)
@@ -1412,24 +1437,33 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     }
     e.currentTarget.setPointerCapture(e.pointerId)
   }
-  const onResultWheel = (event: ReactWheelEvent<HTMLDivElement>) => {
-    event.preventDefault()
+  const resultZoomRef = useRef(zoom)
+  resultZoomRef.current = zoom
+  const showResultStage = view !== '3d' && Boolean(displayFrameImg)
+  useEffect(() => {
+    if (!showResultStage) return
     const stage = resultStageRef.current
-    const factor = event.deltaY < 0 ? 1.15 : 1 / 1.15
-    const nextZoom = clamp(Number((zoom * factor).toFixed(3)), 0.5, 6)
-    if (nextZoom === zoom) return
-    if (stage) {
+    if (!stage) return
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault()
+      const currentZoom = resultZoomRef.current
+      const factor = event.deltaY < 0 ? 1.15 : 1 / 1.15
+      const nextZoom = clamp(Number((currentZoom * factor).toFixed(3)), 0.5, 6)
+      if (nextZoom === currentZoom) return
       const rect = stage.getBoundingClientRect()
       const cx = event.clientX - (rect.left + rect.width / 2)
       const cy = event.clientY - (rect.top + rect.height / 2)
-      const ratio = nextZoom / zoom
+      const ratio = nextZoom / currentZoom
       setResultPan(([px, py]) => [
         cx - (cx - px) * ratio,
         cy - (cy - py) * ratio,
       ])
+      resultZoomRef.current = nextZoom
+      setZoom(nextZoom)
     }
-    setZoom(nextZoom)
-  }
+    stage.addEventListener('wheel', onWheel, { passive: false })
+    return () => stage.removeEventListener('wheel', onWheel)
+  }, [showResultStage])
   const onResultPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0 && event.button !== 1 && event.button !== 2) return
     if (wipePointer.current !== null) return
@@ -1656,7 +1690,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
               face={project?.faces?.[s] || {}}
               splitLayers={splitLayersFor(s)}
               active={side === s}
-              safe={settings.safeLimit}
+              safe={ultraCap > 3000 && faceLimit(s) === 3000 ? ultraCap : Math.min(effectiveSafeLimit, faceLimit(s))}
               onClick={() => setSide(s)}
             />
           ))}
@@ -1982,7 +2016,6 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                 <div
                   ref={resultStageRef}
                   className={'studio-result is-pannable' + (resultPanning ? ' is-panning' : '')}
-                  onWheel={onResultWheel}
                   onPointerDown={onResultPointerDown}
                   onPointerMove={onResultPointerMove}
                   onPointerUp={onResultPointerUp}
@@ -2129,7 +2162,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
         </div>
         <div className="stage-dock">
           {runningJob ? (
-            <span className="studio-live-indicator" data-tooltip="正在实时求解" aria-hidden="true">
+            <span className="studio-live-indicator" data-tooltip="正在实时生成" aria-hidden="true">
               <i />
             </span>
           ) : (
@@ -2147,7 +2180,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
               }
             >
               <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor" aria-hidden="true">
-                <path d={replay.playing ? 'M7 5h4v14H7zm6 0h4v14h-4z' : 'M8 5v14l11-7z'} />
+                <path d={replay.playing ? 'M7 5.5h3.8v13H7zm6.2 0H17v13h-3.8z' : 'M8.8 5.2v13.6L19.4 12z'} />
               </svg>
             </button>
           )}
@@ -2156,8 +2189,8 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
               <span className="studio-replay-label">
                 {runningJob
                   ? (livePreview.meta?.stage?.startsWith('tail') || livePreview.meta?.stage?.startsWith('pack')
-                      ? 'Formloom 1.2 · 硬形定型精修'
-                      : 'Formloom 1.2 · 结构求解中')
+                      ? 'Formloom 1.2 · 边缘细节精修'
+                      : 'Formloom 1.2 · 构图生成中')
                   : replay.isLayerBuildup
                     ? (replay.playing ? '正在逐层绘制' : replay.atEnd ? '图层堆叠回放' : '图层堆叠透视')
                     : (jobId ? phase?.title || states[jobState] || '等待' : '等待生成')}
@@ -2176,37 +2209,47 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                   ? `${Math.min(100, Math.round(((livePreview.meta.step ?? 0) / Math.max(1, livePreview.meta.total_steps)) * 100))}%`
                   : runningJob && roundProgress?.total
                     ? (roundProgress.completed ?? 0) + ' / ' + roundProgress.total + ' 轮'
-                    : replay.isLayerBuildup && typeof replay.currentLayers === 'number' && typeof replay.totalLayers === 'number'
-                      ? `${replay.currentLayers} / ${replay.totalLayers} 层 · ${Math.round(replay.currentPct ?? 100)}%`
-                      : (replay.frames ? Math.max(0, replay.index) + 1 : 0) + ' / ' + replay.frames}
+                    : runningJob
+                      ? '准备生成…'
+                      : replay.isLayerBuildup && typeof replay.currentLayers === 'number' && typeof replay.totalLayers === 'number'
+                        ? `${replay.currentLayers} / ${replay.totalLayers} 层 · ${Math.round(replay.currentPct ?? 100)}%`
+                        : replay.frames
+                          ? (Math.max(0, replay.index) + 1) + ' / ' + replay.frames
+                          : '待命'}
               </span>
             </div>
-            <div className="studio-replay-dots">
-              {replayDots.map((height, index) => (
-                <span className={index === replayPosition - 1 ? 'head' : index < replayPosition ? 'filled' : ''}
-                  key={index} aria-hidden="true">
-                  {Array.from({length: height}, (_, row) => <i key={row} />)}
-                </span>
-              ))}
-              {!runningJob && (
-                <input
-                  type="range"
-                  aria-label={replay.isLayerBuildup ? '图层堆叠进度' : '回放进度'}
-                  min="0"
-                  max={Math.max(1, replay.frames - 1)}
-                  value={Math.max(0, replay.index)}
-                  disabled={replay.frames < 2}
-                  onChange={e => {
-                    if (view !== 'result') setView('result')
-                    replay.seek(e.target.valueAsNumber)
-                  }}
-                />
-              )}
-            </div>
+            <TickProgressBar
+              filledCount={replayPosition}
+              scanning={runningJob && replayPosition === 0}
+              live={runningJob}
+              ariaLabel="立绘生成进度"
+              ariaValueNow={
+                runningJob && livePreview.meta?.total_steps
+                  ? Math.min(100, Math.round(((livePreview.meta.step ?? 0) / Math.max(1, livePreview.meta.total_steps)) * 100))
+                  : runningJob && roundProgress?.total
+                    ? Math.min(100, Math.round(((roundProgress.completed ?? 0) / Math.max(1, roundProgress.total)) * 100))
+                    : undefined
+              }
+              scrub={
+                !runningJob
+                  ? {
+                      min: 0,
+                      max: Math.max(1, replay.frames - 1),
+                      value: Math.max(0, replay.index),
+                      disabled: replay.frames < 2,
+                      ariaLabel: replay.isLayerBuildup ? '图层堆叠进度' : '回放进度',
+                      onChange: (nextVal) => {
+                        if (view !== 'result') setView('result')
+                        replay.seek(nextVal)
+                      },
+                    }
+                  : undefined
+              }
+            />
           </div>
           <div className="dock-actions">
             {project?.id && jobId && <PortraitPatch key={patchContext} path={patchPath} revision={project.revision}
-              image={patchImage || nativeImg} aspect={workingAspect} safeLimit={settings.safeLimit}
+              image={patchImage || nativeImg} aspect={workingAspect} safeLimit={effectiveSafeLimit}
               baseJob={jobId} split={patchSplit} section={patchSection}
               onVersion={(version,layers) => setPatchResult({context:patchContext,version,layers})}
               onChanged={async () => {
@@ -2217,12 +2260,16 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                 }
               }}
               visible={completed && view !== '3d'} />}
-            {!settings.simpleMode && <button
+            {pageAvailable('06', settings) && <button
               className={'btn-secondary' + (!sourceEditor ? ' is-disabled-hint' : '')}
               aria-disabled={!sourceEditor}
               onClick={() => {
                 if (!sourceEditor) {
-                  notify('请先完成本面立绘生成，再进入离线编辑器精修')
+                  notify('请先完成本面立绘生成，再进入贴图编辑器精修')
+                  return
+                }
+                if ((deliveredLayers ?? 0) > 3000) {
+                  notify('请先导出对齐图组，再从贴图库逐组进入编辑。')
                   return
                 }
                 openEditor(sourceEditor)
@@ -2310,7 +2357,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                           : runningJob
                             ? <ShinyText>{jobState === 'queued' ? '排队中…' : '生成中…'}</ShinyText>
                             : splitRunning || waitingOtherSections ? '分区生成中…'
-                            : verifyingDelivery ? '正在核验…'
+                            : verifyingDelivery ? '正在检查…'
                             : completed || splitState.issue ? '重新生成' : '开始生成'}
                   </span>
                 </button>
@@ -2388,14 +2435,14 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                   {view === 'split' ? '返回成品' : '与原图对照'}
                 </button>
               )}
-              {exportReady && (
+              {exportReady && pageAvailable('05', settings) && (
                 <button
                   type="button"
                   className="btn-primary"
                   disabled={busy}
                   onClick={() => go('05')}
                 >
-                  去导出
+                  去导入游戏
                 </button>
               )}
               {reviewDelivery && splitState.ready && job && (
@@ -2429,7 +2476,48 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
           </div>
         ) : (
           <div className="tab-pane active studio-gen-controls">
-            {jobId && (runningJob || jobState === 'complete' || jobState === 'failed') && (() => {
+            {(() => {
+              const enginePkg = installedEngine(caps)
+              const backendCode = enginePkg.profile === 'vulkan' ? 'Vulkan H2' : 'CUDA'
+              const backendTip = enginePkg.deviceName
+                ? `${enginePkg.profile === 'vulkan' ? '通用引擎 · Vulkan H2' : '标准引擎 · CUDA'} · ${enginePkg.deviceName}`
+                : gpuReady
+                  ? `${backendCode} 已就绪`
+                  : gpuWarning
+              if (!(jobId && (runningJob || jobState === 'complete' || jobState === 'failed' || jobState === 'cancelled' || jobState === 'interrupted'))) {
+                return (
+                  <div
+                    className={`rb-thought-line is-standby${ultra ? ' is-ultra' : ''}`}
+                    role="status"
+                    data-tooltip={backendTip}
+                  >
+                    <div className="rb-thought-head">
+                      <span className="rb-thought-spark" aria-hidden="true">✦</span>
+                      <span className="rb-thought-prefix">
+                        <span className="rb-thought-robo">
+                          <RoboText
+                            text="FORMLOOM 1.2"
+                            height={ultra ? 7.5 : 8.5}
+                            tracking={ultra ? 22 : 28}
+                            accent={!ultra}
+                            label="Formloom 1.2"
+                          />
+                        </span>
+                      </span>
+                      {ultra && (
+                        <span className="rb-thought-badge">
+                          <span className="rb-thought-sep" aria-hidden="true" />
+                          <RoboMaxMark height={7.5} tracking={22} />
+                        </span>
+                      )}
+                      <span className={`rb-thought-standby-status${!gpuReady ? ' is-warn' : ''}`}>
+                        <span className="rb-thought-dot" aria-hidden="true" />
+                        <span>{gpuReady ? '已就绪' : '未就绪'}</span>
+                      </span>
+                    </div>
+                  </div>
+                )
+              }
               const stageStr = livePreview.meta?.stage || ''
               const inTail =
                 stageStr.startsWith('A_tail') ||
@@ -2438,7 +2526,11 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                 stageStr.startsWith('pack') ||
                 replay.sequence.some((e) => e.frame_id === 'hard0')
               const isDone = jobState === 'complete'
-              const isErr = jobState === 'failed' || jobState === 'cancelled' || job?.row.deliveryState === 'review'
+              const isErr =
+                jobState === 'failed' ||
+                jobState === 'cancelled' ||
+                jobState === 'interrupted' ||
+                job?.row.deliveryState === 'review'
               const stepStr = livePreview.meta?.total_steps
                 ? `${livePreview.meta.step}/${livePreview.meta.total_steps}`
                 : roundProgress?.total
@@ -2446,29 +2538,29 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                   : undefined
               const steps: { label: string; detail?: string; status: MicroStatus }[] = [
                 {
-                  label: '原图对齐工作画布',
-                  status: isDone || runningJob ? 'complete' : 'idle',
+                  label: '对齐原图与画布',
+                  status: isDone || runningJob || isErr ? 'complete' : 'idle',
                 },
                 {
-                  label: 'Formloom 1.2 结构求解',
+                  label: 'Formloom 1.2 构图生成',
                   detail: runningJob && !inTail ? stepStr : undefined,
                   status: isDone || inTail ? 'complete' : runningJob ? 'running' : isErr ? 'error' : 'idle',
                 },
                 {
-                  label: '硬形定型精修',
+                  label: '边缘细节精修',
                   detail: runningJob && inTail ? stepStr : undefined,
-                  status: isDone ? 'complete' : runningJob && inTail ? 'running' : 'idle',
+                  status: isDone ? 'complete' : runningJob && inTail ? 'running' : isErr && inTail ? 'error' : 'idle',
                 },
                 {
-                  label: '独立回读校验',
+                  label: '成品完整性检查',
                   detail: splitIssue ? splitIssue : reviewDelivery
-                    ? '待复核'
+                    ? '待确认'
                     : exportReady
-                      ? '导出图组已重新读取，校验通过'
+                      ? '成品检查通过，可导出'
                       : waitingOtherSections
                         ? '等待其余分区完成'
                         : verifyingDelivery
-                          ? '正在检查导出图组…'
+                          ? '正在检查成品…'
                           : undefined,
                   status: splitIssue || reviewDelivery
                     ? 'error'
@@ -2480,26 +2572,47 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                 },
               ]
               const etaText = formatLiveEta(livePreview.meta?.eta_sec)
-              const engineTag = 'Formloom 1.2'
+              const jobCap = Number(job?.row.capacity || 0)
+              const isUltraThought = ultra || jobCap > 3000 || (deliveredLayers ?? 0) > 3000
+              const ultraLayersRef = Math.max(jobCap, deliveredLayers ?? 0, ultra ? budget : 0)
+              const ultraGroups = ultraLayersRef > 3000 ? Math.ceil(ultraLayersRef / 3000) : 0
+              const statusText = runningJob
+                ? inTail ? '细节精修中' : '正在生成画面'
+                : isDone
+                  ? (splitIssue || (reviewDelivery
+                    ? '建议检查预览'
+                    : exportReady
+                      ? '生成并检查完成'
+                      : waitingOtherSections
+                        ? '当前分区已完成'
+                        : verifyingDelivery
+                          ? '正在检查成品'
+                          : '生成完成'))
+                  : (states[jobState] || '任务记录')
               return (
                 <ThoughtLine
-                  title={
-                    runningJob
-                      ? `${engineTag} · ${inTail ? '硬形定型精修中' : '正在结构求解'}`
-                      : isDone
-                        ? `${engineTag} · ${
-                            splitIssue || (reviewDelivery
-                              ? '交付待复核'
-                              : exportReady
-                                ? '已完成求解与核验'
-                                : waitingOtherSections
-                                  ? '当前分区已完成'
-                                  : verifyingDelivery
-                                    ? '正在检查导出图组'
-                                    : '已完成求解')
-                          }`
-                        : `${engineTag} · ${states[jobState] || '任务记录'}`
+                  className={isUltraThought ? 'is-ultra' : ''}
+                  prefix={
+                    <span className="rb-thought-robo">
+                      <RoboText
+                        text="FORMLOOM 1.2"
+                        height={isUltraThought ? 7.5 : 8.5}
+                        tracking={isUltraThought ? 22 : 28}
+                        accent={!isUltraThought}
+                        label="Formloom 1.2"
+                      />
+                    </span>
                   }
+                  badge={
+                    isUltraThought ? (
+                      <>
+                        <span className="rb-thought-sep" aria-hidden="true" />
+                        <RoboMaxMark height={7.5} tracking={22} />
+                      </>
+                    ) : undefined
+                  }
+                  title={`· ${statusText}`}
+                  duration={etaText || (isUltraThought && ultraGroups > 1 ? `${ultraGroups} 组对齐` : undefined)}
                   running={runningJob}
                   defaultOpen={runningJob}
                   steps={steps}
@@ -2517,11 +2630,11 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                     const occ = Number(face.occupied_layers || 0)
                     const used = markLayers + occ
                     const tip = used > 0
-                      ? `本面物理上限 ${faceLimit(side)} 层；${[markLayers > 0 ? `已挂载贴图 ${markLayers} 层` : '', occ > 0 ? `已有图层 ${occ} 层` : ''].filter(Boolean).join('、')}。移除多余贴图后即可恢复剩余预算。`
+                      ? `本面层数上限 ${ultra ? ultraMax : faceLimit(side)} 层；${[markLayers > 0 ? `已叠加贴图 ${markLayers} 层` : '', occ > 0 ? `已有图层 ${occ} 层` : ''].filter(Boolean).join('、')}。移除多余贴图后即可恢复剩余预算。`
                       : undefined
                     return (
                       <span className="section-meta dot-num" id="studio-budget-limit" data-tooltip={tip}>
-                        上限 {max} / {faceLimit(side)}{used > 0 ? `（已占 ${used} 层）` : ''}
+                        上限 {max} / {ultra ? ultraMax : faceLimit(side)}{used > 0 ? `（已占 ${used} 层）` : ''}
                       </span>
                     )
                   })()}
@@ -2530,7 +2643,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                   <input
                     id="studio-budget"
                     aria-describedby="studio-budget-limit"
-                    className="num-input"
+                    className={'num-input' + (ultra ? ' is-ultra-budget' : '')}
                     type="number"
                     min={min}
                     max={max}
@@ -2558,18 +2671,25 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                 aria-label={hasShell ? '车漆层数滑块' : '贴纸层数滑块'}
                 min={min}
                 max={Math.max(min, max)}
+                threshold={ultra ? 3000 : undefined}
                 disabled={generating || busy || max <= min}
                 value={clamp(budget, min, Math.max(min, max))}
                 onInput={(e) => updateRange(e.currentTarget.valueAsNumber)}
                 onChange={(e) => updateRange(e.currentTarget.valueAsNumber)}
               />
-              <div className="studio-inline studio-budget-presets" role="group" aria-label={hasShell ? '常驻和最近使用的车漆层数' : '常驻和最近使用的贴纸层数'}>
-                {[...paintPresets, ...paintHistory].map((n, index) => (
+              <div className={'studio-inline studio-budget-presets' + (ultra ? ' is-ultra-presets' : '')} role="group" aria-label={hasShell ? '常驻和最近使用的车漆层数' : '常驻和最近使用的贴纸层数'}>
+                {(ultra
+                  ? (() => {
+                      const base = [3000, 6000, 12000, 30000].filter((n) => n <= ultraMax)
+                      if (ultraMax > 3000 && !base.includes(ultraMax)) base.push(ultraMax)
+                      return base
+                    })()
+                  : [...paintPresets, ...paintHistory]).map((n, index) => (
                   <button
                     key={n}
                     type="button"
-                    className={'preset-chip' + (n === budget ? ' active' : '')}
-                    aria-label={n + ' 层' + (index >= paintPresets.length ? '，最近使用' : '')}
+                    className={'preset-chip' + (n === budget ? ' active' : '') + (ultra && n > 3000 ? ' is-ultra-chip' : '')}
+                    aria-label={n + ' 层' + (!ultra && index >= paintPresets.length ? '，最近使用' : '')}
                     aria-pressed={n === budget}
                     disabled={generating || n < min || n > max}
                     onClick={() => updateRange(n)}
@@ -2579,12 +2699,14 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                 ))}
               </div>
               {(() => {
-                const physicalLimit = faceLimit(side)
+                const physicalLimit = ultra ? ultraMax : faceLimit(side)
                 const markLayers = pre.mark_layers ?? (face.marks || []).reduce((sum: number, mark: Data) => sum + Number(mark.layers || 0), 0)
                 const occ = Number(face.occupied_layers || 0)
                 const effectiveBudget = max >= min ? clamp(budget, min, max) : budget
                 const totalPlanned = effectiveBudget + markLayers + occ
-                const overLimit = totalPlanned > limit || max < min
+                const deviceReady = gpuReady && hardware > 0
+                const excess = Math.max(0, totalPlanned - limit, effectiveBudget - hardware)
+                const overLimit = deviceReady && excess > 0
                 const ratio = physicalLimit > 0 ? totalPlanned / physicalLimit : 0
                 const pct = Math.min(100, Math.round(ratio * 100))
                 const stateCls = overLimit ? ' is-over' : ratio >= 0.85 ? ' is-warn' : ''
@@ -2596,10 +2718,16 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                 ].filter(Boolean).join(' + ')
                 return (
                   <div className="fl-budget-meter-wrap">
+                    {ultra && budget > 3000 && (
+                      <div className="fl-ultra-split-note">
+                        <span className="fl-ultra-split-dot" aria-hidden="true" />
+                        <span className="section-meta">按预算将自动拆分为 {Math.ceil(budget / 3000)} 组对齐图组（每组 ≤ 3000 层，含对齐点，实际层数可能更少）</span>
+                      </div>
+                    )}
                     <div className="fl-budget-meter-head">
                       <span className={'section-meta' + (overLimit ? ' fl-ed-danger' : ratio >= 0.85 ? ' fl-warn' : '')}>
                         本面合计 {totalPlanned} / {physicalLimit} 层
-                        {overLimit ? `（超出 ${Math.max(0, totalPlanned - limit)} 层）` : ratio >= 0.85 ? '（接近上限）' : ''}
+                        {overLimit ? `（超出 ${excess} 层）` : deviceReady && ratio >= 0.85 ? '（接近上限）' : ''}
                       </span>
                       <span className="section-meta dot-num">{pct}%</span>
                     </div>
@@ -2607,6 +2735,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                       <span className="fl-budget-meter-fill" style={{ width: `${pct}%` }} />
                     </div>
                     <span className="section-meta">{parts}</span>
+                    {!deviceReady && <span className="section-meta">立绘设备或能力尚未就绪，请在设置的环境体检中重新检测。</span>}
                     {overLimit && (
                       <span className="section-meta fl-ed-danger" role="alert">
                         本面总层数超出可用上限，请调低立绘预算或减少车标 / 已占层数。
@@ -2666,7 +2795,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                   {adjacentTop && (
                     <div className="slider-row">
                       <div className="slider-top">
-                        <label htmlFor="studio-top-budget">共享顶部层数</label>
+                        <label htmlFor="studio-top-budget">共享顶部层数{topBudget > 3000 ? " · 最多 " + Math.ceil(topBudget/3000) + " 组" : ""}</label>
                         <span className="fl-slider-val-wrap">
                           <span className="section-meta dot-num">/ {topMax}</span>
                           <SplitBudgetInput key={identity} id="studio-top-budget"
@@ -2692,7 +2821,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                       </span>}
                     </div>
                   )}
-                  {!app.settings.simpleMode && crop && !!face.asset_id && (
+                  {pageAvailable('06', settings) && crop && !!face.asset_id && (
                     <div className="studio-inline">
                       {referenceSections.length > 1 && (
                         <SelectMenu className="text-input" aria-label="参考底图分区" value={referenceSection}
@@ -2875,7 +3004,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                 />
               </div>
             )}
-            {!settings.simpleMode && !project?.vehicle?.ordinal && !face.asset_id && (
+            {pageAvailable('02', settings) && !project?.vehicle?.ordinal && !face.asset_id && (
               <button className="btn-secondary" onClick={() => go('02')}>
                 前往「抠图配色」去背景
               </button>
@@ -2924,7 +3053,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
               >
                 仍留在当前页
               </button>
-              {pageAvailable('04', resolveWorkspaceMode(settings)) && <button
+              {pageAvailable('04', settings) && <button
                 type="button"
                 className="btn-primary"
                 onClick={() => {
@@ -2974,7 +3103,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
               >
                 取消
               </button>
-              {preGenAlert.unmatted && pageAvailable('02', resolveWorkspaceMode(settings)) && (
+              {preGenAlert.unmatted && pageAvailable('02', settings) && (
                 <button
                   type="button"
                   className="btn-secondary"

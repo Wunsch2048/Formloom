@@ -40,8 +40,9 @@
 .studio-budget-presets.studio-inline .preset-chip {
   flex: 1 1 58px;
   min-width: 54px;
+  height: 28px;
   min-height: 28px;
-  padding: 4px 10px;
+  padding: 0 10px;
   font-size: 12px;
 }
 .studio-search {
@@ -806,56 +807,99 @@
   align-items: center;
   gap: 8px;
   font-size: 11px;
+  line-height: 1.2;
   color: var(--text-2);
 }
-.studio-replay-dots {
+
+/* Precision Vertical Tick Gauge (unified with WakeSlider LED-tick language) */
+.fl-tick-gauge {
   position: relative;
-  display: grid;
-  grid-template-columns: repeat(48, 1fr);
+  display: flex;
   align-items: center;
+  justify-content: space-between;
+  gap: 1.5px;
   height: 22px;
-  padding-inline: 2px;
+  padding: 0 3px;
+  border-radius: 7px;
+  user-select: none;
+  touch-action: none;
 }
-.studio-replay-dots::before {
-  content: '';
-  position: absolute;
-  left: 2px;
-  right: 2px;
-  top: 50%;
-  height: 1px;
-  background: var(--border);
-  opacity: 0.45;
-  transform: translateY(-50%);
-  pointer-events: none;
+.fl-tick-gauge.is-scrubbable {
+  cursor: pointer;
 }
-.studio-replay-dots > span {
+.fl-tick-col {
   position: relative;
   z-index: 1;
-  display: grid;
-  place-content: center;
-  gap: 2px;
+  flex: 0 0 2.5px;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
 }
-.studio-replay-dots i {
+.fl-tick-col > i {
+  display: block;
   width: 2.5px;
-  height: 2.5px;
-  border-radius: 50%;
-  background: var(--dot-idle);
-  opacity: 0.48;
+  height: 9px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text-1) 18%, transparent);
+  transition: height 120ms cubic-bezier(0.22, 1, 0.36, 1), background-color 110ms ease-out, box-shadow 120ms ease-out, opacity 110ms ease-out;
 }
-.studio-replay-dots .filled i {
-  background: var(--dot-active);
-  opacity: 0.92;
+.fl-tick-col.is-major > i {
+  height: 13px;
+  background: color-mix(in srgb, var(--text-1) 28%, transparent);
 }
-.studio-replay-dots .head i {
+.fl-tick-gauge.is-idle .fl-tick-col > i {
+  background: color-mix(in srgb, var(--text-1) 13%, transparent);
+}
+.fl-tick-gauge.is-idle .fl-tick-col.is-major > i {
+  background: color-mix(in srgb, var(--text-1) 22%, transparent);
+}
+.fl-tick-col.is-filled > i {
+  height: 10.5px;
+  background: var(--text-1);
+  box-shadow: 0 0 4px color-mix(in srgb, var(--text-1) 18%, transparent);
+}
+.fl-tick-col.is-major.is-filled > i {
+  height: 13.5px;
+}
+.fl-tick-col.is-head > i {
+  height: 16px;
   background: var(--nothing-red);
-  opacity: 1;
-  transform: scale(1.22);
-  box-shadow: 0 0 6px color-mix(in srgb, var(--nothing-red) 55%, transparent);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--nothing-red) 55%, transparent);
 }
-.studio-rec-dot {
+.fl-tick-gauge.is-scrubbable .fl-tick-col[data-hover='near'] > i {
+  height: 12.5px;
+  background: color-mix(in srgb, var(--text-1) 62%, transparent);
+}
+.fl-tick-gauge.is-scrubbable .fl-tick-col.is-filled[data-hover='near'] > i {
+  height: 13px;
+  background: var(--text-1);
+}
+.fl-tick-gauge.is-scrubbable .fl-tick-col[data-hover='focal'] > i {
+  height: 16px;
   background: var(--nothing-red);
+  box-shadow: 0 0 7px color-mix(in srgb, var(--nothing-red) 52%, transparent);
 }
-.studio-replay-dots input {
+.fl-tick-gauge.is-scanning .fl-tick-col[data-scan='head'] > i {
+  height: 16px;
+  background: var(--nothing-red);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--nothing-red) 60%, transparent);
+}
+.fl-tick-gauge.is-scanning .fl-tick-col[data-scan='t1'] > i {
+  height: 13.5px;
+  background: var(--text-1);
+  box-shadow: 0 0 4px color-mix(in srgb, var(--text-1) 24%, transparent);
+}
+.fl-tick-gauge.is-scanning .fl-tick-col[data-scan='t2'] > i {
+  height: 11px;
+  background: color-mix(in srgb, var(--text-1) 58%, transparent);
+}
+.fl-tick-gauge.is-scanning .fl-tick-col[data-scan='t3'] > i {
+  height: 9.5px;
+  background: color-mix(in srgb, var(--text-1) 34%, transparent);
+}
+.fl-tick-gauge input {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -864,10 +908,15 @@
   opacity: 0;
   cursor: pointer;
 }
-.studio-replay-dots:has(input:focus-visible) {
-  outline: 1px solid var(--text-1);
+.fl-tick-gauge input:disabled {
+  cursor: default;
+}
+.fl-tick-gauge:has(input:focus-visible) {
+  outline: 1.5px solid var(--text-1);
   outline-offset: 2px;
-  border-radius: 4px;
+}
+.studio-rec-dot {
+  background: var(--nothing-red);
 }
 .stage-dock .btn-primary {
   display: inline-flex;
@@ -880,13 +929,13 @@
   border-radius: 50%;
 }
 .studio-live-indicator {
-  width: 28px;
-  height: 28px;
+  width: 32px;
+  height: 32px;
   border-radius: 50%;
   display: grid;
   place-items: center;
-  border: 1px solid var(--line);
-  background: var(--surface-2);
+  border: 1px solid color-mix(in srgb, var(--nothing-red) 34%, var(--border-strong));
+  background: color-mix(in srgb, var(--nothing-red) 7%, var(--surface-solid));
   flex-shrink: 0;
 }
 .studio-live-indicator i {
@@ -901,6 +950,14 @@
   0%, 100% { opacity: 1; transform: scale(1); }
   50% { opacity: 0.45; transform: scale(0.82); }
 }
+@media (prefers-reduced-motion: reduce) {
+  .fl-tick-col > i {
+    transition: none;
+  }
+  .studio-live-indicator i {
+    animation: none;
+  }
+}
 .studio-replay-label {
   display: inline-flex;
   align-items: center;
@@ -911,7 +968,7 @@
   border: 1px solid var(--line);
   background: transparent;
   color: var(--text-2);
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1;
   padding: 2px 6px;
   border-radius: 999px;
@@ -1150,9 +1207,6 @@
   object-fit: contain;
   pointer-events: none;
 }
-.studio-replay-dots i {
-  transition: background-color 0.16s ease, opacity 0.16s ease, transform 0.16s ease;
-}
 .studio-region-layer {
   position: absolute;
   inset: 0;
@@ -1175,7 +1229,7 @@
   border-radius: 4px;
   background: rgba(12, 13, 16, 0.72);
   color: #f4f5f7;
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1.3;
   white-space: nowrap;
 }

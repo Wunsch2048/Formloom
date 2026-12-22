@@ -15,10 +15,12 @@
 | `src/App.tsx`、`ui.tsx`、`Settings.tsx` | 顶栏、启动动画、分段导航、队列、设置与工程切换 |
 | `src/design/`、`public/formloom.webp` | 最终 HTML 的主题、点阵字标、启动点阵与莫比乌斯结 |
 | `src/api.ts`、`store.tsx` | 宿主 IPC、版本化工程写入、车面草稿、队列与交付项 |
-| `src/Garage.tsx`、`Scene.tsx`、`Studio.tsx` | 01 车库及排雷、03 车面摆位与生成 |
-| `src/Artwork.tsx`、`Marks.tsx` | 02 色卡及主体处理、04 图片和文字生成 |
-| `src/Export.tsx`、`deliveryPack.ts` | 05 单面、分区和工程交付、导出校验 |
-| `src/Editor.tsx`、`editorModel.ts` | 06 图层编辑、历史、原生预览及回写 |
+| `src/Garage.tsx`、`Scene.tsx`、`Studio.tsx` | 选车排雷、3D 车面摆位与立绘生图 |
+| `src/Artwork.tsx`、`Marks.tsx` | 抠图配色与主体处理、车标与字标生成 |
+| `src/Export.tsx`、`deliveryPack.ts` | 单面、分区和工程导入导出与校验 |
+| `src/Editor.tsx`、`editorModel.ts` | 贴图编辑器、历史、原生预览及写回 |
+| `src/MarkLibrary.tsx`、`src/livery3d/` | 贴图库、涂装库与 3D 整车涂装编辑器 |
+| `src/GarageTelemetry.tsx`、`src/RoboMaxBadge.tsx` | 车库仪表盘、色盘 DNA、成就墙与机能铭牌 |
 | `src-tauri/src/` | Windows 子进程管理、服务握手、HTTP 与 WebSocket 中继、文件选择与保存 |
 | `host-acceptance/`、`acceptance/` | 宿主接口及桌面窗口回归测试 |
 
@@ -40,12 +42,13 @@ npm.cmd ci
 
 | 页面 | 主要操作 |
 | --- | --- |
-| 01 | `/vehicles/index`、`/vehicles`、收藏与 UDP 状态、`/projects`、`/projects/{id}/vehicle-scene` |
-| 02 | `/assets`、`/assets/{id}/prepare`、`/artwork/{revision}` 的取色、检测、抠图、精修与工作副本、工程面素材绑定 |
-| 03 | `/projects/{id}/faces/{side}` 的预算、底影和作业，`/jobs/{job}/stream`、事件补读和可编辑结果，`/vehicle-split` 的车身与玻璃独立任务 |
-| 04 | `/module-c/jobs`、96/320 原生回读、独立组 ZIP、本人贴图库 |
-| 05 | `/export-preflight`、`/paint-recipe`、`/export` 和 `/exports`，真实图层计数与合组 |
-| 06 | `/editor/documents`、`/preview`、`/layers`、`/export` 及 `/writeback` |
+| 选车排雷 | `/vehicles/index`、`/vehicles`、收藏与 UDP 状态、`/projects`、`/projects/{id}/vehicle-scene` |
+| 抠图配色 | `/assets`、`/assets/{id}/prepare`、`/artwork/{revision}` 的取色、检测、抠图、精修与工作副本、工程面素材绑定 |
+| 立绘生图 | `/projects/{id}/faces/{side}` 的预算、底影和作业，`/jobs/{job}/stream`、事件补读和可编辑结果，`/vehicle-split` 的车身与玻璃独立任务 |
+| 车标字标 | `/module-c/jobs`、96/320 原生回读、独立组 ZIP、本人贴图库 |
+| 导入游戏 | `/export-preflight`、`/paint-recipe`、`/export` 和 `/exports`，真实图层计数与合组 |
+| 贴图编辑器 | `/editor/documents`、`/preview`、`/layers`、`/export` 及 `/writeback` |
+| 涂装库与涂装编辑器 | `/livery-library/*`、`/livery-documents/*`、`/livery-library/telemetry-stats` |
 
 工程面写操作由共享队列串行递交当前 revision。编辑文档有独立的 revision。冲突时刷新相应对象，保留本地草稿供核对。工程修改由服务持久化，顶栏保存同时记录最近车面与已核实的工程版本。
 

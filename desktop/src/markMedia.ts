@@ -201,7 +201,7 @@ export async function mergeMarks(rows: DeliveryItem[], cap: number, packName = '
   const count = docs.reduce((n, d) => n + leafCount(d.layers), 0)
   if (count > cap)
     throw Error('实际 ' + count + ' 层，超过 ' + cap + ' 层安全上限')
-  if (count < 3) throw Error('游戏容器至少需要三个原生叶层')
+  if (count < 3) throw Error('游戏贴图组至少需要 3 个图层')
   const cols = Math.ceil(Math.sqrt(docs.length)),
     height = Math.ceil(docs.length / cols)
   const unit = 256

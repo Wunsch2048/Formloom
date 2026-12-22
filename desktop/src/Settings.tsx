@@ -1,19 +1,22 @@
 import { version as appVersion } from '../package.json'
-import release from '../../docs/release-1.13.0.json'
-import { Choice, Info, Range, SelectMenu, SliderReset } from './controls'
+import release from '../../docs/release-2.0.0.json'
+import { Check, Choice, Info, Range, SelectMenu, SliderReset } from './controls'
+import { RoboText, RoboUltraPill } from './RoboMaxBadge'
+import wechatRewardQr from './design/wechat-reward-qr.webp'
 import { DiagnosticButton } from './DiagnosticButton'
 import { ContributorPlaqueModal } from './ContributorPlaque'
 import { describeAiModelsInstall, fetchAiModelsStatus, runInstallAiModels, type AiModelsProgress, type AiModelsStatus } from './aiModels'
 import { StorageSettings } from './StorageSettings'
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useLayoutEffect, useRef } from 'react'
 import { createPortal } from 'react-dom'
+import { HsvControls, colorHex, rgbHex, type RGB } from './editorTools'
 import { useModalFocus } from './useModalFocus'
 import { installedEngine, markRoutes, portraitDevice } from './computeCapabilities'
-import { fullStartupPages, handdrawStartupPages, minimalStartupPages, resolveWorkspaceMode, useApp } from './store'
+import { WORKSPACE_MODULE_GROUPS, contrastForegroundForColor, normalizeCustomPages, pageAvailable, presetPagesForMode, resolveWorkspaceMode, startupPagesForSettings, surfaceReadableAccentColor, useApp } from './store'
 import { api, changeDeliveryLocation, clearWorkingCopyEditor, hostEnvironmentPaths, openDataFolder, pickDirectory, pickFile, setPgsRoot, workingCopyEditor } from './api'
 import type { HostEnvironmentPaths } from './api'
 import { Seg, Switch } from './ui'
-import type { Settings, ThemeMode } from './types'
+import type { Page, Settings, ThemeMode, WorkspaceMode } from './types'
 type Relocation = { kind: 'delivery' | 'library'; directory: string }
 export type UpdateIdentity = {
   version: string
@@ -159,52 +162,192 @@ const CURRENT_RELEASE_NOTES: {
 const AFDIAN_URL = 'https://ifdian.net/a/Wunsch2048'
 
 const PREVIEW_NOTES: Record<number, typeof CURRENT_RELEASE_NOTES> = {
-  4: {
-    version: '1.12.0', date: '2026-12-13',
-    summary: '修复 1280×720 下热栏遮挡缩放按钮、贴图库新建/改名文件夹卡片溢出与后端自定义命名键强校验，并补齐 v1.12.0 正式发版说明。',
-    sections: [
-      { title: '发版前复核闭环', items: ['离线编辑器热栏顶部对称预留 46px 禁区并提升顶角缩放胶囊层级，窄屏吸顶不再遮挡 100% 缩放按钮。', '后端 /vinyl-library/write-selected 验包后强制核对 name_overrides 路径键，未命中时整体返回 422；补齐贴图库文件夹表单高度适配、跨文件夹移动失败刷新与 docs/release-1.12.0.json。'] },
-    ],
-  },
-  3: {
-    version: '1.12.0', date: '2026-12-13',
-    summary: '支持直写游戏贴图存档时自定义游戏内显示名称（单选直填、多选前缀派生或逐项微调），并补齐图标与合包命名。',
-    sections: [
-      { title: '直写游戏自定义命名', items: ['单选导出或直写游戏时，可直接填写 1–11 字符的游戏内图组名称，写入存档后在 FH6 贴图库内直接显示你的命名。', '多选不合并时支持填写统一前缀自动派生不重名（如「初音-左 / 初音-右」），并可展开逐项单独修改，写入前实时校验字数上限与重名冲突。'] },
-      { title: '车标字标与贴图库命名', items: ['车标自动入库同步把图标真实名称写入图组头，单图导出改用图标名，候选合包新增 1–11 字符「合包名称」输入框。'] },
-    ],
-  },
-  2: {
-    version: '1.12.0', date: '2026-12-13',
-    summary: '统一全端主次按钮与同行表单控件尺寸，消除各页面白色主按钮高矮、留白和字重不一致的问题。',
-    sections: [
-      { title: '全端按钮与表单对齐', items: ['统一 .btn-primary 与 .btn-secondary 的边框、高度（标准 32px / 紧凑 28px）、左右内边距与字重，切换选中态不再发生宽度抖动。', '拉齐同行下拉框（.fl-select）与单行输入框（.text-input）高度，清理抠图工作台、设置页路径行、相对调色与快照弹窗、图标候选栏和精修弹窗的局部尺寸混用。'] },
-      { title: '1.12.0 核心更新', items: ['支持 FH4 / FH5 Forza-Painter 兼容 JSON 双向导入与导出，贴图库层数读取、底部操作浮栏分区与离线编辑器交互动效已全面对齐。'] },
-    ],
-  },
   20: CURRENT_RELEASE_NOTES,
-  14: {
-    version: '1.11.0', date: '2026-12-12',
-    summary: '抠图时可以一次圈选多处，车标字标支持直接使用游戏字形。',
-    sections: [
-      { title: '抠图', items: ['可圈选多个区域后一起处理。松开画笔后先预览变化，再决定是否应用。'] },
-      { title: '车标字标', items: ['键盘打字优先用游戏原生字形。自选字体或字库缺字时使用拟合，上传图片仍按原图处理。'] },
-    ],
-  },
-  16: {
-    version: '1.11.0', date: '2026-12-12',
-    summary: '修正游戏账号、存档目录和图库保存位置容易混淆的问题，补充操作结果和失败提示。',
-    sections: [
-      { title: '选车与存档', items: ['同步失败时保留原账号并提示重试。收藏页标明游戏收藏，书签只改织形收藏。', '可在设置核对当前存档目录。指定目录失效时保留原路径，避免误用其它存档。'] },
-      { title: '抠图与生图', items: ['修正圈选时的键盘操作和重复点选，保护尚未应用的调整。', '改进分区任务失败后的放弃与重试，修正层数输入，把可用上限放在预算标题下方。'] },
-      { title: '车标字标与贴图库', items: ['保护已编辑的图库版本，显示自动入库的结果。'] },
-      { title: '导出与编辑', items: ['写入前显示目标账号。修正独立文档的图库保存位置，默认只保存到本机，需要时可勾选同步到游戏。'] },
-      { title: '设置与首次使用', items: ['补充本地车库、更新检查和诊断包的说明，按预览构建号显示更新内容。'] },
-    ],
-  },
 }
 
-type PgsLocation = { path: string; configured: boolean; available: boolean; next_path?: string | null }
+type PgsLocation = { path?: string | null; configured: boolean; available: boolean; next_path?: string | null }
+
+const CUSTOM_ACCENT_QUICK = [
+  ['#F472B6', '樱花粉'],
+  ['#06B6D4', '赛博青'],
+  ['#FACC15', '赛道黄'],
+  ['#818CF8', '星弥紫蓝'],
+  ['#2DD4BF', '薄荷青'],
+  ['#FB7185', '熔岩珊瑚'],
+] as const
+
+function normalizeAccentHex(raw: string | undefined, fallback = '#0EA5E9'): string {
+  const s = (raw || '').trim().replace(/^#/, '')
+  if (/^[0-9a-fA-F]{3}$/.test(s)) {
+    return '#' + s.split('').map((c) => c + c).join('').toUpperCase()
+  }
+  if (/^[0-9a-fA-F]{6}$/.test(s)) {
+    return '#' + s.toUpperCase()
+  }
+  return fallback
+}
+
+function CustomAccentPicker({
+  anchor,
+  hex,
+  onSelect,
+  onClose,
+}: {
+  anchor: HTMLButtonElement
+  hex: string
+  onSelect: (nextHex: string) => void
+  onClose: () => void
+}) {
+  const popRef = useRef<HTMLDivElement>(null)
+  const [pos, setPos] = useState({ left: 16, top: 16 })
+  const [liveHex, setLiveHex] = useState(hex)
+  const [hexDraft, setHexDraft] = useState<string | null>(null)
+  const [hexInvalid, setHexInvalid] = useState(false)
+
+  useEffect(() => {
+    setLiveHex(hex)
+  }, [hex])
+
+  useLayoutEffect(() => {
+    const place = () => {
+      const r = anchor.getBoundingClientRect()
+      const w = popRef.current?.offsetWidth || 268
+      const h = popRef.current?.offsetHeight || 396
+      const left = Math.max(12, Math.min(window.innerWidth - w - 12, r.right - w))
+      const top =
+        r.bottom + h + 12 <= window.innerHeight
+          ? r.bottom + 8
+          : Math.max(12, r.top - h - 8)
+      setPos({ left, top })
+    }
+    place()
+    window.addEventListener('resize', place)
+    window.addEventListener('scroll', place, true)
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as Node
+      if (!popRef.current?.contains(target) && !anchor.contains(target)) {
+        onClose()
+      }
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        onClose()
+        anchor.focus()
+      }
+    }
+    window.addEventListener('pointerdown', onDown)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('resize', place)
+      window.removeEventListener('scroll', place, true)
+      window.removeEventListener('pointerdown', onDown)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [anchor, onClose])
+
+  const handlePreview = (rgb: RGB | null) => {
+    const next = rgb ? colorHex(rgb).toUpperCase() : hex
+    setLiveHex(next)
+    const root = document.documentElement
+    const resolvedTheme: 'light' | 'dark' = root.dataset.theme === 'dark' ? 'dark' : 'light'
+    root.style.setProperty('--nothing-red', next)
+    root.style.setProperty('--nothing-red-fg', contrastForegroundForColor(next))
+    root.style.setProperty('--nothing-red-ink', surfaceReadableAccentColor(next, resolvedTheme))
+  }
+
+  const commitHex = (raw: string) => {
+    const cleaned = raw.trim().replace(/^#/, '')
+    if (!/^(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(cleaned)) {
+      setHexInvalid(true)
+      return
+    }
+    const normalized = normalizeAccentHex(cleaned, hex)
+    setHexDraft(null)
+    setHexInvalid(false)
+    setLiveHex(normalized)
+    onSelect(normalized)
+  }
+
+  return createPortal(
+    <div
+      ref={popRef}
+      className="fl-accent-popover"
+      role="dialog"
+      aria-label="自定义强调色"
+      style={{ left: pos.left, top: pos.top }}
+    >
+      <div className="fl-accent-pop-head">
+        <span className="fl-accent-pop-title">
+          <i className="fl-accent-pop-swatch" style={{ background: liveHex }} aria-hidden="true" />
+          <strong>自定义强调色</strong>
+        </span>
+        <button type="button" className="fl-accent-pop-close" aria-label="关闭拾色器" onClick={onClose}>
+          ×
+        </button>
+      </div>
+      <HsvControls
+        value={rgbHex(hex)}
+        apply={(rgb) => {
+          const next = colorHex(rgb).toUpperCase()
+          setLiveHex(next)
+          setHexDraft(null)
+          setHexInvalid(false)
+          onSelect(next)
+        }}
+        onPreview={handlePreview}
+        disabled={false}
+      />
+      <div className="fl-accent-pop-hex">
+        <span className="section-meta">HEX</span>
+        <input
+          className="text-input fl-accent-hex-input dot-num"
+          value={hexDraft ?? liveHex}
+          spellCheck={false}
+          autoComplete="off"
+          aria-label="自定义强调色 HEX 色号"
+          aria-invalid={hexInvalid}
+          onChange={(e) => {
+            setHexDraft(e.target.value)
+            setHexInvalid(false)
+          }}
+          onBlur={() => {
+            if (hexDraft !== null) commitHex(hexDraft)
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && hexDraft !== null) {
+              e.preventDefault()
+              commitHex(hexDraft)
+            }
+            if (e.key === 'Escape') {
+              setHexDraft(null)
+              setHexInvalid(false)
+            }
+          }}
+        />
+      </div>
+      <div className="fl-accent-pop-quick">
+        {CUSTOM_ACCENT_QUICK.map(([color, label]) => (
+          <button
+            key={color}
+            type="button"
+            className={'fl-accent-quick-dot' + (liveHex.toUpperCase() === color ? ' active' : '')}
+            style={{ background: color }}
+            aria-label={label}
+            data-tooltip={`${label} ${color}`}
+            onClick={() => {
+              setLiveHex(color)
+              setHexDraft(null)
+              setHexInvalid(false)
+              onSelect(color)
+            }}
+          />
+        ))}
+      </div>
+    </div>,
+    document.body,
+  )
+}
 
 export function Preferences({
   changeTheme,
@@ -214,12 +357,12 @@ export function Preferences({
   update: UpdateInfo
   checkUpdate: () => Promise<UpdateInfo>
 }) {
-  const { settings, setSettings, project, caps, notify, refreshModels, retryModels, applyInstallMode, page: useAppPage } = useApp(),
+  const { settings, setSettings, caps, notify, refreshCapabilities, refreshModels, retryModels, applyInstallMode, page: useAppPage } = useApp(),
     [busy, setBusy] = useState(false)
   const [sources, setSources] = useState<{media_dir:string}[]>([])
   const [notesOpen, setNotesOpen] = useState(false)
   const notesDialogRef = useRef<HTMLDivElement>(null)
-  useModalFocus(notesDialogRef, notesOpen, () => setNotesOpen(false))
+  useModalFocus(notesDialogRef, useAppPage === 'settings' && notesOpen, () => setNotesOpen(false))
   const [localLibLoc, setLocalLibLoc] = useState<{ directory: string; default_directory: string; custom: boolean; available: boolean; error?: string | null } | null>(null)
   const [libraryReadError, setLibraryReadError] = useState('')
   const [libraryRefresh, setLibraryRefresh] = useState(0)
@@ -233,6 +376,38 @@ export function Preferences({
   const [pendingDir, setPendingDir] = useState<Relocation | null>(null)
   const [pathMessage, setPathMessage] = useState<{ kind: Relocation['kind']; text: string; error?: boolean } | null>(null)
   const [plaqueOpen, setPlaqueOpen] = useState(false)
+  const [qrZoomOpen, setQrZoomOpen] = useState(false)
+  const qrDialogRef = useRef<HTMLDivElement>(null)
+  useModalFocus(qrDialogRef, useAppPage === 'settings' && qrZoomOpen, () => setQrZoomOpen(false))
+  const [accentPickerOpen, setAccentPickerOpen] = useState(false)
+  const workspaceGuardRef = useRef(false)
+  const guardHideLivery3D = async (nextScope: Pick<Settings, 'workspaceMode' | 'simpleMode' | 'customPages'>): Promise<boolean> => {
+    if (pageAvailable('livery3d', nextScope)) return true
+    const win = window as unknown as Record<string, unknown>
+    if (!win.__FORMLOOM_LIVERY3D_DIRTY__) return true
+    if (workspaceGuardRef.current) return false
+    const saveLivery = win.__FORMLOOM_LIVERY3D_SAVE__ as (() => Promise<boolean>) | undefined
+    if (typeof saveLivery !== 'function') {
+      notify('涂装编辑器尚有未保存草稿，且编辑器尚未就绪，已取消隐藏涂装编辑器')
+      return false
+    }
+    workspaceGuardRef.current = true
+    try {
+      const ok = Boolean(await saveLivery())
+      if (!ok || win.__FORMLOOM_LIVERY3D_DIRTY__) {
+        notify('涂装编辑器草稿保存未完成，已取消切换工作区配置')
+        return false
+      }
+      return true
+    } catch (err) {
+      notify('保存涂装编辑器草稿失败，已取消隐藏涂装编辑器：' + (err instanceof Error ? err.message : String(err)))
+      return false
+    } finally {
+      workspaceGuardRef.current = false
+    }
+  }
+  const customAccentBtnRef = useRef<HTMLButtonElement>(null)
+  const customHex = normalizeAccentHex(settings.customAccent, '#0EA5E9')
   const [editorPath, setEditorPath] = useState('')
   const [pgs, setPgs] = useState<PgsLocation | null>(null)
   const [pgsError, setPgsError] = useState(false)
@@ -264,7 +439,7 @@ export function Preferences({
   }, [useAppPage, pgsRead, caps?.api_version])
   const nextPgs = pgs?.next_path ?? settings.pgsPath
   const pgsPending = pgs && (pgs.configured !== !!nextPgs ||
-    (pgs.configured && pgs.path.toLowerCase() !== nextPgs.toLowerCase()))
+    (pgs.configured && pgs.path?.toLowerCase() !== nextPgs?.toLowerCase()))
   useEffect(() => {
     if (useAppPage !== 'settings') return
     let alive = true
@@ -414,7 +589,7 @@ export function Preferences({
         })
       })
       .catch(() => {
-        if (active) setMediaReadError('未能读取车辆媒体目录，请检查本机服务后重新检测。')
+        if (active) setMediaReadError('未能读取游戏安装目录（media），请检查本地引擎后重新检测。')
       })
     return () => { active = false }
   }, [useAppPage, mediaRefresh])
@@ -469,19 +644,19 @@ export function Preferences({
   ][] = [
     [
       'pgsPath',
-      'FH6 存档目录（PGS）',
+      'FH6 本地存档目录',
       '自动检测（C:\\XboxGames\\GameSave\\pgs）',
       '用于车库同步、贴图库与写入游戏。进入选车页后自动检查存档，读取器就绪且账号确定时会把车辆和游戏收藏同步到本机。更改目录后须重启。',
     ],
     [
       'mediaPath',
-      'FH6 车辆媒体目录',
+      'FH6 游戏安装目录（media）',
       '例如：Steam\\steamapps\\common\\ForzaHorizon6\\media',
       'FH6 游戏安装目录下的 media 文件夹，用于加载 3D 车壳模型与改件投影（不同于上方存档目录）。',
     ],
     [
       'deliveryPath',
-      '导出交付目录',
+      '导出保存目录',
       '系统下载目录',
       '在导出页打包压缩包时的默认保存目录，留空则保存到系统「下载」文件夹。',
     ],
@@ -492,22 +667,38 @@ export function Preferences({
       '选填。仅当你需要从软件内一键用 Photoshop 打开原图编辑时才需指定。',
     ],
   ]
-  async function lab(on: boolean) {
-    if (project) {
-      try {
-        const state = await api('/projects/' + project.id + '/poster-lab')
-        if (state.available || state.enabled)
-          await api('/projects/' + project.id + '/poster-lab/state', {
-            enabled: on,
-            lab_revision: state.lab_revision,
-          })
-      } catch (err) {
-        notify(String(err))
-        return
-      }
+  const [ultraOpen, setUltraOpen] = useState(false)
+  const [confirmed, setConfirmed] = useState(false)
+  const [ultraHighlight, setUltraHighlight] = useState(false)
+  const ultraDialog = useRef<HTMLDivElement>(null)
+  const ultraRowRef = useRef<HTMLDivElement>(null)
+  const ultraMax = caps?.ultra_layers?.supported ? Number(caps.ultra_layers.max_capacity) : 0
+  useModalFocus(ultraDialog, useAppPage === 'settings' && ultraOpen, () => setUltraOpen(false))
+  useEffect(() => {
+    if (useAppPage === 'settings') return
+    setQrZoomOpen(false)
+    setAccentPickerOpen(false)
+    setUltraOpen(false)
+    setNotesOpen(false)
+    setPlaqueOpen(false)
+  }, [useAppPage])
+  useEffect(() => {
+    let timer: number | undefined
+    const onFocusUltra = () => {
+      const row = ultraRowRef.current
+      if (!row) return
+      row.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      setUltraHighlight(true)
+      window.clearTimeout(timer)
+      timer = window.setTimeout(() => setUltraHighlight(false), 1400)
+      row.querySelector<HTMLButtonElement>('button[role="switch"]')?.focus({ preventScroll: true })
     }
-    setSettings({ lab: on })
-  }
+    window.addEventListener('formloom:focus-ultra', onFocusUltra)
+    return () => {
+      window.removeEventListener('formloom:focus-ultra', onFocusUltra)
+      window.clearTimeout(timer)
+    }
+  }, [])
   function locationFeedback(kind: Relocation['kind']) {
     const target = pendingDir?.kind === kind ? pendingDir : null
     const message = pathMessage?.kind === kind ? pathMessage : null
@@ -561,6 +752,7 @@ export function Preferences({
     el.focus({ preventScroll: true })
   }
   function runFullHealthCheck() {
+    void refreshCapabilities()
     setEnvRefresh(n => n + 1)
     setPgsRead(n => n + 1)
     setMediaRefresh(n => n + 1)
@@ -581,7 +773,7 @@ export function Preferences({
   }
   const healthRows: HealthRow[] = [
     (() => {
-      if (!hostEnv) return { id: 'program', label: '程序目录与空间', level: 'ok', detail: '正在核对桌面宿主路径…' }
+      if (!hostEnv) return { id: 'program', label: '程序目录与空间', level: 'ok', detail: '正在检查程序安装路径…' }
       const freeText = formatFreeSpace(hostEnv.program_disk_free_bytes)
       if (hostEnv.program_in_temp) {
         return {
@@ -643,60 +835,61 @@ export function Preferences({
     (() => {
       if (pgsError) {
         return {
-          id: 'pgs', label: 'FH6 存档目录（PGS）', level: 'error', detail: '未能读取存档目录状态',
+          id: 'pgs', label: 'FH6 本地存档目录', level: 'error', detail: '未能读取存档目录状态',
           actionLabel: '定位设置', onAction: () => focusSettingInput('settings-pgsPath'),
         }
       }
       if (pgs && !pgs.available) {
         return {
-          id: 'pgs', label: 'FH6 存档目录（PGS）', level: pgs.configured ? 'error' : 'warn',
-          detail: pgs.configured ? `指定目录不可用（${pgs.path}）` : '未检测到本地存档，不影响手绘与离线导出',
+          id: 'pgs', label: 'FH6 本地存档目录', level: 'warn',
+          detail: pgs.configured && pgs.path ? `指定目录不可用（${pgs.path}）` : '未检测到本地存档，不影响手绘与离线导出',
           actionLabel: '定位设置', onAction: () => focusSettingInput('settings-pgsPath'),
         }
       }
       if (pgsPending) {
         return {
-          id: 'pgs', label: 'FH6 存档目录（PGS）', level: 'warn', detail: '已更改目录，将在下次重启后生效',
+          id: 'pgs', label: 'FH6 本地存档目录', level: 'warn', detail: '已更改目录，将在下次重启后生效',
         }
       }
       return {
-        id: 'pgs', label: 'FH6 存档目录（PGS）', level: 'ok',
+        id: 'pgs', label: 'FH6 本地存档目录', level: 'ok',
         detail: pgs ? '已就绪' : '正在检查…',
       }
     })(),
     (() => {
       if (mediaReadError) {
         return {
-          id: 'media', label: 'FH6 车辆媒体目录', level: 'error', detail: mediaReadError,
+          id: 'media', label: 'FH6 游戏安装目录（media）', level: 'error', detail: mediaReadError,
           actionLabel: '定位设置', onAction: () => focusSettingInput('settings-mediaPath'),
         }
       }
       if (mediaStatus.available === false) {
         return {
-          id: 'media', label: 'FH6 车辆媒体目录', level: 'error',
-          detail: mediaStatus.error || `目录不可用（${mediaStatus.dir || settings.mediaPath}）`,
+          id: 'media', label: 'FH6 游戏安装目录（media）', level: 'warn',
+          detail: mediaStatus.error || (mediaStatus.dir || settings.mediaPath ? `目录不可用（${mediaStatus.dir || settings.mediaPath}）` : '未检测到游戏安装目录（media）'),
           actionLabel: '定位设置', onAction: () => focusSettingInput('settings-mediaPath'),
         }
       }
       if (mediaStatus.available === null && activeMode === 'full') {
         return {
-          id: 'media', label: 'FH6 车辆媒体目录', level: 'warn',
-          detail: '尚未索引游戏 media 目录（3D 车壳排雷与反向裁切需要）',
+          id: 'media', label: 'FH6 游戏安装目录（media）', level: 'warn',
+          detail: '尚未读取游戏 media 目录（3D 预览与车壳裁切需要）',
           actionLabel: '定位设置', onAction: () => focusSettingInput('settings-mediaPath'),
         }
       }
       return {
-        id: 'media', label: 'FH6 车辆媒体目录', level: 'ok',
+        id: 'media', label: 'FH6 游戏安装目录（media）', level: 'ok',
         detail: mediaStatus.available === true ? '已索引可用' : '当前模式按需使用',
       }
     })(),
     (() => {
-      const needPortrait = activeMode !== 'handdraw'
+      const needPortrait = pageAvailable('03', settings)
       const needModels = activeMode === 'full'
-      if (needPortrait && !portrait.ready) {
+      if (needPortrait && (!portrait.ready || !(caps?.modes?.quality?.max_capacity > 0))) {
         return {
           id: 'engine', label: '计算引擎与 AI 模型', level: 'error',
-          detail: portrait.warning || '立绘生图引擎未就绪',
+          detail: portrait.ready ? '立绘计算能力尚未就绪' : portrait.warning || '立绘生图引擎未就绪',
+          actionLabel: '重新检测', onAction: () => void refreshCapabilities(),
         }
       }
       if (needModels && modelsStatus && modelsStatus.status !== 'installed') {
@@ -710,7 +903,7 @@ export function Preferences({
       if (deliveryReadError || !deliveryStatus.available) {
         return {
           id: 'engine', label: '导出交付与引擎', level: 'warn',
-          detail: deliveryReadError || deliveryStatus.error || '导出交付目录不可用',
+          detail: deliveryReadError || deliveryStatus.error || '导出保存目录不可用',
           actionLabel: '定位设置', onAction: () => focusSettingInput('settings-deliveryPath'),
         }
       }
@@ -832,9 +1025,52 @@ export function Preferences({
                   data-tooltip={name}
                   className={'fl-accent-dot' + ((settings.accentColor || 'red') === id ? ' active' : '')}
                   style={{ '--swatch': color } as React.CSSProperties}
-                  onClick={() => setSettings({ accentColor: id })}
+                  onClick={() => {
+                    setAccentPickerOpen(false)
+                    setSettings({ accentColor: id })
+                  }}
                 />
               ))}
+              <button
+                ref={customAccentBtnRef}
+                type="button"
+                role="radio"
+                aria-checked={settings.accentColor === 'custom'}
+                aria-expanded={accentPickerOpen}
+                aria-label="自定义强调色"
+                data-tooltip={settings.accentColor === 'custom' ? `自定义强调色 ${customHex} · 点击调整` : '自定义强调色'}
+                className={
+                  'fl-accent-dot is-custom' +
+                  (settings.accentColor === 'custom' ? ' active is-picked' : '')
+                }
+                style={{ '--swatch': customHex } as React.CSSProperties}
+                onClick={() => {
+                  if (settings.accentColor !== 'custom') {
+                    setSettings({ accentColor: 'custom', customAccent: customHex })
+                    setAccentPickerOpen(true)
+                  } else {
+                    setAccentPickerOpen((v) => !v)
+                  }
+                }}
+              />
+              {settings.accentColor === 'custom' && (
+                <button
+                  type="button"
+                  className="fl-accent-hex-pill dot-num"
+                  data-tooltip="点击打开圆环拾色器"
+                  onClick={() => setAccentPickerOpen((v) => !v)}
+                >
+                  {customHex}
+                </button>
+              )}
+              {useAppPage === 'settings' && accentPickerOpen && customAccentBtnRef.current && (
+                <CustomAccentPicker
+                  anchor={customAccentBtnRef.current}
+                  hex={customHex}
+                  onSelect={(nextHex) => setSettings({ accentColor: 'custom', customAccent: nextHex })}
+                  onClose={() => setAccentPickerOpen(false)}
+                />
+              )}
             </div>
           </div>
           <div className="toggle-row">
@@ -851,40 +1087,117 @@ export function Preferences({
           </div>
           <div className="toggle-row">
             <span className="ctrl-label">默认启动页面</span>
-            <Seg
-              value={settings.startPage || '01'}
-              onChange={(startPage) => setSettings({ startPage })}
-              options={
-                resolveWorkspaceMode(settings) === 'handdraw'
-                  ? handdrawStartupPages
-                  : resolveWorkspaceMode(settings) === 'minimal'
-                    ? minimalStartupPages
-                    : fullStartupPages
-              }
-            />
+            {(() => {
+              const startupOptions = startupPagesForSettings(settings)
+              const fallbackStartPage: Settings['startPage'] = startupOptions[0].value
+              const currentStartPage = startupOptions.some((opt) => opt.value === settings.startPage)
+                ? settings.startPage!
+                : fallbackStartPage
+              return (
+                <SelectMenu
+                  aria-label="默认启动页面"
+                  value={currentStartPage}
+                  onValueChange={(startPage) => setSettings({ startPage: startPage as Settings['startPage'] })}
+                >
+                  {startupOptions.map((opt) => (
+                    <Choice key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </Choice>
+                  ))}
+                </SelectMenu>
+              )
+            })()}
           </div>
           <div className="toggle-row">
             <span className="ctrl-label fl-help-label">
               工作区模式
-              <Info text="完整工作站：显示全部 7 个模块；极简模式：保留立绘生图、车标字标、打包导出与贴图库；纯手绘：仅保留离线编辑器与贴图库，专注手绘与贴图管理。" />
+              <Info text="完整：全部模块；极简：立绘/车标/导入与双库及 3D 编辑器；纯手绘：专注双库与双编辑器；自定义：自由勾选侧栏显示的功能模块。" />
             </span>
             <Seg
               value={resolveWorkspaceMode(settings)}
               onChange={(mode) => {
-                const nextMode = mode as 'full' | 'minimal' | 'handdraw'
-                const nextStart = nextMode === 'handdraw' ? '06' : nextMode === 'minimal' ? '03' : undefined
-                setSettings({ workspaceMode: nextMode, ...(nextStart ? { startPage: nextStart } : {}) })
-                if (nextMode === 'full' && modelsStatus && modelsStatus.status !== 'installed') {
-                  notify('已切回完整工作站；如需使用抠图配色，可点击下方补装本地 AI 模型')
-                }
+                void (async () => {
+                  const nextMode = mode as WorkspaceMode
+                  if (nextMode === 'custom') {
+                    const basePages =
+                      settings.customPages && settings.customPages.length > 0
+                        ? normalizeCustomPages(settings.customPages)
+                        : presetPagesForMode(activeMode === 'custom' ? 'full' : activeMode)
+                    if (!(await guardHideLivery3D({ workspaceMode: 'custom', simpleMode: false, customPages: basePages }))) {
+                      return
+                    }
+                    setSettings({ workspaceMode: 'custom', customPages: basePages })
+                    return
+                  }
+                  if (!(await guardHideLivery3D({ workspaceMode: nextMode, simpleMode: nextMode === 'minimal' }))) {
+                    return
+                  }
+                  const nextStart = nextMode === 'handdraw' ? '06' : nextMode === 'minimal' ? '03' : undefined
+                  setSettings({ workspaceMode: nextMode, ...(nextStart ? { startPage: nextStart } : {}) })
+                  if (nextMode === 'full' && modelsStatus && modelsStatus.status !== 'installed') {
+                    notify('已切回完整工作站；如需使用抠图配色，可点击下方补装本地 AI 模型')
+                  }
+                })()
               }}
               options={[
                 { value: 'full', label: '完整' },
                 { value: 'minimal', label: '极简' },
                 { value: 'handdraw', label: '纯手绘' },
+                { value: 'custom', label: '自定义' },
               ]}
             />
           </div>
+          {activeMode === 'custom' && (() => {
+            const activePages = normalizeCustomPages(settings.customPages)
+            const toggleModule = (id: Page) => {
+              void (async () => {
+                const has = activePages.includes(id)
+                if (has && activePages.length <= 1) {
+                  notify('至少保留一个工作区模块')
+                  return
+                }
+                const nextPages = has ? activePages.filter((p) => p !== id) : [...activePages, id]
+                if (!(await guardHideLivery3D({ workspaceMode: 'custom', simpleMode: false, customPages: nextPages }))) {
+                  return
+                }
+                setSettings({ workspaceMode: 'custom', customPages: nextPages })
+              })()
+            }
+            return (
+              <div className="fl-custom-ws" aria-label="自定义侧栏模块">
+                <div className="fl-custom-ws-head">
+                  <span className="fl-custom-ws-title">
+                    侧栏模块勾选
+                    <Info text="勾选需要在左侧导航栏显示的功能模块（设置始终常驻，取消勾选不会删除已有工程或贴图数据）。" />
+                  </span>
+                  <span className="fl-custom-ws-count dot-num">{activePages.length} / 11</span>
+                </div>
+                {WORKSPACE_MODULE_GROUPS.map((group) => (
+                  <div key={group.title} className="fl-custom-ws-group">
+                    <span className="fl-custom-ws-group-label">{group.title}</span>
+                    <div className="fl-custom-ws-chips">
+                      {group.items.map((item) => {
+                        const checked = activePages.includes(item.id)
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            role="checkbox"
+                            aria-checked={checked}
+                            className={'fl-custom-ws-chip' + (checked ? ' active' : '')}
+                            onClick={() => toggleModule(item.id)}
+                          >
+                            <i className="fl-custom-ws-dot" aria-hidden="true" />
+                            <span>{item.label}</span>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )
+          })()}
           {modelsStatus && modelsStatus.status !== 'installed' && (
             <div className="fl-models-banner">
               <div className="fl-models-banner-top">
@@ -935,86 +1248,144 @@ export function Preferences({
           <span className="section-title">关于织形 · 版本与更新</span>
         </div>
         <div className="ctrl-card fl-about-card">
-          {caps && (
-            <div className="fl-about-engine-bar">
-              <span className="fl-about-engine-label">当前已装引擎</span>
-              <strong className="fl-about-engine-name">{enginePkg.label}</strong>
-              {enginePkg.deviceName && (
-                <span className="section-meta fl-about-engine-dev" data-tooltip={enginePkg.deviceName}>
-                  {enginePkg.deviceName}
+          <div className="fl-about-ver-banner">
+            <span className="fl-about-engine-label">软件版本</span>
+            <span className="fl-about-ver-val fl-about-robo-ver" title={`v${appVer}`}>
+              <RoboText text={`V${appVer}`} height={14} accent label={`软件版本 v${appVer}`} />
+            </span>
+            <div className="fl-about-ver-pills fl-about-banner-pills">
+              {previewBuildBadge && (
+                <span className="fl-about-ver-pill" data-tooltip="当前为本机预览构建">
+                  <span>{previewBuildBadge}</span>
                 </span>
               )}
-            </div>
-          )}
-          <div className="fl-about-versions">
-            <div className="fl-about-ver-tile">
-              <span className="fl-about-ver-label">软件版本</span>
-              <div className="fl-about-ver-row">
-                <strong className="dot-num fl-about-ver-val">v{appVer}</strong>
-              </div>
-              {(previewBuildBadge || updateSummary) && (
-                <div className="fl-about-ver-pills">
-                  {previewBuildBadge && (
-                    <span className="fl-about-ver-pill" data-tooltip="当前为本机预览构建">
-                      {previewBuildBadge}
-                    </span>
-                  )}
-                  {updateSummary && (
-                    !updateAvailable ? (
-                      <span
-                        role="status"
-                        className={updateSummary === '已是最新' ? 'fl-about-ver-pill' : 'section-meta'}
-                        data-tooltip={update.error || undefined}
-                      >
-                        {updateSummary}
-                      </span>
-                    ) : (
-                      <button
-                        type="button"
-                        className="fl-about-ver-pill is-action"
-                        onClick={() => window.dispatchEvent(new CustomEvent('formloom:open-update-modal'))}
-                        data-tooltip="点击查看更新内容"
-                      >
-                        {updateSummary} · 查看
-                      </button>
-                    )
-                  )}
-                </div>
-              )}
-            </div>
-            <div className="fl-about-ver-tile">
-              <span className="fl-about-ver-label">立绘引擎</span>
-              <div className="fl-about-ver-row">
-                <strong className="dot-num fl-about-ver-val">{engineVer}</strong>
-              </div>
-              {caps && (
-                <div className="fl-about-ver-pills">
+              {updateSummary && (
+                !updateAvailable ? (
                   <span
-                    className={'fl-about-ver-pill' + (!portrait.ready ? ' is-warn' : '')}
-                    data-tooltip={portrait.ready ? portrait.name : portrait.warning}
+                    role="status"
+                    className={updateSummary === '已是最新' ? 'fl-about-ver-pill' : 'fl-about-banner-meta'}
+                    data-tooltip={update.error || undefined}
                   >
-                    {portrait.badge}
+                    <span>{updateSummary}</span>
                   </span>
-                </div>
-              )}
-            </div>
-            <div className="fl-about-ver-tile">
-              <span className="fl-about-ver-label">图标引擎</span>
-              <div className="fl-about-ver-row">
-                <strong className="dot-num fl-about-ver-val">{markEngineVer}</strong>
-              </div>
-              {caps && (
-                <div className="fl-about-ver-pills">
-                  <span
-                    className={'fl-about-ver-pill' + (!markRouteInfo.imageWorkerAvailable ? ' is-warn' : '')}
-                    data-tooltip={markRouteInfo.gpuAvailable && markRouteInfo.deviceName ? `${markRouteInfo.deviceName} · ${markRouteInfo.help}` : markRouteInfo.help}
+                ) : (
+                  <button
+                    type="button"
+                    className="fl-about-ver-pill is-action"
+                    onClick={() => window.dispatchEvent(new CustomEvent('formloom:open-update-modal'))}
+                    data-tooltip="点击查看更新内容"
                   >
-                    {markRouteInfo.badge}
-                  </span>
-                </div>
+                    <span>{updateSummary} · 查看</span>
+                  </button>
+                )
               )}
             </div>
           </div>
+          {(() => {
+            const isVk = enginePkg.profile === 'vulkan'
+            const backendCode = isVk ? 'VULKAN H2' : 'CUDA'
+            const backendHeight = isVk ? 8.5 : 9.5
+            const backendTracking = isVk ? 24 : undefined
+            const backendTip = enginePkg.deviceName
+              ? `${isVk ? '通用引擎 · Vulkan H2' : '标准引擎 · CUDA'} · ${enginePkg.deviceName}`
+              : isVk
+                ? '通用引擎 · Vulkan H2'
+                : '标准引擎 · CUDA'
+            return (
+              <div className="fl-about-versions">
+                <div className="fl-about-ver-tile">
+                  <div className="fl-about-tile-head">
+                    <span className="fl-about-ver-label">立绘引擎</span>
+                    {caps && (
+                      <span
+                        className={'fl-about-robo-chip' + (!portrait.ready ? ' is-muted' : '')}
+                        data-tooltip={backendTip}
+                      >
+                        <RoboText
+                          text={backendCode}
+                          height={backendHeight}
+                          tracking={backendTracking}
+                          accent
+                          label={backendCode}
+                        />
+                      </span>
+                    )}
+                  </div>
+                  <div className="fl-about-ver-row">
+                    <span className="fl-about-ver-val fl-about-robo-ver" title={engineVer}>
+                      <RoboText text="FORMLOOM 1.2" height={13} accent label={engineVer} />
+                    </span>
+                  </div>
+                  {caps && (
+                    <div className="fl-about-ver-pills">
+                      <span
+                        className={'fl-about-ver-pill' + (!portrait.ready ? ' is-warn' : '')}
+                        data-tooltip={portrait.ready ? portrait.name : portrait.warning}
+                      >
+                        <span>{portrait.ready ? '已就绪' : portrait.badge}</span>
+                      </span>
+                      {portrait.ready && enginePkg.deviceName && (
+                        <span
+                          className="section-meta fl-about-tile-dev"
+                          data-tooltip={enginePkg.deviceName}
+                        >
+                          {enginePkg.deviceName}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+                <div className="fl-about-ver-tile">
+                  <div className="fl-about-tile-head">
+                    <span className="fl-about-ver-label">图标引擎</span>
+                    {caps && (
+                      <span
+                        className={'fl-about-robo-chip' + (!markRouteInfo.gpuAvailable ? ' is-muted' : '')}
+                        data-tooltip={backendTip}
+                      >
+                        <RoboText
+                          text={backendCode}
+                          height={backendHeight}
+                          tracking={backendTracking}
+                          accent
+                          label={backendCode}
+                        />
+                      </span>
+                    )}
+                  </div>
+                  <div className="fl-about-ver-row">
+                    <span className="fl-about-ver-val fl-about-robo-ver" title={markEngineVer}>
+                      <RoboText text="MARK 2.1" height={13} accent label={markEngineVer} />
+                    </span>
+                  </div>
+                  {caps && (
+                    <div className="fl-about-ver-pills">
+                      <span
+                        className={'fl-about-ver-pill' + (!markRouteInfo.imageWorkerAvailable ? ' is-warn' : '')}
+                        data-tooltip={markRouteInfo.gpuAvailable && markRouteInfo.deviceName ? `${markRouteInfo.deviceName} · ${markRouteInfo.help}` : markRouteInfo.help}
+                      >
+                        <span>
+                          {markRouteInfo.gpuAvailable
+                            ? '已就绪'
+                            : markRouteInfo.imageWorkerAvailable
+                              ? '仅 CPU 就绪'
+                              : markRouteInfo.badge}
+                        </span>
+                      </span>
+                      {markRouteInfo.imageWorkerAvailable && (
+                        <span
+                          className="section-meta fl-about-tile-dev"
+                          data-tooltip={markRouteInfo.gpuAvailable ? '按图像特征自动在 GPU 与 CPU 之间切换' : '文字直出与 CPU 生成可用'}
+                        >
+                          {markRouteInfo.gpuAvailable ? '自动切换 · GPU / CPU' : '文字直出 · CPU'}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )
+          })()}
           <div className="divider" />
           <div className="toggle-row">
             <span className="ctrl-label">检查软件更新 <Info text="同意使用约定后，启动时会自动从 GitHub 读取版本清单。检查更新无需上传账号、素材或存档。" /></span>
@@ -1116,38 +1487,75 @@ export function Preferences({
                   </svg>
                 </span>
                 <strong className="fl-sponsor-title">支持织形持续开发</strong>
-                <span className="fl-about-ver-pill">开源免费 · 无广告</span>
+                <span className="fl-about-ver-pill"><span>开源免费 · 无广告</span></span>
               </div>
               <p className="fl-sponsor-desc">
-                织形始终开源免费。如果它帮你省下了痛车时间，欢迎在爱发电请作者喝杯快乐水（满 ¥30 可在软件内留名，满 ¥50 可附一句寄语）。
+                织形始终开源免费。如果它帮你省下了痛车时间，欢迎在爱发电或右侧微信扫码请作者喝杯快乐水（满 ¥30 可在软件内留名，满 ¥50 可附一句寄语，微信赞赏可在留言里备注）。
               </p>
+              <div className="fl-sponsor-actions">
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={() => void openExternal(AFDIAN_URL)}
+                  data-tooltip="在浏览器中打开爱发电主页"
+                >
+                  前往爱发电赞助
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(AFDIAN_URL)
+                      notify('已复制爱发电主页链接')
+                    } catch {
+                      notify('爱发电主页：' + AFDIAN_URL)
+                    }
+                  }}
+                  data-tooltip="复制爱发电主页链接，方便在手机端打开"
+                >
+                  复制链接
+                </button>
+              </div>
             </div>
-            <div className="fl-sponsor-actions">
-              <button
-                type="button"
-                className="btn-primary"
-                onClick={() => void openExternal(AFDIAN_URL)}
-                data-tooltip="在浏览器中打开爱发电主页"
-              >
-                前往爱发电赞助
-              </button>
-              <button
-                type="button"
-                className="btn-secondary"
-                onClick={async () => {
-                  try {
-                    await navigator.clipboard.writeText(AFDIAN_URL)
-                    notify('已复制爱发电主页链接')
-                  } catch {
-                    notify('爱发电主页：' + AFDIAN_URL)
-                  }
-                }}
-                data-tooltip="复制爱发电主页链接，方便在手机端打开"
-              >
-                复制链接
-              </button>
-            </div>
+            <button
+              type="button"
+              className="fl-sponsor-qr"
+              onClick={() => setQrZoomOpen(true)}
+              aria-label="点击放大微信赞赏码"
+              data-tooltip="微信扫码赞赏 · 点击放大"
+            >
+              <span className="fl-sponsor-qr-frame">
+                <img src={wechatRewardQr} alt="微信赞赏码" />
+              </span>
+              <span className="fl-sponsor-qr-cap">微信扫码赞赏</span>
+            </button>
           </div>
+          {useAppPage === 'settings' && qrZoomOpen && createPortal(
+            <div className="fl-hard-alert-backdrop" onClick={() => setQrZoomOpen(false)}>
+              <div
+                ref={qrDialogRef}
+                role="dialog"
+                aria-modal="true"
+                aria-label="微信赞赏码"
+                className="fl-hard-alert-card fl-qr-zoom-dialog"
+                tabIndex={-1}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="fl-qr-zoom-head">
+                  <strong className="fl-hard-alert-title">微信扫码赞赏</strong>
+                  <span className="section-meta">打开微信扫一扫 · 留言可附软件内留名与寄语</span>
+                </div>
+                <div className="fl-qr-zoom-frame">
+                  <img src={wechatRewardQr} alt="微信赞赏码" />
+                </div>
+                <div className="fl-hard-alert-actions">
+                  <button type="button" className="btn-secondary" onClick={() => setQrZoomOpen(false)}>关闭</button>
+                </div>
+              </div>
+            </div>,
+            document.body,
+          )}
           <div className="fl-about-foot">
             <button
               type="button"
@@ -1170,7 +1578,7 @@ export function Preferences({
               <span>查看使用约定与风险提示</span>
             </button>
           </div>
-          <ContributorPlaqueModal open={plaqueOpen} onClose={() => setPlaqueOpen(false)} />
+          <ContributorPlaqueModal open={useAppPage === 'settings' && plaqueOpen} onClose={() => setPlaqueOpen(false)} />
         </div>
       </div>
       <div className="panel fl-settings-panel">
@@ -1178,48 +1586,65 @@ export function Preferences({
           <span className="section-title">层数上限、显存与路径</span>
         </div>
         <div className="ctrl-card">
-          <div className="slider-row">
-            <div className="slider-top">
-              <span className="ctrl-label fl-help-label">单面 / 单组安全层数上限 <Info text="此值用于织形预检。游戏实际车面上限和已占层数仍会限制交付。" /></span>
-              <span className="fl-slider-val-wrap">
-                <NumberSetting
-                  value={settings.safeLimit}
+          {(() => {
+            const ultraActive = Boolean(settings.ultraLayers && caps?.ultra_layers?.supported)
+            const ultraCap = Number(caps?.ultra_layers?.max_capacity) || 30000
+            return (
+              <div className={'slider-row' + (ultraActive ? ' fl-safelimit-overridden' : '')}>
+                <div className="slider-top">
+                  <span className="ctrl-label fl-help-label">
+                    常规单面 / 单组安全上限{' '}
+                    <Info text="用于常规模式下预检与限制预算。开启 MAX 超限后单面主涂装自动提升至 30,000 层，此常规上限仅在关闭 MAX 后生效。" />
+                  </span>
+                  {ultraActive ? (
+                    <span className="fl-about-ver-pill fl-safelimit-max-pill">
+                      <span>MAX 已接管 · {ultraCap.toLocaleString()} 层</span>
+                    </span>
+                  ) : (
+                    <span className="fl-slider-val-wrap">
+                      <NumberSetting
+                        value={settings.safeLimit}
+                        min={1000}
+                        max={3000}
+                        label="单面安全层数上限"
+                        change={(v) => setSettings({ safeLimit: v })}
+                      />
+                      <SliderReset
+                        dirty={settings.safeLimit !== 3000}
+                        onReset={() => setSettings({ safeLimit: 3000 })}
+                      />
+                    </span>
+                  )}
+                </div>
+                <Range
+                  aria-label="安全层数"
                   min={1000}
                   max={3000}
-                  label="单面安全层数上限"
-                  change={(v) => setSettings({ safeLimit: v })}
-                />
-                <SliderReset
-                  dirty={settings.safeLimit !== 3000}
-                  onReset={() => setSettings({ safeLimit: 3000 })}
-                />
-              </span>
-            </div>
-            <Range
-              aria-label="安全层数"
-              
-              min={1000}
-              max={3000}
-              step={1}
-              value={settings.safeLimit}
-              onChange={(e) =>
-                setSettings({ safeLimit: Number(e.target.value) })
-              }
-            />
-            <div className="fl-presets">
-              {[2000, 2500, 3000].map((n) => (
-                <button
-                  key={n}
-                  className={
-                    'preset-chip ' + (settings.safeLimit === n ? 'active' : '')
+                  step={1}
+                  disabled={ultraActive}
+                  value={settings.safeLimit}
+                  onChange={(e) =>
+                    setSettings({ safeLimit: Number(e.target.value) })
                   }
-                  onClick={() => setSettings({ safeLimit: n })}
-                >
-                  {n}
-                </button>
-              ))}
-            </div>
-          </div>
+                />
+                {!ultraActive && (
+                  <div className="fl-presets">
+                    {[2000, 2500, 3000].map((n) => (
+                      <button
+                        key={n}
+                        className={
+                          'preset-chip ' + (settings.safeLimit === n ? 'active' : '')
+                        }
+                        onClick={() => setSettings({ safeLimit: n })}
+                      >
+                        {n}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )
+          })()}
           <div className="divider" />
           <div className="toggle-row">
             <span className="ctrl-label">本地 AI 模型显存</span>
@@ -1294,7 +1719,7 @@ export function Preferences({
                   </button>
                 )}
                 {field === 'deliveryPath' && settings.deliveryPath && <button type="button" className="btn-secondary"
-                  disabled={busy || !deliveryReady} aria-label="恢复默认导出交付目录" onClick={() => void applyLocation({kind:'delivery', directory:''}, false)}>默认</button>}
+                  disabled={busy || !deliveryReady} aria-label="恢复默认导出保存目录" onClick={() => void applyLocation({kind:'delivery', directory:''}, false)}>默认</button>}
                 {field === 'psPath' && editorPath && <button type="button" className="btn-secondary"
                   disabled={busy} aria-label="清除外部 Photoshop 路径" onClick={async () => {
                     try { await clearWorkingCopyEditor(); setEditorPath('') }
@@ -1315,7 +1740,7 @@ export function Preferences({
                   <span className={pgsError || (pgs && !pgs.available) ? 'fl-warn' : 'section-meta'}
                     style={{minWidth: 0, overflowWrap: 'anywhere'}} role="status">
                     {pgsError ? '无法确认当前存档目录，请先核对再写入' : !pgs ? '正在核对存档目录…' :
-                      (pgs.available ? '当前使用 ' : '当前目录不可用 ') + pgs.path +
+                      (pgs.path?.trim() ? (pgs.available ? '当前使用 ' : '当前目录不可用 ') + pgs.path : '未检测到可用的游戏存档目录') +
                       (!pgs.available && pgs.configured ? '。请接回原磁盘或重新指定目录' : '') +
                       (pgs.next_path === null ? '。无法核对下次启动的目录设置' :
                         pgsPending ? '。上方的目录设置将在重启后生效' : '')}
@@ -1329,7 +1754,7 @@ export function Preferences({
                   <span className="fl-warn" style={{ minWidth: 0, overflowWrap: 'anywhere' }} role="alert">
                     {!mediaReadError && mediaStatus.dir && mediaStatus.dir.toLowerCase() !== settings.mediaPath?.toLowerCase()
                       && <span>已索引目录为 {mediaStatus.dir}。 </span>}
-                    {mediaReadError || mediaStatus.error || `当前车辆媒体目录不可用（${mediaStatus.dir || settings.mediaPath}），请接回原磁盘或重新选择游戏 media 目录`}
+                    {mediaReadError || mediaStatus.error || `当前游戏安装目录（media）不可用（${mediaStatus.dir || settings.mediaPath}），请接回原磁盘或重新选择游戏 media 目录`}
                   </span>
                   <button type="button" className="btn-secondary btn-compact" disabled={busy} onClick={() => setMediaRefresh(v => v + 1)}>重新检测</button>
                 </div>
@@ -1346,7 +1771,7 @@ export function Preferences({
               {field === 'deliveryPath' && !deliveryReadError && !deliveryStatus.available && (
                 <div className="fl-storage-actions">
                   <span className="fl-warn" style={{ minWidth: 0, overflowWrap: 'anywhere' }} role="alert">
-                    {deliveryStatus.error || `当前导出交付目录不可用（${settings.deliveryPath}），请接回原磁盘或点击「选择」/「默认」切换`}
+                    {deliveryStatus.error || `当前导出保存目录不可用（${settings.deliveryPath}），请接回原磁盘或点击「选择」/「默认」切换`}
                   </span>
                   <button type="button" className="btn-secondary btn-compact" disabled={busy} onClick={() => setDeliveryRefresh(value => value + 1)}>重新检测</button>
                 </div>
@@ -1417,20 +1842,17 @@ export function Preferences({
           <div className="prop-field">
             <div className="toggle-row fl-udp-row">
               <span className="ctrl-label fl-help-label">
-                UDP 遥测端口（自动识车）
-                <Info text="可选功能：开启后，在 FH6 中切换车辆时织形会自动同步当前车型，无需手动搜索；不开启也不影响正常手动选车。" />
+                自动识车端口（数据输出）
+                <Info text={`可选功能：在 FH6「设置 → HUD 和游戏性 → 数据输出」开启，Steam 版 IP 填 127.0.0.1（Xbox/微软商店版改填选车页显示的本机局域网 IP），端口填 ${settings.udpPort}，换车后驶出车库即可自动识车。`} />
               </span>
               <NumberSetting
                 value={settings.udpPort}
                 min={1}
                 max={65535}
-                label="UDP 遥测端口"
+                label="自动识车端口"
                 change={(v) => setSettings({ udpPort: v })}
               />
             </div>
-            <p className="fl-setting-hint">
-              可选：在 FH6「设置 → HUD 和游戏性 → 数据输出」开启，Steam 版 IP 填 <code className="fl-selectable">127.0.0.1</code>（Xbox / 微软商店版若收不到，请改填选车页「UDP 遥测」显示的本机局域网 IP），端口填 <code className="fl-selectable">{settings.udpPort}</code>，换车后开出车库上路行驶即可自动识别当前车型。
-            </p>
             {settings.udpPort >= 5200 && settings.udpPort <= 5300 && (
               <div className="fl-storage-actions">
                 <span role="alert" className="fl-storage-status">
@@ -1451,20 +1873,75 @@ export function Preferences({
           <span className="section-title">实验室与诊断</span>
         </div>
         <div className="ctrl-card">
-          <div className="toggle-row">
-            <span className="ctrl-label fl-help-label">
-              3D 海报参考板
-              <span className="fl-about-ver-pill">半成品</span>
+          <div
+            id="settings-ultra-layers"
+            ref={ultraRowRef}
+            className={'toggle-row fl-ultra-lab-row' + (ultraHighlight ? ' is-highlighted' : '')}
+          >
+            <span className="ctrl-label fl-ultra-lab-label">
+              <span>解除单面 3000 层上限</span>
+              <RoboUltraPill
+                variant="inline"
+                maxCapacity={ultraMax > 3000 ? ultraMax : 30000}
+                muted={!(settings.ultraLayers && ultraMax > 3000)}
+                asTag
+              />
+              <Info text={ultraMax > 3000
+                ? `开启后侧车面与 3D 整车涂装最高支持 ${ultraMax.toLocaleString()} 层（含对齐标记）；前后面、车窗与常规单组仍按原限制校验，关闭后自动恢复上方常规上限（${settings.safeLimit} 层）。`
+                : '当前引擎或设备暂不支持高层数立绘。'} />
             </span>
-            <Switch
-              label="3D 海报参考板"
-              checked={settings.lab}
-              onChange={(v) => void lab(v)}
-            />
+            <Switch label="解除单面 3000 层上限" checked={settings.ultraLayers}
+              disabled={!settings.ultraLayers && !(ultraMax > 3000)}
+              onChange={on => {
+                if (!on) return setSettings({ ultraLayers: false })
+                setConfirmed(false)
+                setUltraOpen(true)
+              }} />
           </div>
-          <p className="fl-setting-hint">
-            当前为未完成的实验性半成品功能，建议保持关闭，日常制作痛车与贴图无需开启。
-          </p>
+          {useAppPage === 'settings' && ultraOpen && createPortal(
+            <div className="fl-hard-alert-backdrop" onClick={() => setUltraOpen(false)}>
+              <div ref={ultraDialog} role="dialog" aria-modal="true" aria-label="确认高层数预算"
+                className="fl-hard-alert-card" tabIndex={-1} onClick={e => e.stopPropagation()}>
+                <div className="fl-hard-alert-head">
+                  <span className="fl-hard-alert-icon" aria-hidden="true">
+                    <svg viewBox="0 0 18 18" width="17" height="17" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M9 2.6 16.2 15H1.8L9 2.6Z" />
+                      <line x1="9" y1="7" x2="9" y2="10.8" />
+                      <circle cx="9" cy="13.2" r="0.7" fill="currentColor" stroke="none" />
+                    </svg>
+                  </span>
+                  <div className="fl-ultra-dialog-headtext">
+                    <strong className="fl-hard-alert-title">开启高层数立绘前请确认</strong>
+                    {ultraMax > 3000 && <RoboUltraPill maxCapacity={ultraMax} asTag />}
+                  </div>
+                </div>
+                <ul className="fl-hard-alert-list">
+                  <li>游戏默认单个贴图组和单侧车面均限制为 3000 层。</li>
+                  <li>实验室最高支持 30000 层，本机单面预算可放宽至 {ultraMax} 层。</li>
+                  <li>超出 3000 层的成品按绘制顺序拆成多组，每组含对齐标记不超过 3000 层。在游戏默认限制下，无法全部叠放到同一车面。</li>
+                  <li>高层数会显著增加显存占用，生成约需 3–7 分钟，实际可能更久。</li>
+                </ul>
+                <div
+                  className="fl-ultra-confirm-check"
+                  onClick={e => {
+                    if ((e.target as HTMLElement).closest('button')) return
+                    setConfirmed(v => !v)
+                  }}
+                >
+                  <Check
+                    checked={confirmed}
+                    onChange={setConfirmed}
+                    aria-label="我已了解图组和车面限制"
+                  />
+                  <span>我已了解图组和车面限制</span>
+                </div>
+                <div className="fl-hard-alert-actions">
+                  <button type="button" className="btn-secondary" onClick={() => setUltraOpen(false)}>取消</button>
+                  <button type="button" className="btn-primary" disabled={!confirmed || !(ultraMax > 3000)}
+                    onClick={() => { setSettings({ ultraLayers: true }); setUltraOpen(false) }}>确认开启</button>
+                </div>
+              </div>
+            </div>, document.body)}
           <div className="divider" />
           <div className="toggle-row">
             <span className="ctrl-label">运行环境与日志诊断</span>
@@ -1473,7 +1950,7 @@ export function Preferences({
         </div>
       </div>
       <StorageSettings active={useAppPage === 'settings'} />
-      {notesOpen && (() => {
+      {useAppPage === 'settings' && notesOpen && (() => {
         const isPreviewBuild = currentIdentity?.channel === 'preview'
         const notes = isPreviewBuild ? PREVIEW_NOTES[currentIdentity?.build ?? 0] : CURRENT_RELEASE_NOTES
         const hasMatchedNotes = notes?.version === appVer && !identityBroken
@@ -1490,15 +1967,25 @@ export function Preferences({
           >
             <div
               ref={notesDialogRef}
-              className="fl-hard-alert-card fl-reading-modal"
+              className="fl-hard-alert-card fl-reading-modal is-release"
               onClick={(e) => e.stopPropagation()}
             >
-              <div className="fl-hard-alert-head" style={{ justifyContent: 'space-between' }}>
-                <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
-                  <strong className="fl-hard-alert-title">{modalTitle}</strong>
-                  {hasMatchedNotes && <span className="section-meta">{notes.date}</span>}
+              <div className="fl-release-hero">
+                <div className="fl-release-hero-left">
+                  <span className="fl-release-spark" aria-hidden="true">✦</span>
+                  <div className="fl-release-hero-titles">
+                    <span className="fl-release-hero-kicker">
+                      {previewBuildBadge ? `织形 ${previewBuildBadge} · 更新内容` : '织形 · 本版更新内容'}
+                    </span>
+                    <span className="fl-release-robo-ver">
+                      <RoboText text={`V${appVer}`} height={12} accent label={modalTitle} />
+                    </span>
+                  </div>
                 </div>
-                <span className="section-meta">{engineVer} · {markEngineVer}</span>
+                <div className="fl-release-hero-meta">
+                  {hasMatchedNotes && <span className="fl-release-pair-pill dot-num">{notes.date}</span>}
+                  <span className="section-meta">{engineVer} · {markEngineVer}</span>
+                </div>
               </div>
               <div className="fl-reading-scroll">
                 {hasMatchedNotes ? (

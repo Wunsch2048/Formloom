@@ -6,12 +6,27 @@ const reducedMotion = () =>
   typeof window !== 'undefined' &&
   window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
 
-/** Throttled pointer tracker for SpotlightCard — updates CSS vars only (zero React re-renders). */
+const spotlightStates = new WeakMap<HTMLElement, { raf: number; x: number; y: number }>()
+
+/** Throttled pointer tracker for SpotlightCard — updates CSS vars at most once per frame (zero React re-renders). */
 export function onSpotlightMove(e: PointerEvent<HTMLElement>) {
   const el = e.currentTarget
-  const r = el.getBoundingClientRect()
-  el.style.setProperty('--spot-x', `${(e.clientX - r.left).toFixed(1)}px`)
-  el.style.setProperty('--spot-y', `${(e.clientY - r.top).toFixed(1)}px`)
+  let state = spotlightStates.get(el)
+  if (!state) {
+    state = { raf: 0, x: e.clientX, y: e.clientY }
+    spotlightStates.set(el, state)
+  } else {
+    state.x = e.clientX
+    state.y = e.clientY
+  }
+  if (state.raf) return
+  state.raf = requestAnimationFrame(() => {
+    state!.raf = 0
+    if (!el.isConnected) return
+    const r = el.getBoundingClientRect()
+    el.style.setProperty('--spot-x', `${(state!.x - r.left).toFixed(1)}px`)
+    el.style.setProperty('--spot-y', `${(state!.y - r.top).toFixed(1)}px`)
+  })
 }
 
 /** Imperative ClickSpark burst for milestone actions (Adopt / Export / Favorite). */

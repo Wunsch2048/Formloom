@@ -123,7 +123,7 @@ export function ShapeBank({ disabled, add, replace, enabled, pins, pinnedPaths, 
         registerShapeCatalog(value.items)
         setCatalog(value)
       }
-    }).catch(() => { if (active) setError('图元库载入失败') })
+    }).catch(() => { if (active) setError('形状库载入失败') })
     return () => { active = false }
   }, [enabled,catalog])
   const term = query.trim().toLowerCase()
@@ -157,10 +157,10 @@ export function ShapeBank({ disabled, add, replace, enabled, pins, pinnedPaths, 
     })}
     </div>
     <div className="ed-shape-filters">
-      <input type="search" aria-label="搜索原生图元" className="text-input"
-        placeholder="搜索名称或图元 ID" value={query}
+      <input type="search" aria-label="搜索游戏形状" className="text-input"
+        placeholder="搜索名称或形状 ID" value={query}
         onChange={event => { scroll.current=0;setQuery(event.target.value);setLimit(pageSize) }}/>
-      <SelectMenu aria-label="图元分类" value={category} disabled={!catalog}
+      <SelectMenu aria-label="形状分类" value={category} disabled={!catalog}
         onValueChange={value => { scroll.current=0;setCategory(value);setLimit(pageSize) }}>
         <Choice value="">全部</Choice>
         <Choice value="__recent">最近</Choice>
@@ -168,7 +168,7 @@ export function ShapeBank({ disabled, add, replace, enabled, pins, pinnedPaths, 
       </SelectMenu>
     </div>
     {error && <p role="status">{error}</p>}
-    {catalog && <div ref={grid} onScroll={event=>{scroll.current=event.currentTarget.scrollTop}} className="shape-bank" aria-label="原生图元结果">
+    {catalog && <div ref={grid} onScroll={event=>{scroll.current=event.currentTarget.scrollTop}} className="shape-bank" aria-label="游戏形状结果">
       {matches.slice(0,limit).map((shape,index) => <div className="ed-shape-cell" key={shape.id}>
         <Tile shape={shape} priority={index<4} version={catalog.geometry_sha256} disabled={disabled} add={add}
           replace={replace} active={active===shape.id}/>

@@ -185,7 +185,7 @@ export function StorageSettings({ active }: { active: boolean }) {
         {preview && <div className="fl-storage-preview" aria-label="清理预览">
           <div className="toggle-row">
             <span className="ctrl-label studio-inline">清理预览
-              <Info text="近期使用的缓存会保留。只可清理可重建缓存，以及七天前未被工程或草稿引用的失败日志对应过程帧。原图、工程、成品和工作副本均保留。" />
+              <Info text="近期使用的缓存会保留。只可清理可重建缓存，以及七天前未被工程或草稿引用的失败日志对应过程帧。原图、工程、成品和编辑原图均保留。" />
             </span>
             <span className="dot-num">预计释放 {size(cleanSize)}</span>
           </div>

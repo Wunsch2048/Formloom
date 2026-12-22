@@ -100,7 +100,7 @@ export function MarkHistory({ close }: { close: () => void }) {
         <header className="fl-photo-head">
           <div style={{ display: 'grid', gap: 2 }}>
             <h2>最近生成记录</h2>
-            <span className="section-meta">车标字标的本地生成历史；需长期归档或写入游戏的成品请统一在「贴图库」管理</span>
+            <span className="section-meta">车标字标的本地生成历史；需长期备份或写入游戏的成品请统一在「贴图库」管理</span>
           </div>
           <div className="fl-photo-actions-right">
             <SelectMenu aria-label="导出文件格式" value={exportFormat} disabled={!!saving} onValueChange={setExportFormat}>
@@ -138,9 +138,9 @@ export function MarkHistory({ close }: { close: () => void }) {
             </div>
           ))}
           {data?.items.length === 0 && <p className="section-meta">暂无本地生成记录</p>}
-          {!data && !issue && <p role="status">正在校验本机成品…</p>}
+          {!data && !issue && <p role="status">正在读取本机成品…</p>}
           {selected && <div className="fl-mark-history-preview">
-            {preview ? <img src={preview} alt={'实包回读 ' + selected.label} /> : <span>暂无预览</span>}
+            {preview ? <img src={preview} alt={'成品预览 ' + selected.label} /> : <span>暂无预览</span>}
             <button type="button" className="btn-secondary" disabled={!!saving}
               onClick={() => addToDelivery(selected)}>加入本次导出</button>
           </div>}

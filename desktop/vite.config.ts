@@ -21,7 +21,11 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks: {
-          scene: ['three', 'three/examples/jsm/loaders/GLTFLoader.js'],
+          scene: [
+            'three',
+            'three/examples/jsm/loaders/GLTFLoader.js',
+            'three/examples/jsm/controls/OrbitControls.js',
+          ],
         },
       },
     },

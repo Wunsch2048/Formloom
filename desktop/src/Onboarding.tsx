@@ -2,10 +2,10 @@ import { useEffect, useRef, useState } from 'react'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { api, pickDirectory, setPgsRoot } from './api'
 import { fetchAiModelsStatus } from './aiModels'
-import { useApp } from './store'
+import { defaultPageForSettings, pageAvailable, resolveWorkspaceMode, useApp } from './store'
 import { installedEngine, portraitDevice } from './computeCapabilities'
 import { Icon, RailGlyph } from './ui'
-import type { Data, Page, ThemeMode } from './types'
+import type { Data, Page, ThemeMode, WorkspaceMode } from './types'
 
 const isTauriEnv = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 
@@ -25,26 +25,30 @@ type PgsLocation = { path: string; configured: boolean; available: boolean; next
 const WORKFLOW_STEPS: FlowCard[] = [
   { id: '01', title: '选车排雷', desc: '绑定 3D 车壳与改件，提前标出高畸变区域' },
   { id: '02', title: '抠图配色', desc: 'AI 粗抠与笔刷精修，整理主色与轮廓' },
-  { id: '03', title: '立绘生图', desc: '本地拟合高精度矢量，精准控制层数上限' },
-  { id: '04', title: '车标字标', desc: '原生字形打字或单图拟合，生成后自动入库' },
-  { id: '05', title: '打包导出', desc: '自定义游戏内名称，直写 FH6 存档或导出兼容包' },
+  { id: '03', title: '立绘生图', desc: '本地生成高精度痛车立绘，精准控制层数上限' },
+  { id: '04', title: '车标字标', desc: '游戏字形打字或图片转贴图，生成后自动入库' },
+  { id: '05', title: '导入游戏', desc: '支持拖入贴图包或汇总成品，自定义名称直写 FH6 存档' },
 ]
 
 const STANDALONE_TOOLS: FlowCard[] = [
   { id: 'library', title: '贴图库', desc: '统一管理游戏内外贴图、批量整理备份并一键同步回存档' },
-  { id: '06', title: '离线编辑器', desc: '全量游戏原生图元、参考底图临摹、局部精修与历史快照' },
+  { id: '06', title: '贴图编辑器', desc: '全量游戏形状、参考底图临摹、局部精修与历史快照' },
+  { id: 'liveries', title: '涂装库', desc: '浏览与备份 FH6 游戏内整车涂装，支持安全归档与一键恢复' },
+  { id: 'livery3d', title: '涂装编辑器', desc: '实时 3D 展厅预览，自由调整全车 11 面贴图与车漆质感' },
 ]
 
 const MINIMAL_STEPS: FlowCard[] = [
-  { id: '03', title: '立绘生图', desc: '直接拖入图片，本地拟合高精度矢量图层' },
-  { id: '04', title: '车标字标', desc: '原生字形打字或单图拟合，自动入库管理' },
-  { id: '05', title: '打包导出', desc: '自定义游戏内名称，直写 FH6 存档或导出兼容包' },
+  { id: '03', title: '立绘生图', desc: '直接拖入图片，本地生成高精度痛车贴纸图层' },
+  { id: '04', title: '车标字标', desc: '游戏字形打字或图片转贴图，自动入库管理' },
+  { id: '05', title: '导入游戏', desc: '支持拖入贴图包或汇总成品，自定义名称直写 FH6 存档' },
   { id: 'library', title: '贴图库', desc: '统一管理、备份与批量整理游戏内外贴图' },
 ]
 
 const HANDDRAW_STEPS: FlowCard[] = [
-  { id: '06', title: '离线编辑器', desc: '全量游戏原生图元、参考底图临摹与历史快照' },
+  { id: '06', title: '贴图编辑器', desc: '全量游戏形状、参考底图临摹与历史快照' },
   { id: 'library', title: '贴图库', desc: '统一管理游戏内外贴图分组并一键同步回存档' },
+  { id: 'livery3d', title: '涂装编辑器', desc: '实时 3D 展厅预览，自由贴合全车 11 面贴图与车漆' },
+  { id: 'liveries', title: '涂装库', desc: '统一管理与安全备份游戏内整车涂装方案' },
 ]
 
 export function Onboarding({
@@ -59,9 +63,15 @@ export function Onboarding({
   const { caps, settings, setSettings, notify, go } = useApp()
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1)
   const [handoffDone, setHandoffDone] = useState(false)
-  const [modeChoice, setModeChoice] = useState<'full' | 'minimal' | 'handdraw'>(() =>
-    settings.workspaceMode ?? (settings.simpleMode ? 'minimal' : 'full'),
-  )
+  const [modeChoice, setModeChoice] = useState<WorkspaceMode>(() => resolveWorkspaceMode(settings))
+  const [userPickedMode, setUserPickedMode] = useState(false)
+  const userPickedModeRef = useRef(false)
+  const selectModeChoice = (next: WorkspaceMode) => {
+    userPickedModeRef.current = true
+    setUserPickedMode(true)
+    setModeChoice(next)
+  }
+  void selectModeChoice
   const [termsBusy, setTermsBusy] = useState(false)
   const [sources, setSources] = useState<Data[]>([])
   const [pgsInfo, setPgsInfo] = useState<PgsLocation | null>(null)
@@ -72,13 +82,16 @@ export function Onboarding({
   mediaPathRef.current = settings.mediaPath
 
   useEffect(() => {
+    if (settings.simpleModePreference === 'manual') return
     let alive = true
     void fetchAiModelsStatus().then((st) => {
-      if (!alive || !st) return
-      if (st.mode === 'minimal' || st.mode === 'handdraw') setModeChoice(st.mode)
+      if (!alive || !st || userPickedModeRef.current) return
+      if (st.mode === 'minimal' || st.mode === 'handdraw' || st.mode === 'full') {
+        setModeChoice(st.mode)
+      }
     })
     return () => { alive = false }
-  }, [])
+  }, [settings.simpleModePreference])
 
   useEffect(() => {
     if (!active || reducedMotion || handoffDone) return
@@ -101,7 +114,9 @@ export function Onboarding({
         if (alive) setCheckingPgs(false)
       })
 
-    if (modeChoice === 'full') {
+    const needsMedia =
+      modeChoice === 'full' || (modeChoice === 'custom' && pageAvailable('01', settings))
+    if (needsMedia) {
       setCheckingMedia(true)
       void api<{ sources?: Data[] }>('/vehicles/sources')
         .then((res) => {
@@ -120,7 +135,7 @@ export function Onboarding({
       setCheckingMedia(false)
     }
     return () => { alive = false }
-  }, [step, modeChoice, setSettings])
+  }, [step, modeChoice, settings.workspaceMode, settings.simpleMode, settings.customPages, setSettings])
 
   const handleAgreeTerms = async () => {
     if (termsBusy) return
@@ -143,7 +158,7 @@ export function Onboarding({
       const resolved = res?.media_dir || dir
       setSettings({ mediaPath: resolved })
       window.dispatchEvent(new Event('formloom:vehicle-index'))
-      notify('已更新 FH6 游戏媒体目录')
+      notify('已更新 FH6 游戏安装目录（media）')
     } catch (err) {
       notify('设置游戏目录失败：' + String(err))
     } finally {
@@ -205,7 +220,7 @@ export function Onboarding({
           ? pgsInfo.error
           : pgsInfo?.configured
             ? '当前指定的存档目录不可用：' + pgsInfo.path + '；请接回原磁盘或重新指定。'
-            : '未自动找到 Steam / Xbox 版 FH6 本地存档（PGS）目录；可手动指定，稍后也可在设置中补充。'
+            : '未自动找到 Steam / Xbox 版 FH6 本地存档目录；可手动指定，稍后也可在设置中补充。'
   const portrait = portraitDevice(caps)
   const engine = installedEngine(caps)
 
@@ -290,7 +305,7 @@ export function Onboarding({
             </div>
             <h1 className="fl-onboard-headline">更快，更细，更少层数。</h1>
             <p className="fl-onboard-sub">
-              本地离线运行，集 3D 车壳排雷、立绘与车标矢量生成、贴图库管理及离线手绘于一体，支持直写 FH6 存档。
+              本地离线运行，集 3D 车壳排雷、立绘与车标矢量生成、3D 整车涂装、贴图库管理及离线手绘于一体，支持直写 FH6 存档。
             </p>
             <div className="fl-onboard-hero-actions">
               <button
@@ -319,7 +334,7 @@ export function Onboarding({
               <li>
                 <strong>非商业使用与手绘例外</strong>
                 <span>
-                  本软件永久免费，禁止打包售卖本体。使用自动生图/拟合功能生成的结果（含在其基础上二次修图微调的产物）仅供个人学习交流与非商业用途，禁止有偿代制或倒卖；若创作者完全独立使用内置离线编辑器人工手绘，其原创作品权益归创作者本人所有。
+                  本软件永久免费，禁止打包售卖本体。使用自动生图/拟合功能生成的结果（含在其基础上二次修图微调的产物）仅供个人学习交流与非商业用途，禁止有偿代制或倒卖；若创作者完全独立使用内置贴图编辑器或涂装编辑器人工手绘，其原创作品权益归创作者本人所有。
                 </span>
               </li>
               <li>
@@ -374,11 +389,11 @@ export function Onboarding({
               </p>
             </div>
             <div className="fl-onboard-env-list">
-              {modeChoice === 'full' && (
+              {(modeChoice === 'full' || (modeChoice === 'custom' && pageAvailable('01', settings))) && (
                 <div className="fl-onboard-env-row">
                   <div className="fl-onboard-env-info">
                     <div className="fl-onboard-env-title">
-                      <span>FH6 游戏媒体目录</span>
+                      <span>FH6 游戏安装目录（media）</span>
                       <span className={'fl-onboard-pill ' + (checkingMedia ? 'is-muted' : mediaDir ? 'is-ok' : 'is-warn')}>
                         {checkingMedia ? '检测中…' : mediaDir ? '已就绪' : '未检测到'}
                       </span>
@@ -401,7 +416,7 @@ export function Onboarding({
               <div className="fl-onboard-env-row">
                 <div className="fl-onboard-env-info">
                   <div className="fl-onboard-env-title">
-                    <span>FH6 存档目录（PGS）</span>
+                    <span>FH6 本地存档目录</span>
                     <span className={'fl-onboard-pill ' + pgsPill.cls}>{pgsPill.label}</span>
                   </div>
                   <div className="fl-onboard-env-path">{pgsDesc}</div>
@@ -416,7 +431,7 @@ export function Onboarding({
                 </button>
               </div>
 
-              {modeChoice !== 'handdraw' ? (
+              {modeChoice !== 'handdraw' && (modeChoice !== 'custom' || pageAvailable('03', settings) || pageAvailable('04', settings)) ? (
                 <div className="fl-onboard-env-row">
                   <div className="fl-onboard-env-info">
                     <div className="fl-onboard-env-title">
@@ -434,11 +449,13 @@ export function Onboarding({
                 <div className="fl-onboard-env-row">
                   <div className="fl-onboard-env-info">
                     <div className="fl-onboard-env-title">
-                      <span>纯手绘工作模式</span>
+                      <span>{modeChoice === 'custom' ? '自定义工作区模式' : '纯手绘工作模式'}</span>
                       <span className="fl-onboard-pill is-ok">已就绪</span>
                     </div>
                     <div className="fl-onboard-env-path">
-                      当前仅启用离线编辑器与贴图库，无需 GPU 生图引擎与 3D 车壳媒体目录。
+                      {modeChoice === 'custom'
+                        ? '已保留你在设置中手动选择的侧栏模块配置，未启用 GPU 生图模块。'
+                        : '当前仅启用贴图/涂装编辑器与资源库，无需 GPU 生图引擎。'}
                     </div>
                   </div>
                 </div>
@@ -464,14 +481,18 @@ export function Onboarding({
                   ? '专注手绘与贴图库管理'
                   : modeChoice === 'minimal'
                     ? '轻量完成生图、车标与导出'
-                    : '五步完成一张痛车贴图'}
+                    : modeChoice === 'custom'
+                      ? '已保留你的自定义工作区'
+                      : '五步完成一张痛车贴图'}
               </h2>
               <p>
                 {modeChoice === 'handdraw'
-                  ? '当前已启用纯手绘模式，仅保留离线编辑器与贴图库；随时可在「设置」切换完整工作站。'
+                  ? '当前已启用纯手绘模式，保留贴图库、涂装库与双编辑器；随时可在「设置」切换完整工作站。'
                   : modeChoice === 'minimal'
-                    ? '当前已启用极简模式，保留立绘生图、车标字标、打包导出与贴图库；随时可在「设置」补装模型或切回完整工作站。'
-                    : '左侧导航栏随时可切换模块，也可以跳过选车直接制作通用贴纸；随时可在「设置」切换极简或纯手绘模式。'}
+                    ? '当前已启用极简模式，保留立绘生图、车标字标、导入游戏与贴图库；随时可在「设置」补装模型或切回完整工作站。'
+                    : modeChoice === 'custom'
+                      ? '已保留你在设置中手动配置的侧栏模块与启动页；随时可在「设置」继续调整。'
+                      : '左侧导航栏随时可切换模块，也可以跳过选车直接制作通用贴纸；随时可在「设置」切换极简或纯手绘模式。'}
               </p>
             </div>
             <div className="fl-onboard-flow-wrap">
@@ -480,7 +501,9 @@ export function Onboarding({
                   ? HANDDRAW_STEPS
                   : modeChoice === 'minimal'
                     ? MINIMAL_STEPS
-                    : WORKFLOW_STEPS
+                    : modeChoice === 'custom'
+                      ? [...WORKFLOW_STEPS, ...STANDALONE_TOOLS].filter((item) => pageAvailable(item.id, settings))
+                      : WORKFLOW_STEPS
                 ).map((item) => (
                   <div key={item.id} className="fl-onboard-flow-item">
                     <span className="fl-onboard-flow-icon" aria-hidden="true">
@@ -515,12 +538,28 @@ export function Onboarding({
                 type="button"
                 className="fl-onboard-cta is-sm"
                 onClick={() => {
-                  if (modeChoice === 'handdraw') {
-                    setSettings({ workspaceMode: 'handdraw', startPage: '06', simpleModePreference: settings.simpleModePreference })
-                    go('06')
-                  } else if (modeChoice === 'minimal') {
-                    setSettings({ workspaceMode: 'minimal', startPage: '03', simpleModePreference: settings.simpleModePreference })
-                    go('03')
+                  const isManual = settings.simpleModePreference === 'manual'
+                  const shouldApplyMode = (!isManual || userPickedMode) && modeChoice !== 'custom'
+                  if (shouldApplyMode) {
+                    const nextStart =
+                      modeChoice === 'handdraw' ? '06' : modeChoice === 'minimal' ? '03' : '01'
+                    const nextPref = userPickedMode ? 'manual' : (settings.simpleModePreference ?? 'automatic')
+                    if (modeChoice === 'handdraw' || modeChoice === 'minimal' || userPickedMode) {
+                      setSettings({
+                        workspaceMode: modeChoice,
+                        startPage: nextStart,
+                        simpleModePreference: nextPref,
+                      })
+                    }
+                    const nextScope = { workspaceMode: modeChoice, simpleMode: modeChoice === 'minimal' }
+                    if (pageAvailable(nextStart, nextScope)) {
+                      go(nextStart)
+                    }
+                  } else {
+                    const target = pageAvailable(settings.startPage, settings)
+                      ? settings.startPage
+                      : defaultPageForSettings(settings)
+                    go(target)
                   }
                   onFinish()
                 }}

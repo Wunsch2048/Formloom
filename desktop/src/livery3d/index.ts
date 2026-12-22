@@ -1,0 +1,8 @@
+export * from './paintCatalog'
+export * from './studioEnv'
+export * from './paintShader'
+export * from './liveryAtlasBaker'
+export * from './liveryApi'
+export { ShowroomCanvas, type ShowroomCanvasHandle, type ShowroomCameraPreset, type SurfacePickHit } from './ShowroomCanvas'
+export { LiveryLibrary } from './LiveryLibrary'
+export { LiveryEditor3D } from './LiveryEditor3D'

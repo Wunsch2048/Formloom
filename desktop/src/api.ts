@@ -31,20 +31,22 @@ export async function ready(restart = false) {
 export function saveHostTheme(theme: string) {
   return invoke<void>('save_theme', { theme })
 }
-export async function api<T = Data>(path: string, body?: unknown): Promise<T> {
+export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
+export async function api<T = Data>(path: string, body?: unknown, method?: HttpMethod): Promise<T> {
   const route = diagnosticRoute(path)
-  const r = await httpInvoke<{ status: number; body: any }>('http_json', path, body)
+  const resolved = method ?? methodFor(body)
+  const r = await httpInvoke<{ status: number; body: any }>('http_json', path, body, resolved)
   if (r.status < 200 || r.status >= 300) {
     const detail = r.body?.detail ?? r.body
-    failedResponse(path, body, r.status, detail)
+    failedResponse(path, body, r.status, detail, resolved)
     throw new ApiError(r.status, detail)
   }
   observeDiagnosticResponse(route, r.body)
   return r.body as T
 }
-const methodFor = (body: unknown) => body === undefined ? 'GET' : 'POST'
-async function httpInvoke<T>(command: string, path: string, body: unknown) {
-  const method = methodFor(body)
+const methodFor = (body: unknown): HttpMethod => body === undefined ? 'GET' : 'POST'
+async function httpInvoke<T>(command: string, path: string, body: unknown, explicitMethod?: HttpMethod) {
+  const method = explicitMethod ?? methodFor(body)
   try {
     return await invoke<T>(command, { path, method, body })
   } catch (error) {
@@ -53,9 +55,9 @@ async function httpInvoke<T>(command: string, path: string, body: unknown) {
     throw error
   }
 }
-function failedResponse(path: string, body: unknown, status: number, detail: unknown) {
+function failedResponse(path: string, body: unknown, status: number, detail: unknown, explicitMethod?: HttpMethod) {
   const route = diagnosticRoute(path)
-  recordDiagnostic('api_failure', detail, { path: route, method: methodFor(body), status })
+  recordDiagnostic('api_failure', detail, { path: route, method: explicitMethod ?? methodFor(body), status })
   observeDiagnosticResponse(route)
 }
 function decode64(s: string) {

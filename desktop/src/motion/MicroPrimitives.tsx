@@ -1,10 +1,11 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 
 export type MicroStatus = 'idle' | 'queued' | 'running' | 'complete' | 'error'
 
 /**
  * React Bits Micro: Status Mark
- * Compact circular SVG state indicator that morphs smoothly between idle / queued / running / complete / error.
+ * Compact state indicator: 2×2 dual-capsule crawl with accent lead when running, crisp SVG ring/check/error otherwise.
  */
 export function StatusMark({
   status,
@@ -18,52 +19,173 @@ export function StatusMark({
   return (
     <span
       className={`rb-status-mark is-${status} ${className}`.trim()}
-      style={{ width: size, height: size }}
+      style={{ width: size, height: size, '--rb-sm-sz': `${size}px` } as CSSProperties}
       aria-hidden="true"
     >
-      <svg viewBox="0 0 18 18" width={size} height={size}>
-        <circle className="rb-sm-track" cx="9" cy="9" r="6.8" fill="none" strokeWidth="1.8" />
-        {status === 'running' && (
-          <circle className="rb-sm-arc" cx="9" cy="9" r="6.8" fill="none" strokeWidth="1.9" strokeLinecap="round" />
-        )}
-        {status === 'queued' && (
-          <circle className="rb-sm-dot" cx="9" cy="9" r="2.2" />
-        )}
-        {status === 'complete' && (
-          <path className="rb-sm-check" d="M5.6 9.2 8 11.6 12.6 6.8" fill="none" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" />
-        )}
-        {status === 'error' && (
-          <path className="rb-sm-err" d="M6.4 6.4 11.6 11.6M11.6 6.4 6.4 11.6" fill="none" strokeWidth="1.8" strokeLinecap="round" />
-        )}
-      </svg>
+      {status === 'running' ? (
+        <span className="rb-sm-crawl">
+          <i className="rb-sm-pill is-a" />
+          <i className="rb-sm-pill is-b" />
+        </span>
+      ) : (
+        <svg viewBox="0 0 18 18" width={size} height={size}>
+          <circle className="rb-sm-track" cx="9" cy="9" r="6.8" fill="none" strokeWidth="1.8" />
+          {status === 'queued' && (
+            <circle className="rb-sm-dot" cx="9" cy="9" r="2.2" />
+          )}
+          {status === 'complete' && (
+            <path className="rb-sm-check" d="M5.6 9.2 8 11.6 12.6 6.8" fill="none" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" />
+          )}
+          {status === 'error' && (
+            <path className="rb-sm-err" d="M6.4 6.4 11.6 11.6M11.6 6.4 6.4 11.6" fill="none" strokeWidth="1.8" strokeLinecap="round" />
+          )}
+        </svg>
+      )}
+    </span>
+  )
+}
+
+type LatticePattern = 'orbit' | 'ripple' | 'dots' | 'spiral'
+
+const LATTICE_PATTERNS: Record<
+  LatticePattern,
+  { seq: (number | null)[]; loop: number; scale: number; lit: '62' | '45' | '35' }
+> = {
+  orbit: { seq: [0, 1, 2, 7, null, 3, 6, 5, 4], loop: 8, scale: 1.2, lit: '62' },
+  ripple: { seq: [2, 1, 2, 1, 0, 1, 2, 1, 2], loop: 4.8, scale: 1.45, lit: '62' },
+  dots: { seq: [0, 1, 2, 0, 1, 2, 0, 1, 2], loop: 3, scale: 2.2, lit: '45' },
+  spiral: { seq: [0, 1, 2, 7, 8, 3, 6, 5, 4], loop: 9, scale: 1.15, lit: '35' },
+}
+
+const LATTICE_DONE_CELLS = new Set([2, 3, 5, 7])
+const LATTICE_ERR_CELLS = new Set([0, 2, 4, 6, 8])
+
+function formatStopwatch(ms: number): string {
+  const sec = ms / 1000
+  if (sec < 60) return `${sec.toFixed(1)}s`
+  const m = Math.floor(sec / 60)
+  const rem = sec - m * 60
+  return `${m}m ${rem.toFixed(1)}s`
+}
+
+/**
+ * React Bits Micro: Lattice Loader
+ * Bespoke Nothing OS 3×3 circular dot-matrix wave loader with optional done/error dot marks
+ * and zero-rerender FormloomNdot stopwatch timer.
+ */
+export function LatticeLoader({
+  label,
+  status = 'running',
+  pattern = 'orbit',
+  size = 18,
+  showTimer = false,
+  inline = false,
+  className = '',
+}: {
+  label?: string
+  status?: 'running' | 'done' | 'error'
+  pattern?: LatticePattern
+  size?: number
+  showTimer?: boolean
+  inline?: boolean
+  className?: string
+}) {
+  const timerRef = useRef<HTMLSpanElement>(null)
+  const startedAtRef = useRef<number>(performance.now())
+
+  useEffect(() => {
+    if (!showTimer || status !== 'running') return
+    startedAtRef.current = performance.now()
+    const el = timerRef.current
+    if (el) el.textContent = '0.0s'
+    const id = window.setInterval(() => {
+      if (timerRef.current) {
+        timerRef.current.textContent = formatStopwatch(performance.now() - startedAtRef.current)
+      }
+    }, 100)
+    return () => window.clearInterval(id)
+  }, [showTimer, status])
+
+  const pat = LATTICE_PATTERNS[pattern]
+  const stepMs = 85
+  const d = stepMs * pat.scale
+  const cycleMs = Math.round(pat.loop * d)
+  const gap = Math.max(1.5, Math.round(size * 0.11 * 10) / 10)
+  const cell = Math.max(2.5, Math.round(((size - gap * 2) / 3) * 10) / 10)
+
+  return (
+    <span
+      className={`rb-lattice${inline ? ' is-inline' : ''} is-${status} ${className}`.trim()}
+      role="status"
+      style={
+        {
+          '--rb-lat-cell': `${cell}px`,
+          '--rb-lat-gap': `${gap}px`,
+          '--rb-lat-cycle': `${cycleMs}ms`,
+        } as CSSProperties
+      }
+    >
+      <span className="rb-lattice-grid" aria-hidden="true">
+        <span className={`rb-lattice-layer is-run lit-${pat.lit}`}>
+          {pat.seq.map((unit, idx) =>
+            unit === null ? (
+              <i key={idx} className="rb-lattice-dot is-hole" />
+            ) : (
+              <i
+                key={idx}
+                className="rb-lattice-dot"
+                style={{ animationDelay: `${Math.round(unit * d) - cycleMs * 2}ms` }}
+              />
+            ),
+          )}
+        </span>
+        <span className="rb-lattice-layer is-mark">
+          {Array.from({ length: 9 }, (_, idx) => {
+            const lit =
+              status === 'done'
+                ? LATTICE_DONE_CELLS.has(idx)
+                : status === 'error'
+                  ? LATTICE_ERR_CELLS.has(idx)
+                  : false
+            return <i key={idx} className={`rb-lattice-dot${lit ? ' is-mark-lit' : ''}`} />
+          })}
+        </span>
+      </span>
+      {label && <span className="rb-lattice-label">{label}</span>}
+      {showTimer && (
+        <span ref={timerRef} className="rb-lattice-timer dot-num">
+          0.0s
+        </span>
+      )}
     </span>
   )
 }
 
 /**
- * Two-stage loading indicator:
- *  Stage 1: spinning StatusMark ring
- *  Stage 2: sleek indeterminate sweeping progress bar (optional, enabled by default)
+ * Unified Formloom loading indicator backed by the 3×3 circular dot-matrix LatticeLoader.
  */
 export function LoadingIndicator({
   label,
-  size = 16,
+  size = 18,
+  showTimer = false,
   inline = false,
   className = '',
 }: {
   label?: string
   size?: number
   showBar?: boolean
+  showTimer?: boolean
   inline?: boolean
   className?: string
 }) {
   return (
-    <span className={`rb-loading${inline ? ' is-inline' : ''} ${className}`.trim()} role="status">
-      <span className="rb-loading-row">
-        <StatusMark status="running" size={size} className="fl-boot-ring" />
-        {label && <span className="rb-loading-label">{label}</span>}
-      </span>
-    </span>
+    <LatticeLoader
+      label={label}
+      size={Math.max(15, size)}
+      showTimer={showTimer}
+      inline={inline}
+      className={className}
+    />
   )
 }
 
@@ -247,6 +369,8 @@ export function SwipeRow({
  * Collapsible live pipeline trace showing real solver stages + elapsed duration.
  */
 export function ThoughtLine({
+  prefix,
+  badge,
   title,
   duration,
   running,
@@ -254,6 +378,8 @@ export function ThoughtLine({
   defaultOpen = true,
   className = '',
 }: {
+  prefix?: ReactNode
+  badge?: ReactNode
   title: string
   duration?: string
   running?: boolean
@@ -265,20 +391,42 @@ export function ThoughtLine({
   useEffect(() => {
     if (running) setOpen(true)
   }, [running])
+  const hasPrefix = Boolean(prefix)
+  const cleanTitle = hasPrefix ? title.replace(/^·\s*/, '') : title
   return (
-    <div className={`rb-thought-line ${running ? 'is-running ' : ''}${open ? 'is-open ' : ''}${className}`.trim()}>
+    <div className={`rb-thought-line ${running ? 'is-running ' : ''}${open ? 'is-open ' : ''}${hasPrefix ? 'has-prefix ' : ''}${className}`.trim()}>
       <button
         type="button"
         className="rb-thought-head"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
       >
-        <span className="rb-thought-spark" aria-hidden="true">✦</span>
-        <span className={`rb-thought-title${running ? ' rb-shiny-text' : ''}`}>{title}</span>
-        {duration && <span className="rb-thought-dur dot-num">{duration}</span>}
-        <svg className="rb-thought-chev" viewBox="0 0 12 12" width="11" height="11" aria-hidden="true">
-          <path d="M2.5 4.2 6 7.8 9.5 4.2" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-        </svg>
+        {hasPrefix ? (
+          <>
+            <span className="rb-thought-head-top">
+              <span className="rb-thought-spark" aria-hidden="true">✦</span>
+              <span className="rb-thought-prefix">{prefix}</span>
+              {badge && <span className="rb-thought-badge">{badge}</span>}
+              <svg className="rb-thought-chev" viewBox="0 0 12 12" width="11" height="11" aria-hidden="true">
+                <path d="M2.5 4.2 6 7.8 9.5 4.2" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            </span>
+            <span className="rb-thought-head-sub">
+              <span className={`rb-thought-title${running ? ' rb-shiny-text' : ''}`}>{cleanTitle}</span>
+              {duration && <span className="rb-thought-dur dot-num">{duration}</span>}
+            </span>
+          </>
+        ) : (
+          <>
+            <span className="rb-thought-spark" aria-hidden="true">✦</span>
+            {badge && <span className="rb-thought-badge">{badge}</span>}
+            <span className={`rb-thought-title${running ? ' rb-shiny-text' : ''}`}>{title}</span>
+            {duration && <span className="rb-thought-dur dot-num">{duration}</span>}
+            <svg className="rb-thought-chev" viewBox="0 0 12 12" width="11" height="11" aria-hidden="true">
+              <path d="M2.5 4.2 6 7.8 9.5 4.2" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+          </>
+        )}
       </button>
       {open && (
         <ul className="rb-thought-list">
@@ -587,5 +735,467 @@ export function MorphHeight({
         {children}
       </div>
     </div>
+  )
+}
+
+/**
+ * React Bits Micro: Scrub Field
+ * Compact industrial numeric control: drag horizontally to scrub with Shift (10×) / Alt (0.1×)
+ * modifier rebasing, logarithmic rubber-band overshoot + spring snap-back at bounds, and a
+ * floating FormloomNdot delta pill; click (<3px) to type an exact value.
+ */
+export function ScrubField({
+  label,
+  value,
+  onChange,
+  onScrubEnd,
+  min = -Infinity,
+  max = Infinity,
+  step = 1,
+  precision = 1,
+  sensitivity = 2,
+  unit = '',
+  coarseMultiplier = 10,
+  fineMultiplier = 0.1,
+  rubberReach = 8,
+  disabled = false,
+  className = '',
+}: {
+  label: string
+  value: number
+  onChange: (next: number, commit: boolean) => void
+  onScrubEnd?: () => void
+  min?: number
+  max?: number
+  step?: number
+  precision?: number
+  sensitivity?: number
+  unit?: string
+  coarseMultiplier?: number
+  fineMultiplier?: number
+  rubberReach?: number
+  disabled?: boolean
+  className?: string
+}) {
+  const chipRef = useRef<HTMLDivElement>(null)
+  const inputRef = useRef<HTMLInputElement>(null)
+  const ghostRef = useRef<HTMLSpanElement>(null)
+  const [editing, setEditing] = useState(false)
+  const [draft, setDraft] = useState('')
+  const [scrubbing, setScrubbing] = useState(false)
+  const [displayVal, setDisplayVal] = useState(value)
+  const [overBound, setOverBound] = useState(false)
+  const snapRafRef = useRef(0)
+  const leanRef = useRef(0)
+
+  const hasBounds = Number.isFinite(min) && Number.isFinite(max) && max > min
+  const clampVal = (v: number) => Math.min(max, Math.max(min, v))
+  const roundVal = (v: number) => Number(v.toFixed(precision))
+  const reach = hasBounds ? Math.max(step, (rubberReach / 100) * (max - min)) : 0
+
+  const bendVal = (raw: number): number => {
+    if (!hasBounds || reach <= 0) return raw
+    if (raw < min) return min - reach * Math.log1p((min - raw) / reach)
+    if (raw > max) return max + reach * Math.log1p((raw - max) / reach)
+    return raw
+  }
+
+  const unbendVal = (disp: number): number => {
+    if (!hasBounds || reach <= 0) return disp
+    if (disp < min) return min - reach * Math.expm1((min - disp) / reach)
+    if (disp > max) return max + reach * Math.expm1((disp - max) / reach)
+    return disp
+  }
+
+  useEffect(() => {
+    if (!scrubbing && !editing) {
+      setDisplayVal(value)
+    }
+  }, [value, scrubbing, editing])
+
+  useEffect(() => {
+    return () => {
+      if (snapRafRef.current) cancelAnimationFrame(snapRafRef.current)
+      if (dragRef.current?.active) document.documentElement.style.cursor = ''
+    }
+  }, [])
+
+  const applyLean = (disp: number) => {
+    const chip = chipRef.current
+    if (!chip) return
+    if (!hasBounds || reach <= 0) {
+      if (leanRef.current !== 0) {
+        leanRef.current = 0
+        chip.style.transform = ''
+      }
+      return
+    }
+    const clamped = clampVal(disp)
+    const over = disp - clamped
+    const leanPx = Math.max(-1, Math.min(1, over / reach)) * 4
+    leanRef.current = leanPx
+    chip.style.transform = Math.abs(leanPx) > 0.05 ? `translateX(${leanPx.toFixed(2)}px)` : ''
+  }
+
+  const animateSnapBack = (fromDisp: number, toBound: number) => {
+    if (snapRafRef.current) cancelAnimationFrame(snapRafRef.current)
+    const start = performance.now()
+    const dur = 260
+    const tick = (now: number) => {
+      const t = Math.min(1, (now - start) / dur)
+      const ease = 1 - Math.pow(1 - t, 3)
+      const cur = fromDisp + (toBound - fromDisp) * ease
+      setDisplayVal(cur)
+      applyLean(cur)
+      if (t < 1) {
+        snapRafRef.current = requestAnimationFrame(tick)
+      } else {
+        snapRafRef.current = 0
+        setOverBound(false)
+        setDisplayVal(toBound)
+        applyLean(toBound)
+      }
+    }
+    snapRafRef.current = requestAnimationFrame(tick)
+  }
+
+  const dragRef = useRef<{
+    pointerId: number
+    startX: number
+    anchorX: number
+    anchorRaw: number
+    before: number
+    lastDisp: number
+    left: number
+    active: boolean
+    mult: number
+  } | null>(null)
+
+  const multOf = (e: { shiftKey?: boolean; altKey?: boolean }) =>
+    e.shiftKey ? coarseMultiplier : e.altKey ? fineMultiplier : 1
+
+  const updateGhost = (clientX: number, delta: number) => {
+    const g = ghostRef.current
+    const drag = dragRef.current
+    if (!g || !drag) return
+    const relX = Math.max(8, Math.min((chipRef.current?.offsetWidth ?? 120) - 8, clientX - drag.left))
+    g.style.translate = `calc(${relX.toFixed(1)}px - 50%) -100%`
+    const sign = delta > 0 ? '+' : delta < 0 ? '−' : '±'
+    g.textContent = `${sign}${Math.abs(delta).toFixed(precision)}${unit}`
+  }
+
+  useEffect(() => {
+    if (!scrubbing) return
+    const onMod = (e: KeyboardEvent) => {
+      const d = dragRef.current
+      if (!d || !d.active) return
+      const nextMult = multOf(e)
+      if (nextMult !== d.mult) {
+        d.anchorRaw = unbendVal(d.lastDisp)
+        d.mult = nextMult
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        dragRef.current = null
+        document.documentElement.style.cursor = ''
+        setScrubbing(false)
+        setOverBound(false)
+        setDisplayVal(d.before)
+        applyLean(d.before)
+        onChange(d.before, true)
+        onScrubEnd?.()
+      }
+    }
+    window.addEventListener('keydown', onMod, true)
+    window.addEventListener('keyup', onMod)
+    return () => {
+      window.removeEventListener('keydown', onMod, true)
+      window.removeEventListener('keyup', onMod)
+    }
+  }, [scrubbing])
+
+  const commitDraft = (rawText: string) => {
+    setEditing(false)
+    const parsed = Number(rawText.trim())
+    if (Number.isFinite(parsed)) {
+      const next = roundVal(clampVal(parsed))
+      setDisplayVal(next)
+      onChange(next, true)
+    } else {
+      setDisplayVal(value)
+    }
+  }
+
+  const shown = Number.isFinite(displayVal) ? displayVal : 0
+  const fillPct = hasBounds ? Math.max(0, Math.min(100, ((clampVal(shown) - min) / (max - min)) * 100)) : 0
+
+  return (
+    <div
+      ref={chipRef}
+      className={`rb-scrub-field${scrubbing ? ' is-scrubbing' : ''}${editing ? ' is-editing' : ''}${disabled ? ' is-disabled' : ''} ${className}`.trim()}
+      data-over={overBound ? 'true' : undefined}
+      onPointerDown={(e) => {
+        if (disabled || editing || e.button !== 0) return
+        if (snapRafRef.current) {
+          cancelAnimationFrame(snapRafRef.current)
+          snapRafRef.current = 0
+        }
+        e.preventDefault()
+        const rect = e.currentTarget.getBoundingClientRect()
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId)
+        } catch {
+          /* ignore */
+        }
+        const safeStart = Number.isFinite(value) ? value : (min ?? 0)
+        dragRef.current = {
+          pointerId: e.pointerId,
+          startX: e.clientX,
+          anchorX: e.clientX,
+          anchorRaw: safeStart,
+          before: safeStart,
+          lastDisp: safeStart,
+          left: rect.left,
+          active: false,
+          mult: multOf(e),
+        }
+      }}
+      onPointerMove={(e) => {
+        const d = dragRef.current
+        if (!d || d.pointerId !== e.pointerId) return
+        const slack = e.pointerType === 'touch' ? 8 : 3
+        if (!d.active) {
+          if (Math.abs(e.clientX - d.startX) < slack) return
+          d.active = true
+          d.anchorX = e.clientX
+          setScrubbing(true)
+          document.documentElement.style.cursor = 'ew-resize'
+        }
+        const m = multOf(e)
+        if (m !== d.mult) {
+          d.anchorRaw = unbendVal(d.lastDisp)
+          d.anchorX = e.clientX
+          d.mult = m
+        }
+        const steps = Math.round((e.clientX - d.anchorX) / sensitivity)
+        const raw = d.anchorRaw + steps * step * d.mult
+        const disp = bendVal(raw)
+        const clamped = roundVal(clampVal(disp))
+        d.lastDisp = disp
+        setDisplayVal(disp)
+        const isOver = hasBounds && (disp < min - 1e-6 || disp > max + 1e-6)
+        setOverBound(isOver)
+        applyLean(disp)
+        updateGhost(e.clientX, clamped - d.before)
+        onChange(clamped, false)
+      }}
+      onPointerUp={(e) => {
+        const d = dragRef.current
+        if (!d || d.pointerId !== e.pointerId) return
+        dragRef.current = null
+        try {
+          e.currentTarget.releasePointerCapture(e.pointerId)
+        } catch {
+          /* ignore */
+        }
+        document.documentElement.style.cursor = ''
+        if (!d.active) {
+          setDraft(shown.toFixed(precision).replace(/\.0+$/, '').replace(/(\.\d*?)0+$/, '$1'))
+          setEditing(true)
+          requestAnimationFrame(() => {
+            inputRef.current?.focus()
+            inputRef.current?.select()
+          })
+          return
+        }
+        setScrubbing(false)
+        const finalClamped = roundVal(clampVal(d.lastDisp))
+        if (hasBounds && Math.abs(d.lastDisp - finalClamped) > 1e-5) {
+          animateSnapBack(d.lastDisp, finalClamped)
+        } else {
+          setOverBound(false)
+          setDisplayVal(finalClamped)
+          applyLean(finalClamped)
+        }
+        onChange(finalClamped, true)
+        onScrubEnd?.()
+      }}
+      onPointerCancel={(e) => {
+        const d = dragRef.current
+        if (!d || d.pointerId !== e.pointerId) return
+        dragRef.current = null
+        document.documentElement.style.cursor = ''
+        setScrubbing(false)
+        setOverBound(false)
+        setDisplayVal(d.before)
+        applyLean(d.before)
+        onChange(d.before, true)
+        onScrubEnd?.()
+      }}
+    >
+      {hasBounds && min >= 0 && <span className="rb-scrub-fill" style={{ width: `${fillPct}%` }} aria-hidden="true" />}
+      <span ref={ghostRef} className="rb-scrub-ghost dot-num" aria-hidden="true" />
+      <span className="rb-scrub-label">{label}</span>
+      {editing ? (
+        <input
+          ref={inputRef}
+          type="text"
+          inputMode="decimal"
+          className="rb-scrub-input"
+          aria-label={label}
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={() => commitDraft(draft)}
+          onKeyDown={(e) => {
+            e.stopPropagation()
+            if (e.key === 'Enter') {
+              e.preventDefault()
+              commitDraft(draft)
+            } else if (e.key === 'Escape') {
+              e.preventDefault()
+              setEditing(false)
+              setDisplayVal(value)
+            } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'PageUp' || e.key === 'PageDown') {
+              e.preventDefault()
+              const dir = e.key === 'ArrowUp' || e.key === 'PageUp' ? 1 : -1
+              const mul = e.key === 'PageUp' || e.key === 'PageDown' ? coarseMultiplier : multOf(e)
+              const cur = Number(draft)
+              const base = Number.isFinite(cur) ? cur : value
+              const next = roundVal(clampVal(base + dir * step * mul))
+              setDraft(String(next))
+              setDisplayVal(next)
+              onChange(next, true)
+            }
+          }}
+        />
+      ) : (
+        <span className="rb-scrub-val">
+          {shown.toFixed(precision)}
+          {unit}
+        </span>
+      )}
+    </div>
+  )
+}
+
+/**
+ * Restrained Warm Peek Card container for continuous Layer Tree hover previews.
+ * Glides smoothly along Y when scanning across adjacent layer groups with a subtle
+ * ±2.2° left-pivot inertial lean — never dizzying, never flashing between rows.
+ */
+export function WarmPeekCard({
+  x,
+  y,
+  className = '',
+  children,
+}: {
+  x: number
+  y: number
+  className?: string
+  children: ReactNode
+}) {
+  const shellRef = useRef<HTMLDivElement>(null)
+  const cardRef = useRef<HTMLDivElement>(null)
+  const springRef = useRef<{
+    inited: boolean
+    x: number
+    y: number
+    vy: number
+    targetX: number
+    targetY: number
+    lean: number
+    vLean: number
+    raf: number
+    lastTs: number
+  }>({
+    inited: false,
+    x,
+    y,
+    vy: 0,
+    targetX: x,
+    targetY: y,
+    lean: 0,
+    vLean: 0,
+    raf: 0,
+    lastTs: 0,
+  })
+
+  useLayoutEffect(() => {
+    const s = springRef.current
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+    s.targetX = x
+    s.targetY = y
+    if (!s.inited || reduced) {
+      s.inited = true
+      s.x = x
+      s.y = y
+      s.vy = 0
+      s.lean = 0
+      s.vLean = 0
+      if (shellRef.current) shellRef.current.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0)`
+      if (cardRef.current) cardRef.current.style.transform = 'rotate(0deg)'
+      return
+    }
+    if (s.raf) return
+    s.lastTs = performance.now()
+    const tick = (now: number) => {
+      s.raf = 0
+      const rawDt = Math.min(0.05, Math.max(0.001, (now - s.lastTs) / 1000))
+      s.lastTs = now
+      const steps = Math.max(1, Math.ceil(rawDt / 0.008))
+      const dt = rawDt / steps
+      let active = false
+      for (let i = 0; i < steps; i++) {
+        // Horizontal snaps quickly, vertical glides on spring
+        s.x += (s.targetX - s.x) * Math.min(1, dt * 28)
+        const ay = -340 * (s.y - s.targetY) - 32 * s.vy
+        s.vy += ay * dt
+        s.y += s.vy * dt
+        const rawLean = Math.tanh((s.y - s.targetY) / 72)
+        const aLean = (-300 * (s.lean - rawLean) - 24 * s.vLean) / 0.65
+        s.vLean += aLean * dt
+        s.lean += s.vLean * dt
+        if (
+          Math.abs(s.y - s.targetY) > 0.08 ||
+          Math.abs(s.vy) > 0.08 ||
+          Math.abs(s.lean) > 0.005 ||
+          Math.abs(s.vLean) > 0.01
+        ) {
+          active = true
+        }
+      }
+      if (!active) {
+        s.x = s.targetX
+        s.y = s.targetY
+        s.vy = 0
+        s.lean = 0
+        s.vLean = 0
+      }
+      if (shellRef.current) {
+        shellRef.current.style.transform = `translate3d(${s.x.toFixed(2)}px, ${s.y.toFixed(2)}px, 0)`
+      }
+      if (cardRef.current) {
+        const deg = s.lean * 2.2
+        cardRef.current.style.transform = Math.abs(deg) > 0.03 ? `rotate(${deg.toFixed(2)}deg)` : 'none'
+      }
+      if (active) s.raf = requestAnimationFrame(tick)
+    }
+    s.raf = requestAnimationFrame(tick)
+  }, [x, y])
+
+  useEffect(() => {
+    return () => {
+      if (springRef.current.raf) cancelAnimationFrame(springRef.current.raf)
+    }
+  }, [])
+
+  return createPortal(
+    <div ref={shellRef} className="rb-warm-peek-shell" role="tooltip">
+      <div ref={cardRef} className={`rb-warm-peek-card ${className}`.trim()}>
+        {children}
+      </div>
+    </div>,
+    document.body,
   )
 }

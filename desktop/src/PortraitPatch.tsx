@@ -1738,8 +1738,8 @@ export function PortraitPatch({
                   />
                   <span className="section-meta">
                     {detailMode === 'fine'
-                      ? '收紧图元最大半径，专攻眼睛、高光、唇线与细小文字。'
-                      : '均衡大小图元尺度，适合补色、轮廓与中等细节区域。'}
+                      ? '收紧单笔最大尺寸，专攻眼睛、高光、唇线与细小文字。'
+                      : '均衡大小笔触尺寸，适合补色、轮廓与中等细节区域。'}
                   </span>
                 </div>
 

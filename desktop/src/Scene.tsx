@@ -3,7 +3,7 @@ import * as T from 'three'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { api, bytes } from './api'
-import type { Data, Side } from './types'
+import { sideNames, type Data, type Side } from './types'
 import { useArtImage } from './artTools'
 
 const recentBodies = new Map<string, ArrayBuffer>()
@@ -36,13 +36,7 @@ async function loadBody(path: string, signature?: string) {
   return pending
 }
 
-export const sideNames: Record<Side, string> = {
-  left: '左车身',
-  right: '右车身',
-  top_rear: '顶·后背',
-  rear: '车尾',
-  front: '车头',
-}
+export { sideNames }
 export type Look = 'left' | 'right' | 'front' | 'rear' | 'top_rear' | 'front45'
 export type SceneInfo = {
   scene: Data | null

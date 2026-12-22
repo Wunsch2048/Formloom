@@ -1,6 +1,6 @@
 import { Choice, Info, Range, SelectMenu, SliderReset } from './controls'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { api, ApiError, pickDirectory, pickFile } from './api'
+import { api, pickDirectory } from './api'
 import { useApp } from './store'
 import { Seg } from './ui'
 import { onSpotlightMove, triggerClickSpark } from './motion/MotionPrimitives'
@@ -10,6 +10,15 @@ import type { Look, RiskFocus } from './Scene'
 import type { Data } from './types'
 import { ResourceImage } from './sceneAssets'
 import { AppearancePanel, appearanceKey } from './Appearance'
+import {
+  clearLiveryVehiclePick,
+  createLiveryDocument,
+  dispatchLivery3DTransfer,
+  dispatchLiveryLibraryRefresh,
+  getLiveryVehiclePick,
+  LIVERY_VEHICLE_PICK_EVENT,
+  type LiveryVehiclePickIntent,
+} from './livery3d/liveryApi'
 
 const opts = (entries: string[][]) =>
   entries.map(([value, label]) => ({ value, label }))
@@ -42,7 +51,7 @@ const riskCopy = {
 }
 
 function HazardView({ project }: { project: Data | null }) {
-  const { settings, notify, mutateProject } = useApp()
+  const { mutateProject } = useApp()
   const vehicle = project?.vehicle
   const config = appearanceKey(vehicle?.appearance)
   const info = useScene(vehicle?.ordinal ? project?.id : undefined, 'right', vehicle?.ordinal, config)
@@ -66,9 +75,6 @@ function HazardView({ project }: { project: Data | null }) {
     [squareStatus, setSquareStatus] = useState<'atlas' | 'surface' | 'unavailable' | null>(null)
   const [regions, setRegions] = useState(false)
   const regionColors = Object.entries((info.scene?.livery_regions || {}) as Record<string, string>)
-  const [lab, setLab] = useState<Data | null>(null),
-    [pending, setPending] = useState(false)
-  const labApi = project ? '/projects/' + project.id + '/poster-lab' : ''
   const model = info.scene?.model_sha256 as string | undefined
   const cards = riskReport?.model === model ? riskReport?.cards || [] : []
   const focused = cards.find(card => card === selectedRisk) || null
@@ -88,49 +94,6 @@ function HazardView({ project }: { project: Data | null }) {
     setSelectedRisk(null)
     setLook(view)
     setReset(n => n + 1)
-  }
-  useEffect(() => {
-    let live = true
-    setLab(null)
-    if (!labApi || !info.scene?.kit_verified || config) return
-    ;(async () => {
-      let r = await api(labApi)
-      if (live && r.available && r.enabled !== settings.lab)
-        r = await api(labApi + '/state', {
-          enabled: settings.lab,
-          lab_revision: r.lab_revision,
-        })
-      if (live) setLab(r)
-    })().catch((e) => {
-      if (live && settings.lab) notify(String(e))
-    })
-    return () => {
-      live = false
-    }
-  }, [settings.lab, labApi, info.scene?.kit_verified, config, notify])
-  async function reference(clear = false) {
-    if (pending || !lab?.enabled) return
-    setPending(true)
-    try {
-      const path = clear ? null : await pickFile('image')
-      if (!clear && !path) return
-      const saved = await api(labApi + (clear ? '/clear' : '/reference'), {
-        lab_revision: lab.lab_revision,
-        ...(path ? { path, mode: 'full_color' } : {}),
-      })
-      setLab(saved)
-      if (!clear) {
-        setLook('right')
-        setHaz(false)
-        setUv(false)
-        setGrid(false)
-      }
-    } catch (e) {
-      if (e instanceof ApiError && e.status === 409) setLab(await api(labApi))
-      notify(String(e))
-    } finally {
-      setPending(false)
-    }
   }
   return (
     <div className="m01-3d-grid">
@@ -205,11 +168,6 @@ function HazardView({ project }: { project: Data | null }) {
             smoothLook
             squareSize={trySquare ? squareSize : 0}
             onSquare={setSquareStatus}
-            overlayPath={
-              settings.lab && !config && lab?.enabled && !focused
-                ? lab.reference?.overlay?.model_url
-                : undefined
-            }
           />
           <div className="stage-corner tl">
             {project?.vehicle?.model || '未选择车辆'}
@@ -261,31 +219,6 @@ function HazardView({ project }: { project: Data | null }) {
               </li>)}
             </ul>
           </div>}
-          {settings.lab && !config && (
-            <div className="ctrl-card">
-              <strong className="ctrl-label">3D 海报参考板</strong>
-              {lab?.enabled ? (
-                <div className="studio-inline">
-                  <button
-                    className="btn-secondary"
-                    disabled={pending}
-                    onClick={() => reference()}
-                  >
-                    {pending ? '处理中…' : '导入参考图'}
-                  </button>
-                  <button
-                    className="btn-secondary"
-                    onClick={() => reference(true)}
-                    disabled={pending || !lab.reference}
-                  >
-                    清除
-                  </button>
-                </div>
-              ) : (
-                <span className="section-meta">当前原厂车壳未就绪</span>
-              )}
-            </div>
-          )}
         </div>
         {info.scene?.appearance_warnings?.map((message: string) =>
           <span key={message} role="status" className="appearance-note">{message}</span>)}
@@ -545,8 +478,14 @@ export function Garage() {
       return () => window.clearTimeout(t)
     }
   }, [scope])
+  const prevPlayerAccountRef = useRef(playerAccount)
   useEffect(() => {
     if (!ready || !indexReady) return
+    const accountChanged = Boolean(
+      playerScope &&
+      prevPlayerAccountRef.current &&
+      prevPlayerAccountRef.current !== playerAccount,
+    )
     let live = true
     let offset = 0, limit = Infinity, pending = false
     let yearMatches: Data[] | undefined
@@ -559,7 +498,7 @@ export function Garage() {
       return
     }
     setCarsLoading(true)
-    if (playerScope) {
+    if (accountChanged) {
       setCars([])
       setTotal(0)
     }
@@ -660,6 +599,9 @@ export function Garage() {
   }, [ready, indexReady, q, activeBrand, scope, sortBy, refresh, indexVersion, indexMedia, needsPlayerSave,
     inventory?.brands, listAccount, playerScope, !!player, playerStatusError])
   useEffect(() => {
+    if (playerAccount) prevPlayerAccountRef.current = playerAccount
+  }, [playerAccount])
+  useEffect(() => {
     const root = garageGrid.current, tail = garageTail.current
     if (!root || !tail || cars.length >= total || message) return
     const observer = new IntersectionObserver(entries => {
@@ -706,8 +648,24 @@ export function Garage() {
   const activeUdpPort = Number(tele.port || settings.udpPort || 5500)
   const udpPortRisk = Boolean(tele.port_conflict_risk) || (activeUdpPort >= 5200 && activeUdpPort <= 5300)
   const primaryLanIp = Array.isArray(tele.lan_ips) && tele.lan_ips.length > 0 ? String(tele.lan_ips[0]) : ''
+  const [liveryPick, setLiveryPick] = useState<LiveryVehiclePickIntent | null>(() => getLiveryVehiclePick())
   useEffect(() => {
-    if (access !== 'udp' || !autoFollowTele || !tele.port || !tele.ordinal) return
+    const syncPick = () => setLiveryPick(getLiveryVehiclePick())
+    window.addEventListener(LIVERY_VEHICLE_PICK_EVENT, syncPick)
+    return () => window.removeEventListener(LIVERY_VEHICLE_PICK_EVENT, syncPick)
+  }, [])
+  useEffect(() => {
+    if (page === '01') setLiveryPick(getLiveryVehiclePick())
+    else if (getLiveryVehiclePick()) clearLiveryVehiclePick()
+  }, [page])
+  useEffect(() => {
+    if (liveryPick) {
+      setMode('wall')
+      setAccess('manual')
+    }
+  }, [liveryPick])
+  useEffect(() => {
+    if (liveryPick || access !== 'udp' || !autoFollowTele || !tele.port || !tele.ordinal) return
     const ord = Number(tele.ordinal)
     if (!ord || lastTeleOrdinal.current === ord) return
     lastTeleOrdinal.current = ord
@@ -725,7 +683,7 @@ export function Garage() {
     } else {
       notify(`检测到 FH6 驾驶车型：${carName(detected)}（当前工程已有涂装，点「使用当前车型」确认切换）`)
     }
-  }, [access, autoFollowTele, tele.port, tele.ordinal])
+  }, [liveryPick, access, autoFollowTele, tele.port, tele.ordinal])
   const selected = chosen || project?.vehicle
   const showLocationGuide = needsLocation && !indexMedia && !settings.mediaPath && !guideDismissed
   async function selectProject(next: 'stay' | '3d', car?: Data) {
@@ -860,7 +818,36 @@ export function Garage() {
       setBusy(false)
     }
   }
+
   function choose(car: Data) {
+    if (liveryPick) {
+      if (selecting.current) return
+      selecting.current = true
+      setBusy(true)
+      const label = carName(car)
+      const ultraMode = Boolean(settings.ultraLayers)
+      void createLiveryDocument({
+        name: `${label} 涂装`,
+        vehicle: { ordinal: Number(car.ordinal), kit: 'stock' },
+        allow_ultra_layers: ultraMode,
+      })
+        .then((created) => {
+          clearLiveryVehiclePick()
+          setLiveryPick(null)
+          dispatchLiveryLibraryRefresh()
+          dispatchLivery3DTransfer({ kind: 'open_document', documentId: created.id })
+          notify(`已为「${label}」新建整车涂装并进入 3D 展厅`)
+          go('livery3d')
+        })
+        .catch((err) => {
+          notify(err instanceof Error ? err.message : '新建整车涂装失败')
+        })
+        .finally(() => {
+          selecting.current = false
+          setBusy(false)
+        })
+      return
+    }
     if (selected?.ordinal === car.ordinal) {
       void clearVehicle()
       return
@@ -870,11 +857,43 @@ export function Garage() {
   }
   return (
     <div className="m01-shell">
+      {liveryPick && (
+        <div
+          className="panel"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+            padding: '10px 14px',
+            borderColor: 'color-mix(in srgb, var(--accent) 55%, var(--border))',
+            background: 'color-mix(in srgb, var(--accent) 10%, var(--surface-solid))',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 13 }}>
+            <span style={{ fontWeight: 700, color: 'var(--text-1)' }}>新建整车涂装 · 选车模式</span>
+            <span style={{ color: 'var(--text-2)' }}>点击下方任意实车卡片，将直接为该车创建整车涂装并进入 3D 展厅</span>
+          </div>
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => {
+              const target = liveryPick.returnPage
+              clearLiveryVehiclePick()
+              setLiveryPick(null)
+              go(target)
+            }}
+          >
+            取消返回
+          </button>
+        </div>
+      )}
       <div className="panel m01-toolbar">
         <div className="studio-inline">
           <Seg
             value={mode}
             onChange={(v) => {
+              if (liveryPick && v === '3d') return
               if (v === '3d' && selected?.ordinal) {
                 if (project?.vehicle?.ordinal === selected.ordinal) setMode('3d')
                 else void selectProject('3d', selected)
@@ -882,15 +901,18 @@ export function Garage() {
             }}
             options={[
               {value: 'wall', label: '缩略图墙'},
-              {value: '3d', label: '3D 车壳排雷', disabled: busy},
+              {value: '3d', label: '3D 车壳排雷', disabled: busy || Boolean(liveryPick)},
             ]}
           />
           <Seg
             value={access}
-            onChange={setAccess}
+            onChange={(v) => {
+              if (liveryPick && v === 'udp') return
+              setAccess(v)
+            }}
             options={[
               { value: 'manual', label: '车库目录' },
-              { value: 'udp', label: 'UDP 遥测' },
+              { value: 'udp', label: '自动识车（UDP）', disabled: Boolean(liveryPick) },
             ]}
           />
           <Info text="从游戏接收当前驾驶车型。Steam 版在 FH6 Data Out 将 IP 设为 127.0.0.1；Xbox / 微软商店版若因系统回环隔离收不到，请改填下方显示的本机局域网 IP。端口请避开 5200–5300，换车后需把车开出车库上路行驶才会发包。" />
@@ -952,7 +974,7 @@ export function Garage() {
                   } else {
                     setTele((prev) => ({ ...prev, port_conflict_risk: false }))
                   }
-                  notify('已将 UDP 遥测端口切换至 5500，请同步修改 FH6 游戏内端口')
+                  notify('已将自动识车端口切换至 5500，请同步修改 FH6 游戏内数据输出端口')
                 } catch (e) {
                   notify(String(e))
                 }
@@ -1078,7 +1100,7 @@ export function Garage() {
                       <span className="fl-about-ver-pill">非必需</span>
                     </div>
                     <p className="fl-garage-guide-desc">
-                      不配置此项也完全不影响正常使用：你可以直接在「全部」中搜索全部车型，或在设置中开启 <strong>UDP 遥测</strong> 实现换车自动识车。
+                      不配置此项也完全不影响正常使用：你可以直接在「全部」中搜索全部车型，或在设置中开启 <strong>自动识车（UDP）</strong> 实现换车自动识别。
                     </p>
                     <p className="fl-garage-guide-warn">
                       风险提示：同步游戏车库需要对本地主存档 <code>C_ProfileData</code> 做离线只读解密。织形官方不内置、不分发任何第三方解密组件，是否自行配置由你自主决定并自担风险。

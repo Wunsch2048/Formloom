@@ -1,28 +1,45 @@
 import { version as appVersion } from '../package.json'
-import { TooltipLayer } from './controls'
-import { memo, useEffect, useLayoutEffect, useState, useRef, useCallback, type ReactNode } from 'react'
+import { Check, TooltipLayer } from './controls'
+import { Suspense, lazy, memo, useEffect, useLayoutEffect, useState, useRef, useCallback, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { listen } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
 import { describeMarkStage } from './useMarkPlayback'
 import { portraitDevice, stripLeadingPortraitNotice } from './computeCapabilities'
-import { useApp, activeJob, finishedJob, jobState, pageAvailable, persist, recall } from './store'
+import { useApp, activeJob, contrastForegroundForColor, defaultPageForSettings, finishedJob, jobState, pageAvailable, persist, recall, surfaceReadableAccentColor } from './store'
 import { api, saveHostTheme } from './api'
 import { editorProjectsRemovedEvent } from './editorModel'
-import type { Data, Page, ThemeMode, JobRef } from './types'
+import { sideNames, type Data, type Page, type ThemeMode, type JobRef } from './types'
 import { Seg, Icon, RailGlyph } from './ui'
 import { staggerStyle } from './motion/MotionPrimitives'
 import { StatusMark, LoadingIndicator, SwipeRow, type MicroStatus, type SwipeAction } from './motion/MicroPrimitives'
-import { Garage, Generation, StudioTasks } from './Studio'
-import { sideNames } from './Scene'
+import { StudioTasks } from './studioTasks'
 import { ResourceImage } from './sceneAssets'
-import { Artwork } from './Artwork'
-import { Marks } from './Marks'
-import { MarkLibrary } from './MarkLibrary'
-import { Delivery } from './Export'
-import { Editor } from './Editor'
+import {
+  consumePendingProjectsTab,
+  deleteLiveryDocument,
+  discardEphemeralLiveryDrafts,
+  dispatchLivery3DTransfer,
+  dispatchLiveryLibraryRefresh,
+  LIVERY_LIBRARY_REFRESH_EVENT,
+  listLiveryDocuments,
+  PROJECTS_TAB_EVENT,
+  type LiveryDocument,
+  type ProjectsTab,
+} from './livery3d/liveryApi'
 import { Preferences } from './Settings'
+
+const Garage = lazy(() => import('./Garage').then((m) => ({ default: m.Garage })))
+const Artwork = lazy(() => import('./Artwork').then((m) => ({ default: m.Artwork })))
+const Generation = lazy(() => import('./Studio').then((m) => ({ default: m.Generation })))
+const Marks = lazy(() => import('./Marks').then((m) => ({ default: m.Marks })))
+const MarkLibrary = lazy(() => import('./MarkLibrary').then((m) => ({ default: m.MarkLibrary })))
+const Delivery = lazy(() => import('./Export').then((m) => ({ default: m.Delivery })))
+const Editor = lazy(() => import('./Editor').then((m) => ({ default: m.Editor })))
+const LiveryLibrary = lazy(() => import('./livery3d/LiveryLibrary').then((m) => ({ default: m.LiveryLibrary })))
+const LiveryEditor3D = lazy(() => import('./livery3d/LiveryEditor3D').then((m) => ({ default: m.LiveryEditor3D })))
+const GarageTelemetry = lazy(() => import('./GarageTelemetry').then((m) => ({ default: m.GarageTelemetry })))
 import { markFailure } from './errorMessages'
 import { formatUpgradeSummary, type UpdateInfo } from './Settings'
 import { DiagnosticButton } from './DiagnosticButton'
@@ -31,6 +48,7 @@ import { BootBackdrop } from './BootBackdrop'
 import { Onboarding } from './Onboarding'
 import { nextSplashQuote } from './splashQuotes'
 import { fetchAiModelsStatus } from './aiModels'
+import { RoboText, RoboUltraPill } from './RoboMaxBadge'
 import wordmark from './design/wordmark.svg?raw'
 import splashMark from './design/splash.svg?raw'
 const pages: [Page, string][] = [
@@ -38,19 +56,24 @@ const pages: [Page, string][] = [
   ['02', '抠图配色'],
   ['03', '立绘生图'],
   ['04', '车标字标'],
-  ['05', '打包导出'],
+  ['05', '导入游戏'],
   ['library', '贴图库'],
-  ['06', '离线编辑器'],
+  ['06', '贴图编辑器'],
+  ['liveries', '涂装库'],
+  ['livery3d', '涂装编辑器'],
 ]
 const pageTitles: Record<Page, string> = {
   '01': '选车排雷',
   '02': '抠图配色',
   '03': '立绘生图',
   '04': '车标字标',
-  '05': '打包导出',
+  '05': '导入游戏',
   library: '贴图库',
-  '06': '离线编辑器',
+  '06': '贴图编辑器',
+  liveries: '涂装库',
+  livery3d: '涂装编辑器',
   projects: '工程列表',
+  telemetry: '车库仪表盘',
   settings: '设置',
 }
 const isTauriEnv = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
@@ -309,14 +332,16 @@ function Splash({ tone, motion, manual, ready, done, error, retry, close, skip, 
       <SplashMark />
       <div className={'splash-foot' + (ready || manual ? ' is-ready' : error ? ' is-error' : ' is-booting')}>
         <span className="splash-pulse-dot" />
+        <RoboText text={`V${appVersion}`} height={10} accent style={{ opacity: 0.92 }} />
+        <span aria-hidden="true" style={{ opacity: 0.35 }}>//</span>
         <span>
           {manual
-            ? 'FORMLOOM STUDIO // 点击返回'
+            ? '点击返回'
             : error
-              ? 'FORMLOOM STUDIO // 本机引擎未就绪'
+              ? '本机引擎未就绪'
               : ready
-                ? 'FORMLOOM STUDIO // 引擎已就绪 · 点击跳过'
-                : 'FORMLOOM STUDIO // 正在唤醒本机引擎…'}
+                ? '引擎已就绪 · 点击跳过'
+                : '正在唤醒本机引擎…'}
         </span>
       </div>
       {!error && quote.text && (
@@ -402,8 +427,11 @@ function ProjectNameField({ value, disabled, change, label = '工程名称' }: {
 }
 
 function Projects({ resume }: { resume: () => void }) {
-  const { page, project, settings, openProject, setProject, notify, go, projectSwitchStatus, discardCurrentWorkspace,
+  const { page, project, settings, openProject, setProject, notify, go, openEditor, projectSwitchStatus, discardCurrentWorkspace,
     saveWorkspace, createProject, editorWorkspace, saveEditor, discardStandaloneEditor } = useApp(),
+    [projTab, setProjTab] = useState<'projects' | 'liveries' | 'stickers'>('projects'),
+    [liveryDrafts, setLiveryDrafts] = useState<LiveryDocument[] | null>(null),
+    [stickerDrafts, setStickerDrafts] = useState<Data[] | null>(null),
     [rows, setRows] = useState<Data[] | null>(null),
     [err, error] = useState(''),
     [reloadSeq, setReloadSeq] = useState(0),
@@ -413,6 +441,12 @@ function Projects({ resume }: { resume: () => void }) {
     [menu, setMenu] = useState<{ x: number; y: number; row: Data; anchor?: HTMLButtonElement } | null>(null),
     [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null),
     [confirmDel, setConfirmDel] = useState<Data[] | null>(null),
+    [confirmDraftDel, setConfirmDraftDel] = useState<
+      | { kind: 'livery'; id: string; revision: number; label: string }
+      | { kind: 'sticker'; id: string; label: string }
+      | null
+    >(null),
+    [deletingDraft, setDeletingDraft] = useState(false),
     [batch, setBatch] = useState(false),
     [selected, setSelected] = useState<Set<string>>(new Set()),
     [deleting, setDeleting] = useState(false),
@@ -439,16 +473,67 @@ function Projects({ resume }: { resume: () => void }) {
     }
   }, [page, project?.id, reloadSeq])
 
+  // Consume cross-page tab jump intent (e.g. from LiveryLibrary / MarkLibrary "未发布草稿 →")
+  useEffect(() => {
+    const onTab = (e: Event) => {
+      const next = consumePendingProjectsTab() || (e as CustomEvent<ProjectsTab>).detail
+      if (next) setProjTab(next)
+    }
+    window.addEventListener(PROJECTS_TAB_EVENT, onTab)
+    return () => window.removeEventListener(PROJECTS_TAB_EVENT, onTab)
+  }, [])
+
+  useEffect(() => {
+    if (page !== 'projects') return
+    const pending = consumePendingProjectsTab()
+    if (pending) setProjTab(pending)
+  }, [page])
+
+  useEffect(() => {
+    const onRefresh = () => {
+      if (page === 'projects') setReloadSeq((s) => s + 1)
+    }
+    window.addEventListener(LIVERY_LIBRARY_REFRESH_EVENT, onRefresh)
+    return () => window.removeEventListener(LIVERY_LIBRARY_REFRESH_EVENT, onRefresh)
+  }, [page])
+
+  // Load 3D livery drafts & 2D sticker drafts when opening Projects workspace
+  useEffect(() => {
+    if (page !== 'projects') return
+    let live = true
+    void listLiveryDocuments()
+      .then((res) => {
+        if (live) setLiveryDrafts(res.documents || [])
+      })
+      .catch(() => {
+        if (live) setLiveryDrafts([])
+      })
+    void api<{ items?: Data[] }>('/editor/documents?limit=100')
+      .then((res) => {
+        if (live) setStickerDrafts(res.items || [])
+      })
+      .catch(() => {
+        if (live) setStickerDrafts([])
+      })
+    return () => {
+      live = false
+    }
+  }, [page, reloadSeq])
+
   const dialog = useRef<HTMLElement>(null)
   const deleteDialog = useRef<HTMLDivElement>(null)
+  const draftDeleteDialog = useRef<HTMLDivElement>(null)
   const switchDialog = useRef<HTMLDivElement>(null)
   const menuBox = useRef<HTMLDivElement>(null)
-  useModalFocus(deleteDialog, !!confirmDel, () => { if (!deleting) setConfirmDel(null) })
-  useModalFocus(switchDialog, !!change, () => { if (!opening) setChange(null) })
+  useModalFocus(deleteDialog, page === 'projects' && !!confirmDel, () => { if (!deleting) setConfirmDel(null) })
+  useModalFocus(draftDeleteDialog, page === 'projects' && !!confirmDraftDel, () => { if (!deletingDraft) setConfirmDraftDel(null) })
+  useModalFocus(switchDialog, page === 'projects' && !!change, () => { if (!opening) setChange(null) })
   useEffect(() => {
     if (page !== 'projects') {
       setMenu(null)
       setChange(null)
+      setConfirmDel(null)
+      setConfirmDraftDel(null)
       setBatch(false)
       setSelected(new Set())
     }
@@ -500,6 +585,18 @@ function Projects({ resume }: { resume: () => void }) {
     return text.includes(needle)
   })
 
+  const filteredLiveries = (liveryDrafts || []).filter((d) => {
+    if (!needle) return true
+    const text = `${d.name || ''} ${d.vehicle?.display_name || ''} ${d.vehicle?.ordinal || ''}`.toLowerCase()
+    return text.includes(needle)
+  })
+
+  const filteredStickers = (stickerDrafts || []).filter((d) => {
+    if (!needle) return true
+    const text = `${d.name || ''} ${d.source_kind || ''} ${d.id || ''}`.toLowerCase()
+    return text.includes(needle)
+  })
+
   const openMenu = (e: React.MouseEvent, row: Data) => {
     e.preventDefault()
     e.stopPropagation()
@@ -512,7 +609,13 @@ function Projects({ resume }: { resume: () => void }) {
     if (target) await openProject(target.id)
     else await createProject({ name: '二维立绘', ordinal: 0, source: 'standalone' })
     setChange(null)
-    go(settings.simpleMode ? '03' : '02')
+    if (!go(settings.simpleMode ? '03' : '02')) {
+      if (!go('03')) {
+        if (!go('02')) {
+          if (!go('01')) go(defaultPageForSettings(settings))
+        }
+      }
+    }
   }
   const confirmTargetExists = async (target: Data | null) => {
     if (target) await api('/projects/' + encodeURIComponent(target.id))
@@ -605,6 +708,27 @@ function Projects({ resume }: { resume: () => void }) {
       return after
     })
   }
+  const executeDraftDelete = async () => {
+    if (!confirmDraftDel || deletingDraft) return
+    setDeletingDraft(true)
+    try {
+      if (confirmDraftDel.kind === 'livery') {
+        await deleteLiveryDocument(confirmDraftDel.id, confirmDraftDel.revision)
+        setLiveryDrafts((prev) => prev?.filter((x) => x.id !== confirmDraftDel.id) ?? null)
+        dispatchLiveryLibraryRefresh()
+        notify(`已删除整车涂装草稿「${confirmDraftDel.label}」`)
+      } else {
+        await api('/editor/documents/' + encodeURIComponent(confirmDraftDel.id) + '/delete', {})
+        setStickerDrafts((prev) => prev?.filter((x) => x.id !== confirmDraftDel.id) ?? null)
+        notify(`已删除贴图草稿「${confirmDraftDel.label}」`)
+      }
+      setConfirmDraftDel(null)
+    } catch (err) {
+      notify(String(err))
+    } finally {
+      setDeletingDraft(false)
+    }
+  }
   const executeDelete = async () => {
     if (!confirmDel || deleting) return
     setDeleting(true)
@@ -677,87 +801,146 @@ function Projects({ resume }: { resume: () => void }) {
     >
       <div className="fl-proj-head">
         <div className="section-head">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <span className="section-title">工程列表</span>
-            {rows && <span className="section-meta dot-num">{filtered.length} / {rows.length} 份</span>}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <span className="section-title">工程与草稿</span>
+            <Seg<'projects' | 'liveries' | 'stickers'>
+              label="工程分类页签"
+              value={projTab}
+              onChange={(v) => {
+                setProjTab(v)
+                setMenu(null)
+                setBatch(false)
+                setSelected(new Set())
+              }}
+              options={[
+                { value: 'projects', label: `痛车工程${rows ? ` (${rows.length})` : ''}` },
+                { value: 'liveries', label: `整车涂装草稿${liveryDrafts ? ` (${liveryDrafts.length})` : ''}` },
+                { value: 'stickers', label: `贴图草稿${stickerDrafts ? ` (${stickerDrafts.length})` : ''}` },
+              ]}
+            />
+            {projTab === 'projects' && rows && (
+              <span className="section-meta dot-num">{filtered.length} / {rows.length} 份</span>
+            )}
+            {projTab === 'liveries' && liveryDrafts && (
+              <span className="section-meta dot-num">{filteredLiveries.length} / {liveryDrafts.length} 套</span>
+            )}
+            {projTab === 'stickers' && stickerDrafts && (
+              <span className="section-meta dot-num">{filteredStickers.length} / {stickerDrafts.length} 组</span>
+            )}
           </div>
         </div>
         <div className="fl-proj-toolbar">
           <input
             className="text-input"
-            placeholder="搜索工程名或车型…"
-            aria-label="搜索工程"
+            placeholder={
+              projTab === 'liveries'
+                ? '搜索整车涂装名或车型…'
+                : projTab === 'stickers'
+                  ? '搜索贴图草稿名…'
+                  : '搜索工程名或车型…'
+            }
+            aria-label="搜索工程与草稿"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
-          <Seg
-            value={filter}
-            onChange={setFilter}
-            options={[
-              { value: 'all', label: '全部' },
-              { value: 'vehicle', label: '3D 车壳' },
-              { value: 'standalone', label: '二维立绘' },
-            ]}
-          />
-          <button
-            type="button"
-            className="btn-secondary"
-            disabled={!rows || opening || batch}
-            onClick={() => void requestTarget(null)}
-          >
-            + 新建二维工程
-          </button>
-          {!batch && (() => {
-            const emptyRows = (rows ?? []).filter(
-              (row) => row.id !== project?.id && !row.asset_count && !row.adopted_count && !row.mark_count,
-            )
-            if (!emptyRows.length) return null
-            return (
+          {projTab === 'projects' ? (
+            <>
+              <Seg
+                value={filter}
+                onChange={setFilter}
+                options={[
+                  { value: 'all', label: '全部' },
+                  { value: 'vehicle', label: '3D 车壳' },
+                  { value: 'standalone', label: '二维立绘' },
+                ]}
+              />
               <button
                 type="button"
                 className="btn-secondary"
-                disabled={deleting}
-                data-tooltip="一键清理没有导入任何图片的空历史工程"
-                onClick={() => { setMenu(null); setConfirmDel(emptyRows) }}
+                disabled={!rows || opening || batch}
+                onClick={() => void requestTarget(null)}
               >
-                清理空工程（{emptyRows.length}）
+                + 新建二维工程
               </button>
-            )
-          })()}
-          <button type="button" className="btn-secondary" disabled={!rows || deleting}
-            onClick={() => { setMenu(null); setSelected(new Set()); setBatch(!batch) }}>
-            {batch ? '退出选择' : '批量删除'}
-          </button>
-          {batch && (() => {
-            const selectableIds = filtered.filter((row) => row.id !== project?.id).map((row) => row.id)
-            const allSelected = selectableIds.length > 0 && selectableIds.every((id) => selected.has(id))
-            return (
-              <>
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  disabled={!selectableIds.length || deleting}
-                  onClick={() => setSelected(allSelected ? new Set() : new Set(selectableIds))}
-                >
-                  {allSelected ? '取消全选' : '全选'}
+              {!batch && (() => {
+                const emptyRows = (rows ?? []).filter(
+                  (row) => row.id !== project?.id && !row.asset_count && !row.adopted_count && !row.mark_count,
+                )
+                if (!emptyRows.length) return null
+                return (
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={deleting}
+                    data-tooltip="一键清理没有导入任何图片的空历史工程"
+                    onClick={() => { setMenu(null); setConfirmDel(emptyRows) }}
+                  >
+                    清理空工程（{emptyRows.length}）
+                  </button>
+                )
+              })()}
+              <button type="button" className="btn-secondary" disabled={!rows || deleting}
+                onClick={() => { setMenu(null); setSelected(new Set()); setBatch(!batch) }}>
+                {batch ? '退出选择' : '批量删除'}
+              </button>
+              {batch && (() => {
+                const selectableIds = filtered.filter((row) => row.id !== project?.id).map((row) => row.id)
+                const allSelected = selectableIds.length > 0 && selectableIds.every((id) => selected.has(id))
+                return (
+                  <>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      disabled={!selectableIds.length || deleting}
+                      onClick={() => setSelected(allSelected ? new Set() : new Set(selectableIds))}
+                    >
+                      {allSelected ? '取消全选' : '全选'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      disabled={!selectableIds.length || deleting}
+                      onClick={() =>
+                        setSelected(new Set(selectableIds.filter((id) => !selected.has(id))))
+                      }
+                    >
+                      反选
+                    </button>
+                    <button type="button" className="btn-secondary fl-menu-danger" disabled={!selected.size || deleting}
+                      onClick={() => setConfirmDel(rows?.filter((row) => selected.has(row.id) && row.id !== project?.id) ?? [])}>
+                      删除所选（{selected.size}）
+                    </button>
+                  </>
+                )
+              })()}
+            </>
+          ) : projTab === 'liveries' ? (
+            <>
+              {pageAvailable('liveries', settings) && (
+                <button type="button" className="btn-secondary" onClick={() => go('liveries')}>
+                  前往涂装库
                 </button>
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  disabled={!selectableIds.length || deleting}
-                  onClick={() =>
-                    setSelected(new Set(selectableIds.filter((id) => !selected.has(id))))
-                  }
-                >
-                  反选
+              )}
+              {pageAvailable('livery3d', settings) && (
+                <button type="button" className="btn-primary" onClick={() => go('livery3d')}>
+                  + 打开涂装编辑器
                 </button>
-                <button type="button" className="btn-secondary fl-menu-danger" disabled={!selected.size || deleting}
-                  onClick={() => setConfirmDel(rows?.filter((row) => selected.has(row.id) && row.id !== project?.id) ?? [])}>
-                  删除所选（{selected.size}）
+              )}
+            </>
+          ) : (
+            <>
+              {pageAvailable('library', settings) && (
+                <button type="button" className="btn-secondary" onClick={() => go('library')}>
+                  前往贴图库
                 </button>
-              </>
-            )
-          })()}
+              )}
+              {pageAvailable('06', settings) && (
+                <button type="button" className="btn-primary" onClick={() => openEditor({ kind: 'blank' })}>
+                  + 新建空白贴图
+                </button>
+              )}
+            </>
+          )}
         </div>
       </div>
 
@@ -770,7 +953,167 @@ function Projects({ resume }: { resume: () => void }) {
           setProjViewport((prev) => (prev.scrollTop === st ? prev : { ...prev, scrollTop: st }))
         }}
       >
-        {err ? (
+        {projTab === 'liveries' ? (
+          !liveryDrafts ? (
+            <div className="fl-empty"><LoadingIndicator label="读取整车涂装草稿中…" size={16} showBar /></div>
+          ) : filteredLiveries.length === 0 ? (
+            <div className="fl-empty">
+              {liveryDrafts.length === 0
+                ? '暂无本地 3D 整车涂装草稿，可在「涂装库」打开游戏涂装或进入「涂装编辑器」新建'
+                : '没有匹配的整车涂装草稿'}
+            </div>
+          ) : (
+            <div
+              className="fl-proj-grid"
+              style={{ gridTemplateColumns: `repeat(${projCols}, minmax(0, 1fr))` }}
+            >
+              {filteredLiveries.map((doc) => (
+                <div
+                  key={doc.id}
+                  className="fl-proj-card"
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => {
+                    if (!pageAvailable('livery3d', settings)) {
+                      notify('当前工作区模式未开启「涂装编辑器」，请在「设置」中开启后再打开草稿')
+                      return
+                    }
+                    dispatchLivery3DTransfer({ kind: 'open_document', documentId: doc.id })
+                    go('livery3d')
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.target === e.currentTarget && e.key === 'Enter') {
+                      if (!pageAvailable('livery3d', settings)) {
+                        notify('当前工作区模式未开启「涂装编辑器」，请在「设置」中开启后再打开草稿')
+                        return
+                      }
+                      dispatchLivery3DTransfer({ kind: 'open_document', documentId: doc.id })
+                      go('livery3d')
+                    }
+                  }}
+                >
+                  <div className={`fl-proj-thumb ${doc.thumb_url ? 'is-snapshot' : 'is-stock'}`}>
+                    {doc.thumb_url ? (
+                      <ResourceImage
+                        path={doc.thumb_url}
+                        version={`r${doc.revision}`}
+                        alt={doc.name || doc.vehicle?.display_name || '整车涂装'}
+                      />
+                    ) : doc.vehicle?.ordinal && doc.vehicle.ordinal > 0 ? (
+                      <ResourceImage
+                        path={'/vehicles/' + doc.vehicle.ordinal + '/thumbnail'}
+                        alt={doc.vehicle.display_name || doc.name || '整车涂装'}
+                      />
+                    ) : (
+                      <span className="fl-proj-placeholder" aria-hidden="true">
+                        <Icon name="image" size={24} />
+                      </span>
+                    )}
+                    {doc.source_livery_slot && (
+                      <span className="badge ok" style={{ position: 'absolute', top: 8, right: 8 }}>已绑游戏槽</span>
+                    )}
+                  </div>
+                  <div className="fl-proj-card-body">
+                    <div className="fl-proj-card-head">
+                      <strong className="fl-proj-name" data-tooltip={doc.name || '未命名整车涂装'}>{doc.name || '未命名整车涂装'}</strong>
+                    </div>
+                    <div className="fl-proj-card-meta">
+                      <span
+                        className="section-meta dot-num"
+                        data-tooltip={[
+                          doc.vehicle?.display_name || '整车涂装',
+                          `${doc.total_layers ?? 0} 层`,
+                          formatRelTime(typeof doc.updated_at === 'number' ? doc.updated_at : undefined),
+                        ].filter(Boolean).join(' · ')}
+                      >
+                        {[
+                          doc.vehicle?.display_name || '整车涂装',
+                          `${doc.total_layers ?? 0} 层`,
+                          formatRelTime(typeof doc.updated_at === 'number' ? doc.updated_at : undefined),
+                        ].filter(Boolean).join(' · ')}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn-secondary btn-compact"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          const label = doc.name || '未命名整车涂装'
+                          setConfirmDraftDel({ kind: 'livery', id: doc.id, revision: doc.revision, label })
+                        }}
+                      >
+                        删除
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )
+        ) : projTab === 'stickers' ? (
+          !stickerDrafts ? (
+            <div className="fl-empty"><LoadingIndicator label="读取贴图草稿中…" size={16} showBar /></div>
+          ) : filteredStickers.length === 0 ? (
+            <div className="fl-empty">
+              {stickerDrafts.length === 0
+                ? '暂无已保存的 2D 贴图草稿，可在「贴图编辑器」创作或精修贴图后保存'
+                : '没有匹配的贴图草稿'}
+            </div>
+          ) : (
+            <div
+              className="fl-proj-grid"
+              style={{ gridTemplateColumns: `repeat(${projCols}, minmax(0, 1fr))` }}
+            >
+              {filteredStickers.map((doc) => {
+                const title = String(doc.name || doc.source_name || `贴图草稿 ${String(doc.id).slice(0, 6)}`)
+                return (
+                  <div
+                    key={doc.id}
+                    className="fl-proj-card"
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => openEditor({ document: doc.id })}
+                    onKeyDown={(e) => {
+                      if (e.target === e.currentTarget && e.key === 'Enter') openEditor({ document: doc.id })
+                    }}
+                  >
+                    <div className="fl-proj-thumb is-sticker">
+                      <ResourceImage
+                        path={'/editor/documents/' + encodeURIComponent(doc.id) + '/thumbnail'}
+                        version={'r' + (doc.revision ?? 0)}
+                        alt={title}
+                      />
+                    </div>
+                    <div className="fl-proj-card-body">
+                      <div className="fl-proj-card-head">
+                        <strong className="fl-proj-name" data-tooltip={title}>{title}</strong>
+                      </div>
+                      <div className="fl-proj-card-meta">
+                        <span className="section-meta dot-num">
+                          {typeof doc.layer_count === 'number' ? `${doc.layer_count} 层` : '贴图草稿'}
+                          {doc.updated_at ? ` · ${formatRelTime(doc.updated_at)}` : ''}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn-secondary btn-compact"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            if (editorWorkspace?.id === doc.id) {
+                              notify('当前正在编辑此草稿，请先切换或关闭后再删除')
+                              return
+                            }
+                            setConfirmDraftDel({ kind: 'sticker', id: doc.id, label: title })
+                          }}
+                        >
+                          删除
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )
+        ) : err ? (
           <div className="fl-empty">
             <div style={{ display: 'grid', justifyItems: 'center', gap: 10 }}>
               <span>{err}</span>
@@ -843,9 +1186,12 @@ function Projects({ resume }: { resume: () => void }) {
                         当前
                       </span>
                     )}
-                    {batch ? <input type="checkbox" className="fl-proj-select" aria-label={'选择 ' + title}
-                      disabled={isCurrent || deleting} checked={selected.has(p.id)} onClick={(e) => e.stopPropagation()}
-                      onChange={() => toggleSelected(p.id)} /> : <button
+                    {batch ? <span className="fl-proj-select" onClick={(e) => e.stopPropagation()}><Check
+                      aria-label={'选择 ' + title}
+                      disabled={isCurrent || deleting}
+                      checked={selected.has(p.id)}
+                      onChange={() => toggleSelected(p.id)}
+                    /></span> : <button
                       type="button"
                       className="fl-proj-more"
                       aria-label="工程操作"
@@ -905,7 +1251,7 @@ function Projects({ resume }: { resume: () => void }) {
                         })}
                       </span>
                       <span className="section-meta dot-num">
-                        {[formatRelTime(p.updated), `r${p.revision}`].filter(Boolean).join(' · ')}
+                        {formatRelTime(p.updated) || '刚刚'}
                       </span>
                     </div>
                   </div>
@@ -958,7 +1304,7 @@ function Projects({ resume }: { resume: () => void }) {
         </div>
       )}
 
-      {confirmDel && createPortal(
+      {page === 'projects' && confirmDel && createPortal(
         <div className="fl-scrim" onClick={() => { if (!deleting) setConfirmDel(null) }}>
           <div ref={deleteDialog} className="panel fl-confirm" role="alertdialog" aria-modal="true" aria-label="删除工程" onClick={(e) => e.stopPropagation()}>
             <strong>删除 {confirmDel.length} 份工程？</strong>
@@ -978,6 +1324,45 @@ function Projects({ resume }: { resume: () => void }) {
                 onClick={() => void executeDelete()}
               >
                 确认删除
+              </button>
+            </div>
+          </div>
+        </div>, document.body,
+      )}
+      {page === 'projects' && confirmDraftDel && createPortal(
+        <div className="fl-scrim" onClick={() => { if (!deletingDraft) setConfirmDraftDel(null) }}>
+          <div
+            ref={draftDeleteDialog}
+            className="panel fl-confirm"
+            role="alertdialog"
+            aria-modal="true"
+            aria-label={confirmDraftDel.kind === 'livery' ? '删除整车涂装草稿' : '删除贴图草稿'}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <strong>
+              {confirmDraftDel.kind === 'livery'
+                ? `删除整车涂装草稿「${confirmDraftDel.label}」？`
+                : `删除贴图草稿「${confirmDraftDel.label}」？`}
+            </strong>
+            <span className="section-meta">
+              此操作不可撤销，草稿文件将被永久移除（已写入游戏存档或备份到资源库的作品不受影响）。
+            </span>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={deletingDraft}
+                onClick={() => setConfirmDraftDel(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn-primary fl-btn-danger"
+                disabled={deletingDraft}
+                onClick={() => void executeDraftDelete()}
+              >
+                {deletingDraft ? '删除中…' : '确认删除'}
               </button>
             </div>
           </div>
@@ -1030,7 +1415,7 @@ function Queue({
   act: (j: JobRef, a: 'first' | 'cancel') => void
   onMark: (id: string, scope: string) => void
 }) {
-  const { queueJobs: jobs, project, setSide, go, notify, clearQueue, removeJob } = useApp(),
+  const { queueJobs: jobs, project, setSide, go, notify, clearQueue, removeJob, retryMark } = useApp(),
     live = jobs
       .filter((j) => activeJob(jobState(j.row)))
       .sort((a, b) =>
@@ -1113,7 +1498,7 @@ function Queue({
             st === 'running' || (activeJob(st) && st !== 'queued' && st !== 'waiting') ? 'running'
               : st === 'queued' || st === 'waiting' ? 'queued'
               : st === 'complete' ? 'complete'
-              : ['failed', 'cancelled', 'interrupted'].includes(st) ? 'error'
+              : ['failed', 'cancelled', 'interrupted', 'unreachable'].includes(st) ? 'error'
               : 'idle'
           const markLayers = j.kind === 'mark' ? (j.row.result?.layers ?? j.row.budget) : undefined
           const cap = j.kind === 'mark'
@@ -1190,7 +1575,7 @@ function Queue({
                       borderRadius: 6,
                       overflow: 'hidden',
                       flex: 'none',
-                      background: 'var(--surface-2)',
+                      background: 'var(--surface-subtle)',
                       display: 'grid',
                       placeItems: 'center',
                     }}
@@ -1203,12 +1588,17 @@ function Queue({
                     {queueLabel(j)}
                   </strong>
                   <span>
-                    {[statusText, markStep, cap].filter(Boolean).join(' · ')}
+                    {[j.row.pollIssue || statusText, markStep, cap].filter(Boolean).join(' · ')}
                   </span>
                   {j.kind === 'mark' && st === 'failed' && <span className="section-meta" style={{display:'block'}}>
                     {markFailure(j.row.error)}
                   </span>}
                 </div>
+                {j.kind === 'mark' && j.row.pollIssue && (
+                  <button type="button" className="btn-secondary btn-compact"
+                    data-tooltip={`连续查询失败 ${j.row.pollFailures} 次` + (j.row.pollHttp ? ' · HTTP ' + j.row.pollHttp : '')}
+                    onClick={e => { e.stopPropagation(); void retryMark(j.id) }}>重试</button>
+                )}
                 <StatusMark status={markStatus} size={15} />
               </div>
             </SwipeRow>
@@ -1227,7 +1617,6 @@ export default function App() {
     [queue, setQueue] = useState(false),
     [quickStart, setQuickStart] = useState(false),
     [cancel, confirmCancel] = useState<JobRef | null>(null)
-  const [railOpen, setRailOpen] = useState<boolean>(() => recall<boolean>('railOpen', true))
   const [maximized, setMaximized] = useState(false)
   const [saveConfirm, setSaveConfirm] = useState<
     { editor: true; id: string; title: string; name: string }
@@ -1277,7 +1666,10 @@ export default function App() {
       risks.push('局部精修工作台尚有未提交的圈选区域，直接退出将丢失本次选区')
     }
     if ((window as Data).__FORMLOOM_EDITOR_DIRTY__) {
-      risks.push('离线编辑器尚有未保存的图层修改，直接退出将丢失未保存内容')
+      risks.push('贴图编辑器尚有未保存的图层修改，直接退出将丢失未保存内容')
+    }
+    if ((window as Data).__FORMLOOM_LIVERY3D_DIRTY__) {
+      risks.push('涂装编辑器尚有未保存的整车漆面或图层修改，直接退出将丢失未保存内容')
     }
     return risks
   }, [])
@@ -1295,10 +1687,15 @@ export default function App() {
     try {
       const risks = collectExitRisks()
       const editorDirty = Boolean((window as Data).__FORMLOOM_EDITOR_DIRTY__)
+      let liveryDirty = Boolean((window as Data).__FORMLOOM_LIVERY3D_DIRTY__)
       const work = readyToInspect.current ? await getExitWork()
         : { projects: 0, documents: 0, controls: false, cleanup: false, project: undefined }
+      if (!liveryDirty && Boolean((window as Data).__FORMLOOM_LIVERY3D_DIRTY__)) {
+        liveryDirty = true
+        risks.push('涂装编辑器尚有未保存的整车漆面或图层修改，直接退出将丢失未保存内容')
+      }
       if (work.projects || work.controls) risks.push('有工程修改尚未保存')
-      if (work.documents && !editorDirty) risks.push('离线编辑器有尚未保存为草稿的内容')
+      if (work.documents && !editorDirty) risks.push('贴图编辑器有尚未保存为草稿的内容')
       if ((window as Data).__FORMLOOM_EDITOR_RECOVERY_PENDING__) {
         if (risks.length) notify('请先处理待恢复的贴图，再退出织形')
         else closeNow()
@@ -1315,9 +1712,10 @@ export default function App() {
           : undefined
         const boundProject = editor?.attached && project && doc?.project === project.id
           ? { id: project.id, revision: project.revision, name: project.name } : undefined
-        setExitRisks({ risks, editable: Boolean(editorDirty || work.projects || work.documents || work.controls),
+        setExitRisks({ risks, editable: Boolean(editorDirty || liveryDirty || work.projects || work.documents || work.controls),
           documents: work.documents, project: work.project ?? boundProject, editor })
       } else {
+        await discardEphemeralLiveryDrafts()
         if (work.cleanup) await finishExitWork(false)
         closeNow()
       }
@@ -1347,6 +1745,23 @@ export default function App() {
         const owner = await api<Data>('/projects/' + encodeURIComponent(editor.projectId))
         editorProject = { id: owner.id, revision: owner.revision, name: owner.name }
       }
+      if (save && (window as Data).__FORMLOOM_LIVERY3D_DIRTY__) {
+        const saveLivery = (window as Data).__FORMLOOM_LIVERY3D_SAVE__ as (() => Promise<boolean>) | undefined
+        if (typeof saveLivery !== 'function') {
+          throw Error('涂装编辑器尚未准备就绪，已取消退出，请返回涂装编辑器手动保存')
+        }
+        let ok = false
+        try {
+          ok = Boolean(await saveLivery())
+        } catch (err) {
+          throw Error('涂装编辑器草稿保存失败：' + (err instanceof Error ? err.message : String(err)))
+        }
+        if (!ok || (window as Data).__FORMLOOM_LIVERY3D_DIRTY__) {
+          throw Error('涂装编辑器草稿保存未完成，已取消退出')
+        }
+      }
+      // Clean up any newly created 3D livery drafts that were never explicitly saved (or explicitly discarded on exit)
+      await discardEphemeralLiveryDrafts()
       if (readyToInspect.current) await finishExitWork(save, save ? exitRisks.project : undefined,
         save && editor ? { name: editor.attached ? undefined : editor.name, project: editorProject } : undefined)
       setExitRisks(null)
@@ -1394,45 +1809,140 @@ export default function App() {
     }
   }, [requestCloseWindow])
   const railRef = useRef<HTMLElement>(null),
+    railMainRef = useRef<HTMLDivElement>(null),
     railThumbRef = useRef<HTMLSpanElement>(null),
     railAccentRef = useRef<HTMLSpanElement>(null),
     railHoverRef = useRef<HTMLSpanElement>(null),
+    railHoverAccentRef = useRef<HTMLSpanElement>(null),
+    railHoverInside = useRef(false),
+    railHoverBtnRef = useRef<HTMLButtonElement | null>(null),
+    railMeasureRef = useRef<((animate: boolean) => void) | null>(null),
+    railBeaconTimer = useRef<ReturnType<typeof setTimeout> | null>(null),
     railPlaced = useRef(false),
-    railLastPage = useRef<string>('')
+    railLastPage = useRef<string>(''),
+    railLastY = useRef<number | null>(null)
+  const isRailBtnVisible = useCallback((btn: HTMLButtonElement) => {
+    const main = railMainRef.current
+    if (!main || !main.contains(btn)) return true
+    const mb = main.getBoundingClientRect()
+    const bb = btn.getBoundingClientRect()
+    return bb.top >= mb.top - 2 && bb.bottom <= mb.bottom + 2
+  }, [])
   const moveRailHover = useCallback((btn: HTMLButtonElement | null) => {
     const pill = railHoverRef.current,
+      hoverAccent = railHoverAccentRef.current,
       rail = railRef.current
     if (!pill || !rail) return
-    if (!btn || btn.disabled) {
-      pill.style.opacity = '0'
+    if (btn && btn === railHoverBtnRef.current && btn.isConnected && !btn.disabled && isRailBtnVisible(btn)) {
       return
     }
+    if (railBeaconTimer.current) {
+      clearTimeout(railBeaconTimer.current)
+      railBeaconTimer.current = null
+    }
+    if (!btn || btn.disabled || !btn.isConnected || !isRailBtnVisible(btn)) {
+      railHoverBtnRef.current = null
+      railHoverInside.current = false
+      pill.style.opacity = '0'
+      if (hoverAccent) hoverAccent.style.opacity = '0'
+      return
+    }
+    railHoverBtnRef.current = btn
     const rb = rail.getBoundingClientRect(),
       bb = btn.getBoundingClientRect()
-    pill.style.transform = `translate3d(${bb.left - rb.left}px, ${bb.top - rb.top}px, 0)`
-    pill.style.opacity = btn.classList.contains('active') && btn.dataset.railPage === 'true' ? '0' : '1'
-  }, [])
+    const x = Math.round(bb.left - rb.left),
+      y = Math.round(bb.top - rb.top)
+    const hoverAccentH = hoverAccent?.offsetHeight || 18
+    const hy = Math.round(y + (bb.height - hoverAccentH) / 2)
+    const isActivePage = btn.classList.contains('active') && btn.dataset.railPage === 'true'
+    const coldEnter = !railHoverInside.current
+    railHoverInside.current = true
+    if (coldEnter) {
+      pill.style.transition = 'none'
+      if (hoverAccent) hoverAccent.style.transition = 'none'
+    }
+    pill.style.transform = `translate3d(${x}px, ${y}px, 0)`
+    if (hoverAccent) {
+      hoverAccent.style.transform = `translate3d(0px, ${hy}px, 0)`
+    }
+    if (coldEnter) {
+      void pill.offsetHeight
+      pill.style.transition = ''
+      if (hoverAccent) hoverAccent.style.transition = ''
+    }
+    pill.style.opacity = isActivePage ? '0' : '1'
+    if (hoverAccent) {
+      hoverAccent.style.opacity = btn.dataset.railPage === 'true' && !isActivePage ? '1' : '0'
+    }
+  }, [isRailBtnVisible])
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo>({ state: 'idle' })
+  const hasRailUpdateBtn = updateInfo.state === 'manual' && !updateInfo.error
   useLayoutEffect(() => {
     const rail = railRef.current,
       thumb = railThumbRef.current,
-      accent = railAccentRef.current
+      accent = railAccentRef.current,
+      hoverPill = railHoverRef.current,
+      hoverAccent = railHoverAccentRef.current
     if (!rail || !thumb) return
-    let stretchTimer: ReturnType<typeof setTimeout>,
-      accentTimer: ReturnType<typeof setTimeout>,
+    let stretchTimer: ReturnType<typeof setTimeout> | null = null,
+      accentTimer: ReturnType<typeof setTimeout> | null = null,
       alive = true
-    const measure = (animate: boolean) => {
-      const btn = rail.querySelector<HTMLButtonElement>('button[data-rail-page="true"].active')
-      if (!btn || !railOpen || !rail.offsetWidth) {
-        thumb.style.opacity = '0'
-        if (accent) accent.style.opacity = '0'
-        railPlaced.current = false
-        return
+    let lastSize = `${rail.clientWidth}x${rail.clientHeight}`
+    const clearMotionTimers = () => {
+      if (stretchTimer !== null) {
+        clearTimeout(stretchTimer)
+        stretchTimer = null
       }
+      if (accentTimer !== null) {
+        clearTimeout(accentTimer)
+        accentTimer = null
+      }
+      if (railBeaconTimer.current) {
+        clearTimeout(railBeaconTimer.current)
+        railBeaconTimer.current = null
+      }
+    }
+    const readActiveMetrics = () => {
+      const btn = rail.querySelector<HTMLButtonElement>('button[data-rail-page="true"].active')
+      if (!btn || !rail.offsetWidth || !isRailBtnVisible(btn)) return null
       const rb = rail.getBoundingClientRect(),
         bb = btn.getBoundingClientRect()
       const x = Math.round(bb.left - rb.left),
         y = Math.round(bb.top - rb.top)
-      const shouldAnimate = animate && railPlaced.current
+      const accentH = accent?.offsetHeight || 20
+      const accentY = Math.round(y + (bb.height - accentH) / 2)
+      const hoverAccentH = hoverAccent?.offsetHeight || 18
+      const hoverY = Math.round(y + (bb.height - hoverAccentH) / 2)
+      return { x, y, accentY, hoverY }
+    }
+    const hideActive = (resetPlaced: boolean) => {
+      thumb.style.opacity = '0'
+      if (accent) accent.style.opacity = '0'
+      if (resetPlaced) {
+        railPlaced.current = false
+        railLastY.current = null
+      }
+    }
+    const measure = (animate: boolean) => {
+      clearMotionTimers()
+      const btn = rail.querySelector<HTMLButtonElement>('button[data-rail-page="true"].active')
+      if (!btn || !rail.offsetWidth) {
+        hideActive(true)
+        return
+      }
+      if (!isRailBtnVisible(btn)) {
+        hideActive(false)
+        return
+      }
+      const metrics = readActiveMetrics()
+      if (!metrics) {
+        hideActive(false)
+        return
+      }
+      const { x, y, accentY, hoverY } = metrics
+      const prevY = railLastY.current
+      const dist = prevY !== null ? Math.abs(y - prevY) : 0
+      const shouldAnimate = animate && railPlaced.current && dist > 1
       if (!shouldAnimate) {
         thumb.style.transition = 'none'
         if (accent) accent.style.transition = 'none'
@@ -1440,21 +1950,50 @@ export default function App() {
       thumb.style.opacity = '1'
       if (accent) accent.style.opacity = '1'
       if (shouldAnimate) {
-        thumb.style.transform = `translate3d(${x}px, ${y}px, 0) scaleY(1.12) scaleX(0.92)`
-        clearTimeout(stretchTimer)
+        if (hoverPill) hoverPill.style.opacity = '0'
+        if (hoverAccent) {
+          if (!railHoverInside.current) {
+            hoverAccent.style.transition = 'none'
+            hoverAccent.style.transform = `translate3d(0px, ${hoverY}px, 0)`
+            void hoverAccent.offsetHeight
+            hoverAccent.style.transition = ''
+            hoverAccent.style.opacity = '0.9'
+          }
+          railBeaconTimer.current = setTimeout(() => {
+            railBeaconTimer.current = null
+            if (alive && hoverAccent) hoverAccent.style.opacity = '0'
+          }, 130)
+        }
+        thumb.style.transform = `translate3d(${x}px, ${y}px, 0) scaleY(1.10) scaleX(0.93)`
         stretchTimer = setTimeout(() => {
-          if (alive && thumb) thumb.style.transform = `translate3d(${x}px, ${y}px, 0)`
+          stretchTimer = null
+          if (!alive || !thumb) return
+          const livePos = readActiveMetrics()
+          if (!livePos) {
+            hideActive(false)
+            return
+          }
+          thumb.style.transform = `translate3d(${livePos.x}px, ${livePos.y}px, 0)`
+          railLastY.current = livePos.y
         }, 125)
         if (accent) {
-          accent.style.transform = `translate3d(0px, ${y + 10}px, 0) scaleY(1.28)`
-          clearTimeout(accentTimer)
+          const stretchY = Math.min(2.25, 1.32 + dist / 340)
+          accent.style.transform = `translate3d(0px, ${accentY}px, 0) scaleY(${stretchY.toFixed(2)})`
           accentTimer = setTimeout(() => {
-            if (alive && accent) accent.style.transform = `translate3d(0px, ${y + 10}px, 0)`
-          }, 165)
+            accentTimer = null
+            if (!alive || !accent) return
+            const livePos = readActiveMetrics()
+            if (!livePos) {
+              hideActive(false)
+              return
+            }
+            accent.style.transform = `translate3d(0px, ${livePos.accentY}px, 0)`
+            railLastY.current = livePos.y
+          }, 145)
         }
       } else {
         thumb.style.transform = `translate3d(${x}px, ${y}px, 0)`
-        if (accent) accent.style.transform = `translate3d(0px, ${y + 10}px, 0)`
+        if (accent) accent.style.transform = `translate3d(0px, ${accentY}px, 0)`
       }
       if (!shouldAnimate) {
         void thumb.offsetHeight
@@ -1462,21 +2001,31 @@ export default function App() {
         if (accent) accent.style.transition = ''
       }
       railPlaced.current = true
+      railLastY.current = y
+    }
+    railMeasureRef.current = measure
+    if (railHoverBtnRef.current && (!rail.contains(railHoverBtnRef.current) || !railHoverBtnRef.current.isConnected)) {
+      moveRailHover(null)
     }
     const changed = railLastPage.current !== '' && railLastPage.current !== page
     railLastPage.current = page
     measure(changed)
-    const ro = new ResizeObserver(() => measure(false))
+    const ro = new ResizeObserver(() => {
+      const nextSize = `${rail.clientWidth}x${rail.clientHeight}`
+      if (nextSize === lastSize) return
+      lastSize = nextSize
+      moveRailHover(null)
+      measure(false)
+    })
     ro.observe(rail)
+    if (railMainRef.current) ro.observe(railMainRef.current)
     return () => {
       alive = false
+      if (railMeasureRef.current === measure) railMeasureRef.current = null
       ro.disconnect()
-      clearTimeout(stretchTimer)
-      clearTimeout(accentTimer)
+      clearMotionTimers()
     }
-  }, [page, railOpen, settings.workspaceMode, settings.simpleMode])
-
-  const [updateInfo, setUpdateInfo] = useState<UpdateInfo>({ state: 'idle' })
+  }, [page, settings.workspaceMode, settings.simpleMode, settings.customPages, hasRailUpdateBtn, isRailBtnVisible, moveRailHover])
   const [markSelection, setMarkSelection] = useState<{ id: string; scope: string } | null>(null)
   const [termsChecked, setTermsChecked] = useState(() => recall<boolean>('termsAcceptedV2', false))
   const [acceptedForUpdates, setAcceptedForUpdates] = useState(termsChecked)
@@ -1562,13 +2111,6 @@ export default function App() {
     if (acceptedForUpdates) void checkUpdate()
     return () => { active = false }
   }, [app.capabilityReady, checkUpdate, acceptedForUpdates])
-  const toggleRail = useCallback(() => {
-    setRailOpen((prev) => {
-      const next = !prev
-      persist('railOpen', next)
-      return next
-    })
-  }, [])
   useEffect(() => {
     if (!isTauriEnv()) return
     const win = getCurrentWindow()
@@ -1586,6 +2128,20 @@ export default function App() {
   const cancelDialog = useRef<HTMLDivElement>(null)
   useModalFocus(cancelDialog, !!cancel, () => confirmCancel(null))
   const quickStartTimer = useRef<number | null>(null)
+  const quickAnchor = useRef<HTMLDivElement>(null)
+  const quickPinned = useRef(false)
+  const hideQuick = useCallback(() => {
+    quickPinned.current = false
+    setQuickStart(false)
+  }, [])
+  useEffect(() => {
+    if (!quickStart) return
+    const outside = (e: PointerEvent) => {
+      if (!quickAnchor.current?.contains(e.target as Node)) hideQuick()
+    }
+    document.addEventListener('pointerdown', outside, true)
+    return () => document.removeEventListener('pointerdown', outside, true)
+  }, [quickStart, hideQuick])
   const openQuickStart = useCallback(() => {
     if (quickStartTimer.current != null) {
       window.clearTimeout(quickStartTimer.current)
@@ -1597,7 +2153,7 @@ export default function App() {
     if (quickStartTimer.current != null) window.clearTimeout(quickStartTimer.current)
     quickStartTimer.current = window.setTimeout(() => {
       quickStartTimer.current = null
-      setQuickStart(false)
+      if (!quickPinned.current) setQuickStart(false)
     }, 160)
   }, [])
   useEffect(() => () => {
@@ -1704,35 +2260,62 @@ export default function App() {
   }, [app.applyInstallMode])
   const workspaceMode = settings.workspaceMode ?? (settings.simpleMode ? 'minimal' : 'full')
   useEffect(() => {
-    if (workspaceMode === 'full') return
-    if (workspaceMode === 'handdraw') {
-      if (page !== '06' && page !== 'library' && page !== 'settings') go('06')
-      return
+    if (!pageAvailable(page, settings)) {
+      go(defaultPageForSettings(settings))
     }
-    if (page !== '03' && page !== '04' && page !== '05' && page !== 'library' && page !== 'projects' && page !== 'settings') {
-      go('03')
-    }
-  }, [workspaceMode, page, go])
+  }, [settings.workspaceMode, settings.simpleMode, settings.customPages, page, go])
   useEffect(() => {
     void saveHostTheme(settings.theme).catch(() => {})
     try { sessionStorage.setItem('formloom.window-theme', settings.theme) } catch {}
   }, [settings.theme])
   useEffect(() => {
-    document.documentElement.dataset.accent = settings.accentColor || 'red'
-    document.documentElement.dataset.glow = settings.ambientGlow || 'soft'
-  }, [settings.accentColor, settings.ambientGlow])
+    const mode = settings.accentColor || 'red'
+    const root = document.documentElement
+    root.dataset.accent = mode
+    const resolvedTheme: 'light' | 'dark' = tone === 'dark' ? 'dark' : 'light'
+    if (mode === 'custom') {
+      const raw = (settings.customAccent || '#0EA5E9').trim().replace(/^#/, '')
+      const valid = /^[0-9a-fA-F]{3}$/.test(raw)
+        ? '#' + raw.split('').map((c) => c + c).join('').toUpperCase()
+        : /^[0-9a-fA-F]{6}$/.test(raw)
+          ? '#' + raw.toUpperCase()
+          : '#0EA5E9'
+      root.style.setProperty('--nothing-red', valid)
+      root.style.setProperty('--nothing-red-fg', contrastForegroundForColor(valid))
+      root.style.setProperty('--nothing-red-ink', surfaceReadableAccentColor(valid, resolvedTheme))
+    } else {
+      root.style.removeProperty('--nothing-red')
+      root.style.removeProperty('--nothing-red-fg')
+      root.style.removeProperty('--nothing-red-ink')
+      const computed = getComputedStyle(root).getPropertyValue('--nothing-red').trim()
+      if (computed) {
+        root.style.setProperty('--nothing-red-fg', contrastForegroundForColor(computed))
+      }
+    }
+    root.dataset.glow = settings.ambientGlow || 'soft'
+  }, [settings.accentColor, settings.customAccent, settings.ambientGlow, tone])
   const [gpuNoticeDismissed, setGpuNoticeDismissed] = useState(false)
   const portrait = portraitDevice(caps)
+  const deviceMissing = caps && pageAvailable('03', settings) && (!portrait.ready || !(caps.modes?.quality?.max_capacity > 0))
+  const deviceWarning = portrait.ready ? '立绘计算能力尚未就绪，请重新检测。' : portrait.warning
+  function showHealth() {
+    if (!go('settings')) return
+    requestAnimationFrame(() => {
+      const panel = document.querySelector<HTMLElement>('.page.active .fl-env-health-panel')
+      panel?.querySelector<HTMLButtonElement>('button[aria-expanded="false"]')?.click()
+      panel?.scrollIntoView({ block: 'start' })
+    })
+  }
   const [showToast, toggleToast] = useState(false)
   const [visited, setVisited] = useState<Page[]>(() => [page])
   const previous = useRef<Page>(page === 'settings' ? '01' : page)
-  const previousWorkspace = useRef<Page>(page === 'projects' || page === 'settings' ? '02' : page)
+  const previousWorkspace = useRef<Page>(page === 'projects' || page === 'telemetry' || page === 'settings' ? '02' : page)
   const hideSplash = useCallback(() => setSplash(false), []),
     hideQueue = useCallback(() => setQueue(false), [])
   useEffect(() => {
     setVisited((p) => (p.includes(page) ? p : [...p, page]))
     if (page !== 'settings') previous.current = page
-    if (page !== 'settings' && page !== 'projects') previousWorkspace.current = page
+    if (page !== 'settings' && page !== 'projects' && page !== 'telemetry') previousWorkspace.current = page
     setQueue(false)
   }, [page])
   useEffect(() => {
@@ -1745,7 +2328,7 @@ export default function App() {
     const f = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setQueue(false)
-        setQuickStart(false)
+        hideQuick()
         confirmCancel(null)
       }
     }
@@ -1795,13 +2378,20 @@ export default function App() {
     '05': <Delivery />,
     library: <MarkLibrary />,
     '06': <Editor />,
-    projects: <Projects resume={() => go(settings.simpleMode ? '03' : previousWorkspace.current)} />,
+    liveries: <LiveryLibrary />,
+    livery3d: <LiveryEditor3D />,
+    projects: <Projects resume={() => { if (!go(settings.simpleMode ? '03' : previousWorkspace.current)) go(defaultPageForSettings(settings)) }} />,
+    telemetry: <GarageTelemetry />,
     settings: <Preferences changeTheme={changeTheme} update={updateInfo} checkUpdate={checkUpdate} />,
   }
   const quickSaving = useRef(false)
   const requestSave = useCallback(async () => {
     if (page === '06') {
       window.dispatchEvent(new CustomEvent('formloom:editor-save'))
+      return
+    }
+    if (page === 'livery3d') {
+      window.dispatchEvent(new CustomEvent('formloom:livery3d-save'))
       return
     }
     if ((window as Data).__FORMLOOM_ARTWORK_DIRTY__) {
@@ -1855,11 +2445,11 @@ export default function App() {
         if (app.editorWorkspace?.id !== saveConfirm.id) throw Error('编辑文档已切换，请重新保存')
         const draft = await app.saveEditor({ name: saveConfirm.name.trim() })
         if (!draft) throw Error('编辑文档尚未打开')
-        notify('贴图已保存 · r' + draft.document.revision)
+        notify('贴图已保存')
       } else {
         if (project?.id !== saveConfirm.id) throw Error('当前工程已切换，请重新打开保存确认')
-        const data = await app.saveWorkspace(saveConfirm, saveConfirm.withEditor)
-        notify('工程已保存 · r' + data.revision)
+        await app.saveWorkspace(saveConfirm, saveConfirm.withEditor)
+        notify('工程已保存')
       }
       setSaveConfirm(null)
     } catch (e) {
@@ -1868,6 +2458,10 @@ export default function App() {
       setSaving(false)
     }
   }
+  const ultraTopMax =
+    settings.ultraLayers && caps?.ultra_layers?.supported
+      ? Math.min(30000, Number(caps.ultra_layers.max_capacity))
+      : 0
   return (
     <>
       <TooltipLayer />
@@ -1875,19 +2469,6 @@ export default function App() {
       <div className="app-shell fl-frameless-shell">
         <header className="topbar fl-titlebar" data-tauri-drag-region>
           <div className="fl-titlebar-left">
-            <button
-              type="button"
-              className={'sys-icon-btn fl-rail-toggle' + (railOpen ? ' active' : '')}
-              aria-label={railOpen ? '收起侧边栏' : '展开侧边栏'}
-              aria-expanded={railOpen}
-              data-tooltip={railOpen ? '收起侧边栏' : '展开侧边栏'}
-              onClick={toggleRail}
-            >
-              <svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <rect x="2.2" y="3" width="13.6" height="12" rx="2.5" />
-                <line x1="6.4" y1="3" x2="6.4" y2="15" />
-              </svg>
-            </button>
             <button
               type="button"
               className="brand-btn"
@@ -1908,6 +2489,19 @@ export default function App() {
                 />
               </span>
             </button>
+            {ultraTopMax > 3000 && (
+              <RoboUltraPill
+                variant="brand"
+                maxCapacity={ultraTopMax}
+                onClick={() => {
+                  go('settings')
+                  window.setTimeout(() => {
+                    window.dispatchEvent(new CustomEvent('formloom:focus-ultra'))
+                  }, 60)
+                }}
+              />
+            )}
+            <span className="fl-crumb-sep" aria-hidden="true" />
             <span className="fl-page-crumb" data-tauri-drag-region>
               {pageTitles[page]}
             </span>
@@ -1922,7 +2516,7 @@ export default function App() {
           />
 
           <div className="top-actions">
-            {workspaceMode === 'full' && (
+            {pageAvailable('01', settings) && (
               <button
                 className={'car-badge' + (project?.vehicle?.ordinal ? '' : ' planar')}
                 data-tooltip={project?.vehicle?.ordinal ? '切换车型' : '点击绑定 3D 车壳'}
@@ -1951,11 +2545,11 @@ export default function App() {
               <button
                 className={'queue-stop' + (current ? ' running' : ' is-disabled-hint')}
                 aria-label="中止当前任务"
-                data-tooltip={current ? '中止当前任务' : hasRunning ? '图标求解暂不支持中途中止' : '当前无运行中任务'}
+                data-tooltip={current ? '中止当前任务' : hasRunning ? '图标生成暂不支持中途中止' : '当前无运行中任务'}
                 aria-disabled={!current}
                 onClick={() => {
                   if (!current) {
-                    notify(hasRunning ? '图标求解暂不支持中途中止，请等待当前任务完成' : '当前没有正在运行中的生图任务')
+                    notify(hasRunning ? '图标生成暂不支持中途中止，请等待当前任务完成' : '当前没有正在运行中的生图任务')
                     return
                   }
                   action(current, 'cancel')
@@ -2025,64 +2619,80 @@ export default function App() {
         <div className="fl-workspace-body">
           <nav
             ref={railRef}
-            className={'fl-rail' + (railOpen ? '' : ' is-collapsed')}
+            className="fl-rail"
             aria-label="主导航"
+            onPointerMove={(e) => {
+              const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('button.fl-rail-btn') ?? null
+              moveRailHover(btn)
+            }}
             onPointerLeave={() => moveRailHover(null)}
           >
             <span ref={railHoverRef} className="fl-rail-hover-pill" aria-hidden="true" />
+            <span ref={railHoverAccentRef} className="fl-rail-hover-accent" aria-hidden="true" />
             <span ref={railThumbRef} className="fl-rail-thumb" aria-hidden="true" />
             <span ref={railAccentRef} className="fl-rail-accent" aria-hidden="true" />
-            <div className="fl-rail-group">
-              {(workspaceMode === 'handdraw'
-                ? pages.filter(([id]) => id === '06' || id === 'library')
-                : workspaceMode === 'minimal'
-                  ? pages.filter(([id]) => id === '03' || id === '04' || id === '05')
-                  : pages.slice(0, 5)
-              ).map(([id, label]) => (
-                <button
-                  key={id}
-                  type="button"
-                  data-rail-page="true"
-                  className={
-                    'fl-rail-btn' +
-                    (page === id ? ' active' : '') +
-                    (id === '02' && app.artworkCue ? ' nav-artwork-cue' : '')
-                  }
-                  aria-label={label}
-                  aria-current={page === id ? 'page' : undefined}
-                  data-tooltip={label}
-                  onPointerEnter={(e) => moveRailHover(e.currentTarget)}
-                  onClick={() => go(id)}
-                >
-                  <RailGlyph id={id} />
-                </button>
-              ))}
+            <div
+              ref={railMainRef}
+              className="fl-rail-main"
+              onScroll={() => {
+                moveRailHover(null)
+                railMeasureRef.current?.(false)
+              }}
+            >
+              {(() => {
+                const primaryRail = pages.slice(0, 5).filter(([id]) => pageAvailable(id, settings))
+                const toolRail = pages.slice(5).filter(([id]) => pageAvailable(id, settings))
+                return (
+                  <>
+                    {primaryRail.length > 0 && (
+                      <div className="fl-rail-group">
+                        {primaryRail.map(([id, label]) => (
+                          <button
+                            key={id}
+                            type="button"
+                            data-rail-page="true"
+                            className={
+                              'fl-rail-btn' +
+                              (page === id ? ' active' : '') +
+                              (id === '02' && app.artworkCue ? ' nav-artwork-cue' : '')
+                            }
+                            aria-label={label}
+                            aria-current={page === id ? 'page' : undefined}
+                            data-tooltip={label}
+                            onPointerEnter={(e) => moveRailHover(e.currentTarget)}
+                            onClick={() => go(id)}
+                          >
+                            <RailGlyph id={id} />
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    {primaryRail.length > 0 && toolRail.length > 0 && (
+                      <div className="fl-rail-sep" role="separator" />
+                    )}
+                    {toolRail.length > 0 && (
+                      <div className="fl-rail-group">
+                        {toolRail.map(([id, label]) => (
+                          <button
+                            key={id}
+                            type="button"
+                            data-rail-page="true"
+                            className={'fl-rail-btn is-tool' + (page === id ? ' active' : '')}
+                            aria-label={label}
+                            aria-current={page === id ? 'page' : undefined}
+                            data-tooltip={label}
+                            onPointerEnter={(e) => moveRailHover(e.currentTarget)}
+                            onClick={() => go(id)}
+                          >
+                            <RailGlyph id={id} />
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                )
+              })()}
             </div>
-            {workspaceMode !== 'handdraw' && (
-              <>
-                <div className="fl-rail-sep" role="separator" />
-                <div className="fl-rail-group">
-                  {(workspaceMode === 'minimal'
-                    ? pages.filter(([id]) => id === 'library')
-                    : pages.slice(5)
-                  ).map(([id, label]) => (
-                    <button
-                      key={id}
-                      type="button"
-                      data-rail-page="true"
-                      className={'fl-rail-btn is-tool' + (page === id ? ' active' : '')}
-                      aria-label={label}
-                      aria-current={page === id ? 'page' : undefined}
-                      data-tooltip={label}
-                      onPointerEnter={(e) => moveRailHover(e.currentTarget)}
-                      onClick={() => go(id)}
-                    >
-                      <RailGlyph id={id} />
-                    </button>
-                  ))}
-                </div>
-              </>
-            )}
             <div className="fl-rail-bottom">
               {updateInfo.state === 'manual' && !updateInfo.error && (
                 <button
@@ -2097,7 +2707,26 @@ export default function App() {
                   </svg>
                 </button>
               )}
-              {workspaceMode !== 'handdraw' && (
+              {pageAvailable('telemetry', settings) && (
+                <button
+                  type="button"
+                  data-rail-page="true"
+                  className={'fl-rail-btn' + (page === 'telemetry' ? ' active' : '')}
+                  aria-label="车库仪表盘"
+                  data-tooltip="车库仪表盘"
+                  aria-current={page === 'telemetry' ? 'page' : undefined}
+                  onPointerEnter={(e) => moveRailHover(e.currentTarget)}
+                  onClick={() => go('telemetry')}
+                >
+                  <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M4.5 16.5a8.5 8.5 0 1 1 15 0" />
+                    <path d="M12 14l4.2-4.6" />
+                    <circle cx="12" cy="14" r="1.4" fill="currentColor" stroke="none" />
+                    <path d="M7.5 18.5h9" />
+                  </svg>
+                </button>
+              )}
+              {pageAvailable('projects', settings) && (
                 <button
                   type="button"
                   data-rail-page="true"
@@ -2112,6 +2741,7 @@ export default function App() {
                 </button>
               )}
               <div
+                ref={quickAnchor}
                 className="fl-quick-start-anchor is-rail"
                 onMouseEnter={openQuickStart}
                 onMouseLeave={closeQuickStartSoon}
@@ -2125,7 +2755,13 @@ export default function App() {
                   onPointerEnter={(e) => moveRailHover(e.currentTarget)}
                   onFocus={openQuickStart}
                   onBlur={closeQuickStartSoon}
-                  onClick={() => setQuickStart((open) => !open)}
+                  onClick={() => {
+                    if (quickPinned.current) hideQuick()
+                    else {
+                      quickPinned.current = true
+                      openQuickStart()
+                    }
+                  }}
                 >
                   <Icon name="help" size={17} />
                 </button>
@@ -2139,8 +2775,8 @@ export default function App() {
                   >
                     <div className="fl-quick-start-grid">
                       <div><strong>做通用贴纸</strong><p>在「抠图配色」去背景取色，或直接进入「立绘生图」导入图片生成贴纸。</p></div>
-                      <div><strong>做指定车壳</strong><p>先在「选车排雷」绑定车型并排查 3D 畸变，生成后到「打包导出」交付进游戏。</p></div>
-                      <div><strong>整理和精修</strong><p>在「贴图库」备份和归类本地贴纸，在「离线编辑器」逐层精修细节。</p></div>
+                      <div><strong>做指定车壳</strong><p>先在「选车排雷」绑定车型并排查 3D 畸变，生成后到「导入游戏」直接写入存档。</p></div>
+                      <div><strong>整理和精修</strong><p>在「贴图库」与「贴图编辑器」整理精修单张贴纸，在「涂装库」与「涂装编辑器」完成整车换漆与 3D 涂装。</p></div>
                     </div>
                   </aside>
                 )}
@@ -2150,12 +2786,13 @@ export default function App() {
                 data-rail-page="true"
                 className={'fl-rail-btn' + (page === 'settings' ? ' active' : '')}
                 aria-label="设置"
-                data-tooltip="设置"
+                data-tooltip={deviceMissing && page !== '03' ? '设置 · ' + deviceWarning : '设置'}
                 onPointerEnter={(e) => moveRailHover(e.currentTarget)}
                 onClick={() => {
+                  if (deviceMissing && page !== '03' && page !== 'settings') return showHealth()
                   if (page === 'settings') {
                     if (!go(previous.current)) {
-                      go(workspaceMode === 'handdraw' ? '06' : workspaceMode === 'minimal' ? '03' : '01')
+                      go(defaultPageForSettings(settings))
                     }
                   } else {
                     go('settings')
@@ -2163,6 +2800,8 @@ export default function App() {
                 }}
               >
                 <Icon name="settings" size={17} />
+                {deviceMissing && page !== '03' && <span className="fl-device-dot" data-tooltip={deviceWarning}
+                  onClick={e => { e.stopPropagation(); showHealth() }} />}
               </button>
             </div>
           </nav>
@@ -2177,20 +2816,27 @@ export default function App() {
                 </div>}
               </aside>
             )}
-            {caps && !portrait.ready && !gpuNoticeDismissed && workspaceMode !== 'handdraw' && (
+            {deviceMissing && page === '03' && !gpuNoticeDismissed && (
               <aside className="fl-gpu-notice" role="status">
-                <span><strong>立绘生图不可用</strong>　{stripLeadingPortraitNotice(portrait.warning)}</span>
-                <button type="button" className="btn-secondary" onClick={() => setGpuNoticeDismissed(true)}>收起</button>
+                <span><strong>立绘生图不可用</strong>　{stripLeadingPortraitNotice(deviceWarning)}</span>
+                <div className="fl-diagnostic-actions">
+                  <button type="button" className="btn-secondary" onClick={showHealth}>环境体检</button>
+                  <button type="button" className="btn-secondary" onClick={() => setGpuNoticeDismissed(true)}>收起</button>
+                </div>
               </aside>
             )}
-            {!onboardingOpen && termsChecked && visited.concat(visited.includes(page) ? [] : [page]).filter((id) => pageAvailable(id, workspaceMode)).map((id) => (
+            {!onboardingOpen && termsChecked && visited.concat(visited.includes(page) ? [] : [page]).filter((id) => pageAvailable(id, settings) || (id === 'livery3d' && Boolean((window as Data).__FORMLOOM_LIVERY3D_DIRTY__))).map((id) => (
               <section
                 key={id}
                 id={id === 'settings' ? 'page-settings' : 'page-m' + id}
                 aria-hidden={id !== page}
                 className={'page ' + (id === page ? 'active' : '')}
               >
-                {(caps || id === 'settings') && body[id]}
+                {(caps || id === 'settings') && (
+                  <Suspense fallback={<div className="fl-page-loading"><LoadingIndicator label="正在载入模块…" /></div>}>
+                    {body[id]}
+                  </Suspense>
+                )}
               </section>
             ))}
           </main>
@@ -2254,19 +2900,27 @@ export default function App() {
           aria-label="软件更新详情"
           onClick={() => { if (!launchingUpgrade) setUpdateModalOpen(false) }}
         >
-          <div ref={updateDialogRef} className="fl-hard-alert-card fl-reading-modal" onClick={(e) => e.stopPropagation()}>
-            <div className="fl-hard-alert-head">
-              <span className="fl-hard-alert-icon" aria-hidden="true">
-                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M12 4.5v10m0 0-3.8-3.8m3.8 3.8 3.8-3.8M5 17.5v1a1.5 1.5 0 0 0 1.5 1.5h11a1.5 1.5 0 0 0 1.5-1.5v-1" />
-                </svg>
-              </span>
-              <strong className="fl-hard-alert-title">
-                发现新版本 {updateLabels.latestLabel}
-              </strong>
-            </div>
-            <div className="fl-update-meta">
-              <span className="dot-num">{updateLabels.pairLabel}</span>
+          <div ref={updateDialogRef} className="fl-hard-alert-card fl-reading-modal is-release" onClick={(e) => e.stopPropagation()}>
+            <div className="fl-release-hero">
+              <div className="fl-release-hero-left">
+                <span className="fl-hard-alert-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M12 4.5v10m0 0-3.8-3.8m3.8 3.8 3.8-3.8M5 17.5v1a1.5 1.5 0 0 0 1.5 1.5h11a1.5 1.5 0 0 0 1.5-1.5v-1" />
+                  </svg>
+                </span>
+                <div className="fl-release-hero-titles">
+                  <span className="fl-release-hero-kicker">发现新版本</span>
+                  <span className="fl-release-robo-ver">
+                    <RoboText
+                      text={`V${updateInfo.latest_identity?.version || updateInfo.latest_version || ''}`}
+                      height={12}
+                      accent
+                      label={`发现新版本 ${updateLabels.latestLabel}`}
+                    />
+                  </span>
+                </div>
+              </div>
+              <span className="fl-release-pair-pill dot-num">{updateLabels.pairLabel}</span>
             </div>
             <div className="fl-reading-scroll">
               {(() => {
@@ -2288,7 +2942,7 @@ export default function App() {
                     <ul className="fl-hard-alert-list fl-update-changelog">
                       {list.map((line, i) => {
                         const colon = line.indexOf('：')
-                        const hasLead = colon > 0 && colon <= 24
+                        const hasLead = colon > 0 && colon <= 32
                         return (
                           <li key={i}>
                             {hasLead ? <><strong>{line.slice(0, colon)}</strong>{line.slice(colon)}</> : line}
@@ -2365,7 +3019,7 @@ export default function App() {
             <div className="fl-reading-scroll">
               <p className="fl-hard-alert-body">使用织形前，请知悉以下约定与风险提示：</p>
               <ul className="fl-hard-alert-list">
-                <li><strong>非商业使用与手绘例外</strong>：本软件永久免费，禁止打包售卖本体。使用<strong>自动生图/拟合功能</strong>生成的结果（含在其基础上二次修图、微调的产物）仅供个人学习、交流与非商业用途，禁止有偿代制、倒卖或商业盈利；若创作者<strong>完全独立使用内置离线编辑器进行人工手绘创作</strong>（不依赖自动生图），其原创作品权益归创作者本人所有，不受本非商用限制。</li>
+                <li><strong>非商业使用与手绘例外</strong>：本软件永久免费，禁止打包售卖本体。使用<strong>自动生图/拟合功能</strong>生成的结果（含在其基础上二次修图、微调的产物）仅供个人学习、交流与非商业用途，禁止有偿代制、倒卖或商业盈利；若创作者<strong>完全独立使用内置贴图编辑器或涂装编辑器进行人工手绘创作</strong>（不依赖自动生图），其原创作品权益归创作者本人所有，不受本非商用限制。</li>
                 <li><strong>运行方式与账号风险</strong>：织形不挂载、不注入游戏进程，不修改运行内存，也不占用或模拟键鼠（支持后台运行），导出环节仅对本地存档文件进行读写，在机制上区别于传统内存注入或按键脚本类工具。但直接修改本地存档仍属第三方非官方操作，无法完全排除存档损坏、云同步冲突（尤其在游戏运行期间写入时）或官方风控/封禁风险，请务必提前备份并自行承担使用风险。</li>
                 <li><strong>版权尊重与非官方声明</strong>：请仅导入拥有合法使用权的素材，切勿将机绘生成结果冒充纯手绘作品；本软件与 Playground Games / Turn 10 / Microsoft 无任何关联。</li>
               </ul>
@@ -2417,7 +3071,7 @@ export default function App() {
               <strong className="fl-hard-alert-title">确认现在退出织形？</strong>
             </div>
             <p className="fl-hard-alert-body">{exitRisks.offline
-              ? '本机服务无法确认保存状态。仅关闭将保留可恢复的内容。'
+              ? '本地引擎无法确认保存状态。仅关闭将保留可恢复的内容。'
               : '退出可能中断以下操作或丢失尚未保存的修改：'}</p>
             <ul className="fl-hard-alert-list">
               {exitRisks.risks.map((item) => <li key={item}>{item}</li>)}
@@ -2436,7 +3090,7 @@ export default function App() {
             <div className="fl-hard-alert-actions">
               <button
                 type="button"
-                className="btn-primary"
+                className="btn-secondary"
                 disabled={exitBusy}
                 onClick={() => setExitRisks(null)}
               >

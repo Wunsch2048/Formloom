@@ -1,0 +1,1796 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { api, bytes, inHost, saveFile } from './api'
+import { Info } from './controls'
+import { LatticeLoader } from './motion/MicroPrimitives'
+import { RoboText } from './RoboMaxBadge'
+import { ResourceImage } from './sceneAssets'
+import { pageAvailable, useApp } from './store'
+import { Icon } from './ui'
+import { dispatchLivery3DTransfer, LIVERY_LIBRARY_REFRESH_EVENT } from './livery3d/liveryApi'
+import './telemetry.css'
+
+interface CreatorTitle {
+  level?: number
+  max_level?: number
+  tier_tag?: string
+  code: string
+  zh: string
+  subtitle: string
+  current_floor?: number
+  next_target?: number | null
+  next_tier_tag?: string | null
+  next_zh?: string | null
+  remaining?: number
+  progress_pct?: number
+  is_max?: boolean
+}
+
+interface TieredAchievement {
+  id: string
+  code: string
+  title: string
+  desc: string
+  unlocked: boolean
+  tier?: number
+  max_tier?: number
+  tier_roman?: string
+  tier_label?: string
+  next_tier_roman?: string | null
+  next_tier_label?: string | null
+  next_target?: number | null
+  remaining?: number
+  progress_pct?: number
+  value?: number
+  unit?: string
+  thresholds?: number[]
+  threshold_labels?: string[]
+  progress: string
+}
+
+interface TelemetryStats {
+  account_label: string
+  generated_at: number
+  creator_title: CreatorTitle
+  achievements_summary?: {
+    unlocked: number
+    total: number
+    tiers_earned: number
+    tiers_max: number
+  }
+  summary: {
+    total_layers: number
+    layers_scope?: 'livery' | 'vinyl_fallback'
+    pgs_total_layers: number
+    draft_total_layers: number
+    vinyl_total_layers: number
+    own_liveries: number
+    in_game_own: number
+    archived_liveries: number
+    applied_on_car: number
+    downloaded_liveries: number
+    vinyl_groups: number
+    vinyl_archived: number
+    projects_count: number
+    livery_drafts_count: number
+    sticker_drafts_count: number
+    unique_cars: number
+    catalog_cars: number
+    coverage_pct: number
+    ultra_count: number
+    equiv_full_cars: number
+    saved_hours: number
+  }
+  sections: {
+    layers: Record<string, number>
+    total: number
+    dominant: string
+    dominant_label: string
+    style_tag: string
+  }
+  color_dna: {
+    persona: string
+    persona_desc: string
+    swatches: Array<{ hex: string; share: number }>
+  }
+  top_makes: Array<{ make: string; count: number }>
+  top_cars: Array<{ ordinal: number; name: string; count: number }>
+  hall_of_fame: Array<{
+    badge: string
+    badge_code: string
+    kind: 'game' | 'draft'
+    name: string
+    car_id: number
+    car_name: string
+    total_layers: number
+    max_section_layers: number
+    panel_count?: number
+    section_counts?: Record<string, number>
+    is_ultra: boolean
+    applied: boolean
+    updated_at: number
+    thumb_url: string | null
+    slot: string | null
+    account: string | null
+    document_id: string | null
+  }>
+  activity: {
+    days: Array<{ date: string; count: number; future?: boolean }>
+    weeks?: Array<{ index: number; start: string; month: number; count: number }>
+    hours: number[]
+    year_events?: number
+    peak_day_count?: number
+    active_days: number
+    current_streak: number
+    longest_streak: number
+    peak_hour: number
+    night_ratio: number
+    chronotype: string
+    chronotype_desc: string
+  }
+  compute: {
+    portrait_done: number
+    mark_done: number
+    total_jobs_done: number
+    total_compute_sec: number
+    avg_compute_sec: number
+    max_job_layers: number
+  }
+  achievements: TieredAchievement[]
+}
+
+const TIER_ROMANS = ['I', 'II', 'III', 'IV'] as const
+const TIER_REPORT_COLORS = ['#6B7280', '#D2935B', '#CBD5E1', '#F0B928', '#38BDF8'] as const
+
+type CarZoneKey = 'Left' | 'Right' | 'Top' | 'Glass' | 'Back' | 'Front' | 'Wing'
+type ActivityTab = 'daily' | 'weekly' | 'hourly'
+
+const ZONE_META: Record<CarZoneKey, { label: string; color: string }> = {
+  Right: { label: '右车身', color: '#6366F1' },
+  Left: { label: '左车身', color: '#38BDF8' },
+  Top: { label: '车顶', color: '#A855F7' },
+  Glass: { label: '全车窗', color: '#2DD4BF' },
+  Back: { label: '车尾', color: '#F97316' },
+  Front: { label: '车头', color: '#F43F5E' },
+  Wing: { label: '尾翼', color: '#EAB308' },
+}
+
+const ZONE_KEYS: CarZoneKey[] = ['Right', 'Left', 'Top', 'Glass', 'Back', 'Front', 'Wing']
+
+const ZONE_SHORT: Record<CarZoneKey, string> = {
+  Left: '左',
+  Right: '右',
+  Top: '顶',
+  Glass: '窗',
+  Front: '前',
+  Back: '后',
+  Wing: '翼',
+}
+
+function formatCompactLayers(n: number): string {
+  if (n >= 10000) return `${(n / 1000).toFixed(0)}k`
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`
+  return String(Math.round(n))
+}
+
+function formatHofDate(tsSec: number | undefined): string {
+  if (!tsSec || !Number.isFinite(tsSec) || tsSec < 946684800) return ''
+  const d = new Date(tsSec * 1000)
+  if (Number.isNaN(d.getTime())) return ''
+  const mm = String(d.getMonth() + 1).padStart(2, '0')
+  const dd = String(d.getDate()).padStart(2, '0')
+  return d.getFullYear() === new Date().getFullYear() ? `${mm}-${dd}` : `${d.getFullYear()}-${mm}-${dd}`
+}
+
+function summarizeHofZones(counts?: Record<string, number>) {
+  if (!counts) return []
+  const agg: Partial<Record<CarZoneKey, number>> = {}
+  for (const [k, raw] of Object.entries(counts)) {
+    const v = Number(raw || 0)
+    if (v <= 0) continue
+    const key: CarZoneKey | null =
+      k.startsWith('Glass_')
+        ? 'Glass'
+        : k === 'Left' || k === 'Right' || k === 'Top' || k === 'Front' || k === 'Back' || k === 'Wing'
+          ? k
+          : null
+    if (key) agg[key] = (agg[key] || 0) + v
+  }
+  const items = (Object.entries(agg) as Array<[CarZoneKey, number]>)
+    .filter(([, count]) => count > 0)
+    .sort((a, b) => b[1] - a[1])
+  const sum = items.reduce((acc, [, c]) => acc + c, 0)
+  return items.map(([key, count]) => ({
+    key,
+    short: ZONE_SHORT[key],
+    label: ZONE_META[key].label,
+    color: ZONE_META[key].color,
+    count,
+    pct: sum > 0 ? (count / sum) * 100 : 0,
+  }))
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isValidSwatch(entry: unknown): entry is { hex: string; share: number } {
+  return (
+    isPlainRecord(entry) &&
+    typeof entry.hex === 'string' &&
+    entry.hex.trim().length > 0 &&
+    typeof entry.share === 'number' &&
+    Number.isFinite(entry.share)
+  )
+}
+
+function isValidTelemetryStats(raw: unknown): raw is TelemetryStats {
+  if (!isPlainRecord(raw)) return false
+  if (!isPlainRecord(raw.summary)) return false
+  if (!isPlainRecord(raw.creator_title)) return false
+  if (!isPlainRecord(raw.sections) || !isPlainRecord(raw.sections.layers)) return false
+  if (!isPlainRecord(raw.color_dna) || !Array.isArray(raw.color_dna.swatches)) return false
+  if (!raw.color_dna.swatches.every(isValidSwatch)) return false
+  if (!Array.isArray(raw.top_makes)) return false
+  if (!Array.isArray(raw.hall_of_fame)) return false
+  if (
+    !isPlainRecord(raw.activity) ||
+    !Array.isArray(raw.activity.days) ||
+    !Array.isArray(raw.activity.hours)
+  ) {
+    return false
+  }
+  if (!isPlainRecord(raw.compute)) return false
+  if (!Array.isArray(raw.achievements)) return false
+  return true
+}
+
+function formatNum(n: number | undefined | null): string {
+  const num = typeof n === 'number' && Number.isFinite(n) ? n : 0
+  return Math.max(0, Math.round(num)).toLocaleString('en-US')
+}
+
+function formatDuration(sec: number): string {
+  if (!sec || sec <= 0) return '0 秒'
+  if (sec < 60) return `${Math.round(sec)} 秒`
+  const mins = Math.floor(sec / 60)
+  if (mins < 60) return `${mins} 分 ${Math.round(sec % 60)} 秒`
+  const hrs = Math.floor(mins / 60)
+  return `${hrs} 小时 ${mins % 60} 分`
+}
+
+function formatLocalDateYMD(d: Date): string {
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+
+function formatHHMM(tsMs: number | null | undefined): string {
+  if (!tsMs || !Number.isFinite(tsMs)) return ''
+  const d = new Date(tsMs)
+  if (Number.isNaN(d.getTime())) return ''
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
+function clampDisplayPct(pct: number | undefined, remaining: number | undefined, isMax: boolean): number {
+  const raw = Number.isFinite(pct) ? Number(pct) : 0
+  if (isMax) return 100
+  const clamped = Math.max(0, Math.min(100, raw))
+  if ((remaining ?? 0) > 0 && clamped >= 100) return 99.9
+  return clamped
+}
+
+const TELEMETRY_STALE_MS = 30_000
+
+/** React Bits CountUp-inspired smooth easeOutExpo rolling number */
+function useCountUp(target: number, duration = 680): number {
+  const [val, setVal] = useState(target)
+  const prevRef = useRef(0)
+
+  useEffect(() => {
+    const startVal = prevRef.current
+    if (startVal === target) {
+      setVal(target)
+      return
+    }
+    const reduced = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+    if (reduced) {
+      prevRef.current = target
+      setVal(target)
+      return
+    }
+    let raf = 0
+    const start = performance.now()
+    const step = (now: number) => {
+      const t = Math.min(1, (now - start) / duration)
+      const eased = t >= 1 ? 1 : 1 - Math.pow(2, -10 * t)
+      const next = Math.round(startVal + (target - startVal) * eased)
+      setVal(next)
+      if (t < 1) {
+        raf = requestAnimationFrame(step)
+      } else {
+        prevRef.current = target
+      }
+    }
+    raf = requestAnimationFrame(step)
+    return () => cancelAnimationFrame(raf)
+  }, [target, duration])
+
+  return val
+}
+
+/** React Bits SpotlightCard-inspired zero-rerender pointer-tracking glow card */
+function SpotlightCard({ className, children }: { className: string; children: ReactNode }) {
+  const ref = useRef<HTMLElement>(null)
+  const onPointerMove = useCallback((e: React.PointerEvent<HTMLElement>) => {
+    const el = ref.current
+    if (!el) return
+    const rect = el.getBoundingClientRect()
+    el.style.setProperty('--mx', `${e.clientX - rect.left}px`)
+    el.style.setProperty('--my', `${e.clientY - rect.top}px`)
+  }, [])
+  return (
+    <article ref={ref} className={`fl-tel-card ${className}`} onPointerMove={onPointerMove}>
+      {children}
+    </article>
+  )
+}
+
+function drawRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+) {
+  const rad = Math.min(r, w / 2, h / 2)
+  ctx.beginPath()
+  ctx.moveTo(x + rad, y)
+  ctx.arcTo(x + w, y, x + w, y + h, rad)
+  ctx.arcTo(x + w, y + h, x, y + h, rad)
+  ctx.arcTo(x, y + h, x, y, rad)
+  ctx.arcTo(x, y, x + w, y, rad)
+  ctx.closePath()
+}
+
+async function renderReportPng(
+  stats: TelemetryStats,
+  exportDateYmd = formatLocalDateYMD(new Date()),
+  staleTimeLabel?: string,
+): Promise<Uint8Array> {
+  const W = 1280
+  const H = 720
+  const canvas = document.createElement('canvas')
+  canvas.width = W
+  canvas.height = H
+  const ctx = canvas.getContext('2d')
+  if (!ctx) throw new Error('无法初始化画布')
+
+  const bg = ctx.createLinearGradient(0, 0, W, H)
+  bg.addColorStop(0, '#0B0C10')
+  bg.addColorStop(0.55, '#111319')
+  bg.addColorStop(1, '#090A0E')
+  ctx.fillStyle = bg
+  ctx.fillRect(0, 0, W, H)
+
+  ctx.fillStyle = 'rgba(255,255,255,0.045)'
+  for (let gx = 28; gx < W; gx += 28) {
+    for (let gy = 28; gy < H; gy += 28) {
+      ctx.fillRect(gx, gy, 1.5, 1.5)
+    }
+  }
+
+  const glow = ctx.createRadialGradient(220, 120, 10, 220, 120, 420)
+  glow.addColorStop(0, 'rgba(14, 165, 233, 0.16)')
+  glow.addColorStop(1, 'rgba(14, 165, 233, 0)')
+  ctx.fillStyle = glow
+  ctx.fillRect(0, 0, W, H)
+
+  ctx.fillStyle = '#F3F4F6'
+  ctx.font = '700 22px "Sarasa UI SC", "Inter", system-ui, sans-serif'
+  ctx.fillText('FORMLOOM  //  车库创作战报', 44, 58)
+
+  ctx.fillStyle = '#9CA3AF'
+  ctx.font = '500 15px "Sarasa UI SC", "Inter", system-ui, sans-serif'
+  const dateTag = staleTimeLabel ? `${exportDateYmd}（缓存汇总 ${staleTimeLabel}）` : exportDateYmd
+  const rightMeta = `${stats.account_label}  ·  ${dateTag}`
+  ctx.fillText(rightMeta, W - 44 - ctx.measureText(rightMeta).width, 56)
+
+  ctx.strokeStyle = 'rgba(255,255,255,0.1)'
+  ctx.lineWidth = 1
+  ctx.beginPath()
+  ctx.moveTo(44, 78)
+  ctx.lineTo(W - 44, 78)
+  ctx.stroke()
+
+  // Hero panel
+  drawRoundedRect(ctx, 44, 100, 720, 320, 18)
+  ctx.fillStyle = 'rgba(255,255,255,0.035)'
+  ctx.fill()
+  ctx.strokeStyle = 'rgba(255,255,255,0.11)'
+  ctx.stroke()
+
+  const pillText = `${stats.creator_title.code}  ·  ${stats.creator_title.zh}`
+  ctx.font = '600 14px "Sarasa UI SC", "Inter", system-ui, sans-serif'
+  const pw = ctx.measureText(pillText).width + 28
+  drawRoundedRect(ctx, 72, 126, pw, 30, 15)
+  ctx.fillStyle = 'rgba(56, 189, 248, 0.16)'
+  ctx.fill()
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.45)'
+  ctx.stroke()
+  ctx.fillStyle = '#BAE6FD'
+  ctx.fillText(pillText, 86, 146)
+
+  ctx.fillStyle = '#FFFFFF'
+  ctx.font = '700 76px "FormloomNdot", "Inter", monospace'
+  ctx.fillText(formatNum(stats.summary.total_layers), 72, 240)
+  ctx.fillStyle = '#9CA3AF'
+  ctx.font = '600 15px "Inter", system-ui, sans-serif'
+  ctx.fillText(
+    stats.summary.layers_scope === 'vinyl_fallback' ? 'TOTAL LAYERS  /  累计贴图图层' : 'TOTAL LAYERS  /  累计落笔图层',
+    74,
+    270,
+  )
+
+  ctx.fillStyle = '#D1D5DB'
+  ctx.font = '400 16px "Sarasa UI SC", "Inter", system-ui, sans-serif'
+  ctx.fillText(
+    `≈ 填满 ${stats.summary.equiv_full_cars} 面原生满编车侧   ·   相当于约 ${stats.summary.saved_hours} 小时纯手搓工作量`,
+    74,
+    302,
+  )
+
+  const kpis = [
+    ['原创涂装', `${stats.summary.own_liveries} 套`],
+    ['贴图库存', `${stats.summary.vinyl_groups} 组`],
+    [
+      '实车覆盖',
+      stats.summary.catalog_cars > 0
+        ? `${stats.summary.unique_cars} / ${stats.summary.catalog_cars}`
+        : `${stats.summary.unique_cars} 台`,
+    ],
+    ['AI 生成', `${stats.compute.total_jobs_done} 次`],
+  ]
+  kpis.forEach(([k, v], i) => {
+    const kx = 72 + i * 168
+    const ky = 330
+    drawRoundedRect(ctx, kx, ky, 154, 66, 12)
+    ctx.fillStyle = 'rgba(255,255,255,0.03)'
+    ctx.fill()
+    ctx.strokeStyle = 'rgba(255,255,255,0.08)'
+    ctx.stroke()
+    ctx.fillStyle = '#9CA3AF'
+    ctx.font = '500 12px "Sarasa UI SC", system-ui, sans-serif'
+    ctx.fillText(k, kx + 14, ky + 24)
+    ctx.fillStyle = '#F9FAFB'
+    ctx.font = '700 20px "FormloomNdot", "Inter", sans-serif'
+    ctx.fillText(v, kx + 14, ky + 52)
+  })
+
+  // Hall of Fame #1 cover
+  drawRoundedRect(ctx, 784, 100, 452, 320, 18)
+  ctx.fillStyle = 'rgba(255,255,255,0.035)'
+  ctx.fill()
+  ctx.strokeStyle = 'rgba(255,255,255,0.11)'
+  ctx.stroke()
+
+  const heroWork = stats.hall_of_fame[0]
+  ctx.fillStyle = '#9CA3AF'
+  ctx.font = '600 13px "Sarasa UI SC", system-ui, sans-serif'
+  ctx.fillText(heroWork ? `代表作 · ${heroWork.badge}` : '车库名人堂', 808, 130)
+
+  drawRoundedRect(ctx, 808, 146, 404, 210, 12)
+  ctx.save()
+  ctx.clip()
+  ctx.fillStyle = '#151821'
+  ctx.fillRect(808, 146, 404, 210)
+  if (heroWork?.thumb_url) {
+    try {
+      const raw = await bytes(heroWork.thumb_url)
+      const blob = new Blob([raw.slice().buffer])
+      const url = URL.createObjectURL(blob)
+      try {
+        const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+          const el = new Image()
+          el.onload = () => resolve(el)
+          el.onerror = reject
+          el.src = url
+        })
+        const scale = Math.max(404 / img.width, 210 / img.height)
+        const dw = img.width * scale
+        const dh = img.height * scale
+        ctx.drawImage(img, 808 + (404 - dw) / 2, 146 + (210 - dh) / 2, dw, dh)
+      } finally {
+        URL.revokeObjectURL(url)
+      }
+    } catch {}
+  }
+  ctx.restore()
+
+  ctx.fillStyle = '#F9FAFB'
+  ctx.font = '600 16px "Sarasa UI SC", system-ui, sans-serif'
+  ctx.fillText(heroWork ? String(heroWork?.name ?? '').slice(0, 22) : '等待你的第一套代表作', 808, 384)
+  ctx.fillStyle = '#9CA3AF'
+  ctx.font = '400 13px "Sarasa UI SC", system-ui, sans-serif'
+  ctx.fillText(
+    heroWork
+      ? `${heroWork.car_name}  ·  ${formatNum(heroWork.total_layers)} 层${heroWork.is_ultra ? '  ·  MAX 超限' : ''}`
+      : '在涂装编辑器或涂装库保存后将自动点亮',
+    808,
+    405,
+  )
+
+  // Bottom Left: Color DNA
+  drawRoundedRect(ctx, 44, 440, 580, 236, 18)
+  ctx.fillStyle = 'rgba(255,255,255,0.035)'
+  ctx.fill()
+  ctx.strokeStyle = 'rgba(255,255,255,0.11)'
+  ctx.stroke()
+
+  ctx.fillStyle = '#9CA3AF'
+  ctx.font = '600 13px "Sarasa UI SC", system-ui, sans-serif'
+  ctx.fillText('PERSONAL COLOR DNA  //  个人痛车色盘基因', 72, 472)
+
+  ctx.fillStyle = '#F9FAFB'
+  ctx.font = '700 20px "Sarasa UI SC", system-ui, sans-serif'
+  ctx.fillText(stats.color_dna.persona, 72, 504)
+
+  const swatches = (stats.color_dna.swatches || []).filter(
+    (sw) => sw && typeof sw.hex === 'string' && sw.hex.trim().length > 0,
+  )
+  if (swatches.length > 0) {
+    let sx = 72
+    const barW = 524
+    const n = swatches.length
+    const minW = Math.min(20, Math.floor(barW / n))
+    const distributable = Math.max(0, barW - n * minW)
+    const weights = swatches.map((sw) => Math.max(0, Number.isFinite(sw.share) ? sw.share : 0))
+    const totalWeight = weights.reduce((acc, w) => acc + w, 0)
+    const segWidths = weights.map((w) => {
+      const ratio = totalWeight > 0 ? w / totalWeight : 1 / n
+      return minW + Math.floor(ratio * distributable)
+    })
+    const usedW = segWidths.reduce((acc, w) => acc + w, 0)
+    segWidths[n - 1] += barW - usedW
+    drawRoundedRect(ctx, 72, 524, barW, 44, 10)
+    ctx.save()
+    ctx.clip()
+    swatches.forEach((sw, idx) => {
+      const segW = segWidths[idx]
+      ctx.fillStyle = sw.hex
+      ctx.fillRect(sx, 524, segW, 44)
+      sx += segW
+    })
+    ctx.restore()
+
+    swatches.forEach((sw, idx) => {
+      const lx = 72 + idx * 106
+      ctx.fillStyle = sw.hex
+      ctx.beginPath()
+      ctx.arc(lx + 7, 592, 6, 0, Math.PI * 2)
+      ctx.fill()
+      ctx.fillStyle = '#D1D5DB'
+      ctx.font = '600 12px monospace'
+      ctx.fillText(sw.hex, lx + 19, 596)
+    })
+  } else {
+    ctx.fillStyle = '#6B7280'
+    ctx.font = '400 14px "Sarasa UI SC", system-ui, sans-serif'
+    ctx.fillText('暂无足够配色样本，导入或调色后自动生成专属色带', 72, 554)
+  }
+
+  ctx.fillStyle = '#9CA3AF'
+  ctx.font = '500 13px "Sarasa UI SC", system-ui, sans-serif'
+  const makesLine = stats.top_makes.length
+    ? '偏爱品牌：' + stats.top_makes.map((m) => `${m.make} (${m.count})`).join('  ·  ')
+    : `流派画像：${stats.sections.style_tag}`
+  ctx.fillText(makesLine, 72, 646)
+
+  // Bottom Right: Activity + Achievements
+  drawRoundedRect(ctx, 644, 440, 592, 236, 18)
+  ctx.fillStyle = 'rgba(255,255,255,0.035)'
+  ctx.fill()
+  ctx.strokeStyle = 'rgba(255,255,255,0.11)'
+  ctx.stroke()
+
+  ctx.fillStyle = '#9CA3AF'
+  ctx.font = '600 13px "Sarasa UI SC", system-ui, sans-serif'
+  ctx.fillText('CIRCADIAN & HONORS  //  创作作息与成就', 672, 472)
+
+  ctx.fillStyle = '#F9FAFB'
+  ctx.font = '700 20px "Sarasa UI SC", system-ui, sans-serif'
+  ctx.fillText(stats.activity.chronotype, 672, 504)
+
+  ctx.fillStyle = '#D1D5DB'
+  ctx.font = '400 14px "Sarasa UI SC", system-ui, sans-serif'
+  ctx.fillText(
+    `活跃 ${stats.activity.active_days} 天  ·  最长连续 ${stats.activity.longest_streak} 天  ·  峰值 ${String(stats.activity.peak_hour).padStart(2, '0')}:00`,
+    672,
+    534,
+  )
+
+  const unlockedList = stats.achievements.filter((a) => a.unlocked)
+  const tiersEarned = stats.achievements_summary?.tiers_earned ?? stats.achievements.reduce((acc, a) => acc + (a.tier ?? (a.unlocked ? 1 : 0)), 0)
+  const tiersMax = stats.achievements_summary?.tiers_max ?? stats.achievements.reduce((acc, a) => acc + (a.max_tier ?? 4), 0)
+  ctx.fillStyle = '#9CA3AF'
+  ctx.font = '600 13px "Sarasa UI SC", system-ui, sans-serif'
+  ctx.fillText(`已征服 ${tiersEarned} / ${tiersMax} 阶  ·  点亮 ${unlockedList.length} / ${stats.achievements.length} 枚`, 672, 574)
+
+  const featuredAch = [...stats.achievements]
+    .sort((a, b) => (b.tier ?? (b.unlocked ? 1 : 0)) - (a.tier ?? (a.unlocked ? 1 : 0)))
+    .slice(0, 6)
+  featuredAch.forEach((ach, idx) => {
+    const col = idx % 3
+    const row = Math.floor(idx / 3)
+    const ax = 672 + col * 182
+    const ay = 590 + row * 38
+    const t = Math.max(0, Math.min(4, ach.tier ?? (ach.unlocked ? 1 : 0)))
+    const tColor = TIER_REPORT_COLORS[t]
+    drawRoundedRect(ctx, ax, ay, 172, 30, 8)
+    ctx.fillStyle = t > 0 ? `${tColor}1F` : 'rgba(255,255,255,0.025)'
+    ctx.fill()
+    ctx.strokeStyle = t > 0 ? `${tColor}70` : 'rgba(255,255,255,0.08)'
+    ctx.stroke()
+    ctx.fillStyle = t > 0 ? '#F9FAFB' : '#6B7280'
+    ctx.font = '500 12px "Sarasa UI SC", system-ui, sans-serif'
+    const tag = ach.tier_roman ? `${ach.tier_roman} ` : ''
+    ctx.fillText(`${t > 0 ? '● ' : '○ '}${tag}${ach.title}`, ax + 10, ay + 19)
+  })
+
+  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'))
+  if (!blob) throw new Error('生成战报图失败')
+  return new Uint8Array(await blob.arrayBuffer())
+}
+
+export function GarageTelemetry() {
+  const { page, go, notify, settings } = useApp()
+  const active = page === 'telemetry'
+  const canLiveries = pageAvailable('liveries', settings)
+  const canLibrary = pageAvailable('library', settings)
+  const canLivery3D = pageAvailable('livery3d', settings)
+  const [stats, setStats] = useState<TelemetryStats | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [err, setErr] = useState('')
+  const [malformed, setMalformed] = useState(false)
+  const [lastLoadedAt, setLastLoadedAt] = useState<number | null>(null)
+  const [exporting, setExporting] = useState(false)
+  const [hoverZone, setHoverZone] = useState<CarZoneKey | null>(null)
+  const [actTab, setActTab] = useState<ActivityTab>('daily')
+  const [flippedIds, setFlippedIds] = useState<Record<string, boolean>>({})
+  const [flipAnims, setFlipAnims] = useState<Record<string, 'to-back' | 'to-front'>>({})
+  const flipTimersRef = useRef<Record<string, number>>({})
+  const reqSeqRef = useRef(0)
+  const dirtyRef = useRef(true)
+  const lastLoadedAtRef = useRef<number | null>(null)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      for (const t of Object.values(flipTimersRef.current)) window.clearTimeout(t)
+      flipTimersRef.current = {}
+    }
+  }, [])
+
+  const scheduleFlipAnim = useCallback((ids: string[], dir: 'to-back' | 'to-front') => {
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return
+    setFlipAnims((prev) => {
+      const next = { ...prev }
+      for (const id of ids) next[id] = dir
+      return next
+    })
+    for (const id of ids) {
+      const prevTimer = flipTimersRef.current[id]
+      if (prevTimer) window.clearTimeout(prevTimer)
+      flipTimersRef.current[id] = window.setTimeout(() => {
+        delete flipTimersRef.current[id]
+        setFlipAnims((prev) => {
+          if (!prev[id]) return prev
+          const next = { ...prev }
+          delete next[id]
+          return next
+        })
+      }, 540)
+    }
+  }, [])
+
+  const clearFlipAnim = useCallback((id: string) => {
+    const prevTimer = flipTimersRef.current[id]
+    if (prevTimer) {
+      window.clearTimeout(prevTimer)
+      delete flipTimersRef.current[id]
+    }
+    setFlipAnims((prev) => {
+      if (!prev[id]) return prev
+      const next = { ...prev }
+      delete next[id]
+      return next
+    })
+  }, [])
+
+  const togglePlaqueFlip = useCallback((id: string) => {
+    setFlippedIds((prev) => {
+      const nextFlipped = !prev[id]
+      scheduleFlipAnim([id], nextFlipped ? 'to-back' : 'to-front')
+      return { ...prev, [id]: nextFlipped }
+    })
+  }, [scheduleFlipAnim])
+
+  const animatedLayers = useCountUp(stats?.summary?.total_layers ?? 0, 720)
+
+  const fetchStats = useCallback(async (force = false) => {
+    const seq = ++reqSeqRef.current
+    setLoading(true)
+    setErr('')
+    setMalformed(false)
+    try {
+      const data = await api<unknown>(`/livery-library/telemetry-stats${force ? '?refresh=1' : ''}`)
+      if (!mountedRef.current || seq !== reqSeqRef.current) return
+      if (!isValidTelemetryStats(data)) {
+        setMalformed(true)
+        setErr('车库统计返回结构不完整或本地缓存异常，请点击「重新统计」重新计算。')
+        return
+      }
+      setStats(data)
+      setErr('')
+      setMalformed(false)
+      const now = Date.now()
+      lastLoadedAtRef.current = now
+      setLastLoadedAt(now)
+      dirtyRef.current = false
+    } catch (e) {
+      if (!mountedRef.current || seq !== reqSeqRef.current) return
+      setMalformed(false)
+      setErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      if (mountedRef.current && seq === reqSeqRef.current) {
+        setLoading(false)
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!active) return
+    const last = lastLoadedAtRef.current
+    const isDirty = dirtyRef.current
+    const isExpired = last === null || Date.now() - last >= TELEMETRY_STALE_MS
+    if (isDirty || isExpired) {
+      void fetchStats(isDirty && last !== null)
+    }
+  }, [active, fetchStats])
+
+  useEffect(() => {
+    const onRefresh = () => {
+      dirtyRef.current = true
+      if (active) void fetchStats(true)
+    }
+    window.addEventListener(LIVERY_LIBRARY_REFRESH_EVENT, onRefresh)
+    return () => window.removeEventListener(LIVERY_LIBRARY_REFRESH_EVENT, onRefresh)
+  }, [active, fetchStats])
+
+  // Build React Bits Stats-23 inspired 10x10 (100-dot) waffle breakdown across the 7 car zones
+  const waffleData = useMemo(() => {
+    const raw = stats?.sections?.layers || {}
+    const glassSum =
+      (raw.Glass_Front || 0) +
+      (raw.Glass_Back || 0) +
+      (raw.Glass_Top || 0) +
+      (raw.Glass_Left || 0) +
+      (raw.Glass_Right || 0)
+    const counts: Record<CarZoneKey, number> = {
+      Right: raw.Right || 0,
+      Left: raw.Left || 0,
+      Top: raw.Top || 0,
+      Glass: glassSum,
+      Back: raw.Back || 0,
+      Front: raw.Front || 0,
+      Wing: raw.Wing || 0,
+    }
+    const total = Object.values(counts).reduce((a, b) => a + b, 0)
+    const ranked = ZONE_KEYS.map((key) => ({
+      key,
+      label: ZONE_META[key].label,
+      color: ZONE_META[key].color,
+      layers: counts[key],
+      pct: total > 0 ? (counts[key] / total) * 100 : 0,
+    })).sort((a, b) => b.layers - a.layers)
+
+    // Largest-remainder allocation to exact 100 dots
+    const cells: Array<CarZoneKey | null> = []
+    if (total > 0) {
+      const exact = ranked.map((r) => ({
+        key: r.key,
+        floor: Math.floor(r.pct),
+        rem: r.pct - Math.floor(r.pct),
+        layers: r.layers,
+      }))
+      // Ensure non-zero zones get at least 1 dot if room allows
+      for (const e of exact) {
+        if (e.layers > 0 && e.floor === 0) e.floor = 1
+      }
+      let sum = exact.reduce((a, b) => a + b.floor, 0)
+      if (sum < 100) {
+        const byRem = [...exact].sort((a, b) => b.rem - a.rem)
+        let i = 0
+        while (sum < 100) {
+          byRem[i % byRem.length].floor += 1
+          sum += 1
+          i += 1
+        }
+      } else if (sum > 100) {
+        const byFloor = [...exact].sort((a, b) => b.floor - a.floor)
+        let i = 0
+        while (sum > 100) {
+          const t = byFloor[i % byFloor.length]
+          if (t.floor > 1) {
+            t.floor -= 1
+            sum -= 1
+          }
+          i += 1
+        }
+      }
+      for (const e of exact) {
+        for (let k = 0; k < e.floor; k++) cells.push(e.key)
+      }
+    } else {
+      for (let k = 0; k < 100; k++) cells.push(null)
+    }
+
+    return { ranked, cells: cells.slice(0, 100), total, hasAny: total > 0 }
+  }, [stats])
+
+  const activeZoneItem = useMemo(() => {
+    if (hoverZone) return waffleData.ranked.find((r) => r.key === hoverZone) || waffleData.ranked[0]
+    return waffleData.ranked[0]
+  }, [hoverZone, waffleData.ranked])
+
+  // Build 52-week columns & aligned month axis labels (matching Screenshot 4: 1月..12月)
+  const calendarData = useMemo(() => {
+    const days = Array.isArray(stats?.activity?.days) ? stats.activity.days : []
+    const weeks = Array.isArray(stats?.activity?.weeks) ? stats.activity.weeks : []
+    const totalCols = Math.max(1, weeks.length || 52)
+    const maxDay = Math.max(1, ...days.map((d) => d.count))
+    const maxWeek = Math.max(1, ...weeks.map((w) => w.count))
+    const rawMonths: Array<{ col: number; label: string }> = []
+    let lastMonth = -1
+    let lastCol = -99
+    weeks.forEach((w, idx) => {
+      if (idx >= totalCols) return
+      // Skip a partial leading tail week (e.g. Dec 29 right before Jan 1) so 1月 displays cleanly at start
+      if (idx === 0 && weeks[1] && weeks[1].month !== w.month) {
+        lastMonth = w.month
+        return
+      }
+      if (w.month !== lastMonth) {
+        if (idx - lastCol >= 3) {
+          rawMonths.push({ col: idx, label: `${w.month}月` })
+          lastCol = idx
+        }
+        lastMonth = w.month
+      }
+    })
+    const monthLabels = rawMonths.map((m, i) => {
+      const nextCol = i + 1 < rawMonths.length ? rawMonths[i + 1].col : totalCols
+      const remain = Math.max(1, totalCols - m.col)
+      const span = Math.max(1, Math.min(4, nextCol - m.col, remain))
+      const alignEnd = i === rawMonths.length - 1 && remain <= 2
+      return { ...m, span, alignEnd }
+    })
+    return { days, weeks, totalCols, maxDay, maxWeek, monthLabels }
+  }, [stats])
+
+  const hourMax = useMemo(() => {
+    const hours = Array.isArray(stats?.activity?.hours) ? stats.activity.hours : []
+    if (!hours.length) return 1
+    return Math.max(1, ...hours)
+  }, [stats])
+
+  const handleCopyHex = useCallback(
+    (hex: string) => {
+      try {
+        void navigator.clipboard?.writeText(hex)
+        notify(`已复制色值 ${hex}`)
+      } catch {
+        notify(`色值：${hex}`)
+      }
+    },
+    [notify],
+  )
+
+  const lastLoadedHHMM = formatHHMM(
+    lastLoadedAt ?? (stats?.generated_at ? stats.generated_at * 1000 : null),
+  )
+
+  const handleExportReport = useCallback(async () => {
+    if (!stats || exporting) return
+    setExporting(true)
+    try {
+      const now = new Date()
+      const exportDateYmd = formatLocalDateYMD(now)
+      const staleLabel = err ? lastLoadedHHMM || '上次' : undefined
+      const png = await renderReportPng(stats, exportDateYmd, staleLabel)
+      const filename = `Formloom-车库战报-${exportDateYmd}.png`
+      const okMsg = err
+        ? `车库遥测战报图已导出（基于 ${lastLoadedHHMM || '上次'} 汇总数据）`
+        : '车库遥测战报图已导出'
+      if (inHost) {
+        const saved = await saveFile(filename, png)
+        if (saved) notify(okMsg)
+      } else {
+        const url = URL.createObjectURL(new Blob([png.slice().buffer], { type: 'image/png' }))
+        const a = document.createElement('a')
+        a.href = url
+        a.download = filename
+        a.click()
+        URL.revokeObjectURL(url)
+        notify(okMsg)
+      }
+    } catch (e) {
+      notify(e instanceof Error ? e.message : '导出战报图失败')
+    } finally {
+      setExporting(false)
+    }
+  }, [stats, exporting, err, lastLoadedHHMM, notify])
+
+  const openHallOfFameItem = useCallback(
+    (item: TelemetryStats['hall_of_fame'][number]) => {
+      if (item.kind === 'draft' && item.document_id) {
+        if (!pageAvailable('livery3d', settings)) {
+          notify('当前工作区模式未开启「涂装编辑器」，请在「设置」中开启后再打开草稿')
+          return
+        }
+        dispatchLivery3DTransfer({ kind: 'open_document', documentId: item.document_id })
+        go('livery3d')
+        return
+      }
+      if (!pageAvailable('liveries', settings)) {
+        notify('当前工作区模式未开启「涂装库」，请在「设置」中开启后再查看')
+        return
+      }
+      go('liveries')
+    },
+    [go, notify, settings],
+  )
+
+  const safeAchievements = Array.isArray(stats?.achievements) ? stats.achievements : []
+  const safeSwatches = Array.isArray(stats?.color_dna?.swatches)
+    ? stats.color_dna.swatches.filter(isValidSwatch)
+    : []
+  const safeHallOfFame = Array.isArray(stats?.hall_of_fame) ? stats.hall_of_fame : []
+  const safeTopMakes = Array.isArray(stats?.top_makes) ? stats.top_makes : []
+  const safeHours = Array.isArray(stats?.activity?.hours) ? stats.activity.hours : []
+
+  const unlockedCount = safeAchievements.filter((a) => a.unlocked).length
+  const tiersEarned = stats
+    ? stats.achievements_summary?.tiers_earned ?? safeAchievements.reduce((s, a) => s + (a.tier ?? (a.unlocked ? 1 : 0)), 0)
+    : 0
+  const tiersMax = stats
+    ? stats.achievements_summary?.tiers_max ?? safeAchievements.reduce((s, a) => s + (a.max_tier ?? 4), 0)
+    : 0
+  const allFlipped = Boolean(safeAchievements.length > 0 && safeAchievements.every((a) => flippedIds[a.id]))
+
+  const toggleAllFlipped = useCallback(() => {
+    if (!safeAchievements.length) return
+    const ids = safeAchievements.map((a) => a.id)
+    if (allFlipped) {
+      scheduleFlipAnim(ids, 'to-front')
+      setFlippedIds({})
+    } else {
+      scheduleFlipAnim(ids, 'to-back')
+      const next: Record<string, boolean> = {}
+      for (const a of safeAchievements) next[a.id] = true
+      setFlippedIds(next)
+    }
+  }, [safeAchievements, allFlipped, scheduleFlipAnim])
+
+  return (
+    <section className="panel fl-tel-page" aria-label="车库数据仪表盘">
+      <header className="fl-tel-head">
+        <div className="fl-tel-head-left">
+          <div className="fl-tel-title-row">
+            <span className="section-title">车库仪表盘</span>
+            <span className="fl-tel-pill-tag">
+              <RoboText text="TELEMETRY" height={10} />
+            </span>
+            {stats?.account_label && <span className="section-meta">{stats.account_label}</span>}
+            {stats && lastLoadedHHMM && (
+              <span className="section-meta dot-num" data-tooltip="最近一次成功汇总车库统计的时间">
+                汇总于 {lastLoadedHHMM}
+              </span>
+            )}
+            <Info text="完全基于本机 FH6 存档与创作记录离线计算汇总，不上传任何数据。" />
+          </div>
+        </div>
+        <div className="fl-tel-head-actions">
+          <button
+            type="button"
+            className="btn-secondary"
+            disabled={!stats || exporting}
+            data-tooltip={
+              err
+                ? `刷新失败，将按上次汇总数据（${lastLoadedHHMM || '旧缓存'}）生成 1280×720 战报图`
+                : '生成 1280×720 个人车库战报 PNG 分享图'
+            }
+            onClick={() => void handleExportReport()}
+          >
+            <Icon name="download" size={14} />
+            <span>{exporting ? '生成中…' : '导出战报图'}</span>
+          </button>
+          <button
+            type="button"
+            className="btn-secondary"
+            disabled={loading}
+            onClick={() => void fetchStats(true)}
+          >
+            <Icon name="refresh" size={14} />
+            <span>{loading ? '刷新中…' : '刷新'}</span>
+          </button>
+        </div>
+      </header>
+
+      <div className="fl-tel-scroll">
+        {!stats && loading ? (
+          <div className="fl-tel-center">
+            <LatticeLoader label="正在扫描车库与创作遥测数据…" size={20} showTimer />
+          </div>
+        ) : err && !stats ? (
+          <div className="fl-tel-center" role="alert">
+            <strong>{malformed ? '车库统计数据不完整' : '读取车库遥测失败'}</strong>
+            <span className="section-meta">{err}</span>
+            <button type="button" className="btn-primary" disabled={loading} onClick={() => void fetchStats(true)}>
+              重新统计
+            </button>
+          </div>
+        ) : stats ? (
+          <>
+            {err && (
+              <div className="fl-tel-stale-banner" role="alert">
+                <div className="fl-tel-stale-text">
+                  <strong>
+                    {malformed
+                      ? `刷新返回了不完整的统计结果，当前仍显示${lastLoadedHHMM ? ` ${lastLoadedHHMM} ` : '上次'}汇总数据`
+                      : `刷新车库统计失败，当前仍显示${lastLoadedHHMM ? ` ${lastLoadedHHMM} ` : '上次'}汇总数据`}
+                  </strong>
+                  <span className="section-meta">{err}</span>
+                </div>
+                <button
+                  type="button"
+                  className="btn-secondary btn-compact"
+                  disabled={loading}
+                  onClick={() => void fetchStats(true)}
+                >
+                  重新统计
+                </button>
+              </div>
+            )}
+            <div className="fl-tel-bento">
+            {/* Row 1 Left: Hero Milestone & Creator Title (CountUp + Spotlight) */}
+            <SpotlightCard className="fl-tel-hero">
+              <div className="fl-tel-hero-top">
+                <span
+                  className="fl-tel-rank-badge"
+                  data-tooltip={
+                    stats.creator_title.is_max
+                      ? `已达最高执照段位「${stats.creator_title.zh}」（${stats.creator_title.level ?? 12} / ${stats.creator_title.max_level ?? 12}）`
+                      : `段位 ${stats.creator_title.level ?? 1} / ${stats.creator_title.max_level ?? 12} · 距下一段位「${stats.creator_title.next_zh}」还差 ${formatNum(stats.creator_title.remaining ?? 0)} 层`
+                  }
+                >
+                  <i className="fl-tel-live-dot" aria-hidden="true" />
+                  <RoboText text={stats.creator_title.code} height={10} />
+                  <span className="fl-tel-rank-sep">/</span>
+                  <strong>{stats.creator_title.zh}</strong>
+                </span>
+                {stats.summary.ultra_count > 0 && (
+                  <span className="fl-tel-ultra-chip" data-tooltip="车库中存在突破原生 3,000 层上限的 MAX 涂装">
+                    <RoboText text="MAX" height={9.5} />
+                    <span>×{stats.summary.ultra_count}</span>
+                  </span>
+                )}
+              </div>
+
+              <div className="fl-tel-big-metric">
+                <span className="fl-tel-big-num dot-num">{formatNum(animatedLayers)}</span>
+                <span className="fl-tel-big-unit">
+                  {stats.summary.layers_scope === 'vinyl_fallback' ? '累计贴图图层' : '累计落笔图层'}
+                </span>
+              </div>
+
+              <p className="fl-tel-fun-note">
+                {stats.summary.total_layers > 0
+                  ? `≈ 填满 ${stats.summary.equiv_full_cars} 面原生满编车侧 · 相当于约 ${stats.summary.saved_hours} 小时纯手搓工作量`
+                  : stats.creator_title.subtitle}
+              </p>
+
+              <div className="fl-tel-tier-prog" aria-label="创作者执照进阶进度">
+                {(() => {
+                  const titlePct = clampDisplayPct(
+                    stats.creator_title.progress_pct,
+                    stats.creator_title.remaining,
+                    Boolean(stats.creator_title.is_max),
+                  )
+                  return (
+                    <>
+                      <div className="fl-tel-tier-prog-head">
+                        <span className="fl-tel-tier-prog-label">
+                          {stats.creator_title.is_max ? (
+                            <>已达最高段位 · <strong>{stats.creator_title.zh}</strong></>
+                          ) : (
+                            <>下一段位 · <strong>{stats.creator_title.next_zh}</strong></>
+                          )}
+                        </span>
+                        <span className="fl-tel-tier-prog-meta dot-num">
+                          {stats.creator_title.is_max
+                            ? '100% · MAX'
+                            : `${titlePct}% · 还差 ${formatNum(stats.creator_title.remaining ?? 0)} 层`}
+                        </span>
+                      </div>
+                      <div className="fl-tel-tier-track">
+                        <span
+                          className="fl-tel-tier-fill"
+                          style={{ width: `${Math.max(2, Math.min(100, titlePct))}%` }}
+                        />
+                      </div>
+                    </>
+                  )
+                })()}
+              </div>
+
+              <div className="fl-tel-kpi-grid">
+                {canLiveries ? (
+                  <button type="button" className="fl-tel-kpi" onClick={() => go('liveries')}>
+                    <span className="fl-tel-kpi-label">原创涂装</span>
+                    <strong className="fl-tel-kpi-val dot-num">{stats.summary.own_liveries}</strong>
+                    <small>已上车 {stats.summary.applied_on_car} · 归档 {stats.summary.archived_liveries}</small>
+                  </button>
+                ) : (
+                  <div
+                    className="fl-tel-kpi is-static"
+                    data-tooltip="当前工作区模式未开启「涂装库」，可在设置中开启"
+                  >
+                    <span className="fl-tel-kpi-label">原创涂装</span>
+                    <strong className="fl-tel-kpi-val dot-num">{stats.summary.own_liveries}</strong>
+                    <small>已上车 {stats.summary.applied_on_car} · 归档 {stats.summary.archived_liveries}</small>
+                  </div>
+                )}
+                {canLibrary ? (
+                  <button type="button" className="fl-tel-kpi" onClick={() => go('library')}>
+                    <span className="fl-tel-kpi-label">贴图库藏</span>
+                    <strong className="fl-tel-kpi-val dot-num">{stats.summary.vinyl_groups}</strong>
+                    <small>本地草稿 {stats.summary.sticker_drafts_count + stats.summary.livery_drafts_count} 份</small>
+                  </button>
+                ) : (
+                  <div
+                    className="fl-tel-kpi is-static"
+                    data-tooltip="当前工作区模式未开启「贴图库」，可在设置中开启"
+                  >
+                    <span className="fl-tel-kpi-label">贴图库藏</span>
+                    <strong className="fl-tel-kpi-val dot-num">{stats.summary.vinyl_groups}</strong>
+                    <small>本地草稿 {stats.summary.sticker_drafts_count + stats.summary.livery_drafts_count} 份</small>
+                  </div>
+                )}
+                <div className="fl-tel-kpi is-static">
+                  <span className="fl-tel-kpi-label">实车涂装覆盖</span>
+                  <strong className="fl-tel-kpi-val dot-num">
+                    {stats.summary.unique_cars}
+                    {stats.summary.catalog_cars > 0 ? <em className="fl-tel-kpi-den">/{stats.summary.catalog_cars}</em> : null}
+                  </strong>
+                  <small>
+                    {stats.summary.catalog_cars > 0 ? `全库 ${stats.summary.coverage_pct}% 实车` : '等待扫描车库目录'}
+                  </small>
+                </div>
+                <div className="fl-tel-kpi is-static">
+                  <span className="fl-tel-kpi-label">AI 生成次数</span>
+                  <strong className="fl-tel-kpi-val dot-num">{stats.compute.total_jobs_done}</strong>
+                  <small>立绘 {stats.compute.portrait_done} · 车标 {stats.compute.mark_done}</small>
+                </div>
+              </div>
+            </SpotlightCard>
+
+            {/* Row 1 Right: React Bits Stats-23 10x10 Waffle Dot Matrix */}
+            <SpotlightCard className="fl-tel-waffle-card">
+              <div className="fl-tel-card-head">
+                <div>
+                  <strong>车身分区占比矩阵</strong>
+                  <span className="section-meta">{stats.sections.style_tag} · 每点 ≈ 1% 层数</span>
+                </div>
+                {activeZoneItem && (
+                  <div className="fl-tel-zone-readout">
+                    <span style={{ color: activeZoneItem.color }}>{activeZoneItem.label}</span>
+                    <strong className="dot-num">
+                      {formatNum(activeZoneItem.layers)} 层 · {Math.round(activeZoneItem.pct)}%
+                    </strong>
+                  </div>
+                )}
+              </div>
+
+              <div className="fl-tel-waffle-body">
+                <div
+                  className={`fl-tel-waffle-grid${hoverZone ? ' has-focus' : ''}`}
+                  aria-label="车身各分区百点占比华夫矩阵"
+                  onMouseLeave={() => setHoverZone(null)}
+                >
+                  {waffleData.cells.map((zone, idx) => {
+                    const meta = zone ? ZONE_META[zone] : null
+                    const isHit = hoverZone !== null && zone === hoverZone
+                    return (
+                      <span
+                        key={idx}
+                        className={`fl-tel-waffle-dot${zone ? ' is-filled' : ''}${isHit ? ' is-hit' : ''}`}
+                        style={
+                          meta
+                            ? ({
+                                '--wdot': meta.color,
+                              } as React.CSSProperties)
+                            : undefined
+                        }
+                        onMouseEnter={() => zone && setHoverZone(zone)}
+                      />
+                    )
+                  })}
+                </div>
+
+                <div className="fl-tel-waffle-legend" onMouseLeave={() => setHoverZone(null)}>
+                  {waffleData.ranked.map((item) => {
+                    const activeRow = hoverZone === item.key
+                    return (
+                      <button
+                        key={item.key}
+                        type="button"
+                        className={`fl-tel-waffle-row${activeRow ? ' is-focus' : ''}`}
+                        onMouseEnter={() => setHoverZone(item.key)}
+                      >
+                        <i className="fl-tel-waffle-swatch" style={{ background: item.color }} />
+                        <span className="fl-tel-waffle-name">{item.label}</span>
+                        <span className="fl-tel-waffle-layers dot-num">{formatNum(item.layers)}</span>
+                        <strong className="fl-tel-waffle-pct dot-num">{Math.round(item.pct)}%</strong>
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+            </SpotlightCard>
+
+            {/* Row 2 Left: Personal Color DNA & Top Brands */}
+            <SpotlightCard className="fl-tel-dna-card">
+              <div className="fl-tel-card-head">
+                <div>
+                  <strong>个人痛车色盘 DNA</strong>
+                  <span className="section-meta">{stats.color_dna.persona}</span>
+                </div>
+                <span className="fl-tel-mini-code">
+                  <RoboText text="PALETTE" height={9.5} />
+                </span>
+              </div>
+
+              {safeSwatches.length > 0 ? (
+                <>
+                  <div className="fl-tel-dna-bar" aria-label="专属痛车色带">
+                    {safeSwatches.map((sw, idx) =>
+                      typeof sw?.hex === 'string' ? (
+                        <button
+                          key={`${sw.hex}-${idx}`}
+                          type="button"
+                          className="fl-tel-dna-seg"
+                          style={{ flex: Math.max(10, sw.share), background: sw.hex }}
+                          data-tooltip={`点击复制 ${sw.hex}（占比 ${sw.share}%）`}
+                          onClick={() => handleCopyHex(sw.hex)}
+                        />
+                      ) : null,
+                    )}
+                  </div>
+                  <div className="fl-tel-dna-swatches">
+                    {safeSwatches.map((sw, idx) =>
+                      typeof sw?.hex === 'string' ? (
+                        <button
+                          key={`${sw.hex}-${idx}`}
+                          type="button"
+                          className="fl-tel-swatch-chip"
+                          onClick={() => handleCopyHex(sw.hex)}
+                          data-tooltip="点击复制 HEX 色值"
+                        >
+                          <i style={{ background: sw.hex }} />
+                          <span>{sw.hex}</span>
+                          <small className="dot-num">{Math.round(sw.share)}%</small>
+                        </button>
+                      ) : null,
+                    )}
+                  </div>
+                </>
+              ) : (
+                <div className="fl-tel-inline-empty">{stats.color_dna?.persona_desc || ''}</div>
+              )}
+
+              <p className="fl-tel-dna-desc">{stats.color_dna?.persona_desc || ''}</p>
+
+              {safeSwatches.length > 0 && (() => {
+                const sws = safeSwatches
+                let warmWeight = 0
+                let coolWeight = 0
+                let lumSum = 0
+                let wSum = 0
+                for (const sw of sws) {
+                  if (typeof sw?.hex !== 'string') continue
+                  const hex = sw.hex.replace('#', '')
+                  if (hex.length !== 6) continue
+                  const r = parseInt(hex.slice(0, 2), 16) / 255
+                  const g = parseInt(hex.slice(2, 4), 16) / 255
+                  const b = parseInt(hex.slice(4, 6), 16) / 255
+                  const w = Math.max(1, Number.isFinite(sw.share) ? sw.share : 0)
+                  wSum += w
+                  lumSum += (0.299 * r + 0.587 * g + 0.114 * b) * w
+                  if (r >= b + 0.08) warmWeight += w
+                  else if (b >= r + 0.08) coolWeight += w
+                }
+                const avgLum = wSum > 0 ? lumSum / wSum : 0.5
+                const tempLabel = warmWeight > coolWeight * 1.35 ? '暖调偏红橘' : coolWeight > warmWeight * 1.35 ? '冷调偏青蓝' : '冷暖均衡'
+                const lumLabel = avgLum < 0.38 ? '深邃质感' : avgLum > 0.64 ? '明快高调' : '沉稳中调'
+                const topShare = Math.round(sws[0]?.share || 0)
+                return (
+                  <div className="fl-tel-dna-metrics" aria-label="色盘特征概览">
+                    <div className="fl-tel-dna-metric">
+                      <span>色温倾向</span>
+                      <strong>{tempLabel}</strong>
+                    </div>
+                    <div className="fl-tel-dna-metric">
+                      <span>明度基调</span>
+                      <strong>{lumLabel}</strong>
+                    </div>
+                    <div className="fl-tel-dna-metric">
+                      <span>主色占比</span>
+                      <strong className="dot-num">{topShare}% · {sws.length} 色</strong>
+                    </div>
+                  </div>
+                )
+              })()}
+
+              <div className="fl-tel-subblock">
+                <div className="fl-tel-subhead-row">
+                  <span className="fl-tel-subhead">偏爱汽车品牌</span>
+                  {stats.summary.unique_cars > 0 && (
+                    <span className="fl-tel-submeta dot-num">已覆盖 {stats.summary.unique_cars} 款车型</span>
+                  )}
+                </div>
+                {safeTopMakes.length > 0 ? (
+                  <div className="fl-tel-bars">
+                    {safeTopMakes.map((m) => {
+                      const maxCnt = safeTopMakes[0]?.count || 1
+                      return (
+                        <div key={m.make} className="fl-tel-bar-row">
+                          <span className="fl-tel-bar-name">{m.make}</span>
+                          <div className="fl-tel-bar-track">
+                            <span
+                              className="fl-tel-bar-fill"
+                              style={{ width: `${Math.max(12, Math.round((m.count / maxCnt) * 100))}%` }}
+                            />
+                          </div>
+                          <strong className="fl-tel-bar-cnt dot-num">{m.count}</strong>
+                        </div>
+                      )
+                    })}
+                  </div>
+                ) : stats.summary.own_liveries > 0 ? (
+                  <div className="fl-tel-makes-cta">
+                    <span className="section-meta">扫描车库目录后，自动匹配每台实车的品牌与车名</span>
+                    {pageAvailable('01', settings) && (
+                      <button
+                        type="button"
+                        className="btn-secondary btn-compact"
+                        onClick={() => go('01')}
+                      >
+                        去选车排雷扫描 ↗
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <span className="section-meta">完成首套原创涂装后展示你的偏爱厂牌排行</span>
+                )}
+              </div>
+            </SpotlightCard>
+
+            {/* Row 2 Right: Hall of Fame (with fixed live game covers) */}
+            <SpotlightCard className="fl-tel-hof-card">
+              <div className="fl-tel-card-head">
+                <div>
+                  <strong className="fl-help-label">
+                    车库名人堂
+                    <Info text="点击任意代表作卡片可直达涂装库或 3D 涂装编辑器。" />
+                  </strong>
+                </div>
+                <span className="fl-tel-mini-code">
+                  <RoboText text="PODIUM" height={9.5} />
+                </span>
+              </div>
+
+              {safeHallOfFame.length > 0 ? (
+                <div className="fl-tel-hof-grid">
+                  {safeHallOfFame.map((item) => {
+                    const isStockFallback = Boolean(item.thumb_url?.includes('/vehicles/'))
+                    const isDraftTarget = item.kind === 'draft' && Boolean(item.document_id)
+                    const targetEnabled = isDraftTarget ? canLivery3D : canLiveries
+                    const hofZones = summarizeHofZones(item.section_counts)
+                    const panelCount = item.panel_count ?? Object.keys(item.section_counts || {}).length
+                    const dateText = formatHofDate(item.updated_at)
+                    return (
+                      <div
+                        key={`${item.badge_code}-${item.slot || item.document_id || item.name}`}
+                        className={`fl-tel-hof-item${targetEnabled ? '' : ' is-unavailable'}`}
+                        role="button"
+                        tabIndex={0}
+                        aria-disabled={!targetEnabled}
+                        data-tooltip={
+                          targetEnabled
+                            ? undefined
+                            : `当前工作区模式未开启「${isDraftTarget ? '涂装编辑器' : '涂装库'}」，点击查看提示`
+                        }
+                        onClick={() => openHallOfFameItem(item)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault()
+                            openHallOfFameItem(item)
+                          }
+                        }}
+                      >
+                        <div className={`fl-tel-hof-thumb${isStockFallback ? ' is-stock' : ''}`}>
+                          {item.thumb_url ? (
+                            <ResourceImage path={item.thumb_url} alt={item.name} />
+                          ) : (
+                            <span className="fl-tel-hof-ph"><Icon name="image" size={22} /></span>
+                          )}
+                          <span className="fl-tel-hof-badge">{item.badge}</span>
+                          {item.is_ultra && <span className="fl-tel-hof-ultra">MAX</span>}
+                        </div>
+                        <div className="fl-tel-hof-body">
+                          <strong className="fl-tel-hof-name" data-tooltip={item.name}>{item.name}</strong>
+                          <span className="section-meta fl-tel-hof-sub">
+                            <span>{item.car_name}</span>
+                            <strong className="dot-num">{formatNum(item.total_layers)} 层</strong>
+                          </span>
+                          {hofZones.length > 0 && (
+                            <div className="fl-tel-hof-mix" aria-label="各车面图层分布">
+                              <div className="fl-tel-hof-mixbar">
+                                {hofZones.map((z) => (
+                                  <span
+                                    key={z.key}
+                                    style={{ width: `${Math.max(4, z.pct)}%`, background: z.color }}
+                                    data-tooltip={`${z.label} · ${formatNum(z.count)} 层`}
+                                  />
+                                ))}
+                              </div>
+                              <div className="fl-tel-hof-zones dot-num">
+                                {hofZones.slice(0, 4).map((z) => (
+                                  <span key={z.key} className="fl-tel-hof-zone-chip">
+                                    <i style={{ background: z.color }} aria-hidden="true" />
+                                    <span>{z.short} {formatCompactLayers(z.count)}</span>
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                          <div className="fl-tel-hof-foot dot-num">
+                            <span>
+                              {panelCount > 0 ? `${panelCount} 面 · ` : ''}
+                              峰值 {formatNum(item.max_section_layers)} 层
+                            </span>
+                            <span className="fl-tel-hof-date">
+                              {dateText || (item.kind === 'draft' ? '3D 草稿' : '涂装库')}
+                              <span className="fl-tel-hof-arrow" aria-hidden="true">↗</span>
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              ) : (
+                <div className="fl-tel-inline-empty" style={{ minHeight: 160 }}>
+                  车库名人堂正虚位以待——去「涂装编辑器」或「涂装库」创作第一套代表作吧！
+                </div>
+              )}
+            </SpotlightCard>
+
+            {/* Row 3 Left: Full-Year 52-Week Circular Dot Activity Calendar (Modeled after Reference #4) */}
+            <SpotlightCard className="fl-tel-act-card">
+              <div className="fl-tel-card-head">
+                <div>
+                  <strong>创作活动</strong>
+                  <span className="section-meta">
+                    {stats.activity.chronotype} · 活跃 {stats.activity.active_days} 天 · 最长连击 {stats.activity.longest_streak} 天
+                  </span>
+                </div>
+                <div className="fl-tel-act-tabs" role="tablist" aria-label="活动图表模式">
+                  {(
+                    [
+                      ['daily', '每天'],
+                      ['weekly', '每周'],
+                      ['hourly', '24h时段'],
+                    ] as [ActivityTab, string][]
+                  ).map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      role="tab"
+                      aria-selected={actTab === id}
+                      className={`fl-tel-act-tab${actTab === id ? ' active' : ''}`}
+                      onClick={() => setActTab(id)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="fl-tel-act-stage">
+                {actTab === 'daily' ? (
+                  <div
+                    className="fl-tel-cal-wrap"
+                    style={{ '--cal-cols': calendarData.totalCols } as React.CSSProperties}
+                  >
+                    <div className="fl-tel-cal-grid" aria-label="全年 52 周每日创作点阵">
+                      {calendarData.days.map((d) => {
+                        if (d.future) {
+                          return <span key={d.date} className="fl-tel-dot is-future" aria-hidden="true" />
+                        }
+                        const lvl =
+                          d.count <= 0
+                            ? 0
+                            : d.count <= Math.max(1, calendarData.maxDay * 0.25)
+                              ? 1
+                              : d.count <= Math.max(2, calendarData.maxDay * 0.5)
+                                ? 2
+                                : d.count <= Math.max(3, calendarData.maxDay * 0.75)
+                                  ? 3
+                                  : 4
+                        return (
+                          <span
+                            key={d.date}
+                            className={`fl-tel-dot lvl-${lvl}`}
+                            data-tooltip={`${d.date} · ${d.count > 0 ? `${d.count} 次创作足迹` : '休整日'}`}
+                          />
+                        )
+                      })}
+                    </div>
+                    <div className="fl-tel-cal-months" aria-hidden="true">
+                      {calendarData.monthLabels.map((m) => (
+                        <span
+                          key={`${m.col}-${m.label}`}
+                          className={`fl-tel-cal-month${m.alignEnd ? ' is-end' : ''}`}
+                          style={{ gridColumn: `${m.col + 1} / span ${m.span}` }}
+                        >
+                          {m.label}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                ) : actTab === 'weekly' ? (
+                  <div
+                    className="fl-tel-cal-wrap"
+                    style={{ '--cal-cols': calendarData.totalCols } as React.CSSProperties}
+                  >
+                    <div className="fl-tel-weekly-bars" aria-label="全年 52 周每周创作分布">
+                      {calendarData.weeks.map((w) => {
+                        const pct = w.count > 0 ? Math.max(10, Math.round((w.count / calendarData.maxWeek) * 100)) : 5
+                        const isPeak = w.count > 0 && w.count === calendarData.maxWeek
+                        return (
+                          <div
+                            key={w.start}
+                            className="fl-tel-week-col"
+                            data-tooltip={`${w.start} 起该周 · ${w.count} 次创作`}
+                          >
+                            <span
+                              className={`fl-tel-week-bar${isPeak ? ' is-peak' : w.count > 0 ? ' is-lit' : ''}`}
+                              style={{ height: `${pct}%` }}
+                            />
+                          </div>
+                        )
+                      })}
+                    </div>
+                    <div className="fl-tel-cal-months" aria-hidden="true">
+                      {calendarData.monthLabels.map((m) => (
+                        <span
+                          key={`${m.col}-${m.label}`}
+                          className={`fl-tel-cal-month${m.alignEnd ? ' is-end' : ''}`}
+                          style={{ gridColumn: `${m.col + 1} / span ${m.span}` }}
+                        >
+                          {m.label}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="fl-tel-hourly-wrap">
+                    <div className="fl-tel-hours-bars" aria-label="24 小时活跃时段分布">
+                      {safeHours.map((cnt, h) => {
+                        const pct = cnt > 0 ? Math.max(12, Math.round((cnt / hourMax) * 100)) : 5
+                        const isPeak = cnt > 0 && h === stats.activity.peak_hour
+                        return (
+                          <div
+                            key={h}
+                            className="fl-tel-hour-col"
+                            data-tooltip={`${String(h).padStart(2, '0')}:00–${String(h).padStart(2, '0')}:59 · ${cnt} 次`}
+                          >
+                            <span
+                              className={`fl-tel-hour-bar${isPeak ? ' is-peak' : cnt > 0 ? ' is-lit' : ''}`}
+                              style={{ height: `${pct}%` }}
+                            />
+                          </div>
+                        )
+                      })}
+                    </div>
+                    <div className="fl-tel-hours-axis dot-num">
+                      <span>00:00</span>
+                      <span>06:00</span>
+                      <span>12:00</span>
+                      <span>18:00</span>
+                      <span>23:00</span>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="fl-tel-act-metrics">
+                <div>
+                  <span>近一年足迹</span>
+                  <strong className="dot-num">{stats.activity.year_events ?? stats.activity.active_days} 次</strong>
+                </div>
+                <div>
+                  <span>单日最高</span>
+                  <strong className="dot-num">{stats.activity.peak_day_count ?? calendarData.maxDay} 次</strong>
+                </div>
+                <div>
+                  <span>黄金峰值</span>
+                  <strong className="dot-num">{String(stats.activity.peak_hour).padStart(2, '0')}:00</strong>
+                </div>
+                <div>
+                  <span>夜间占比</span>
+                  <strong className="dot-num">{stats.activity.night_ratio}%</strong>
+                </div>
+              </div>
+
+              <div className="fl-tel-act-foot">
+                <span className="section-meta">{stats.activity.chronotype_desc}</span>
+                {actTab === 'daily' && (
+                  <span className="fl-tel-legend-scale" aria-hidden="true">
+                    <span>少</span>
+                    <i className="fl-tel-legend-dot lvl-0" />
+                    <i className="fl-tel-legend-dot lvl-1" />
+                    <i className="fl-tel-legend-dot lvl-2" />
+                    <i className="fl-tel-legend-dot lvl-3" />
+                    <i className="fl-tel-legend-dot lvl-4" />
+                    <span>多</span>
+                  </span>
+                )}
+              </div>
+            </SpotlightCard>
+
+            {/* Row 4 Full-Width: GPU Compute Honors & 5x3 4-Tier Stacked 3D Flip Achievement Plaques */}
+            <SpotlightCard className="fl-tel-ach-card">
+              <div className="fl-tel-card-head">
+                <div>
+                  <strong className="fl-help-label">
+                    算力功勋 & 成就铭牌墙
+                    <Info text="每枚铭牌分青铜 / 钛银 / 鎏金 / 星曜四阶堆叠；点击任意铭牌可 3D 翻面查看下一阶进度与全路线。" />
+                  </strong>
+                  <span className="section-meta">
+                    已征服 {tiersEarned} / {tiersMax} 阶 · 点亮 {unlockedCount} / {safeAchievements.length} 枚
+                  </span>
+                </div>
+                <div className="fl-tel-ach-tools">
+                  <div className="fl-tel-compute-pills dot-num">
+                    <span>立绘 <strong>{stats.compute?.portrait_done ?? 0}</strong> 次</span>
+                    <span>车标 <strong>{stats.compute?.mark_done ?? 0}</strong> 次</span>
+                    <span>单次均耗 <strong>{(stats.compute?.avg_compute_sec ?? 0) > 0 ? `${stats.compute.avg_compute_sec}s` : '—'}</strong></span>
+                    <span data-tooltip="立绘与车标（含游戏排字与 GPU 生成）累计耗时">
+                      引擎 <strong>{formatDuration(stats.compute?.total_compute_sec ?? 0)}</strong>
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="fl-tel-flip-all"
+                    onClick={toggleAllFlipped}
+                    data-tooltip={allFlipped ? '全部翻回正面' : '全部翻面查看各铭牌下一阶进度'}
+                  >
+                    {allFlipped ? '全部翻回' : '全部翻面'}
+                  </button>
+                </div>
+              </div>
+
+              <div className="fl-tel-ach-grid">
+                {safeAchievements.map((ach) => {
+                  const tier = Math.max(0, Math.min(4, ach.tier ?? (ach.unlocked ? 1 : 0)))
+                  const flipped = Boolean(flippedIds[ach.id])
+                  const flipAnim = flipAnims[ach.id]
+                  const isMax = tier >= (ach.max_tier ?? 4)
+                  const labels = ach.threshold_labels || (ach.thresholds || []).map((t) => formatNum(t))
+                  return (
+                    <button
+                      key={ach.id}
+                      type="button"
+                      className={`fl-tel-plaque tier-${tier}${flipped ? ' is-flipped' : ''}${flipAnim ? ` is-anim-${flipAnim}` : ''}`}
+                      aria-pressed={flipped}
+                      aria-label={`${ach.title}，当前${ach.tier_label || '未点亮'}，${ach.progress}，点击翻面查看下一阶进度`}
+                      onClick={() => togglePlaqueFlip(ach.id)}
+                    >
+                      <span className="fl-tel-plaque-inner" onAnimationEnd={() => clearFlipAnim(ach.id)}>
+                        {/* Front: Sculpted Metallic Racing Nameplate */}
+                        <span className="fl-tel-plaque-face fl-tel-plaque-front">
+                          <span className="fl-tel-ach-top">
+                            <i className="fl-tel-ach-led" aria-hidden="true" />
+                            <span className="fl-tel-ach-code">{ach.code}</span>
+                            <span className="fl-tel-ach-tier-pill">
+                              {tier > 0 ? `${ach.tier_roman} · ${ach.tier_label}` : '未点亮'}
+                            </span>
+                          </span>
+                          <strong className="fl-tel-ach-title">{ach.title}</strong>
+                          <span className="fl-tel-ach-bottom">
+                            <small className="fl-tel-ach-val dot-num">
+                              {formatNum(ach.value ?? 0)} {ach.unit || ''}
+                            </small>
+                            <span className="fl-tel-ach-pips" aria-hidden="true">
+                              {[1, 2, 3, 4].map((step) => (
+                                <i
+                                  key={step}
+                                  className={`fl-tel-ach-pip pip-${step}${tier >= step ? ' is-lit' : ''}`}
+                                />
+                              ))}
+                            </span>
+                          </span>
+                          <span className="fl-tel-flip-cue" aria-hidden="true">↻</span>
+                        </span>
+
+                        {/* Back: Next-Tier Progress & Complete 4-Tier Route */}
+                        <span className="fl-tel-plaque-face fl-tel-plaque-back">
+                          <span className="fl-tel-back-head">
+                            <span className="fl-tel-back-next">
+                              {isMax
+                                ? 'MAX · 已征服全 4 阶'
+                                : `下阶 · ${ach.next_tier_roman} ${ach.next_tier_label}`}
+                            </span>
+                            <span className="fl-tel-back-ret" aria-hidden="true">↺</span>
+                          </span>
+                          <span className="fl-tel-back-stat dot-num">
+                            {isMax
+                              ? `${formatNum(ach.value ?? 0)} ${ach.unit || ''}`
+                              : `${formatNum(ach.value ?? 0)} / ${formatNum(ach.next_target ?? 0)} ${ach.unit || ''} · 差 ${formatNum(ach.remaining ?? 0)}`}
+                          </span>
+                          <span className="fl-tel-back-bar" aria-hidden="true">
+                            <i
+                              style={{
+                                width: `${Math.max(
+                                  isMax ? 100 : 3,
+                                  Math.min(100, clampDisplayPct(ach.progress_pct, ach.remaining, isMax)),
+                                )}%`,
+                              }}
+                            />
+                          </span>
+                          <span className="fl-tel-back-steps dot-num" aria-hidden="true">
+                            {TIER_ROMANS.map((rom, idx) => {
+                              const stepNum = idx + 1
+                              const done = tier >= stepNum
+                              const isNext = !isMax && tier + 1 === stepNum
+                              return (
+                                <span
+                                  key={rom}
+                                  className={`fl-tel-back-step step-${stepNum}${done ? ' is-done' : ''}${isNext ? ' is-next' : ''}`}
+                                >
+                                  <b>{rom}</b>
+                                  <em>{labels[idx] || ''}</em>
+                                </span>
+                              )
+                            })}
+                          </span>
+                        </span>
+                      </span>
+                    </button>
+                  )
+                })}
+              </div>
+            </SpotlightCard>
+          </div>
+          </>
+        ) : null}
+      </div>
+    </section>
+  )
+}

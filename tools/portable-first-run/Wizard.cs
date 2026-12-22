@@ -1100,7 +1100,7 @@ namespace Formloom.Portable
                 engineCaption.Dock = DockStyle.Fill;
                 engineCaption.Margin = Padding.Empty;
                 engineCaption.TextAlign = ContentAlignment.MiddleLeft;
-                var engineVersion = LabelFor("Formloom 1.2 · Mark 2.0", 9F, true);
+                var engineVersion = LabelFor("Formloom 1.2 · Mark 2.1", 9F, true);
                 engineVersion.Dock = DockStyle.Fill;
                 engineVersion.Margin = Padding.Empty;
                 engineVersion.TextAlign = ContentAlignment.MiddleRight;
@@ -1112,7 +1112,7 @@ namespace Formloom.Portable
                 choices.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
                 choices.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
                 cudaChoice = EngineButton("cuda", "标准引擎（CUDA · 推荐）", 8);
-                vulkanChoice = EngineButton("vulkan", "通用引擎（Vulkan · 实验性）", 0);
+                vulkanChoice = EngineButton("vulkan", "通用引擎（Vulkan）", 0);
                 choices.Controls.Add(cudaChoice, 0, 0);
                 choices.Controls.Add(vulkanChoice, 1, 0);
                 Add(layout, choices, 42);

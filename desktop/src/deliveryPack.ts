@@ -118,6 +118,29 @@ export async function prepareExport(
   refresh: (p: Data) => void,
   customNames?: Record<string, string>,
 ) {
+  const ultra = cards.find(c => c.layers > 3000 && (c.faceExport || c.meta?.splitId))
+  if (ultra) {
+    if (!project || ultra.project !== project.id || ultra.blocked || merge || cards.length !== 1 || limit !== 3000)
+      throw Error('请单独选择一幅高层数立绘，按对齐图组导出')
+    const stem = customNames?.[ultra.id] || name || 'Formloom'
+    let zip: Uint8Array
+    if (ultra.faceExport) {
+      zip = await bytes('/projects/' + project.id + '/faces/' + ultra.side + '/aligned?revision=' +
+        project.revision + '&name=' + encodeURIComponent(stem))
+    } else {
+      const info = await api('/projects/'+project.id+'/vehicle-split/'+ultra.meta?.splitId+'/export', {jobs:ultra.meta?.jobs})
+      const full = unzipSync(await bytes(info.download_url))
+      zip = full['groups/'+ultra.meta?.section+'/aligned.zip']
+      if (!zip) throw Error('分区对齐组已变化，请刷新')
+    }
+    const manifest = JSON.parse(strFromU8(unzipSync(zip)['alignment.json']))
+    if (manifest.layers !== ultra.layers) throw Error('交付层数已变化，请刷新')
+    const nameOverrides: Record<string,string> = {}
+    manifest.groups.forEach((g: Data, i: number) => {
+      nameOverrides[g.path+'C_group'] = trimUtf16Units(stem,8)+'-'+(i+1)
+    })
+    return {zip, name:fileName(stem)+'.zip', nameOverrides, notes:[manifest.instruction] as string[]}
+  }
   if (!cards.length || cards.some((v) => v.blocked || v.layers > limit))
     throw Error('请选择安全层数以内且通过预检的内容')
   if (merge && !validName(name)) throw Error('合包名称须为 1–11 个 UTF-16 单元')
@@ -286,7 +309,8 @@ export async function prepareExport(
       files['placement.json'] = strToU8(JSON.stringify(placement, null, 2))
       retainSurface(placement, files)
       zip = zipSync(files, { level: 0 })
-    } else if (card.download) zip = await bytes(card.download)
+    } else if (card.meta?.externalZipBase64) zip = fromBase64(card.meta.externalZipBase64)
+    else if (card.download) zip = await bytes(card.download)
     else if (card.meta?.document || card.source) {
       const itemTitle = customNames?.[card.id]?.trim()
       const useTitle = itemTitle && validName(itemTitle) ? itemTitle : 'FLitem'
