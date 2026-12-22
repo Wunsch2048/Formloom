@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "repo": "Wunsch2048/Formloom",
-  "updated_at": "2026-12-22T17:35:51+00:00",
+  "updated_at": "2026-12-22T18:09:28+00:00",
   "version": "2.0.0",
   "core_overrides": [
     "service/deps/cuda/bin/msvcp140.dll",
@@ -391,10 +391,10 @@
       "archive_type": "zip",
       "target_path": ".",
       "asset_name": "formloom-app-core-v2.0.0.zip",
-      "size_bytes": 61527591,
-      "sha256": "aa7a09ff7c99c5ff34993e6bc80057246363f01c64f52277446f14bdc33473d6",
-      "catalog_sha256": "456164589bbb5e198e020774591e6798db01baad2db95c9a9ff3fd91188ef564",
-      "unpacked_bytes": 129467240,
+      "size_bytes": 61526621,
+      "sha256": "08df563b40efd43d6bfe829beb6ab63131f2c0234ed9a55df7723fcc3f62cc7d",
+      "catalog_sha256": "cae5000c3488572f6a29b189b202e8123d5427646cf4aca677ccc817fa2386e3",
+      "unpacked_bytes": 129467800,
       "file_count": 664,
       "release_tag": "v2.0.0",
       "download_url": null,
@@ -414,8 +414,8 @@
   "engine": "cuda",
   "engine_variants": {
     "vulkan": {
-      "manifest_sha256": "6253899ce43d94b12843b31779496b250a5d27d5228d6c2b9426c2e12dc0b250",
-      "catalog_sha256": "d30504db2743a0e85b23ca8d8593512aab6ce96c3ec88c5dacbf5ccefdf9e126",
+      "manifest_sha256": "7d77472a2f8c4d72e929b3f8dbc558451ff0eaf2fa63a6aaeabb5f9cc793e831",
+      "catalog_sha256": "fc4ab0f1c6962ccaee234e92cc0428ac831ffa318bca2fbaa08c7d11f9ee5ec7",
       "runtime": {
         "id": "runtime-base",
         "archive_type": "zip",
@@ -435,32 +435,32 @@
     "channel": "stable",
     "build": 0,
     "asset_name": "formloom-upgrade-data-v2.0.0.zip",
-    "sha256": "2f75d226c54089d0dc967ca3fe99be673421d576c6809d94bdb388bcf6b86dcf",
-    "size_bytes": 63764823,
-    "catalog_sha256": "456164589bbb5e198e020774591e6798db01baad2db95c9a9ff3fd91188ef564",
-    "core_sha256": "aa7a09ff7c99c5ff34993e6bc80057246363f01c64f52277446f14bdc33473d6",
+    "sha256": "fcac9d104a0821051c6f99cad8c97e6270741f3a891e02bcf24f3427f27b5a3c",
+    "size_bytes": 63763853,
+    "catalog_sha256": "cae5000c3488572f6a29b189b202e8123d5427646cf4aca677ccc817fa2386e3",
+    "core_sha256": "08df563b40efd43d6bfe829beb6ab63131f2c0234ed9a55df7723fcc3f62cc7d",
     "release_tag": "v2.0.0",
     "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v2.0.0/formloom-upgrade-data-v2.0.0.zip"
   },
   "installer": {
     "asset_name": "Formloom-v2.0.0-Windows-x64.zip",
-    "sha256": "395f08686e33b6946d3fd62eef590778aa6e33229d4399496802d7491488f351",
-    "size_bytes": 114076593,
+    "sha256": "fc665f9325bc2a95769a2f1eea3d5dae0a7e524d1b6403cc67f8a71cb943aa13",
+    "size_bytes": 114075471,
     "release_tag": "v2.0.0",
     "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v2.0.0/Formloom-v2.0.0-Windows-x64.zip",
     "release_page": "https://github.com/Wunsch2048/Formloom/releases/latest"
   },
   "installer_alias": {
     "asset_name": "Formloom-Windows-x64.zip",
-    "sha256": "395f08686e33b6946d3fd62eef590778aa6e33229d4399496802d7491488f351",
-    "size_bytes": 114076593,
+    "sha256": "fc665f9325bc2a95769a2f1eea3d5dae0a7e524d1b6403cc67f8a71cb943aa13",
+    "size_bytes": 114075471,
     "release_tag": "v2.0.0",
     "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v2.0.0/Formloom-Windows-x64.zip"
   },
   "standalone_upgrade": {
     "asset_name": "Formloom-Upgrade-v2.0.0-Windows-x64.exe",
-    "sha256": "12397734c5bb09575cafd515cc7ffa5474d6f167bf99eefdf944a9b7928fb5cb",
-    "size_bytes": 64055808,
+    "sha256": "fdb8437c391a4225a2dd41866f2b769fef8ee9fd4b3e101187fed8d614353f23",
+    "size_bytes": 64054784,
     "release_tag": "v2.0.0",
     "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v2.0.0/Formloom-Upgrade-v2.0.0-Windows-x64.exe"
   }
