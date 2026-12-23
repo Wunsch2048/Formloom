@@ -50,6 +50,7 @@ import {
   renameLiverySlot,
   resolveLiveryGameWriteStatus,
   restoreLiverySlot,
+  saveLiveryCustomOrder,
   updateLiveryItemMeta,
   type LiveryAccountInfo,
   type LiveryDocument,
@@ -63,8 +64,60 @@ import {
 } from './liveryApi'
 import './livery3d.css'
 
+const LIVERY_REORDER_MIME = 'application/x-formloom-livery-reorder'
+
 const LIVERY_DRAG_MIME = 'application/x-formloom-livery-slots'
+const SLOT_OCCUPIED_RESTORE_TIP = '该槽位当前已被在线涂装占用，请先归档或移出在线槽位后再恢复'
 type ScopeMode = LiveryView
+
+function isSlotOccupied(item: LiveryLibraryItem): boolean {
+  return (item as { slot_occupied?: boolean }).slot_occupied === true
+}
+
+/** 稳定的自定义排序键：在线涂装仅绑账号+槽位（跨改名/编辑/覆盖/置顶恢复不变），归档备份保留版本戳 */
+function customOrderKey(
+  account: string,
+  item: Pick<LiveryLibraryItem, 'slot' | 'stamp' | 'revision' | 'archived'>,
+): string {
+  if (!item.archived) {
+    return `${account}::${item.slot}::live`
+  }
+  const ver = item.stamp || item.revision || ''
+  return `${account}::${item.slot}::${ver}::arch`
+}
+
+/** 兼容旧版 4 段式在线排序键 `${acct}::${slot}::${stamp}::live` -> `${acct}::${slot}::live` */
+function normalizeCustomOrderKey(key: string): string {
+  if (!key.endsWith('::live')) return key
+  const parts = key.split('::')
+  if (parts.length === 4) {
+    return `${parts[0]}::${parts[1]}::live`
+  }
+  return key
+}
+
+function normalizeCustomOrderList(keys?: string[]): string[] {
+  if (!keys?.length) return []
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const raw of keys) {
+    const k = normalizeCustomOrderKey(raw)
+    if (!seen.has(k)) {
+      seen.add(k)
+      out.push(k)
+    }
+  }
+  return out
+}
+
+function normalizeCustomOrdersMap(raw?: Record<string, string[]> | null): Record<string, string[]> {
+  const out: Record<string, string[]> = {}
+  if (!raw) return out
+  for (const [scopeKey, list] of Object.entries(raw)) {
+    out[scopeKey] = normalizeCustomOrderList(list)
+  }
+  return out
+}
 
 const SECTION_LABELS_ZH: Record<string, string> = {
   Front: '车头',
@@ -247,14 +300,82 @@ function LiveryThumb({ url, alt }: { url?: string | null; alt: string }) {
   )
 }
 
+const LIVERY_SNAP_KEY = 'formloom.liveryLibrary.snapshot.v1'
+
+type LiveryLibrarySnapshot = {
+  v: 1
+  account: string
+  accounts: LiveryAccountInfo[]
+  scope: ScopeMode
+  items: LiveryLibraryItem[]
+  folders: LiveryFolder[]
+  customOrders: Record<string, string[]>
+}
+
+function readLiverySnapshot(): LiveryLibrarySnapshot | null {
+  try {
+    const raw = localStorage.getItem(LIVERY_SNAP_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    if (
+      !parsed ||
+      parsed.v !== 1 ||
+      typeof parsed.account !== 'string' ||
+      !parsed.account ||
+      !Array.isArray(parsed.accounts) ||
+      !Array.isArray(parsed.items) ||
+      !Array.isArray(parsed.folders)
+    ) {
+      return null
+    }
+    return {
+      v: 1,
+      account: parsed.account,
+      accounts: parsed.accounts,
+      scope: parsed.scope === 'own_original' ? 'own_original' : 'own_original',
+      items: parsed.items,
+      folders: parsed.folders,
+      customOrders: normalizeCustomOrdersMap(parsed.customOrders),
+    }
+  } catch {
+    return null
+  }
+}
+
+function writeLiverySnapshot(snap: Omit<LiveryLibrarySnapshot, 'v'> | null): void {
+  try {
+    if (!snap || !snap.account) {
+      localStorage.removeItem(LIVERY_SNAP_KEY)
+      return
+    }
+    localStorage.setItem(
+      LIVERY_SNAP_KEY,
+      JSON.stringify({
+        v: 1,
+        account: snap.account,
+        accounts: snap.accounts,
+        scope: snap.scope,
+        items: snap.items.slice(0, 600),
+        folders: snap.folders,
+        customOrders: snap.customOrders,
+      }),
+    )
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export function LiveryLibrary() {
   const app = useApp()
   const { page, go, notify, settings } = app
   const active = page === 'liveries'
   const ultraMode = Boolean(app.settings?.ultraLayers)
+  const initialSnap = useMemo(() => readLiverySnapshot(), [])
 
-  const [accounts, setAccounts] = useState<LiveryAccountInfo[]>([])
-  const [account, setAccount] = useState('')
+  const [accounts, setAccounts] = useState<LiveryAccountInfo[]>(() => initialSnap?.accounts ?? [])
+  const accountsRef = useRef<LiveryAccountInfo[]>(initialSnap?.accounts ?? [])
+  accountsRef.current = accounts
+  const [account, setAccount] = useState(() => initialSnap?.account ?? '')
   const [gameStatus, setGameStatus] = useState<LiveryGameWriteStatus>({
     access: 'unknown',
     running: null,
@@ -278,12 +399,12 @@ export function LiveryLibrary() {
   const [scope, setScope] = useState<ScopeMode>('own_original')
   const prevNonFolderScopeRef = useRef<ScopeMode>('own_original')
   const [folderId, setFolderId] = useState<string>('')
-  const [folders, setFolders] = useState<LiveryFolder[]>([])
+  const [folders, setFolders] = useState<LiveryFolder[]>(() => initialSnap?.folders ?? [])
   const [shelfCollapsed, setShelfCollapsed] = useState(false)
   const [dragFolderTarget, setDragFolderTarget] = useState<string | null>(null)
   const [cardCtxMenu, setCardCtxMenu] = useState<{ x: number; y: number; item: LiveryLibraryItem } | null>(null)
 
-  const [items, setItems] = useState<LiveryLibraryItem[]>([])
+  const [items, setItems] = useState<LiveryLibraryItem[]>(() => initialSnap?.items ?? [])
   const [drafts, setDrafts] = useState<LiveryDocument[]>([])
   const [loading, setLoading] = useState(false)
 
@@ -292,7 +413,12 @@ export function LiveryLibrary() {
   const [sortBy, setSortBy] = useState<LiverySort>(() => {
     try {
       const saved = localStorage.getItem('liveryLibrary.sortBy')
-      return saved === 'updated' || saved === 'in_game' || saved === 'layers' || saved === 'car' || saved === 'name'
+      return saved === 'updated' ||
+        saved === 'in_game' ||
+        saved === 'custom' ||
+        saved === 'layers' ||
+        saved === 'car' ||
+        saved === 'name'
         ? saved
         : 'updated'
     } catch {
@@ -300,7 +426,11 @@ export function LiveryLibrary() {
     }
   })
   const [onlyApplied, setOnlyApplied] = useState(false)
+  const [onlySafeArchive, setOnlySafeArchive] = useState(false)
   const [onlyFav, setOnlyFav] = useState(false)
+  const [customOrders, setCustomOrders] = useState<Record<string, string[]>>(() => initialSnap?.customOrders ?? {})
+  const [dragReorderKey, setDragReorderKey] = useState<string | null>(null)
+  const [dragOverKey, setDragOverKey] = useState<string | null>(null)
   const [triageFilter, setTriageFilter] = useState<LiveryTriage>('none')
   const [dupMode, setDupMode] = useState(false)
   const [onlyCurrentCar, setOnlyCurrentCar] = useState(false)
@@ -359,7 +489,46 @@ export function LiveryLibrary() {
   const loadLiveriesRef = useRef<
     ((silent?: boolean, opts?: { forceNew?: boolean; expectedAccountEpoch?: number }) => Promise<void>) | null
   >(null)
-  const listCacheRef = useRef<Map<string, { items: LiveryLibraryItem[]; folders: LiveryFolder[] }>>(new Map())
+  const listCacheRef = useRef<
+    Map<string, { items: LiveryLibraryItem[]; folders: LiveryFolder[]; customOrders: Record<string, string[]> }>
+  >(
+    initialSnap
+      ? new Map([
+          [
+            `${initialSnap.account}|${initialSnap.scope}`,
+            {
+              items: initialSnap.items,
+              folders: initialSnap.folders,
+              customOrders: initialSnap.customOrders,
+            },
+          ],
+        ])
+      : new Map(),
+  )
+  const latestCustomOrdersRef = useRef<Record<string, string[]>>(initialSnap?.customOrders ?? {})
+  const committedCustomOrdersRef = useRef<Record<string, string[]>>(initialSnap?.customOrders ?? {})
+  const customOrderSeqRef = useRef<Map<string, number>>(new Map())
+  const customOrderChainRef = useRef<Map<string, Promise<void>>>(new Map())
+  const dragReorderPinnedRef = useRef<boolean | null>(null)
+
+  const syncCachedCustomOrders = useCallback((targetAccount: string, nextOrders: Record<string, string[]>) => {
+    const prefix = `${targetAccount}|`
+    for (const [k, entry] of listCacheRef.current.entries()) {
+      if (k.startsWith(prefix)) {
+        listCacheRef.current.set(k, { ...entry, customOrders: nextOrders })
+        if (k === `${targetAccount}|own_original`) {
+          writeLiverySnapshot({
+            account: targetAccount,
+            accounts: accountsRef.current,
+            scope: 'own_original',
+            items: entry.items,
+            folders: entry.folders,
+            customOrders: nextOrders,
+          })
+        }
+      }
+    }
+  }, [])
 
   const notifyExternalLibraryRefresh = useCallback(() => {
     selfDispatchingRefreshRef.current = true
@@ -389,6 +558,10 @@ export function LiveryLibrary() {
 
   const itemKeyOf = useCallback(
     (item: Pick<LiveryLibraryItem, 'slot' | 'stamp' | 'revision' | 'archived'>) => liveryItemKey(account, item),
+    [account],
+  )
+  const customOrderKeyOf = useCallback(
+    (item: Pick<LiveryLibraryItem, 'slot' | 'stamp' | 'revision' | 'archived'>) => customOrderKey(account, item),
     [account],
   )
 
@@ -489,6 +662,7 @@ export function LiveryLibrary() {
       const list = accRes.accounts || []
       setAccounts(list)
       const chosen = accRes.active || list[0]?.key || ''
+      if (!chosen) writeLiverySnapshot(null)
       setAccount((prev) => (prev && list.some((a) => a.key === prev) ? prev : chosen))
     } catch (err: any) {
       if (err?.status === 404) {
@@ -596,8 +770,26 @@ export function LiveryLibrary() {
         }
         const nextFolders = folRes.folders || []
         const nextItems = livRes.items || []
-        listCacheRef.current.set(reqKey, { items: nextItems, folders: nextFolders })
+        const nextCustomOrders = normalizeCustomOrdersMap(livRes.custom_orders)
+        listCacheRef.current.set(reqKey, {
+          items: nextItems,
+          folders: nextFolders,
+          customOrders: nextCustomOrders,
+        })
+        if (reqScope === 'own_original') {
+          writeLiverySnapshot({
+            account: reqAccount,
+            accounts: accountsRef.current,
+            scope: 'own_original',
+            items: nextItems,
+            folders: nextFolders,
+            customOrders: nextCustomOrders,
+          })
+        }
         setItems(nextItems)
+        committedCustomOrdersRef.current = nextCustomOrders
+        latestCustomOrdersRef.current = nextCustomOrders
+        setCustomOrders(nextCustomOrders)
         setPreviewItem((prev) => {
           if (!prev) return null
           const prevKey = liveryItemKey(reqAccount, prev)
@@ -681,13 +873,20 @@ export function LiveryLibrary() {
     const epochAtStart = accountEpochRef.current
     const cached = listCacheRef.current.get(cacheKey)
     if (cached) {
+      const normalizedOrders = normalizeCustomOrdersMap(cached.customOrders)
       setItems(cached.items)
       setFolders(cached.folders)
+      committedCustomOrdersRef.current = normalizedOrders
+      latestCustomOrdersRef.current = normalizedOrders
+      setCustomOrders(normalizedOrders)
       setLoading(false)
       void loadLiveries(true, { forceNew: true, expectedAccountEpoch: epochAtStart })
     } else {
       setItems([])
       setFolders([])
+      committedCustomOrdersRef.current = {}
+      latestCustomOrdersRef.current = {}
+      setCustomOrders({})
       void loadLiveries(false, { forceNew: true, expectedAccountEpoch: epochAtStart })
     }
     return () => {
@@ -810,8 +1009,12 @@ export function LiveryLibrary() {
     return childFoldersByParent.get(folderId) || []
   }, [vaultHealth.vault_available, folderId, rootFolders, childFoldersByParent])
 
-  const filteredItems = useMemo(() => {
-    const q = deferredQuery.trim().toLowerCase()
+  const customOrderScopeKey = useMemo(
+    () => (folderId ? `folder:${folderId}` : `scope:${scope}`),
+    [folderId, scope],
+  )
+
+  const scopeOrderedItems = useMemo(() => {
     const matchFolderIds = folderId
       ? new Set([folderId, ...(childFoldersByParent.get(folderId) || []).map((c) => c.id)])
       : null
@@ -821,18 +1024,24 @@ export function LiveryLibrary() {
       // P2-04: 「游戏内全部」仅展示真正在游戏存档内的涂装，绝不混入仅本地保险库旧备份
       if (scope === 'in_game' && (!it.in_game || it.archived)) return false
       if (matchFolderIds && !(it.folder_ids || []).some((fid) => matchFolderIds.has(fid))) return false
-      if (onlyApplied && it.applied_on_car !== true) return false
-      if (onlyFav && !it.favorite) return false
-      if (triageFilter !== 'none' && (it.triage || 'none') !== triageFilter) return false
-      if (onlyCurrentCar && udpCarOrdinal && it.car_id !== udpCarOrdinal) return false
-      if (q) {
-        const hay = `${it.name} ${it.car_name || ''} ${it.car_make || ''} ${it.creator || ''} ${it.car_id}`.toLowerCase()
-        if (!hay.includes(q)) return false
-      }
       return true
     })
     const numTime = (v?: number | string) => (typeof v === 'number' ? v : Number(v) || 0)
+    const customList = normalizeCustomOrderList(customOrders[customOrderScopeKey])
+    const customRank = new Map<string, number>()
+    customList.forEach((k, idx) => customRank.set(k, idx))
     list.sort((a, b) => {
+      const pinDiff = (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0)
+      if (pinDiff !== 0) return pinDiff
+      if (sortBy === 'custom') {
+        const ka = customOrderKeyOf(a)
+        const kb = customOrderKeyOf(b)
+        const ra = customRank.has(ka) ? customRank.get(ka)! : 999999
+        const rb = customRank.has(kb) ? customRank.get(kb)! : 999999
+        if (ra !== rb) return ra - rb
+        const d = numTime(b.updated_at) - numTime(a.updated_at)
+        return d !== 0 ? d : b.slot.localeCompare(a.slot)
+      }
       if (sortBy === 'in_game') {
         const d = (a.in_game_index ?? 999999) - (b.in_game_index ?? 999999)
         return d !== 0 ? d : numTime(b.updated_at) - numTime(a.updated_at)
@@ -854,7 +1063,46 @@ export function LiveryLibrary() {
       return d !== 0 ? d : b.slot.localeCompare(a.slot)
     })
     return list
-  }, [items, scope, sortBy, folderId, childFoldersByParent, onlyApplied, onlyFav, triageFilter, onlyCurrentCar, udpCarOrdinal, deferredQuery])
+  }, [
+    items,
+    scope,
+    sortBy,
+    folderId,
+    childFoldersByParent,
+    customOrders,
+    customOrderScopeKey,
+    customOrderKeyOf,
+  ])
+
+  const filteredItems = useMemo(() => {
+    const q = deferredQuery.trim().toLowerCase()
+    return scopeOrderedItems.filter((it) => {
+      if (onlyApplied && it.applied_on_car !== true) return false
+      if (
+        onlySafeArchive &&
+        !(it.own_original && it.in_game && !it.archived && it.applied_on_car === false && !it.is_shared && !it.favorite)
+      ) {
+        return false
+      }
+      if (onlyFav && !it.favorite) return false
+      if (triageFilter !== 'none' && (it.triage || 'none') !== triageFilter) return false
+      if (onlyCurrentCar && udpCarOrdinal && it.car_id !== udpCarOrdinal) return false
+      if (q) {
+        const hay = `${it.name} ${it.car_name || ''} ${it.car_make || ''} ${it.creator || ''} ${it.car_id}`.toLowerCase()
+        if (!hay.includes(q)) return false
+      }
+      return true
+    })
+  }, [
+    scopeOrderedItems,
+    onlyApplied,
+    onlySafeArchive,
+    onlyFav,
+    triageFilter,
+    onlyCurrentCar,
+    udpCarOrdinal,
+    deferredQuery,
+  ])
 
   // Group duplicate / multi-revision liveries using pHash + same-car/layer-count clustering
   const duplicateGroups = useMemo(() => {
@@ -903,7 +1151,7 @@ export function LiveryLibrary() {
   useEffect(() => {
     setSelectedKeys([])
     lastAnchorKeyRef.current = ''
-  }, [scope, folderId, onlyApplied, onlyFav, triageFilter, onlyCurrentCar, dupMode, deferredQuery])
+  }, [scope, folderId, onlyApplied, onlySafeArchive, onlyFav, triageFilter, onlyCurrentCar, dupMode, deferredQuery])
 
   // Spacebar Lightbox + ArrowLeft / ArrowRight navigation + Escape to close menu / clear selection
   useEffect(() => {
@@ -1093,9 +1341,12 @@ export function LiveryLibrary() {
     }
   }
 
-  const handleToggleMeta = async (item: LiveryLibraryItem, patch: { favorite?: boolean; triage?: LiveryTriage }) => {
+  const handleToggleMeta = async (
+    item: LiveryLibraryItem,
+    patch: { favorite?: boolean; triage?: LiveryTriage; pinned?: boolean },
+  ) => {
     if (!vaultHealth.vault_available) {
-      notify('本地备份库暂不可用（只读浏览模式），暂无法修改收藏或待清理标记')
+      notify('本地备份库暂不可用（只读浏览模式），暂无法修改置顶、收藏或待清理标记')
       return
     }
     const reqAccount = account
@@ -1113,6 +1364,139 @@ export function LiveryLibrary() {
       invalidateAccountCaches(reqAccount)
       if (isSameContext(reqAccount, reqEpoch)) {
         void loadLiveriesRef.current?.(true, { forceNew: true, expectedAccountEpoch: reqEpoch })
+      }
+    }
+  }
+
+  const handleReorderCards = async (sourceKey: string, targetKey: string) => {
+    if (!vaultHealth.vault_available || !account || sourceKey === targetKey) return
+    const reqAccount = account
+    const reqEpoch = accountEpochRef.current
+    const reqScopeKey = customOrderScopeKey
+    const srcItem = filteredItems.find((it) => customOrderKeyOf(it) === sourceKey)
+    const dstItem = filteredItems.find((it) => customOrderKeyOf(it) === targetKey)
+    if (!srcItem || !dstItem || Boolean(srcItem.pinned) !== Boolean(dstItem.pinned)) return
+
+    const visibleKeys = filteredItems.map((it) => customOrderKeyOf(it))
+    const fromIdx = visibleKeys.indexOf(sourceKey)
+    const toIdx = visibleKeys.indexOf(targetKey)
+    if (fromIdx < 0 || toIdx < 0) return
+    const reorderedVisibleKeys = [...visibleKeys]
+    const [moved] = reorderedVisibleKeys.splice(fromIdx, 1)
+    reorderedVisibleKeys.splice(toIdx, 0, moved)
+
+    // Build full-scope ordered key list and splice ONLY visible indices in-place so hidden items keep exact slots
+    const fullKeys = scopeOrderedItems.map((it) => customOrderKeyOf(it))
+    const visibleSet = new Set(visibleKeys)
+    const visibleIndices: number[] = []
+    fullKeys.forEach((k, idx) => {
+      if (visibleSet.has(k)) visibleIndices.push(idx)
+    })
+    const nextFull = [...fullKeys]
+    if (visibleIndices.length === reorderedVisibleKeys.length) {
+      visibleIndices.forEach((slotIdx, i) => {
+        nextFull[slotIdx] = reorderedVisibleKeys[i]
+      })
+    } else {
+      nextFull.splice(0, nextFull.length, ...reorderedVisibleKeys, ...fullKeys.filter((k) => !visibleSet.has(k)))
+    }
+    const prevCustomOrders = latestCustomOrdersRef.current
+    const priorAll = normalizeCustomOrderList(prevCustomOrders[reqScopeKey])
+    const fullKeySet = new Set(nextFull)
+    const extraTail = priorAll.filter((k) => !fullKeySet.has(k))
+    const nextOrder = [...nextFull, ...extraTail]
+    const nextMap = { ...prevCustomOrders, [reqScopeKey]: nextOrder }
+
+    loadSeqRef.current += 1
+    inFlightKeyRef.current = null
+    pendingRefreshRef.current = false
+    latestCustomOrdersRef.current = nextMap
+    setCustomOrders(nextMap)
+    syncCachedCustomOrders(reqAccount, nextMap)
+
+    const mutationKey = `${reqAccount}|${reqScopeKey}`
+    const seq = (customOrderSeqRef.current.get(mutationKey) || 0) + 1
+    customOrderSeqRef.current.set(mutationKey, seq)
+    const prevChain = customOrderChainRef.current.get(mutationKey) || Promise.resolve()
+    const run = prevChain
+      .catch(() => {})
+      .then(async () => {
+        if (customOrderSeqRef.current.get(mutationKey) !== seq) return
+        await saveLiveryCustomOrder(reqAccount, reqScopeKey, nextOrder)
+        if (isSameContext(reqAccount, reqEpoch)) {
+          committedCustomOrdersRef.current = { ...committedCustomOrdersRef.current, [reqScopeKey]: nextOrder }
+        }
+      })
+    customOrderChainRef.current.set(mutationKey, run)
+    try {
+      await run
+    } catch (err) {
+      if (customOrderSeqRef.current.get(mutationKey) !== seq) return
+      invalidateAccountCaches(reqAccount)
+      if (isSameContext(reqAccount, reqEpoch)) {
+        const committed = committedCustomOrdersRef.current
+        const rollbackMap = { ...latestCustomOrdersRef.current }
+        if (Object.prototype.hasOwnProperty.call(committed, reqScopeKey)) {
+          rollbackMap[reqScopeKey] = committed[reqScopeKey]
+        } else {
+          delete rollbackMap[reqScopeKey]
+        }
+        latestCustomOrdersRef.current = rollbackMap
+        setCustomOrders(rollbackMap)
+        notify(err instanceof Error ? err.message : '保存自定义排序失败')
+      }
+    }
+  }
+
+  const handleResetCustomOrder = async () => {
+    if (!vaultHealth.vault_available || !account) return
+    const reqAccount = account
+    const reqEpoch = accountEpochRef.current
+    const reqScopeKey = customOrderScopeKey
+    const prevCustomOrders = latestCustomOrdersRef.current
+    const nextMap = { ...prevCustomOrders, [reqScopeKey]: [] }
+
+    loadSeqRef.current += 1
+    inFlightKeyRef.current = null
+    pendingRefreshRef.current = false
+    latestCustomOrdersRef.current = nextMap
+    setCustomOrders(nextMap)
+    syncCachedCustomOrders(reqAccount, nextMap)
+
+    const mutationKey = `${reqAccount}|${reqScopeKey}`
+    const seq = (customOrderSeqRef.current.get(mutationKey) || 0) + 1
+    customOrderSeqRef.current.set(mutationKey, seq)
+    const prevChain = customOrderChainRef.current.get(mutationKey) || Promise.resolve()
+    const run = prevChain
+      .catch(() => {})
+      .then(async () => {
+        if (customOrderSeqRef.current.get(mutationKey) !== seq) return
+        await saveLiveryCustomOrder(reqAccount, reqScopeKey, [])
+        if (isSameContext(reqAccount, reqEpoch)) {
+          committedCustomOrdersRef.current = { ...committedCustomOrdersRef.current, [reqScopeKey]: [] }
+        }
+      })
+    customOrderChainRef.current.set(mutationKey, run)
+    try {
+      await run
+      if (customOrderSeqRef.current.get(mutationKey) !== seq) return
+      if (isSameContext(reqAccount, reqEpoch)) {
+        notify('已重置当前视图的自定义顺序')
+      }
+    } catch (err) {
+      if (customOrderSeqRef.current.get(mutationKey) !== seq) return
+      invalidateAccountCaches(reqAccount)
+      if (isSameContext(reqAccount, reqEpoch)) {
+        const committed = committedCustomOrdersRef.current
+        const rollbackMap = { ...latestCustomOrdersRef.current }
+        if (Object.prototype.hasOwnProperty.call(committed, reqScopeKey)) {
+          rollbackMap[reqScopeKey] = committed[reqScopeKey]
+        } else {
+          delete rollbackMap[reqScopeKey]
+        }
+        latestCustomOrdersRef.current = rollbackMap
+        setCustomOrders(rollbackMap)
+        notify(err instanceof Error ? err.message : '重置自定义顺序失败')
       }
     }
   }
@@ -1167,6 +1551,10 @@ export function LiveryLibrary() {
   }
 
   const handleRestore = async (item: LiveryLibraryItem) => {
+    if (isSlotOccupied(item)) {
+      notify(SLOT_OCCUPIED_RESTORE_TIP)
+      return
+    }
     if (!canWriteGameSave) {
       notify(writeBlockedReason)
       return
@@ -1175,13 +1563,13 @@ export function LiveryLibrary() {
     const reqEpoch = accountEpochRef.current
     beginBusy()
     try {
-      await restoreLiverySlot(reqAccount, refOf(item))
+      await restoreLiverySlot(reqAccount, refOf(item), true)
       notifyExternalLibraryRefresh()
       if (!isSameContext(reqAccount, reqEpoch)) {
         invalidateAccountCaches(reqAccount)
         return
       }
-      notify(`已将「${item.name}」恢复回游戏涂装库`)
+      notify(`已将「${item.name}」恢复回游戏涂装库（已刷新至最新时间置顶）`)
       invalidateAccountCaches(reqAccount)
       await loadLiveriesRef.current?.(true, { forceNew: true, expectedAccountEpoch: reqEpoch })
     } catch (err) {
@@ -1513,17 +1901,60 @@ export function LiveryLibrary() {
 
   const renderCard = (item: LiveryLibraryItem) => {
     const key = itemKeyOf(item)
+    const orderKey = customOrderKeyOf(item)
     const isSel = selectedKeys.includes(key)
     const posText = formatGameSlotPos(item.in_game_index)
+    const canReorder = sortBy === 'custom' && !dupMode && vaultHealth.vault_available
     return (
       <article
         key={key}
-        className={`fl-liv-card${isSel ? ' selected' : ''}`}
-        draggable={vaultHealth.vault_available && folders.length > 0}
+        className={`fl-liv-card${isSel ? ' selected' : ''}${item.pinned ? ' is-pinned' : ''}${dragReorderKey === orderKey ? ' is-dragging' : ''}${dragOverKey === orderKey ? ' is-drag-over' : ''}`}
+        draggable={vaultHealth.vault_available && (folders.length > 0 || canReorder)}
         onDragStart={(e) => {
           const dragKeys = isSel && selectedItems.length > 1 ? selectedItems.map((it) => itemKeyOf(it)) : [key]
-          e.dataTransfer.effectAllowed = 'copy'
+          e.dataTransfer.effectAllowed = canReorder ? 'copyMove' : 'copy'
           e.dataTransfer.setData(LIVERY_DRAG_MIME, JSON.stringify(dragKeys))
+          if (canReorder) {
+            e.dataTransfer.setData(LIVERY_REORDER_MIME, orderKey)
+            dragReorderPinnedRef.current = Boolean(item.pinned)
+            setDragReorderKey(orderKey)
+          }
+        }}
+        onDragOver={(e) => {
+          if (!canReorder || !dragReorderKey || dragReorderKey === orderKey) return
+          if (!e.dataTransfer.types.includes(LIVERY_REORDER_MIME)) return
+          if (dragReorderPinnedRef.current !== null && dragReorderPinnedRef.current !== Boolean(item.pinned)) return
+          e.preventDefault()
+          e.dataTransfer.dropEffect = 'move'
+          if (dragOverKey !== orderKey) setDragOverKey(orderKey)
+        }}
+        onDragLeave={(e) => {
+          if (dragOverKey === orderKey && !e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setDragOverKey(null)
+          }
+        }}
+        onDrop={(e) => {
+          if (!canReorder) return
+          const srcKey = e.dataTransfer.getData(LIVERY_REORDER_MIME) || dragReorderKey
+          const srcPinned = dragReorderPinnedRef.current
+          dragReorderPinnedRef.current = null
+          setDragOverKey(null)
+          setDragReorderKey(null)
+          if (srcKey && srcKey !== orderKey) {
+            const srcItem = filteredItems.find((it) => customOrderKeyOf(it) === srcKey)
+            const sameGroup = srcItem
+              ? Boolean(srcItem.pinned) === Boolean(item.pinned)
+              : srcPinned === null || srcPinned === Boolean(item.pinned)
+            if (!sameGroup) return
+            e.preventDefault()
+            e.stopPropagation()
+            void handleReorderCards(srcKey, orderKey)
+          }
+        }}
+        onDragEnd={() => {
+          dragReorderPinnedRef.current = null
+          setDragReorderKey(null)
+          setDragOverKey(null)
         }}
         onClick={(e) => handleCardSelect(item, e)}
         onContextMenu={(e) => {
@@ -1540,6 +1971,11 @@ export function LiveryLibrary() {
         <div className="fl-liv-thumb-box">
           <LiveryThumb url={item.thumb_url} alt={item.name} />
           <div className="fl-liv-badges-tl">
+            {item.pinned && (
+              <span className="fl-liv-badge is-pinned" data-tooltip="已置顶显示在涂装库最前">
+                置顶
+              </span>
+            )}
             {item.archived && !item.in_game && (
               <span className="fl-liv-badge is-archived" data-tooltip="仅存于本地备份库的备份版本">
                 本地备份
@@ -1548,6 +1984,11 @@ export function LiveryLibrary() {
             {item.applied_on_car === true && (
               <span className="fl-liv-badge is-applied" data-tooltip="当前正喷涂在车库实车上">
                 已上车
+              </span>
+            )}
+            {item.is_shared && (
+              <span className="fl-liv-badge is-shared" data-tooltip="已上传至游戏社区（清理槽位时请注意保留）">
+                已上传
               </span>
             )}
             {item.is_auction && <span className="fl-liv-badge">拍卖</span>}
@@ -1580,6 +2021,23 @@ export function LiveryLibrary() {
             onDoubleClick={(e) => e.stopPropagation()}
           >
             <div style={{ display: 'flex', gap: 2 }}>
+              <button
+                type="button"
+                className={`fl-liv-icon-btn${item.pinned ? ' is-pin' : ''}`}
+                aria-label={item.pinned ? '取消置顶' : '置顶'}
+                data-tooltip={item.pinned ? '取消置顶' : '置顶到最前'}
+                onClick={() => void handleToggleMeta(item, { pinned: !item.pinned })}
+              >
+                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path
+                    d="M5.5 2.5h5l-.6 3.6 2.1 2.2v1.2H8.7V14l-.7.8-.7-.8V9.5H4V8.3l2.1-2.2-.6-3.6Z"
+                    fill={item.pinned ? 'currentColor' : 'none'}
+                    stroke="currentColor"
+                    strokeWidth="1.35"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              </button>
               <button
                 type="button"
                 className={`fl-liv-icon-btn${item.favorite ? ' is-fav' : ''}`}
@@ -1962,6 +2420,7 @@ export function LiveryLibrary() {
           >
             <Choice value="updated">排序：更新时间</Choice>
             <Choice value="in_game">排序：游戏内排位</Choice>
+            <Choice value="custom">排序：自定义</Choice>
             <Choice value="layers">排序：层数</Choice>
             <Choice value="car">排序：车型</Choice>
             <Choice value="name">排序：名称</Choice>
@@ -1970,15 +2429,38 @@ export function LiveryLibrary() {
           <button
             type="button"
             className={`fl-liv-chip is-amber${onlyApplied ? ' active' : ''}`}
-            onClick={() => setOnlyApplied((v) => !v)}
+            onClick={() => {
+              const next = !onlyApplied
+              setOnlyApplied(next)
+              if (next) setOnlySafeArchive(false)
+            }}
             data-tooltip="仅查看当前正喷在实车上的涂装"
           >
             已上车
           </button>
           <button
             type="button"
+            className={`fl-liv-chip is-emerald${onlySafeArchive ? ' active' : ''}`}
+            onClick={() => {
+              const next = !onlySafeArchive
+              setOnlySafeArchive(next)
+              if (next) {
+                setOnlyApplied(false)
+                setOnlyFav(false)
+              }
+            }}
+            data-tooltip="一键筛出未上车、未上传社区且未收藏的闲置原创涂装，可放心批量备份并移出游戏腾出槽位"
+          >
+            可收纳
+          </button>
+          <button
+            type="button"
             className={`fl-liv-chip${onlyFav ? ' active' : ''}`}
-            onClick={() => setOnlyFav((v) => !v)}
+            onClick={() => {
+              const next = !onlyFav
+              setOnlyFav(next)
+              if (next) setOnlySafeArchive(false)
+            }}
           >
             ★ 收藏
           </button>
@@ -2221,7 +2703,7 @@ export function LiveryLibrary() {
                     <strong>
                       第 {idx + 1} 组 · {group[0].car_name || `车型 #${group[0].car_id}`}（{group.length} 套相似/多版本）
                     </strong>
-                    <span>可勾选保留最新一版，把多余旧版移入本地备份库腾出游戏槽位</span>
+                    <span>优先保留「已上车 / 已上传」版本，其余多余副本建议先移入本地备份库腾出游戏槽位</span>
                   </div>
                   <div
                     className="fl-liv-grid"
@@ -2240,14 +2722,33 @@ export function LiveryLibrary() {
               <span>试试清空关键字或切换左侧视图。</span>
             </div>
           ) : (
-            <div
-              className="fl-liv-grid"
-              onClick={(e) => {
-                if (e.target === e.currentTarget && selectedKeys.length > 0) setSelectedKeys([])
-              }}
-            >
-              {filteredItems.map(renderCard)}
-            </div>
+            <>
+              {sortBy === 'custom' && vaultHealth.vault_available && filteredItems.length > 1 && (
+                <div className="fl-liv-reorder-hint">
+                  <span>
+                    自定义排序已启用：直接按住并拖动卡片即可自由调整顺序，顺序将自动保存至当前
+                    {activeFolder ? `文件夹「${activeFolder.name}」` : '视图'}。
+                  </span>
+                  {Boolean((customOrders[customOrderScopeKey] || []).length) && (
+                    <button
+                      type="button"
+                      className="btn-secondary btn-compact"
+                      onClick={() => void handleResetCustomOrder()}
+                    >
+                      重置顺序
+                    </button>
+                  )}
+                </div>
+              )}
+              <div
+                className="fl-liv-grid"
+                onClick={(e) => {
+                  if (e.target === e.currentTarget && selectedKeys.length > 0) setSelectedKeys([])
+                }}
+              >
+                {filteredItems.map(renderCard)}
+              </div>
+            </>
           )}
         </div>
 
@@ -2315,17 +2816,20 @@ export function LiveryLibrary() {
                 </button>
               </>
             )}
-            {selectedItems.length === 1 && selectedItems[0].archived && !selectedItems[0].in_game && (
-              <button
-                type="button"
-                className="btn-primary"
-                disabled={busy || !canWriteGameSave}
-                data-tooltip={!canWriteGameSave ? writeBlockedReason : undefined}
-                onClick={() => void handleRestore(selectedItems[0])}
-              >
-                恢复到游戏
-              </button>
-            )}
+            {selectedItems.length === 1 && selectedItems[0].archived && !selectedItems[0].in_game && (() => {
+              const occupied = isSlotOccupied(selectedItems[0])
+              return (
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={busy || !canWriteGameSave || occupied}
+                  data-tooltip={occupied ? SLOT_OCCUPIED_RESTORE_TIP : !canWriteGameSave ? writeBlockedReason : undefined}
+                  onClick={() => void handleRestore(selectedItems[0])}
+                >
+                  恢复到游戏
+                </button>
+              )
+            })()}
             {selectedItems.some((i) => i.in_game && !i.archived) && (
               <button
                 type="button"
@@ -2407,6 +2911,8 @@ export function LiveryLibrary() {
                   <div style={{ fontSize: 12, color: 'var(--text-2)', marginTop: 2 }}>
                     {previewItem.car_name || `车型 #${previewItem.car_id}`} · {previewItem.total_layers} 层 ·{' '}
                     {previewItem.own_original ? '本账号原创（可编辑）' : `只读（作者：${previewItem.creator || '未知'}）`}
+                    {previewItem.applied_on_car === true ? ' · 已上车' : ''}
+                    {previewItem.is_shared ? ' · 已上传社区' : ''}
                   </div>
                 </div>
                 <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
@@ -2565,13 +3071,24 @@ export function LiveryLibrary() {
                   </div>
                 </div>
               )}
+              {deleteConfirm.items.some((i) => i.is_shared === true) && (
+                <div className="fl-persistent-receipt is-warn">
+                  <span className="fl-receipt-dot">!</span>
+                  <div className="fl-receipt-body">
+                    <strong>注意：选中项中包含已上传至游戏社区的涂装！</strong>
+                    <span>清理本地槽位后游戏「我的设计」将失去对应分享管理入口，建议优先保留或先备份进本地库。</span>
+                  </div>
+                </div>
+              )}
               {!canWriteGameSave && (
                 <div style={{ fontSize: 12, color: 'var(--warn, #f59e0b)' }}>{writeBlockedReason}</div>
               )}
               <ul className="fl-hard-alert-list">
                 {deleteConfirm.items.map((it) => (
                   <li key={liveryItemKey(deleteConfirm.account, it)}>
-                    {it.name}（{it.car_name || `#${it.car_id}`}）{it.applied_on_car === true ? ' — 【当前正喷在车上】' : ''}
+                    {it.name}（{it.car_name || `#${it.car_id}`}）
+                    {it.applied_on_car === true ? ' — 【当前正喷在车上】' : ''}
+                    {it.is_shared === true ? ' — 【已上传社区】' : ''}
                   </li>
                 ))}
               </ul>
@@ -2767,6 +3284,16 @@ export function LiveryLibrary() {
                     role="menuitem"
                     onClick={() => {
                       close()
+                      void handleToggleMeta(it, { pinned: !it.pinned })
+                    }}
+                  >
+                    <span>{it.pinned ? '取消置顶' : '置顶到最前'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      close()
                       void handleToggleMeta(it, { favorite: !it.favorite })
                     }}
                   >
@@ -2901,21 +3428,24 @@ export function LiveryLibrary() {
                       </button>
                     </>
                   )}
-                  {it.archived && !it.in_game && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      disabled={busy || !canWriteGameSave}
-                      data-tooltip={!canWriteGameSave ? writeBlockedReason : undefined}
-                      onClick={() => {
-                        if (busy || !canWriteGameSave) return
-                        close()
-                        void handleRestore(it)
-                      }}
-                    >
-                      <span>恢复到游戏</span>
-                    </button>
-                  )}
+                  {it.archived && !it.in_game && (() => {
+                    const occupied = isSlotOccupied(it)
+                    return (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={busy || !canWriteGameSave || occupied}
+                        data-tooltip={occupied ? SLOT_OCCUPIED_RESTORE_TIP : !canWriteGameSave ? writeBlockedReason : undefined}
+                        onClick={() => {
+                          if (busy || !canWriteGameSave || occupied) return
+                          close()
+                          void handleRestore(it)
+                        }}
+                      >
+                        <span>恢复到游戏</span>
+                      </button>
+                    )
+                  })()}
                   {it.in_game && !it.archived && (
                     <>
                       <div className="fl-ed3d-ctx-sep" />

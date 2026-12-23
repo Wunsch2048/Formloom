@@ -119,12 +119,27 @@ pre,
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
-  min-height: 44px;
-  padding: 0 14px;
+  justify-content: space-between;
+  gap: 8px 12px;
+  min-height: 46px;
+  padding: 8px 14px;
   border-radius: 10px;
   border: 1px solid var(--border);
   background: var(--surface-subtle);
+}
+.fl-about-banner-lead {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.fl-about-banner-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 .fl-about-banner-pills {
   margin-left: auto;

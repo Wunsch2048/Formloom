@@ -792,6 +792,7 @@ export function TooltipLayer() {
     const s = stateRef.current
     let showTimer = 0
     let leaveTimer = 0
+    let suppressFocusUntil = 0
 
     const clearHard = () => {
       window.clearTimeout(showTimer)
@@ -808,6 +809,11 @@ export function TooltipLayer() {
       s.lean = { val: 0, vel: 0, target: 0 }
       s.pres = 0
       setTip(undefined)
+    }
+
+    const clearOnAction = () => {
+      suppressFocusUntil = performance.now() + 340
+      clearHard()
     }
 
     const beginClose = () => {
@@ -842,11 +848,13 @@ export function TooltipLayer() {
     const enter = (event: Event) => {
       const item = (event.target as Element | null)?.closest<HTMLElement>('[data-tooltip]')
       if (!item?.dataset.tooltip || item === s.target) return
+      const isFocus = event.type === 'focusin'
+      if (isFocus && (performance.now() < suppressFocusUntil || !item.matches(':focus-visible'))) {
+        return
+      }
       window.clearTimeout(showTimer)
       window.clearTimeout(leaveTimer)
       window.clearTimeout(s.closeTimer)
-
-      const isFocus = event.type === 'focusin'
       const wasOpen = s.open && !s.closing
       const isWarm = wasOpen || s.closing || performance.now() < s.warmUntil
       s.target = item
@@ -921,30 +929,39 @@ export function TooltipLayer() {
     }
 
     const key = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') clearHard()
+      if (event.key === 'Escape') clearOnAction()
+      else if (event.key === 'Tab') suppressFocusUntil = 0
     }
     document.addEventListener('pointerover', enter)
     document.addEventListener('pointerout', leave)
-    document.addEventListener('pointerdown', clearHard, true)
+    document.addEventListener('pointerdown', clearOnAction, true)
     document.addEventListener('focusin', enter)
     document.addEventListener('focusout', leave)
-    document.addEventListener('keydown', key)
-    document.addEventListener('dragstart', clearHard, true)
-    document.addEventListener('contextmenu', clearHard, true)
+    window.addEventListener('keydown', key, true)
+    document.addEventListener('dragstart', clearOnAction, true)
+    document.addEventListener('contextmenu', clearOnAction, true)
     window.addEventListener('scroll', clearHard, true)
     window.addEventListener('resize', clearHard)
+    window.addEventListener('blur', clearOnAction)
+    window.addEventListener('focus', clearOnAction)
+    document.addEventListener('visibilitychange', clearOnAction)
+    window.addEventListener('formloom:clear-tooltip', clearOnAction)
     return () => {
       clearHard()
       document.removeEventListener('pointerover', enter)
       document.removeEventListener('pointerout', leave)
-      document.removeEventListener('pointerdown', clearHard, true)
+      document.removeEventListener('pointerdown', clearOnAction, true)
       document.removeEventListener('focusin', enter)
       document.removeEventListener('focusout', leave)
-      document.removeEventListener('keydown', key)
-      document.removeEventListener('dragstart', clearHard, true)
-      document.removeEventListener('contextmenu', clearHard, true)
+      window.removeEventListener('keydown', key, true)
+      document.removeEventListener('dragstart', clearOnAction, true)
+      document.removeEventListener('contextmenu', clearOnAction, true)
       window.removeEventListener('scroll', clearHard, true)
       window.removeEventListener('resize', clearHard)
+      window.removeEventListener('blur', clearOnAction)
+      window.removeEventListener('focus', clearOnAction)
+      document.removeEventListener('visibilitychange', clearOnAction)
+      window.removeEventListener('formloom:clear-tooltip', clearOnAction)
     }
   }, [])
 
@@ -1017,11 +1034,27 @@ export function TooltipLayer() {
     described.setAttribute('aria-describedby', [before, tipId].filter(Boolean).join(' '))
     const watch = new MutationObserver(() => {
       const nextText = tip.element.dataset.tooltip
+      if (!nextText) {
+        s.target = null
+        s.open = false
+        s.closing = false
+        s.prevAxis = null
+        s.lean = { val: 0, vel: 0, target: 0 }
+        s.pres = 0
+        if (s.raf) {
+          cancelAnimationFrame(s.raf)
+          s.raf = 0
+        }
+        if (s.closeTimer) {
+          window.clearTimeout(s.closeTimer)
+          s.closeTimer = 0
+        }
+        setTip(undefined)
+        return
+      }
       setTip((current) =>
         current && current.element === tip.element && nextText !== current.text
-          ? nextText
-            ? { ...current, text: nextText, swapKey: current.swapKey + 1, swapDir: 0 }
-            : undefined
+          ? { ...current, text: nextText, swapKey: current.swapKey + 1, swapDir: 0 }
           : current,
       )
     })

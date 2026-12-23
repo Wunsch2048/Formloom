@@ -28,6 +28,7 @@ export type MaterialRole =
   | 'glass'
   | 'trim_rubber'
   | 'chrome_metal'
+  | 'badge_textured'
   | 'carbon_fiber'
   | 'light_lens'
   | 'wheel_rim'
@@ -55,6 +56,10 @@ export interface SharedDecalUniforms {
   uGlassDecalMap: { value: T.Texture | null }
   uHasPaintDecal: { value: number }
   uHasGlassDecal: { value: number }
+  uDetailDecalMap: { value: T.Texture | null }
+  uDetailMaskMap: { value: T.Texture | null }
+  uDetailPlane: { value: number }
+  uDetailUvBounds: { value: T.Vector4 }
   uVinylRoughness: { value: number }
   uVinylMetalness: { value: number }
   uVinylClearcoat: { value: number }
@@ -88,6 +93,9 @@ export interface ShowroomMaterialEntry {
   stockMetalness: number
   stockRoughness: number
   stockClearcoat: number
+  stockClearcoatRoughness: number
+  stockEnvIntensity: number
+  stockSpecularIntensity: number
 }
 
 export function createSharedDecalUniforms(): SharedDecalUniforms {
@@ -96,6 +104,10 @@ export function createSharedDecalUniforms(): SharedDecalUniforms {
     uGlassDecalMap: { value: null },
     uHasPaintDecal: { value: 0 },
     uHasGlassDecal: { value: 0 },
+    uDetailDecalMap: { value: null },
+    uDetailMaskMap: { value: null },
+    uDetailPlane: { value: 0 },
+    uDetailUvBounds: { value: new T.Vector4(0, 0, 1, 1) },
     uVinylRoughness: { value: vinylGlossToRoughness(0) },
     uVinylMetalness: { value: 0 },
     uVinylClearcoat: { value: vinylGlossToClearcoat(0) },
@@ -154,6 +166,10 @@ uniform sampler2D uPaintDecalMap;
 uniform sampler2D uGlassDecalMap;
 uniform float uHasPaintDecal;
 uniform float uHasGlassDecal;
+uniform sampler2D uDetailDecalMap;
+uniform sampler2D uDetailMaskMap;
+uniform float uDetailPlane;
+uniform vec4 uDetailUvBounds;
 uniform float uVinylRoughness;
 uniform float uVinylMetalness;
 uniform float uVinylClearcoat;
@@ -310,13 +326,27 @@ float flVinylAlpha = 0.0;
   #endif
 
   // 8. Dual-plane decal sampling (plane 1 = body paint, plane 2 = window glass)
+  //    + optional active-section 4K-wide super-sharp detail channel (equivalent to 8K-12K full atlas!)
   bool validUv = all(greaterThanEqual(vFlDecalUv.xy, vec2(0.0))) && all(lessThanEqual(vFlDecalUv.xy, vec2(1.0)));
   if (validUv) {
     vec4 vinyl = vec4(0.0);
-    if (vFlDecalUv.z > 0.5 && vFlDecalUv.z < 1.5 && uHasPaintDecal > 0.5) {
-      vinyl = texture2D(uPaintDecalMap, vFlDecalUv.xy);
-    } else if (vFlDecalUv.z > 1.5 && uHasGlassDecal > 0.5) {
-      vinyl = texture2D(uGlassDecalMap, vFlDecalUv.xy);
+    bool usedDetail = false;
+    if (uDetailPlane > 0.5 && abs(vFlDecalUv.z - uDetailPlane) < 0.4) {
+      vec2 duv = (vFlDecalUv.xy - uDetailUvBounds.xy) * uDetailUvBounds.zw;
+      if (duv.x >= 0.0 && duv.x <= 1.0 && duv.y >= 0.0 && duv.y <= 1.0) {
+        float dm = texture2D(uDetailMaskMap, vFlDecalUv.xy).r;
+        if (dm > 0.5) {
+          vinyl = texture2D(uDetailDecalMap, duv);
+          usedDetail = true;
+        }
+      }
+    }
+    if (!usedDetail) {
+      if (vFlDecalUv.z > 0.5 && vFlDecalUv.z < 1.5 && uHasPaintDecal > 0.5) {
+        vinyl = texture2D(uPaintDecalMap, vFlDecalUv.xy);
+      } else if (vFlDecalUv.z > 1.5 && uHasGlassDecal > 0.5) {
+        vinyl = texture2D(uGlassDecalMap, vFlDecalUv.xy);
+      }
     }
 
     flVinylAlpha = clamp(vinyl.a, 0.0, 1.0);
@@ -378,6 +408,7 @@ const ROLE_DEFAULTS: Record<
   glass: { color: '#0E131A', metalness: 0.04, roughness: 0.04, clearcoat: 1.0, opacity: 0.50, envIntensity: 1.85 },
   trim_rubber: { color: '#1A1D23', metalness: 0.02, roughness: 0.74, clearcoat: 0.0, envIntensity: 0.62 },
   chrome_metal: { color: '#DCE2EA', metalness: 0.96, roughness: 0.10, clearcoat: 0.28, envIntensity: 1.55 },
+  badge_textured: { color: '#FFFFFF', metalness: 0.16, roughness: 0.24, clearcoat: 0.72, envIntensity: 1.12 },
   carbon_fiber: { color: '#1E2228', metalness: 0.28, roughness: 0.30, clearcoat: 0.82, envIntensity: 1.18 },
   light_lens: { color: '#C4CCD6', metalness: 0.86, roughness: 0.15, clearcoat: 0.40, opacity: 1.0, envIntensity: 1.72 },
   wheel_rim: { color: '#B4BAC2', metalness: 0.94, roughness: 0.18, clearcoat: 0.28, envIntensity: 1.58 },
@@ -460,6 +491,7 @@ export function attachDecalUvAttribute(geo: T.BufferGeometry, decalPlane: 0 | 1 
 // while keeping surface IDs and customizable paint zones untouched.
 function stockSurface(role: MaterialRole, extras: Record<string, unknown> | undefined) {
   const name = String((extras?.material as { name?: string })?.name || '').toLowerCase()
+  const shader = String(extras?.material_shader || '').toLowerCase()
   const finish = { ...ROLE_DEFAULTS[role] }
 
   if (role === 'trim_rubber') {
@@ -469,7 +501,7 @@ function stockSurface(role: MaterialRole, extras: Record<string, unknown> | unde
       finish.roughness = 0.03
       finish.clearcoat = 1.0
       finish.envIntensity = 1.75
-    } else if (/grill|radiator|backfac|undercarriage|zeroblack/.test(name)) {
+    } else if (/grill|radiator|backfac|undercarriage|zeroblack|blackhole/.test(name) || shader.includes('blackhole') || shader.includes('undercarriage') || shader.includes('grille')) {
       finish.color = '#101215'
       finish.roughness = 0.82
     } else if (/blackglass|windshieldbanner|blkpaint|plastic_hgl/.test(name)) {
@@ -490,15 +522,79 @@ function stockSurface(role: MaterialRole, extras: Record<string, unknown> | unde
       finish.metalness = 0.52
       finish.roughness = 0.26
       finish.clearcoat = 0.55
-    } else if (/black|exhausthole/.test(name)) {
-      finish.color = '#25272b'
+      finish.envIntensity = 1.2
+    } else if (/black|\bblk|blkmetal|exhausthole/.test(name)) {
+      finish.color = '#24272c'
+      finish.metalness = 0.58
+      finish.roughness = 0.28
+      finish.envIntensity = 1.02
+    } else if (shader.includes('paint/paintedmetal') || shader.includes('paint/metalpowder')) {
+      // Authoritative painted/powder-coated metal (chassis/jambs/trim), not mirror silver chrome
+      finish.color = '#30343c'
+      finish.metalness = 0.36
+      finish.roughness = 0.38
+      finish.clearcoat = 0.32
+      finish.envIntensity = 0.95
+    } else if (shader.includes('metal/gunmetal')) {
+      finish.color = '#3b4048'
+      finish.metalness = 0.78
+      finish.roughness = 0.30
+      finish.envIntensity = 1.18
+    } else if (shader.includes('metal/anodized')) {
+      finish.color = '#2d3139'
+      finish.metalness = 0.72
+      finish.roughness = 0.34
+      finish.envIntensity = 1.08
+    } else if (shader.includes('metal/gold')) {
+      finish.color = '#c8a44d'
+      finish.metalness = 0.90
+      finish.roughness = 0.22
+      finish.envIntensity = 1.38
+    } else if (shader.includes('metal/copper')) {
+      finish.color = '#b8734b'
+      finish.metalness = 0.88
       finish.roughness = 0.26
-    } else if (/paint|anodized|rgh|tarnish|rough/.test(name)) {
-      finish.color = '#585c62'
+      finish.envIntensity = 1.30
+    } else if (shader.includes('metal/bronze')) {
+      finish.color = '#8d7458'
+      finish.metalness = 0.84
+      finish.roughness = 0.28
+      finish.envIntensity = 1.25
+    } else if (shader.includes('metal/steel') || shader.includes('metal/titanium')) {
+      finish.color = '#7d848e'
+      finish.metalness = 0.86
+      finish.roughness = 0.28
+      finish.envIntensity = 1.28
+    } else if (shader.includes('metal/aluminum')) {
+      finish.color = '#9ea4ac'
+      finish.metalness = 0.88
+      finish.roughness = 0.24
+      finish.envIntensity = 1.32
+    } else if (shader.startsWith('detail/') || shader.startsWith('label/')) {
+      finish.color = '#3a3e46'
+      finish.metalness = 0.65
       finish.roughness = 0.36
-    } else if (/alloy|steel|satin|aluminu?m/.test(name)) {
-      finish.color = '#9ca1a8'
-      finish.roughness = 0.23
+      finish.envIntensity = 1.05
+    } else if (shader.includes('metal/chrome')) {
+      if (/satin|brushed/.test(name)) {
+        finish.color = '#c4cbd4'
+        finish.roughness = 0.22
+      }
+    } else if (/gunmetal|anodized|tarnish/.test(name)) {
+      finish.color = '#3b4048'
+      finish.metalness = 0.74
+      finish.roughness = 0.32
+      finish.envIntensity = 1.14
+    } else if (/paint|rgh|rough|detail_metallic|screw_metallic/.test(name)) {
+      finish.color = '#424750'
+      finish.metalness = 0.48
+      finish.roughness = 0.36
+      finish.envIntensity = 1.02
+    } else if (/alloy|steel|satin|aluminu?m|titanium|brushed/.test(name)) {
+      finish.color = '#969ca4'
+      finish.metalness = 0.86
+      finish.roughness = 0.25
+      finish.envIntensity = 1.28
     }
   } else if (role === 'light_lens') {
     if (/clear/.test(name)) {
@@ -594,10 +690,67 @@ export function createShowroomMaterial(
   uvXScale = 1,
 ): ShowroomMaterialEntry {
   const role = inferRoleFromMesh(mesh, extras)
+  const origMat = mesh.material as T.MeshStandardMaterial | undefined
+  const badgeMap = role === 'badge_textured' ? (origMat?.map ?? null) : null
+  if (badgeMap) {
+    badgeMap.colorSpace = T.SRGBColorSpace
+    badgeMap.anisotropy = 8
+    badgeMap.wrapS = T.ClampToEdgeWrapping
+    badgeMap.wrapT = T.ClampToEdgeWrapping
+    badgeMap.needsUpdate = true
+    if (!mesh.geometry.getAttribute('normal')) {
+      mesh.geometry.computeVertexNormals()
+    }
+    const hasAlpha = extras?.badge_has_alpha !== false
+    const mat = new T.MeshPhysicalMaterial({
+      map: badgeMap,
+      color: 0xffffff,
+      metalness: 0.16,
+      roughness: 0.24,
+      clearcoat: 0.72,
+      clearcoatRoughness: 0.08,
+      envMapIntensity: 1.12,
+      transparent: hasAlpha,
+      alphaTest: hasAlpha ? 0.04 : 0,
+      depthWrite: !hasAlpha,
+      polygonOffset: hasAlpha,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+      side: T.DoubleSide,
+    })
+    mesh.material = mat
+    if (origMat && origMat !== mat) origMat.dispose()
+    const stockColor = new T.Color('#ffffff')
+    return {
+      mesh,
+      role: 'badge_textured',
+      zone: 'none',
+      paintHash: null,
+      decalPlane: null,
+      material: mat,
+      zoneUniforms: {
+        uFlBaseColor: { value: stockColor.clone() },
+        uFlSecondaryColor: { value: stockColor.clone() },
+        uFlFlopPower: { value: 0 },
+        uFlFlakeIntensity: { value: 0 },
+        uFlFlakeScale: { value: 110 },
+        uFlPattern: { value: 0 },
+        uFlIsGlass: { value: 0 },
+        uFlGlassOpacity: { value: 1 },
+      },
+      stockColor,
+      stockMetalness: 0.16,
+      stockRoughness: 0.24,
+      stockClearcoat: 0.72,
+      stockClearcoatRoughness: 0.08,
+      stockEnvIntensity: 1.12,
+      stockSpecularIntensity: 1.0,
+    }
+  }
   const nativeName = String((extras?.material as { name?: string })?.name || '').toLowerCase()
   const fixedTrim =
-    (role === 'brake_caliper' && /^(wheeldonut|carbonfiber|metal_|sticker|.*_badge|chrome|aluminum)/.test(nativeName)) ||
-    (role === 'wheel_rim' && /^(wheel_badge|wheel_emblem|valve|hub|lug|black|detail$)/.test(nativeName))
+    (role === 'brake_caliper' && /(?:wheeldonut|carbonfiber|metal_|sticker|badge|chrome|aluminum|blackhole|plastic|steel|gunmetal|screw|detail|rubber|backfac)/.test(nativeName)) ||
+    (role === 'wheel_rim' && /^(?:wheel_badge|wheel_emblem|valve|hub|lug|black|center_cap|detail\d*$)/.test(nativeName))
   const zone = fixedTrim ? 'none' : inferZoneFromMesh(role, extras)
   const rawHash = typeof extras?.paint_hash === 'string' ? extras.paint_hash.trim().toLowerCase() : ''
   const paintHash = rawHash && !/^0+$/.test(rawHash) ? rawHash : null
@@ -614,7 +767,11 @@ export function createShowroomMaterial(
   const stockColor = new T.Color(defaults.color)
 
   const isGlass = role === 'glass'
-  const heater = role === 'trim_rubber' && nativeName.startsWith('defrostlines') && mesh.geometry.hasAttribute('uv')
+  const shaderName = String(extras?.material_shader || '').toLowerCase()
+  const heater =
+    role === 'trim_rubber' &&
+    (nativeName.startsWith('defrostlines') || shaderName === 'detail/defrostlines_ch1') &&
+    mesh.geometry.hasAttribute('uv')
   const lensTransparent = role === 'light_lens' && (defaults.opacity ?? 1) < 0.995
   const isClearLens = lensTransparent && /clear/.test(nativeName)
   const isTransparent = isGlass || lensTransparent || heater
@@ -645,14 +802,16 @@ export function createShowroomMaterial(
     wheel.set(center.y, center.z, 2 / Math.max(0.01, size.y, size.z))
   }
 
+  const stockClearcoatRoughness =
+    isGlass || isClearLens ? 0.016 : role === 'carpaint' || lensTransparent ? 0.032 : 0.14
+  const stockSpecularIntensity = role === 'trim_rubber' ? 0.58 : role === 'tire_rubber' ? 0.60 : 1
   const mat = new T.MeshPhysicalMaterial({
     color: 0xffffff,
     metalness: defaults.metalness,
     roughness: defaults.roughness,
     clearcoat: defaults.clearcoat,
-    clearcoatRoughness:
-      isGlass || isClearLens ? 0.016 : role === 'carpaint' || lensTransparent ? 0.032 : 0.14,
-    specularIntensity: role === 'trim_rubber' ? 0.58 : role === 'tire_rubber' ? 0.60 : 1,
+    clearcoatRoughness: stockClearcoatRoughness,
+    specularIntensity: stockSpecularIntensity,
     ior: isClearLens ? 1.56 : isGlass ? 1.52 : 1.5,
     envMapIntensity: defaults.envIntensity,
     transparent: isTransparent,
@@ -673,7 +832,7 @@ export function createShowroomMaterial(
   if (isClearLens) matDefines.FL_CLEAR_LENS = 1
 
   const progKey =
-    'formloom-fh6-showroom-v2' +
+    'formloom-fh6-showroom-v4' +
     (tire ? '-T' : '') +
     (rotor ? '-R' : '') +
     (heater ? '-H' : '') +
@@ -731,6 +890,9 @@ export function createShowroomMaterial(
     stockMetalness: defaults.metalness,
     stockRoughness: defaults.roughness,
     stockClearcoat: defaults.clearcoat,
+    stockClearcoatRoughness,
+    stockEnvIntensity: defaults.envIntensity,
+    stockSpecularIntensity,
   }
 }
 
@@ -773,6 +935,9 @@ export function applyShowroomPaint(
       material.metalness = entry.stockMetalness
       material.roughness = entry.stockRoughness
       material.clearcoat = entry.stockClearcoat
+      material.clearcoatRoughness = entry.stockClearcoatRoughness
+      material.envMapIntensity = entry.stockEnvIntensity
+      material.specularIntensity = entry.stockSpecularIntensity
       continue
     }
 
@@ -780,19 +945,35 @@ export function applyShowroomPaint(
     const baseHex = preset.tintable ? slot.hex || preset.defaultHex : preset.defaultHex
     const secHex = slot.secondary_hex || preset.defaultSecondaryHex || baseHex
 
+    // Decoded C_livery slots carry backend default metallic=0.15 / roughness=0.16 / clearcoat=1.0
+    // alongside an authoritative non-gloss finish_code (e.g. matte=7, metallic=16, two-tone=50-52).
+    // Honor the resolved preset's calibrated PBR instead of letting stale gloss defaults flatten it.
+    const finishKey = (slot.finish || '').toLowerCase().trim()
+    const staleBackendGloss =
+      preset.id !== 'gloss' &&
+      (!finishKey || finishKey === 'gloss' || finishKey === 'normalpaint') &&
+      Math.abs((slot.metallic ?? 0.15) - 0.15) < 0.002 &&
+      Math.abs((slot.roughness ?? 0.16) - 0.16) < 0.002 &&
+      Math.abs((slot.clearcoat ?? 1.0) - 1.0) < 0.002
+
     zoneUniforms.uFlBaseColor.value.set(baseHex)
     zoneUniforms.uFlSecondaryColor.value.set(secHex)
     zoneUniforms.uFlFlopPower.value =
       preset.twoTone || slot.secondary_hex ? Math.max(preset.flopPower, 1.8) : preset.flopPower
     zoneUniforms.uFlFlakeIntensity.value =
-      typeof slot.flake_intensity === 'number' ? slot.flake_intensity : preset.flakeIntensity
+      !staleBackendGloss && typeof slot.flake_intensity === 'number' && slot.flake_intensity > 0
+        ? slot.flake_intensity
+        : preset.flakeIntensity
     zoneUniforms.uFlFlakeScale.value = preset.flakeScale
     zoneUniforms.uFlPattern.value = PATTERN_CODE[preset.pattern] ?? 0
 
-    material.metalness = typeof slot.metallic === 'number' ? slot.metallic : preset.metallic
-    material.roughness = typeof slot.roughness === 'number' ? slot.roughness : preset.roughness
-    material.clearcoat = typeof slot.clearcoat === 'number' ? slot.clearcoat : preset.clearcoat
+    material.metalness = !staleBackendGloss && typeof slot.metallic === 'number' ? slot.metallic : preset.metallic
+    material.roughness = !staleBackendGloss && typeof slot.roughness === 'number' ? slot.roughness : preset.roughness
+    material.clearcoat = !staleBackendGloss && typeof slot.clearcoat === 'number' ? slot.clearcoat : preset.clearcoat
     material.clearcoatRoughness = preset.clearcoatRoughness
+    // Unify studio reflection & specular calibration across all painted zones (body/hood/wing/mirror/rims/brakes)
+    material.envMapIntensity = ROLE_DEFAULTS.carpaint.envIntensity
+    material.specularIntensity = 1.0
   }
 }
 

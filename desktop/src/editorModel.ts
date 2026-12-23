@@ -1,5 +1,6 @@
 import type { Data } from './types'
 import { api, bytes } from './api'
+import { getShapeZhName } from './shapeNamesZh'
 
 export type Layer = Data
 export type Path = number[]
@@ -98,7 +99,7 @@ export const validName = (s: string) =>
   !/[\x00-\x1F]/.test(s) &&
   Array.from(s).every((c) => c.length === 2 || !/[\uD800-\uDFFF]/.test(c))
 export const label = (n: Layer): string =>
-  n.name || (n.type === 'group' ? '子组' : (shapeNames[n.type] ?? '形状') + ' ' + n.type)
+  n.name || (n.type === 'group' ? '子组' : typeof n.type === 'number' ? getShapeZhName(n.type) : '形状 ' + n.type)
 export const emptySource = { kind: 'blank' }
 export const editorDraftKey = 'formloom.editor.active.v1'
 export const editorProjectsRemovedEvent = 'formloom:editor-projects-removed'

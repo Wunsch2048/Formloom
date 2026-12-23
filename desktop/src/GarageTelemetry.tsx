@@ -643,17 +643,41 @@ async function renderReportPng(
   return new Uint8Array(await blob.arrayBuffer())
 }
 
+const TELEMETRY_SNAP_KEY = 'formloom.telemetry.snapshot.v1'
+
+function readTelemetrySnapshot(): { data: TelemetryStats; savedAt: number } | null {
+  try {
+    const raw = localStorage.getItem(TELEMETRY_SNAP_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    if (!parsed || parsed.v !== 1 || !isValidTelemetryStats(parsed.data)) return null
+    const savedAt = typeof parsed.savedAt === 'number' && Number.isFinite(parsed.savedAt) ? parsed.savedAt : Date.now()
+    return { data: parsed.data, savedAt }
+  } catch {
+    return null
+  }
+}
+
+function writeTelemetrySnapshot(data: TelemetryStats, savedAt: number): void {
+  try {
+    localStorage.setItem(TELEMETRY_SNAP_KEY, JSON.stringify({ v: 1, savedAt, data }))
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export function GarageTelemetry() {
   const { page, go, notify, settings } = useApp()
   const active = page === 'telemetry'
   const canLiveries = pageAvailable('liveries', settings)
   const canLibrary = pageAvailable('library', settings)
   const canLivery3D = pageAvailable('livery3d', settings)
-  const [stats, setStats] = useState<TelemetryStats | null>(null)
+  const initialSnap = useMemo(() => readTelemetrySnapshot(), [])
+  const [stats, setStats] = useState<TelemetryStats | null>(() => initialSnap?.data ?? null)
   const [loading, setLoading] = useState(false)
   const [err, setErr] = useState('')
   const [malformed, setMalformed] = useState(false)
-  const [lastLoadedAt, setLastLoadedAt] = useState<number | null>(null)
+  const [lastLoadedAt, setLastLoadedAt] = useState<number | null>(() => initialSnap?.savedAt ?? null)
   const [exporting, setExporting] = useState(false)
   const [hoverZone, setHoverZone] = useState<CarZoneKey | null>(null)
   const [actTab, setActTab] = useState<ActivityTab>('daily')
@@ -711,6 +735,7 @@ export function GarageTelemetry() {
   }, [])
 
   const togglePlaqueFlip = useCallback((id: string) => {
+    window.dispatchEvent(new CustomEvent('formloom:clear-tooltip'))
     setFlippedIds((prev) => {
       const nextFlipped = !prev[id]
       scheduleFlipAnim([id], nextFlipped ? 'to-back' : 'to-front')
@@ -740,6 +765,7 @@ export function GarageTelemetry() {
       lastLoadedAtRef.current = now
       setLastLoadedAt(now)
       dirtyRef.current = false
+      writeTelemetrySnapshot(data, now)
     } catch (e) {
       if (!mountedRef.current || seq !== reqSeqRef.current) return
       setMalformed(false)
@@ -1709,7 +1735,8 @@ export function GarageTelemetry() {
                       type="button"
                       className={`fl-tel-plaque tier-${tier}${flipped ? ' is-flipped' : ''}${flipAnim ? ` is-anim-${flipAnim}` : ''}`}
                       aria-pressed={flipped}
-                      aria-label={`${ach.title}，当前${ach.tier_label || '未点亮'}，${ach.progress}，点击翻面查看下一阶进度`}
+                      data-tooltip={!flipped && !flipAnim ? (ach.desc || undefined) : undefined}
+                      aria-label={`${ach.title}，${ach.desc || ''}，当前${ach.tier_label || '未点亮'}，${ach.progress}，点击翻面查看下一阶进度`}
                       onClick={() => togglePlaqueFlip(ach.id)}
                     >
                       <span className="fl-tel-plaque-inner" onAnimationEnd={() => clearFlipAnim(ach.id)}>
@@ -1749,6 +1776,7 @@ export function GarageTelemetry() {
                             </span>
                             <span className="fl-tel-back-ret" aria-hidden="true">↺</span>
                           </span>
+                          {ach.desc && <span className="fl-tel-back-desc">{ach.desc}</span>}
                           <span className="fl-tel-back-stat dot-num">
                             {isMax
                               ? `${formatNum(ach.value ?? 0)} ${ach.unit || ''}`

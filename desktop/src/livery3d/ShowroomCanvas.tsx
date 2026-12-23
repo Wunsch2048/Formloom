@@ -49,6 +49,30 @@ export interface SurfacePickHit {
   section: SectionId
   x: number
   y: number
+  ctrlKey?: boolean
+  shiftKey?: boolean
+  clientX?: number
+  clientY?: number
+}
+
+export interface CrossSeamSectionFit {
+  section: SectionId
+  /** DOMMatrix 6-tuple [a, b, c, d, e, f] mapping canonical decal local (u, v) -> section native (ex, ey) */
+  matrix: [number, number, number, number, number, number]
+  samples: number
+}
+
+export interface CrossSeamProjectRequest {
+  section: SectionId
+  x: number
+  y: number
+  sx: number
+  sy: number
+  rot: number
+  skew?: number
+  halfW: number
+  halfH: number
+  worldMatrix?: [number, number, number, number, number, number]
 }
 
 export interface GizmoLayerBox {
@@ -69,9 +93,26 @@ export interface GizmoPatch {
   rot?: number
 }
 
+export interface KitHotspotItem {
+  id: string
+  label: string
+  valueLabel: string
+  modified: boolean
+  active: boolean
+  /** Normalized offset inside the car's 3D bounding box: [-1..1] along (X=side, Y=height, Z=front/back) */
+  anchor: [number, number, number]
+  /** Mirror X sign automatically to stay on the camera-facing side of the car */
+  sideAware?: boolean
+  count: number
+  disabled?: boolean
+}
+
 export interface ShowroomCanvasHandle {
   focusCamera: (preset: ShowroomCameraPreset, instant?: boolean) => void
+  focusSelection: (instant?: boolean) => boolean
+  projectDecalAcrossSeams: (req: CrossSeamProjectRequest) => CrossSeamSectionFit[]
   captureThumb: () => string | null
+  setLiveGizmoBox: (box: GizmoLayerBox | null) => void
   refresh: () => void
 }
 
@@ -84,20 +125,200 @@ interface ShowroomCanvasProps {
   theme?: StudioTheme
   preset?: StudioPreset
   highlightSection?: boolean
+  cursorCrosshair?: boolean
   gizmoBox?: GizmoLayerBox | null
   flashSeq?: number
+  kitHotspots?: KitHotspotItem[]
+  kitLoading?: boolean
+  onKitHotspotClick?: (id: string) => void
+  onKitHotspotCycle?: (id: string, dir: 1 | -1) => void
   onGizmoPatch?: (patch: GizmoPatch) => void
   onGizmoCommit?: () => void
-  onGizmoAltClone?: () => void
+  onGizmoAltClone?: () => boolean
   onCameraSectionHint?: (section: SectionId) => void
   onSurfaceClick?: (hit: SurfacePickHit) => void
+  onSurfaceBlankClick?: () => void
+  onSurfaceDoubleClick?: (hit: SurfacePickHit) => void
   onSurfaceContextMenu?: (hit: SurfacePickHit, clientX: number, clientY: number) => void
   onModelLoaded?: (stats: { meshes: number; zones: string[]; hasWheels: boolean }) => void
   onError?: (msg: string) => void
 }
 
 const EDIT_MAX_ORBIT = 4.2
+const UV_GRID_N = 64
 const glbCache = new Map<string, ArrayBuffer>()
+
+type UvTri = {
+  u0: number
+  v0: number
+  u1: number
+  v1: number
+  u2: number
+  v2: number
+  minU: number
+  maxU: number
+  minV: number
+  maxV: number
+  p0: T.Vector3
+  p1: T.Vector3
+  p2: T.Vector3
+  normal: T.Vector3
+  dpdu: T.Vector3
+  dpdv: T.Vector3
+}
+
+type UvGridPair = [Array<UvTri[] | null>, Array<UvTri[] | null>]
+
+function createEmptyUvGrid(): UvGridPair {
+  return [
+    new Array(UV_GRID_N * UV_GRID_N).fill(null),
+    new Array(UV_GRID_N * UV_GRID_N).fill(null),
+  ]
+}
+
+function buildUvGrid(decalMeshes: T.Mesh[], carCenter: T.Vector3): UvGridPair {
+  const uvGridByPlane = createEmptyUvGrid()
+  for (const mesh of decalMeshes) {
+    const posAttr = mesh.geometry.getAttribute('position')
+    const flAttr = mesh.geometry.getAttribute('flDecalUv')
+    if (!posAttr || !flAttr) continue
+    const idxAttr = mesh.geometry.index
+    const triCount = idxAttr ? Math.floor(idxAttr.count / 3) : Math.floor(posAttr.count / 3)
+    for (let t = 0; t < triCount; t++) {
+      const i0 = idxAttr ? idxAttr.getX(t * 3) : t * 3
+      const i1 = idxAttr ? idxAttr.getX(t * 3 + 1) : t * 3 + 1
+      const i2 = idxAttr ? idxAttr.getX(t * 3 + 2) : t * 3 + 2
+      const z0 = flAttr.getZ(i0)
+      const z1 = flAttr.getZ(i1)
+      const z2 = flAttr.getZ(i2)
+      if (z0 < 0.5 || z1 < 0.5 || z2 < 0.5) continue
+      const plane: 0 | 1 = z0 > 1.5 ? 1 : 0
+      const u0 = flAttr.getX(i0), v0 = flAttr.getY(i0)
+      const u1 = flAttr.getX(i1), v1 = flAttr.getY(i1)
+      const u2 = flAttr.getX(i2), v2 = flAttr.getY(i2)
+      const du1 = u1 - u0, dv1 = v1 - v0
+      const du2 = u2 - u0, dv2 = v2 - v0
+      const det = du1 * dv2 - du2 * dv1
+      if (Math.abs(det) < 1e-10) continue
+      const p0 = new T.Vector3().fromBufferAttribute(posAttr, i0).applyMatrix4(mesh.matrixWorld)
+      const p1 = new T.Vector3().fromBufferAttribute(posAttr, i1).applyMatrix4(mesh.matrixWorld)
+      const p2 = new T.Vector3().fromBufferAttribute(posAttr, i2).applyMatrix4(mesh.matrixWorld)
+      const e1 = p1.clone().sub(p0)
+      const e2 = p2.clone().sub(p0)
+      const normal = e1.clone().cross(e2).normalize()
+      const triCenter = p0.clone().add(p1).add(p2).multiplyScalar(1 / 3)
+      if (normal.dot(triCenter.sub(carCenter)) < 0) normal.negate()
+      const invDet = 1 / det
+      const dpdu = e1.clone().multiplyScalar(dv2).addScaledVector(e2, -dv1).multiplyScalar(invDet)
+      const dpdv = e2.clone().multiplyScalar(du1).addScaledVector(e1, -du2).multiplyScalar(invDet)
+      const minU = Math.min(u0, u1, u2), maxU = Math.max(u0, u1, u2)
+      const minV = Math.min(v0, v1, v2), maxV = Math.max(v0, v1, v2)
+      const tri: UvTri = { u0, v0, u1, v1, u2, v2, minU, maxU, minV, maxV, p0, p1, p2, normal, dpdu, dpdv }
+      const gx0 = Math.max(0, Math.min(UV_GRID_N - 1, Math.floor(minU * UV_GRID_N)))
+      const gx1 = Math.max(0, Math.min(UV_GRID_N - 1, Math.floor(maxU * UV_GRID_N)))
+      const gy0 = Math.max(0, Math.min(UV_GRID_N - 1, Math.floor(minV * UV_GRID_N)))
+      const gy1 = Math.max(0, Math.min(UV_GRID_N - 1, Math.floor(maxV * UV_GRID_N)))
+      const grid = uvGridByPlane[plane]
+      for (let gy = gy0; gy <= gy1; gy++) {
+        const rowOff = gy * UV_GRID_N
+        for (let gx = gx0; gx <= gx1; gx++) {
+          let cell = grid[rowOff + gx]
+          if (!cell) {
+            cell = []
+            grid[rowOff + gx] = cell
+          }
+          cell.push(tri)
+        }
+      }
+    }
+  }
+  return uvGridByPlane
+}
+
+function disposeModelObject(root: T.Object3D) {
+  root.traverse((o) => {
+    if (o instanceof T.Mesh) {
+      o.geometry.dispose()
+      const mats = Array.isArray(o.material) ? o.material : [o.material]
+      for (const m of mats) {
+        if (m) {
+          ;(m as T.MeshStandardMaterial).map?.dispose()
+          m.dispose()
+        }
+      }
+    }
+  })
+}
+
+function solve3x3(m: number[][], rhs: [number, number, number]): [number, number, number] | null {
+  const a00 = m[0][0], a01 = m[0][1], a02 = m[0][2]
+  const a10 = m[1][0], a11 = m[1][1], a12 = m[1][2]
+  const a20 = m[2][0], a21 = m[2][1], a22 = m[2][2]
+  const det =
+    a00 * (a11 * a22 - a12 * a21) -
+    a01 * (a10 * a22 - a12 * a20) +
+    a02 * (a10 * a21 - a11 * a20)
+  if (!Number.isFinite(det) || Math.abs(det) < 1e-6) return null
+  const invDet = 1 / det
+  const [b0, b1, b2] = rhs
+  const x0 =
+    (b0 * (a11 * a22 - a12 * a21) -
+      a01 * (b1 * a22 - a12 * b2) +
+      a02 * (b1 * a21 - a11 * b2)) *
+    invDet
+  const x1 =
+    (a00 * (b1 * a22 - a12 * b2) -
+      b0 * (a10 * a22 - a12 * a20) +
+      a02 * (a10 * b2 - b1 * a20)) *
+    invDet
+  const x2 =
+    (a00 * (a11 * b2 - b1 * a21) -
+      a01 * (a10 * b2 - b1 * a20) +
+      b0 * (a10 * a21 - a11 * a20)) *
+    invDet
+  if (!Number.isFinite(x0) || !Number.isFinite(x1) || !Number.isFinite(x2)) return null
+  return [x0, x1, x2]
+}
+
+function fitAffineFromSamples(
+  samples: Array<{ u: number; v: number; ex: number; ey: number }>,
+): [number, number, number, number, number, number] | null {
+  if (samples.length < 3) return null
+  let suu = 0, suv = 0, su = 0, svv = 0, sv = 0
+  let sux = 0, svx = 0, sx = 0
+  let suy = 0, svy = 0, sy = 0
+  const n = samples.length
+  for (const s of samples) {
+    suu += s.u * s.u
+    suv += s.u * s.v
+    su += s.u
+    svv += s.v * s.v
+    sv += s.v
+    sux += s.u * s.ex
+    svx += s.v * s.ex
+    sx += s.ex
+    suy += s.u * s.ey
+    svy += s.v * s.ey
+    sy += s.ey
+  }
+  const ata = [
+    [suu, suv, su],
+    [suv, svv, sv],
+    [su, sv, n],
+  ]
+  const px = solve3x3(ata, [sux, svx, sx])
+  const py = solve3x3(ata, [suy, svy, sy])
+  if (!px || !py) return null
+  // DOMMatrix [a, b, c, d, e, f]: ex = a*u + c*v + e, ey = b*u + d*v + f
+  const [a, c, e] = px
+  const [b, d, f] = py
+  const s1 = Math.hypot(a, b)
+  const s2 = Math.hypot(c, d)
+  if (s1 < 0.02 || s1 > 28 || s2 < 0.02 || s2 > 28) return null
+  const det2 = Math.abs(a * d - b * c)
+  if (!Number.isFinite(det2) || det2 < Math.max(1e-4, 0.08 * s1 * s2)) return null
+  return [a, b, c, d, e, f]
+}
 
 async function fetchGlbCached(url: string, sha?: string | null): Promise<ArrayBuffer> {
   const key = sha || url
@@ -156,13 +377,20 @@ export const ShowroomCanvas = memo(
       theme = 'dark',
       preset = 'area',
       highlightSection = false,
+      cursorCrosshair = false,
       gizmoBox = null,
       flashSeq = 0,
+      kitHotspots = [],
+      kitLoading: _kitLoading = false,
+      onKitHotspotClick,
+      onKitHotspotCycle,
       onGizmoPatch,
       onGizmoCommit,
       onGizmoAltClone,
       onCameraSectionHint,
       onSurfaceClick,
+      onSurfaceBlankClick,
+      onSurfaceDoubleClick,
       onSurfaceContextMenu,
       onModelLoaded,
       onError,
@@ -172,6 +400,12 @@ export const ShowroomCanvas = memo(
     const hostRef = useRef<HTMLDivElement>(null)
     const gizmoSvgRef = useRef<SVGSVGElement>(null)
     const hudRef = useRef<HTMLDivElement>(null)
+    const hotspotElsRef = useRef<Map<string, HTMLDivElement>>(new Map())
+    const preservedCamRef = useRef<{
+      ordinal: number
+      pos: [number, number, number]
+      target: [number, number, number]
+    } | null>(null)
     const gizmoElsRef = useRef<{
       group: SVGGElement | null
       poly: SVGPolygonElement | null
@@ -200,6 +434,7 @@ export const ShowroomCanvas = memo(
     })
     const spaceHeldRef = useRef(false)
     const activeGizmoCleanupRef = useRef<(() => void) | null>(null)
+    const loadSeqRef = useRef(0)
     const [loading, setLoading] = useState(false)
     const [errText, setErrText] = useState('')
     const [engineReadySeq, setEngineReadySeq] = useState(0)
@@ -213,11 +448,14 @@ export const ShowroomCanvas = memo(
       preset,
       highlightSection,
       gizmoBox,
+      kitHotspots,
       onGizmoPatch,
       onGizmoCommit,
       onGizmoAltClone,
       onCameraSectionHint,
       onSurfaceClick,
+      onSurfaceBlankClick,
+      onSurfaceDoubleClick,
       onSurfaceContextMenu,
       onModelLoaded,
       onError,
@@ -232,11 +470,14 @@ export const ShowroomCanvas = memo(
       preset,
       highlightSection,
       gizmoBox,
+      kitHotspots,
       onGizmoPatch,
       onGizmoCommit,
       onGizmoAltClone,
       onCameraSectionHint,
       onSurfaceClick,
+      onSurfaceBlankClick,
+      onSurfaceDoubleClick,
       onSurfaceContextMenu,
       onModelLoaded,
       onError,
@@ -250,15 +491,30 @@ export const ShowroomCanvas = memo(
       controls: OrbitControls
       rig: StudioRig
       shared: SharedDecalUniforms
+      modelRoot: T.Object3D | null
       entries: ShowroomMaterialEntry[]
       bounds: T.Box3
+      center: T.Vector3
+      size: T.Vector3
+      radius: number
       decalMeshes: T.Mesh[]
+      decalMeshSet: Set<T.Mesh>
+      uvGridByPlane: UvGridPair
+      ambientCancelToken: { cancelled: boolean }
+      loadedOrdinal: number | null
+      loadedModelUrl: string | null
+      loadedModelSha: string | null
       targetCamPos: T.Vector3 | null
       targetLookAt: T.Vector3 | null
+      targetAnimStartAt: number
+      lastTargetDistSq: number
+      targetStallFrames: number
       dirty: boolean
       gizmoDirty: boolean
       pickSurfaceAt: (clientX: number, clientY: number) => SurfacePickHit | null
       focus: (preset: ShowroomCameraPreset, instant?: boolean) => void
+      focusSelection: (instant?: boolean) => boolean
+      projectDecalAcrossSeams: (req: CrossSeamProjectRequest) => CrossSeamSectionFit[]
     } | null>(null)
 
     useImperativeHandle(
@@ -267,13 +523,23 @@ export const ShowroomCanvas = memo(
         focusCamera: (preset, instant = false) => {
           engineRef.current?.focus(preset, instant)
         },
+        focusSelection: (instant = false) => {
+          return engineRef.current?.focusSelection(instant) ?? false
+        },
+        projectDecalAcrossSeams: (req) => {
+          return engineRef.current?.projectDecalAcrossSeams(req) ?? []
+        },
         captureThumb: () => {
           const eng = engineRef.current
-          if (!eng) return null
+          if (!eng || !eng.modelRoot) return null
           const bg = stateRef.current.theme === 'dark' ? '#090B0F' : '#E6EAF1'
           // The thumbnail uses a separate lens and resizes the canvas. Restore the live view next frame.
           eng.dirty = true
           return captureShowroomThumb(eng.renderer, eng.stage, eng.bounds, bg, eng.rig, eng.camera)
+        },
+        setLiveGizmoBox: (box) => {
+          stateRef.current.gizmoBox = box
+          if (engineRef.current) engineRef.current.gizmoDirty = true
         },
         refresh: () => {
           if (engineRef.current) engineRef.current.dirty = true
@@ -308,34 +574,60 @@ export const ShowroomCanvas = memo(
       eng.dirty = true
     }, [preset])
 
-    // Sync live baker decal textures
+    // Sync live baker decal textures + active-section super-sharp detail channel
     useEffect(() => {
       const eng = engineRef.current
       if (!eng) return
+      if (baker) {
+        baker.setMaxAnisotropy(eng.renderer.capabilities.getMaxAnisotropy())
+      }
       eng.shared.uPaintDecalMap.value = baker ? baker.paintTexture : null
       eng.shared.uGlassDecalMap.value = baker ? baker.glassTexture : null
       eng.shared.uHasPaintDecal.value = baker ? 1 : 0
       eng.shared.uHasGlassDecal.value = baker ? 1 : 0
+      eng.shared.uDetailDecalMap.value = baker ? baker.detailTexture : null
+      eng.shared.uDetailMaskMap.value = baker ? baker.detailMaskTexture : null
+      if (baker) {
+        const dState = baker.getDetailUniformState()
+        eng.shared.uDetailPlane.value = dState.plane
+        eng.shared.uDetailUvBounds.value.set(...dState.uvBounds)
+      } else {
+        eng.shared.uDetailPlane.value = 0
+      }
       eng.dirty = true
     }, [baker])
 
-    // Refresh 3D gizmo overlay whenever selected layer box or active section changes
+    // Refresh 3D gizmo & kit hotspot overlays whenever selected box, active section, or kit hotspots change
     useEffect(() => {
       if (engineRef.current) engineRef.current.gizmoDirty = true
-    }, [gizmoBox, activeSection])
+    }, [gizmoBox, activeSection, kitHotspots])
 
-    // Selection flash pulse on 3D on-car gizmo (mirrors 2D Editor selection locate flash)
+    // Selection flash pulse on 3D on-car gizmo (mirrors 2D Editor selection locate flash).
+    // Wait two rAFs so updateGizmoOverlay() unhides <g> and projects the new layer vertices first;
+    // otherwise Chromium skips CSS animations started while the parent <g> is still display:none.
     useEffect(() => {
       if (!flashSeq) return
-      const poly = gizmoElsRef.current.poly
-      if (!poly) return
-      poly.classList.remove('is-flash')
-      void poly.getBoundingClientRect()
-      poly.classList.add('is-flash')
-      const timer = window.setTimeout(() => {
-        poly.classList.remove('is-flash')
-      }, 620)
-      return () => window.clearTimeout(timer)
+      let raf1 = 0
+      let raf2 = 0
+      let timer = 0
+      if (engineRef.current) engineRef.current.gizmoDirty = true
+      raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(() => {
+          const poly = gizmoElsRef.current.poly
+          if (!poly) return
+          poly.classList.remove('is-flash')
+          void poly.getBoundingClientRect()
+          poly.classList.add('is-flash')
+          timer = window.setTimeout(() => {
+            poly.classList.remove('is-flash')
+          }, 680)
+        })
+      })
+      return () => {
+        cancelAnimationFrame(raf1)
+        cancelAnimationFrame(raf2)
+        window.clearTimeout(timer)
+      }
     }, [flashSeq])
 
     // Track Spacebar hold so Space + left-drag always orbits even over a selected decal
@@ -421,109 +713,1165 @@ export const ShowroomCanvas = memo(
       }
     }, [highlightSection, activeSection, layout, engineReadySeq])
 
-    // Load GLB & initialize WebGL showroom whenever model URL / version changes
+    // Initialize persistent WebGL showroom host ONCE on mount (survives kit swaps & vehicle changes with zero rebuild)
     useEffect(() => {
       const host = hostRef.current
-      const modelUrl = layout?.model_url
-      if (!host || !modelUrl) return
+      if (!host) return
 
       let alive = true
       let rafId = 0
-      setLoading(true)
-      setErrText('')
 
-      let renderer: T.WebGLRenderer | null = null
-      let rig: StudioRig | null = null
-      let controls: OrbitControls | null = null
-      let modelRoot: T.Object3D | null = null
-      let observer: ResizeObserver | null = null
-      let canvasListenersCleanup: (() => void) | null = null
+      const renderer = new T.WebGLRenderer({
+        antialias: true,
+        alpha: true,
+        preserveDrawingBuffer: false,
+        powerPreference: 'high-performance',
+      })
+      const baseDpr = Math.min(window.devicePixelRatio || 1, 1.5)
+      let activeDpr = baseDpr
+      renderer.setPixelRatio(baseDpr)
+      renderer.setClearColor(0x000000, 0)
+      const canvas = renderer.domElement
+      canvas.className = 'fl-livery3d-canvas'
+      canvas.setAttribute('aria-label', '3D 整车涂装展厅，左键环视，右键平移，滚轮缩放')
+      host.appendChild(canvas)
 
-      const disposeAll = () => {
-        activeGizmoCleanupRef.current?.()
-        canvasListenersCleanup?.()
-        canvasListenersCleanup = null
-        if (rafId) cancelAnimationFrame(rafId)
-        observer?.disconnect()
-        controls?.dispose()
-        rig?.dispose()
-        if (modelRoot) {
-          modelRoot.traverse((o) => {
-            if (o instanceof T.Mesh) {
-              o.geometry.dispose()
-              const mats = Array.isArray(o.material) ? o.material : [o.material]
-              for (const m of mats) m?.dispose()
-            }
-          })
+      const stage = new T.Scene()
+      const camera = new T.PerspectiveCamera(
+        32,
+        Math.max(1, host.clientWidth) / Math.max(1, host.clientHeight),
+        0.04,
+        180,
+      )
+      const overview = new T.PerspectiveCamera()
+      let viewCamera = camera
+      const rig = createStudioRig(renderer, stage, stateRef.current.theme, stateRef.current.preset)
+
+      const shared = createSharedDecalUniforms()
+      const curBaker = stateRef.current.baker
+      if (curBaker) {
+        curBaker.setMaxAnisotropy(renderer.capabilities.getMaxAnisotropy())
+        shared.uPaintDecalMap.value = curBaker.paintTexture
+        shared.uGlassDecalMap.value = curBaker.glassTexture
+        shared.uHasPaintDecal.value = 1
+        shared.uHasGlassDecal.value = 1
+        shared.uDetailDecalMap.value = curBaker.detailTexture
+        shared.uDetailMaskMap.value = curBaker.detailMaskTexture
+        const dState = curBaker.getDetailUniformState()
+        shared.uDetailPlane.value = dState.plane
+        shared.uDetailUvBounds.value.set(...dState.uvBounds)
+      }
+
+      const defaultBounds = new T.Box3(new T.Vector3(-1, 0, -2.2), new T.Vector3(1, 1.35, 2.2))
+      const defaultCenter = defaultBounds.getCenter(new T.Vector3())
+      const defaultSize = defaultBounds.getSize(new T.Vector3())
+      const defaultRadius = Math.max(defaultSize.length() * 0.5, 1.0)
+      rig.fitToVehicle(defaultBounds)
+
+      const controls = new OrbitControls(camera, canvas)
+      controls.enableDamping = true
+      controls.dampingFactor = 0.09
+      controls.minDistance = defaultRadius * 0.62
+      controls.maxDistance = defaultRadius * EDIT_MAX_ORBIT
+      controls.maxPolarAngle = Math.PI * 0.482
+      controls.target.copy(defaultCenter)
+
+      const eng: NonNullable<typeof engineRef.current> = {
+        renderer,
+        stage,
+        camera,
+        controls,
+        rig,
+        shared,
+        modelRoot: null,
+        entries: [],
+        bounds: defaultBounds,
+        center: defaultCenter,
+        size: defaultSize,
+        radius: defaultRadius,
+        decalMeshes: [],
+        decalMeshSet: new Set<T.Mesh>(),
+        uvGridByPlane: createEmptyUvGrid(),
+        ambientCancelToken: { cancelled: false },
+        loadedOrdinal: null,
+        loadedModelUrl: null,
+        loadedModelSha: null,
+        targetCamPos: null,
+        targetLookAt: null,
+        targetAnimStartAt: 0,
+        lastTargetDistSq: Infinity,
+        targetStallFrames: 0,
+        dirty: true,
+        gizmoDirty: true,
+        pickSurfaceAt: () => null,
+        focus: () => {},
+        focusSelection: () => false,
+        projectDecalAcrossSeams: () => [],
+      }
+
+      const focus = (preset: ShowroomCameraPreset, instant = false) => {
+        const d = CAMERA_DIRS[preset] || CAMERA_DIRS.hero
+        const dir = new T.Vector3(d[0], d[1], d[2]).normalize()
+        const distScale =
+          preset === 'Top' || preset === 'Glass_Top'
+            ? 1.18
+            : preset === 'paint_wheel'
+              ? 0.56
+              : preset === 'paint_mirror'
+                ? 0.58
+                : preset === 'paint_hood' || preset === 'paint_wing'
+                  ? 0.72
+                  : preset === 'paint_window'
+                    ? 0.84
+                    : preset === 'hero' || preset === 'paint_body'
+                      ? 1.04
+                      : 1.08
+        const dist =
+          eng.radius * Math.min(EDIT_MAX_ORBIT, distScale / Math.sin(T.MathUtils.degToRad(camera.fov * 0.5)))
+        const goalTarget = eng.center.clone()
+        if (preset === 'Left' || preset === 'Right' || preset === 'hero' || preset === 'paint_body') {
+          goalTarget.y -= eng.size.y * 0.04
+        } else if (preset === 'paint_hood') {
+          goalTarget.z += eng.size.z * 0.24
+          goalTarget.y += eng.size.y * 0.08
+        } else if (preset === 'paint_wing') {
+          goalTarget.z -= eng.size.z * 0.36
+          goalTarget.y += eng.size.y * 0.18
+        } else if (preset === 'paint_mirror') {
+          goalTarget.x += eng.size.x * 0.36
+          goalTarget.z += eng.size.z * 0.08
+          goalTarget.y += eng.size.y * 0.14
+        } else if (preset === 'paint_wheel') {
+          goalTarget.x += eng.size.x * 0.34
+          goalTarget.z += eng.size.z * 0.29
+          goalTarget.y = eng.bounds.min.y + eng.size.y * 0.24
+        } else if (preset === 'paint_window') {
+          goalTarget.y += eng.size.y * 0.16
         }
-        if (renderer) {
-          renderer.dispose()
-          if (renderer.domElement.parentNode === host) {
-            host.removeChild(renderer.domElement)
+        const goalPos = goalTarget.clone().addScaledVector(dir, dist)
+        if (instant) {
+          camera.position.copy(goalPos)
+          controls.target.copy(goalTarget)
+          controls.update()
+          eng.targetCamPos = null
+          eng.targetLookAt = null
+          eng.targetAnimStartAt = 0
+          eng.lastTargetDistSq = Infinity
+          eng.targetStallFrames = 0
+          eng.dirty = true
+        } else {
+          eng.targetCamPos = goalPos
+          eng.targetLookAt = goalTarget
+          eng.targetAnimStartAt = performance.now()
+          eng.lastTargetDistSq = Infinity
+          eng.targetStallFrames = 0
+          eng.dirty = true
+        }
+      }
+
+      const findSurfaceFrame = (plane: 0 | 1, u: number, v: number) => {
+        const grid = eng.uvGridByPlane[plane]
+        const cx = Math.max(0, Math.min(UV_GRID_N - 1, Math.floor(u * UV_GRID_N)))
+        const cy = Math.max(0, Math.min(UV_GRID_N - 1, Math.floor(v * UV_GRID_N)))
+        let bestNearest: UvTri | null = null
+        let bestDistSq = Infinity
+
+        // Fast O(1) lookup in target cell + 3x3 ring
+        for (let dy = -1; dy <= 1; dy++) {
+          const ny = cy + dy
+          if (ny < 0 || ny >= UV_GRID_N) continue
+          const rowOff = ny * UV_GRID_N
+          for (let dx = -1; dx <= 1; dx++) {
+            const nx = cx + dx
+            if (nx < 0 || nx >= UV_GRID_N) continue
+            const cell = grid[rowOff + nx]
+            if (!cell) continue
+            for (let i = 0; i < cell.length; i++) {
+              const tr = cell[i]
+              if (u >= tr.minU - 1e-4 && u <= tr.maxU + 1e-4 && v >= tr.minV - 1e-4 && v <= tr.maxV + 1e-4) {
+                const v0u = tr.u2 - tr.u0, v0v = tr.v2 - tr.v0
+                const v1u = tr.u1 - tr.u0, v1v = tr.v1 - tr.v0
+                const v2u = u - tr.u0, v2v = v - tr.v0
+                const dot00 = v0u * v0u + v0v * v0v
+                const dot01 = v0u * v1u + v0v * v1v
+                const dot02 = v0u * v2u + v0v * v2v
+                const dot11 = v1u * v1u + v1v * v1v
+                const dot12 = v1u * v2u + v1v * v2v
+                const denom = dot00 * dot11 - dot01 * dot01
+                if (Math.abs(denom) > 1e-12) {
+                  const inv = 1 / denom
+                  const bw = (dot11 * dot02 - dot01 * dot12) * inv
+                  const bv = (dot00 * dot12 - dot01 * dot02) * inv
+                  const bu = 1 - bv - bw
+                  if (bu >= -0.02 && bv >= -0.02 && bw >= -0.02) {
+                    const pos = tr.p0.clone().multiplyScalar(bu).addScaledVector(tr.p1, bv).addScaledVector(tr.p2, bw)
+                    return { pos, normal: tr.normal, dpdu: tr.dpdu, dpdv: tr.dpdv }
+                  }
+                }
+              }
+              const cu = (tr.u0 + tr.u1 + tr.u2) / 3
+              const cv = (tr.v0 + tr.v1 + tr.v2) / 3
+              const dSq = (cu - u) * (cu - u) + (cv - v) * (cv - v)
+              if (dSq < bestDistSq) {
+                bestDistSq = dSq
+                bestNearest = tr
+              }
+            }
           }
         }
-        engineRef.current?.shared.uSectionMaskMap.value?.dispose()
-        if (engineRef.current) engineRef.current.shared.uSectionMaskMap.value = null
-        engineRef.current = null
+        if (bestNearest && bestDistSq < 0.008) {
+          const du = u - bestNearest.u0
+          const dv = v - bestNearest.v0
+          const pos = bestNearest.p0.clone().addScaledVector(bestNearest.dpdu, du).addScaledVector(bestNearest.dpdv, dv)
+          return { pos, normal: bestNearest.normal, dpdu: bestNearest.dpdu, dpdv: bestNearest.dpdv }
+        }
+        return null
+      }
+
+      const updateGizmoOverlay = () => {
+        const els = gizmoElsRef.current
+        if (!els.group || !els.poly || !els.rotStem || !els.rotHandle) return
+        const box = stateRef.current.gizmoBox
+        const curLayout = stateRef.current.layout
+        if (!eng.modelRoot || !box || !curLayout) {
+          els.group.style.display = 'none'
+          gizmoStateRef.current.visible = false
+          return
+        }
+        const spec = curLayout.sections.find((s) => s.id === stateRef.current.activeSection)
+        if (!spec || !spec.available) {
+          els.group.style.display = 'none'
+          gizmoStateRef.current.visible = false
+          return
+        }
+        const [aw, ah] = curLayout.atlas_size_px
+        const [m0, m1, m2, m3, m4, m5] = spec.editor_to_atlas
+        const ax = m0 * box.x + m1 * box.y + m2
+        const ay = m3 * box.x + m4 * box.y + m5
+        const u = ax / Math.max(1, aw)
+        const v = ay / Math.max(1, ah)
+        const frame = findSurfaceFrame(spec.plane, u, v)
+        if (!frame) {
+          els.group.style.display = 'none'
+          gizmoStateRef.current.visible = false
+          return
+        }
+        const camToPt = viewCamera.position.clone().sub(frame.pos).normalize()
+        if (frame.normal.dot(camToPt) < -0.08) {
+          els.group.style.display = 'none'
+          gizmoStateRef.current.visible = false
+          return
+        }
+
+        // World derivatives per 1 editor unit along X and Y
+        const dPdEx = frame.dpdu.clone().multiplyScalar(m0 / Math.max(1, aw)).addScaledVector(frame.dpdv, m3 / Math.max(1, ah))
+        const dPdEy = frame.dpdu.clone().multiplyScalar(m1 / Math.max(1, aw)).addScaledVector(frame.dpdv, m4 / Math.max(1, ah))
+        const rad = (box.rot * Math.PI) / 180
+        const cosR = Math.cos(rad)
+        const sinR = Math.sin(rad)
+        // Editor local X/Y axes rotated by box.rot
+        const axisX = dPdEx.clone().multiplyScalar(cosR).addScaledVector(dPdEy, sinR)
+        const axisY = dPdEx.clone().multiplyScalar(-sinR).addScaledVector(dPdEy, cosR)
+
+        const hw = Math.max(8, box.halfW * Math.max(0.06, Math.abs(box.sx)))
+        const hh = Math.max(8, box.halfH * Math.max(0.06, Math.abs(box.sy)))
+        const lift = frame.normal.clone().multiplyScalar(0.012)
+        const origin = frame.pos.clone().add(lift)
+
+        const w = host.clientWidth
+        const h = host.clientHeight
+        const project = (pt: T.Vector3): [number, number] | null => {
+          const p = pt.clone().project(viewCamera)
+          if (p.z > 1 || p.z < -1) return null
+          return [(p.x * 0.5 + 0.5) * w, (-p.y * 0.5 + 0.5) * h]
+        }
+
+        const cScreen = project(origin)
+        const c0 = project(origin.clone().addScaledVector(axisX, -hw).addScaledVector(axisY, -hh))
+        const c1 = project(origin.clone().addScaledVector(axisX, hw).addScaledVector(axisY, -hh))
+        const c2 = project(origin.clone().addScaledVector(axisX, hw).addScaledVector(axisY, hh))
+        const c3 = project(origin.clone().addScaledVector(axisX, -hw).addScaledVector(axisY, hh))
+        if (!cScreen || !c0 || !c1 || !c2 || !c3) {
+          els.group.style.display = 'none'
+          gizmoStateRef.current.visible = false
+          return
+        }
+
+        els.group.style.display = ''
+        els.poly.setAttribute(
+          'points',
+          `${c0[0].toFixed(1)},${c0[1].toFixed(1)} ${c1[0].toFixed(1)},${c1[1].toFixed(1)} ${c2[0].toFixed(1)},${c2[1].toFixed(1)} ${c3[0].toFixed(1)},${c3[1].toFixed(1)}`,
+        )
+        const corners = [c0, c1, c2, c3]
+        for (let i = 0; i < 4; i++) {
+          const el = els.corners[i]
+          if (el) {
+            el.setAttribute('cx', corners[i][0].toFixed(1))
+            el.setAttribute('cy', corners[i][1].toFixed(1))
+          }
+        }
+        const edges: Array<[number, number]> = [
+          [(c0[0] + c1[0]) * 0.5, (c0[1] + c1[1]) * 0.5],
+          [(c1[0] + c2[0]) * 0.5, (c1[1] + c2[1]) * 0.5],
+          [(c2[0] + c3[0]) * 0.5, (c2[1] + c3[1]) * 0.5],
+          [(c3[0] + c0[0]) * 0.5, (c3[1] + c0[1]) * 0.5],
+        ]
+        for (let i = 0; i < 4; i++) {
+          const el = els.edges[i]
+          if (el) {
+            el.setAttribute('x', (edges[i][0] - 4.5).toFixed(1))
+            el.setAttribute('y', (edges[i][1] - 4.5).toFixed(1))
+          }
+        }
+        const topMid = edges[2]
+        let upX = topMid[0] - cScreen[0]
+        let upY = topMid[1] - cScreen[1]
+        const upLen = Math.hypot(upX, upY) || 1
+        upX /= upLen
+        upY /= upLen
+        const rotX = topMid[0] + upX * 26
+        const rotY = topMid[1] + upY * 26
+        els.rotStem.setAttribute('x1', topMid[0].toFixed(1))
+        els.rotStem.setAttribute('y1', topMid[1].toFixed(1))
+        els.rotStem.setAttribute('x2', rotX.toFixed(1))
+        els.rotStem.setAttribute('y2', rotY.toFixed(1))
+        els.rotHandle.setAttribute('cx', rotX.toFixed(1))
+        els.rotHandle.setAttribute('cy', rotY.toFixed(1))
+
+        // Save unit screen vectors for smooth fallback drag & axis projection
+        const exP = project(origin.clone().addScaledVector(dPdEx, 10))
+        const eyP = project(origin.clone().addScaledVector(dPdEy, 10))
+        gizmoStateRef.current = {
+          centerScreen: cScreen,
+          uxScreen: exP ? [(exP[0] - cScreen[0]) / 10, (exP[1] - cScreen[1]) / 10] : [1, 0],
+          uyScreen: eyP ? [(eyP[0] - cScreen[0]) / 10, (eyP[1] - cScreen[1]) / 10] : [0, 1],
+          visible: true,
+        }
+      }
+
+      // Pointer click -> 3D surface raycast -> native FH6 section (x, y) + local tangent frame
+      const raycaster = new T.Raycaster()
+      type SurfacePickDetail = {
+        section: SectionId
+        x: number
+        y: number
+        point: T.Vector3
+        normal: T.Vector3
+        dPdEx: T.Vector3
+        dPdEy: T.Vector3
+      }
+      const pickSurfaceDetailAt = (clientX: number, clientY: number): SurfacePickDetail | null => {
+        const curLayout = stateRef.current.layout
+        if (!curLayout || !eng.modelRoot) return null
+        const rect = canvas.getBoundingClientRect()
+        if (rect.width <= 0 || rect.height <= 0) return null
+        const ndc = new T.Vector2(
+          ((clientX - rect.left) / rect.width) * 2 - 1,
+          -((clientY - rect.top) / rect.height) * 2 + 1,
+        )
+        raycaster.setFromCamera(ndc, viewCamera)
+        // Always check occlusion against the entire car model (independent of theme/lighting preset)
+        // so opaque trim/body never gets pierced onto hidden panels while front-most glass remains pickable.
+        const hits = raycaster.intersectObject(eng.modelRoot, true)
+        const first = hits[0]
+        if (!first || !first.face) return null
+        const mesh = first.object as T.Mesh
+        if (!eng.decalMeshSet.has(mesh)) return null
+        const flAttr = mesh.geometry.getAttribute('flDecalUv')
+        if (!flAttr) return null
+        const { a, b, c } = first.face
+        const bary = new T.Vector3()
+        const posAttr = mesh.geometry.getAttribute('position')
+        const va = new T.Vector3().fromBufferAttribute(posAttr, a).applyMatrix4(mesh.matrixWorld)
+        const vb = new T.Vector3().fromBufferAttribute(posAttr, b).applyMatrix4(mesh.matrixWorld)
+        const vc = new T.Vector3().fromBufferAttribute(posAttr, c).applyMatrix4(mesh.matrixWorld)
+        T.Triangle.getBarycoord(first.point, va, vb, vc, bary)
+
+        const za = flAttr.getZ(a)
+        const zb = flAttr.getZ(b)
+        const zc = flAttr.getZ(c)
+        if (za < 0.5 || zb < 0.5 || zc < 0.5) return null
+        const ua = flAttr.getX(a), vaUv = flAttr.getY(a)
+        const ub = flAttr.getX(b), vbUv = flAttr.getY(b)
+        const uc = flAttr.getX(c), vcUv = flAttr.getY(c)
+        const u = ua * bary.x + ub * bary.y + uc * bary.z
+        const v = vaUv * bary.x + vbUv * bary.y + vcUv * bary.z
+        const plane = za > 1.5 ? 1 : 0
+        const [aw, ah] = curLayout.atlas_size_px
+        const ax = u * aw
+        const ay = v * ah
+
+        const candidates = curLayout.sections.filter((sec) => {
+          if (!sec.available || sec.plane !== plane) return false
+          const [l, t, r, bot] = sec.atlas_bounds_inclusive_xyxy
+          return ax >= l && ax <= r && ay >= t && ay <= bot
+        })
+        if (!candidates.length) return null
+        const curBaker = stateRef.current.baker
+        let matched: (typeof candidates)[number] | null = null
+        if (curBaker) {
+          let allHadMask = true
+          for (const sec of candidates) {
+            const inMask = curBaker.isPointInSectionMask(sec.id, ax, ay)
+            if (inMask === true) {
+              matched = sec
+              break
+            }
+            if (inMask === null) {
+              allHadMask = false
+            }
+          }
+          if (!matched) {
+            if (allHadMask) return null
+            matched = candidates.find((sec) => curBaker.isPointInSectionMask(sec.id, ax, ay) !== false) ?? null
+          }
+        } else {
+          matched = candidates[0]
+        }
+        if (!matched) return null
+        const [m0, m1, m2, m3, m4, m5] = matched.atlas_to_editor
+        const ex = m0 * ax + m1 * ay + m2
+        const ey = m3 * ax + m4 * ay + m5
+        if (!Number.isFinite(ex) || !Number.isFinite(ey)) return null
+
+        const e1 = vb.clone().sub(va)
+        const e2 = vc.clone().sub(va)
+        const normal = e1.clone().cross(e2).normalize()
+        const triCenter = va.clone().add(vb).add(vc).multiplyScalar(1 / 3)
+        if (normal.dot(triCenter.sub(eng.center)) < 0) normal.negate()
+        const du1 = ub - ua, dv1 = vbUv - vaUv
+        const du2 = uc - ua, dv2 = vcUv - vaUv
+        const det = du1 * dv2 - du2 * dv1
+        const dPdEx = new T.Vector3()
+        const dPdEy = new T.Vector3()
+        if (Math.abs(det) > 1e-10) {
+          const invDet = 1 / det
+          const dpdu = e1.clone().multiplyScalar(dv2).addScaledVector(e2, -dv1).multiplyScalar(invDet)
+          const dpdv = e2.clone().multiplyScalar(du1).addScaledVector(e1, -du2).multiplyScalar(invDet)
+          const [e2a0, e2a1, , e2a3, e2a4] = matched.editor_to_atlas
+          dPdEx.copy(dpdu).multiplyScalar(e2a0 / Math.max(1, aw)).addScaledVector(dpdv, e2a3 / Math.max(1, ah))
+          dPdEy.copy(dpdu).multiplyScalar(e2a1 / Math.max(1, aw)).addScaledVector(dpdv, e2a4 / Math.max(1, ah))
+        }
+        return { section: matched.id, x: ex, y: ey, point: first.point.clone(), normal, dPdEx, dPdEy }
+      }
+
+      const pickSurfaceAt = (clientX: number, clientY: number): SurfacePickHit | null => {
+        const detail = pickSurfaceDetailAt(clientX, clientY)
+        return detail ? { section: detail.section, x: detail.x, y: detail.y } : null
+      }
+
+      // Experimental Direct 3D Multi-Section Cross-Seam Affine Projection
+      const projectDecalAcrossSeams = (req: CrossSeamProjectRequest): CrossSeamSectionFit[] => {
+        const curLayout = stateRef.current.layout
+        if (!curLayout || !eng.modelRoot) return []
+        const spec = curLayout.sections.find((s) => s.id === req.section)
+        if (!spec || !spec.available) return []
+        let a0: number, b0: number, c0: number, d0: number, reqX: number, reqY: number
+        if (req.worldMatrix && req.worldMatrix.length === 6 && req.worldMatrix.every(Number.isFinite)) {
+          ;[a0, b0, c0, d0, reqX, reqY] = req.worldMatrix
+        } else {
+          const rad = (req.rot * Math.PI) / 180
+          const cosR = Math.cos(rad)
+          const sinR = Math.sin(rad)
+          const k = req.skew ?? 0
+          a0 = req.sx * cosR
+          b0 = req.sx * sinR
+          c0 = req.sy * (cosR * k - sinR)
+          d0 = req.sy * (sinR * k + cosR)
+          reqX = req.x
+          reqY = req.y
+        }
+
+        const [aw, ah] = curLayout.atlas_size_px
+        const [m0, m1, m2, m3, m4, m5] = spec.editor_to_atlas
+        const u0 = (m0 * reqX + m1 * reqY + m2) / Math.max(1, aw)
+        const v0 = (m3 * reqX + m4 * reqY + m5) / Math.max(1, ah)
+        const frame = findSurfaceFrame(spec.plane, u0, v0)
+        if (!frame) return []
+
+        const dPdEx = frame.dpdu.clone().multiplyScalar(m0 / Math.max(1, aw)).addScaledVector(frame.dpdv, m3 / Math.max(1, ah))
+        const dPdEy = frame.dpdu.clone().multiplyScalar(m1 / Math.max(1, aw)).addScaledVector(frame.dpdv, m4 / Math.max(1, ah))
+        // World displacement per +1 canonical decal local (u, v)
+        const basisX = dPdEx.clone().multiplyScalar(a0).addScaledVector(dPdEy, b0)
+        const basisY = dPdEx.clone().multiplyScalar(c0).addScaledVector(dPdEy, d0)
+
+        const hw = Math.max(16, req.halfW)
+        const hh = Math.max(16, req.halfH)
+        const maxSpan = Math.max(basisX.length() * hw, basisY.length() * hh)
+        const maxReach = Math.max(0.35, maxSpan * 2.8)
+        const rect = canvas.getBoundingClientRect()
+        if (rect.width <= 0 || rect.height <= 0) return []
+
+        const bySection = new Map<
+          SectionId,
+          Array<{ u: number; v: number; ex: number; ey: number; detail: SurfacePickDetail }>
+        >()
+        const steps = [-1.0, -0.6, -0.25, 0, 0.25, 0.6, 1.0]
+        for (const su of steps) {
+          for (const sv of steps) {
+            const u = su * hw
+            const v = sv * hh
+            const target3d = frame.pos.clone().addScaledVector(basisX, u).addScaledVector(basisY, v)
+            const proj = target3d.clone().project(viewCamera)
+            if (proj.z < -1 || proj.z > 1) continue
+            const clientX = rect.left + (proj.x * 0.5 + 0.5) * rect.width
+            const clientY = rect.top + (-proj.y * 0.5 + 0.5) * rect.height
+            const hit = pickSurfaceDetailAt(clientX, clientY)
+            if (!hit) continue
+            if (hit.point.distanceTo(target3d) > maxReach) continue
+            const camDir = viewCamera.position.clone().sub(hit.point).normalize()
+            if (hit.normal.dot(camDir) < 0.04) continue
+            const bucket = bySection.get(hit.section) || []
+            bucket.push({ u, v, ex: hit.x, ey: hit.y, detail: hit })
+            bySection.set(hit.section, bucket)
+          }
+        }
+
+        const intersectRayWithPlane = (
+          camPos: T.Vector3,
+          throughPt: T.Vector3,
+          planePt: T.Vector3,
+          planeN: T.Vector3,
+        ): T.Vector3 | null => {
+          const rayDir = throughPt.clone().sub(camPos)
+          const len = rayDir.length()
+          if (len < 1e-6) return null
+          rayDir.divideScalar(len)
+          const denom = rayDir.dot(planeN)
+          if (Math.abs(denom) < 0.08) return null
+          const t = planePt.clone().sub(camPos).dot(planeN) / denom
+          if (!Number.isFinite(t) || t <= 0) return null
+          return camPos.clone().addScaledVector(rayDir, t)
+        }
+
+        const results: CrossSeamSectionFit[] = []
+        for (const [sec, list] of bySection.entries()) {
+          // Primary section keeps exact source pose
+          if (sec === req.section) {
+            results.push({ section: sec, matrix: [a0, b0, c0, d0, reqX, reqY], samples: list.length })
+            continue
+          }
+          let mat = fitAffineFromSamples(list)
+          if (!mat) {
+            // Perspective ray -> target tangent plane intersection fallback for slim seam strips (1-2 hits or collinear border)
+            const best = [...list].sort((p, q) => p.u * p.u + p.v * p.v - (q.u * q.u + q.v * q.v))[0]
+            const P0 = best.detail.point
+            const N = best.detail.normal
+            const e1 = best.detail.dPdEx
+            const e2 = best.detail.dPdEy
+            const du = hw * 0.25
+            const dv = hh * 0.25
+            const pU = frame.pos.clone().addScaledVector(basisX, best.u + du).addScaledVector(basisY, best.v)
+            const pV = frame.pos.clone().addScaledVector(basisX, best.u).addScaledVector(basisY, best.v + dv)
+            const hitU = intersectRayWithPlane(viewCamera.position, pU, P0, N)
+            const hitV = intersectRayWithPlane(viewCamera.position, pV, P0, N)
+            const g00 = e1.dot(e1)
+            const g01 = e1.dot(e2)
+            const g11 = e2.dot(e2)
+            const gDet = g00 * g11 - g01 * g01
+            if (hitU && hitV && Math.abs(gDet) > 1e-12 && du > 1e-6 && dv > 1e-6) {
+              const invG = 1 / gDet
+              const dPu = hitU.sub(P0)
+              const dPv = hitV.sub(P0)
+              const pu1 = dPu.dot(e1), pu2 = dPu.dot(e2)
+              const pv1 = dPv.dot(e1), pv2 = dPv.dot(e2)
+              const a = ((g11 * pu1 - g01 * pu2) * invG) / du
+              const b = ((-g01 * pu1 + g00 * pu2) * invG) / du
+              const c = ((g11 * pv1 - g01 * pv2) * invG) / dv
+              const d = ((-g01 * pv1 + g00 * pv2) * invG) / dv
+              const e = best.ex - (a * best.u + c * best.v)
+              const f = best.ey - (b * best.u + d * best.v)
+              const s1 = Math.hypot(a, b)
+              const s2 = Math.hypot(c, d)
+              const det2 = Math.abs(a * d - b * c)
+              if (
+                Number.isFinite(e) &&
+                Number.isFinite(f) &&
+                s1 >= 0.02 &&
+                s1 <= 28 &&
+                s2 >= 0.02 &&
+                s2 <= 28 &&
+                Number.isFinite(det2) &&
+                det2 >= Math.max(1e-4, 0.08 * s1 * s2)
+              ) {
+                mat = [a, b, c, d, e, f]
+              }
+            }
+          }
+          if (mat) {
+            results.push({ section: sec, matrix: mat, samples: list.length })
+          }
+        }
+        return results
+      }
+
+      const focusSelection = (instant = false): boolean => {
+        const box = stateRef.current.gizmoBox
+        const curLayout = stateRef.current.layout
+        if (!eng.modelRoot || !box || !curLayout) return false
+        const spec = curLayout.sections.find((s) => s.id === stateRef.current.activeSection)
+        if (!spec || !spec.available) return false
+        const [aw, ah] = curLayout.atlas_size_px
+        const [m0, m1, m2, m3, m4, m5] = spec.editor_to_atlas
+        const u = (m0 * box.x + m1 * box.y + m2) / Math.max(1, aw)
+        const v = (m3 * box.x + m4 * box.y + m5) / Math.max(1, ah)
+        const frame = findSurfaceFrame(spec.plane, u, v)
+        if (!frame) return false
+
+        // Clamp goalTarget into the exact tick pan envelope so controls clamping never opposes camera lerp
+        const maxPanXZ = eng.radius * STUDIO_MAX_PAN
+        const minTargetY = eng.bounds.min.y + 0.08
+        const maxTargetY = eng.bounds.max.y + eng.radius * 0.48
+        const goalTarget = frame.pos.clone()
+        const panDx = goalTarget.x - eng.center.x
+        const panDz = goalTarget.z - eng.center.z
+        const panDistXZ = Math.hypot(panDx, panDz)
+        if (panDistXZ > maxPanXZ) {
+          const k = maxPanXZ / panDistXZ
+          goalTarget.x = eng.center.x + panDx * k
+          goalTarget.z = eng.center.z + panDz * k
+        }
+        goalTarget.y = Math.max(minTargetY, Math.min(maxTargetY, goalTarget.y))
+
+        const closeDist = Math.max(
+          controls.minDistance * 1.08,
+          Math.min(eng.radius * 1.18, Math.max(eng.radius * 0.68, 1.35)),
+        )
+        const outNorm = frame.normal.clone().normalize()
+        const minOutY = Math.cos(controls.maxPolarAngle - 0.05)
+        if (outNorm.y < minOutY) {
+          outNorm.y = minOutY
+          outNorm.normalize()
+        }
+        const goalPos = goalTarget.clone().addScaledVector(outNorm, closeDist)
+        if (goalPos.y < eng.bounds.min.y + 0.28) {
+          goalPos.y = eng.bounds.min.y + 0.28
+          const liftedOff = goalPos.clone().sub(goalTarget)
+          if (liftedOff.length() < controls.minDistance * 1.08) {
+            liftedOff.normalize().multiplyScalar(closeDist)
+            goalPos.copy(goalTarget).add(liftedOff)
+            if (goalPos.y < eng.bounds.min.y + 0.28) goalPos.y = eng.bounds.min.y + 0.28
+          }
+        }
+        if (instant) {
+          camera.position.copy(goalPos)
+          controls.target.copy(goalTarget)
+          controls.update()
+          eng.targetCamPos = null
+          eng.targetLookAt = null
+          eng.targetAnimStartAt = 0
+          eng.lastTargetDistSq = Infinity
+          eng.targetStallFrames = 0
+          eng.dirty = true
+        } else {
+          eng.targetCamPos = goalPos
+          eng.targetLookAt = goalTarget
+          eng.targetAnimStartAt = performance.now()
+          eng.lastTargetDistSq = Infinity
+          eng.targetStallFrames = 0
+          eng.dirty = true
+        }
+        return true
+      }
+
+      eng.pickSurfaceAt = pickSurfaceAt
+      eng.focus = focus
+      eng.focusSelection = focusSelection
+      eng.projectDecalAcrossSeams = projectDecalAcrossSeams
+      engineRef.current = eng
+      setEngineReadySeq((n) => n + 1)
+
+      let downPos = { x: 0, y: 0 }
+      let rightDownPos = { x: 0, y: 0 }
+      const onPointerDown = (e: PointerEvent) => {
+        if (e.button === 2) rightDownPos = { x: e.clientX, y: e.clientY }
+        else downPos = { x: e.clientX, y: e.clientY }
+        eng.targetCamPos = null
+        eng.targetLookAt = null
+        eng.targetAnimStartAt = 0
+        eng.lastTargetDistSq = Infinity
+        eng.targetStallFrames = 0
+      }
+      const onPointerUp = (e: PointerEvent) => {
+        if (e.button !== 0) return
+        if (Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y) > 5) return
+        const hit = pickSurfaceAt(e.clientX, e.clientY)
+        if (hit) {
+          stateRef.current.onSurfaceClick?.({
+            ...hit,
+            ctrlKey: e.ctrlKey || e.metaKey,
+            shiftKey: e.shiftKey,
+            clientX: e.clientX,
+            clientY: e.clientY,
+          })
+        } else {
+          stateRef.current.onSurfaceBlankClick?.()
+        }
+      }
+      const onDoubleClick = (e: MouseEvent) => {
+        if (e.button !== 0 || !stateRef.current.onSurfaceDoubleClick) return
+        const hit = pickSurfaceAt(e.clientX, e.clientY)
+        if (hit) {
+          stateRef.current.onSurfaceDoubleClick({
+            ...hit,
+            ctrlKey: e.ctrlKey || e.metaKey,
+            shiftKey: e.shiftKey,
+            clientX: e.clientX,
+            clientY: e.clientY,
+          })
+        }
+      }
+      const onContextMenu = (e: MouseEvent) => {
+        if (!stateRef.current.onSurfaceContextMenu) return
+        if (Math.hypot(e.clientX - rightDownPos.x, e.clientY - rightDownPos.y) > 6) return
+        const hit = pickSurfaceAt(e.clientX, e.clientY)
+        if (hit) {
+          e.preventDefault()
+          stateRef.current.onSurfaceContextMenu(hit, e.clientX, e.clientY)
+        }
+      }
+
+      const onContextLost = (e: Event) => {
+        e.preventDefault()
+      }
+      const onContextRestored = () => {
+        const curBakerNow = stateRef.current.baker
+        if (curBakerNow) {
+          curBakerNow.paintTexture.needsUpdate = true
+          curBakerNow.glassTexture.needsUpdate = true
+          curBakerNow.detailTexture.needsUpdate = true
+          curBakerNow.detailMaskTexture.needsUpdate = true
+        }
+        if (eng.shared.uSectionMaskMap.value) {
+          eng.shared.uSectionMaskMap.value.needsUpdate = true
+        }
+        eng.dirty = true
+      }
+
+      canvas.addEventListener('pointerdown', onPointerDown)
+      canvas.addEventListener('pointerup', onPointerUp)
+      canvas.addEventListener('dblclick', onDoubleClick)
+      canvas.addEventListener('contextmenu', onContextMenu)
+      canvas.addEventListener('webglcontextlost', onContextLost, false)
+      canvas.addEventListener('webglcontextrestored', onContextRestored, false)
+
+      const resize = () => {
+        const w = Math.max(1, host.clientWidth)
+        const h = Math.max(1, host.clientHeight)
+        camera.aspect = w / h
+        camera.updateProjectionMatrix()
+        renderer.setSize(w, h, false)
+        eng.dirty = true
+      }
+      resize()
+      const observer = new ResizeObserver(resize)
+      observer.observe(host)
+
+      controls.addEventListener('change', () => {
+        eng.dirty = true
+      })
+
+      // Notify dominant facing body section when user finishes orbiting (powers 3D <-> 2D split camera sync)
+      controls.addEventListener('end', () => {
+        const cb = stateRef.current.onCameraSectionHint
+        if (!cb) return
+        const dir = camera.position.clone().sub(controls.target).normalize()
+        const ax = Math.abs(dir.x)
+        const ay = Math.abs(dir.y)
+        const az = Math.abs(dir.z)
+        let nextSec: SectionId
+        if (ay > 0.68) nextSec = 'Top'
+        else if (ax >= az) nextSec = dir.x >= 0 ? 'Left' : 'Right'
+        else nextSec = dir.z >= 0 ? 'Front' : 'Back'
+        cb(nextSec)
+      })
+
+      const tmpHotspotWorld = new T.Vector3()
+      const tmpHotspotHalf = new T.Vector3()
+      const updateKitHotspots = () => {
+        const list = stateRef.current.kitHotspots
+        if (!list || !list.length || !host) return
+        if (!eng.modelRoot) {
+          for (const item of list) {
+            const el = hotspotElsRef.current.get(item.id)
+            if (el) {
+              el.style.opacity = '0'
+              el.style.pointerEvents = 'none'
+            }
+          }
+          return
+        }
+        const w = host.clientWidth
+        const h = host.clientHeight
+        if (w <= 0 || h <= 0) return
+        const c = eng.center
+        tmpHotspotHalf.copy(eng.size).multiplyScalar(0.5)
+        const camSide = viewCamera.position.x >= c.x ? 1 : -1
+        for (const item of list) {
+          const el = hotspotElsRef.current.get(item.id)
+          if (!el) continue
+          const ax = item.sideAware ? Math.abs(item.anchor[0]) * camSide : item.anchor[0]
+          tmpHotspotWorld.set(
+            c.x + tmpHotspotHalf.x * ax,
+            c.y + tmpHotspotHalf.y * item.anchor[1],
+            c.z + tmpHotspotHalf.z * item.anchor[2],
+          )
+          tmpHotspotWorld.project(viewCamera)
+          if (tmpHotspotWorld.z < -1 || tmpHotspotWorld.z > 1) {
+            el.style.opacity = '0'
+            el.style.pointerEvents = 'none'
+            continue
+          }
+          const sx = (tmpHotspotWorld.x * 0.5 + 0.5) * w
+          const sy = (-tmpHotspotWorld.y * 0.5 + 0.5) * h
+          const halfW = Math.max(66, Math.ceil((el.offsetWidth || 132) * 0.5) + 8)
+          const clampedX = w <= halfW * 2 ? w * 0.5 : Math.max(halfW, Math.min(w - halfW, sx))
+          const clampedY = Math.max(58, Math.min(h - 68, sy))
+          el.style.opacity = '1'
+          el.style.pointerEvents = 'auto'
+          el.style.transform = `translate3d(${clampedX.toFixed(1)}px, ${clampedY.toFixed(1)}px, 0) translate(-50%, -50%)`
+        }
+      }
+
+      let lastTickAt = performance.now()
+      const tick = () => {
+        if (!alive) return
+        rafId = requestAnimationFrame(tick)
+        const now = performance.now()
+        const dt = Math.min(0.08, Math.max(0.004, (now - lastTickAt) / 1000))
+        lastTickAt = now
+        if (!stateRef.current.active) return
+
+        if (eng.targetCamPos && eng.targetLookAt) {
+          // Frame-rate-independent spherical orbit around controls.target so Front <-> Back /
+          // Left <-> Right sweeps smoothly outside the car body at both 15fps and 144fps!
+          const alpha = 1 - Math.exp(-9.5 * dt)
+          const curOff = camera.position.clone().sub(controls.target)
+          const goalOff = eng.targetCamPos.clone().sub(eng.targetLookAt)
+          controls.target.lerp(eng.targetLookAt, alpha)
+
+          if (curOff.lengthSq() > 1e-4 && goalOff.lengthSq() > 1e-4) {
+            const curSph = new T.Spherical().setFromVector3(curOff)
+            const goalSph = new T.Spherical().setFromVector3(goalOff)
+            let dTheta = ((goalSph.theta - curSph.theta + Math.PI * 3) % (Math.PI * 2)) - Math.PI
+            if (Math.abs(Math.abs(dTheta) - Math.PI) < 0.04) {
+              dTheta = dTheta >= 0 ? Math.PI - 0.015 : -Math.PI + 0.015
+            }
+            curSph.theta += dTheta * alpha
+            curSph.phi += (goalSph.phi - curSph.phi) * alpha
+            curSph.radius += (goalSph.radius - curSph.radius) * alpha
+            // Top is ~0.02 rad from vertical. A larger lower bound keeps
+            // the transition alive forever after returning from the wide view.
+            curSph.makeSafe()
+            camera.position.copy(controls.target).add(new T.Vector3().setFromSpherical(curSph))
+          } else {
+            camera.position.lerp(eng.targetCamPos, alpha)
+          }
+
+          if (
+            camera.position.distanceToSquared(eng.targetCamPos) < 9e-4 &&
+            controls.target.distanceToSquared(eng.targetLookAt) < 9e-4
+          ) {
+            camera.position.copy(eng.targetCamPos)
+            controls.target.copy(eng.targetLookAt)
+            eng.targetCamPos = null
+            eng.targetLookAt = null
+            eng.targetAnimStartAt = 0
+            eng.lastTargetDistSq = Infinity
+            eng.targetStallFrames = 0
+          }
+          eng.dirty = true
+        }
+
+        const atriumView = stateRef.current.theme === 'light' && stateRef.current.preset === 'area'
+        controls.maxDistance = eng.radius * (atriumView ? ATRIUM_MAX_ORBIT : EDIT_MAX_ORBIT)
+        const moved = controls.update()
+
+        // Soft anti-clipping clamp: keep right-click pan & camera safely inside the grand gallery envelope
+        const maxPanXZ = eng.radius * STUDIO_MAX_PAN
+        const minTargetY = eng.bounds.min.y + 0.08
+        const maxTargetY = eng.bounds.max.y + eng.radius * 0.48
+        const prevTx = controls.target.x
+        const prevTy = controls.target.y
+        const prevTz = controls.target.z
+        const panDx = prevTx - eng.center.x
+        const panDz = prevTz - eng.center.z
+        const panDistXZ = Math.hypot(panDx, panDz)
+        if (panDistXZ > maxPanXZ) {
+          const k = maxPanXZ / panDistXZ
+          controls.target.x = eng.center.x + panDx * k
+          controls.target.z = eng.center.z + panDz * k
+        }
+        if (controls.target.y < minTargetY) controls.target.y = minTargetY
+        if (controls.target.y > maxTargetY) controls.target.y = maxTargetY
+        const shiftX = controls.target.x - prevTx
+        const shiftY = controls.target.y - prevTy
+        const shiftZ = controls.target.z - prevTz
+        if (shiftX !== 0 || shiftY !== 0 || shiftZ !== 0) {
+          camera.position.x += shiftX
+          camera.position.y += shiftY
+          camera.position.z += shiftZ
+        }
+        const minCamY = eng.bounds.min.y + 0.08
+        if (camera.position.y < minCamY) camera.position.y = minCamY
+
+        // Anti-livelock completion guard: auto-finish camera lerp after 900ms or if post-clamp distance stops shrinking
+        if (eng.targetCamPos && eng.targetLookAt) {
+          const postDistSq =
+            camera.position.distanceToSquared(eng.targetCamPos) +
+            controls.target.distanceToSquared(eng.targetLookAt)
+          if (postDistSq < 1.8e-3 || (eng.targetAnimStartAt > 0 && now - eng.targetAnimStartAt >= 900)) {
+            eng.targetCamPos = null
+            eng.targetLookAt = null
+            eng.targetAnimStartAt = 0
+            eng.lastTargetDistSq = Infinity
+            eng.targetStallFrames = 0
+          } else if (postDistSq >= eng.lastTargetDistSq - 1e-6) {
+            eng.targetStallFrames += 1
+            if (eng.targetStallFrames >= 6) {
+              eng.targetCamPos = null
+              eng.targetLookAt = null
+              eng.targetAnimStartAt = 0
+              eng.lastTargetDistSq = Infinity
+              eng.targetStallFrames = 0
+            }
+          } else {
+            eng.lastTargetDistSq = postDistSq
+            eng.targetStallFrames = 0
+          }
+        }
+
+        const needSharpRestore = !moved && Math.abs(activeDpr - baseDpr) > 0.01
+        if (moved || eng.dirty || needSharpRestore) {
+          eng.dirty = false
+          // Only the extra zoom-out range frames the skylight. Keep OrbitControls
+          // and all editing presets on their original lens, including Top.
+          viewCamera = camera
+          const distance = camera.position.distanceTo(controls.target)
+          if (atriumView && distance > eng.radius * EDIT_MAX_ORBIT) {
+            const elevation = (camera.position.y - controls.target.y) / distance
+            const pullback = T.MathUtils.smoothstep(distance / eng.radius, EDIT_MAX_ORBIT, ATRIUM_MAX_ORBIT)
+            const wide = pullback * (1 - T.MathUtils.smoothstep(elevation, 0.26, 0.46))
+            if (wide > 0) {
+              overview.copy(camera, false)
+              overview.fov = T.MathUtils.lerp(camera.fov, 74, wide)
+              overview.updateProjectionMatrix()
+              overview.position.y -= distance * 0.12 * wide * T.MathUtils.smoothstep(elevation, 0.055, 0.25)
+              overview.lookAt(controls.target)
+              overview.rotateX(T.MathUtils.degToRad(17.6) * wide)
+              viewCamera = overview
+            }
+          }
+          rig.updateCamera(viewCamera)
+          // Fast WebGL2 texSubImage2D partial dirty-section upload during interactive drags (16MB -> ~1.5MB/frame)
+          const curBakerTick = stateRef.current.baker
+          let hadSubUpload = false
+          if (curBakerTick) {
+            // Keep active-section detail uniforms in sync whenever quality or active section updates
+            const dState = curBakerTick.getDetailUniformState()
+            eng.shared.uDetailDecalMap.value = curBakerTick.detailTexture
+            eng.shared.uDetailMaskMap.value = curBakerTick.detailMaskTexture
+            eng.shared.uDetailPlane.value = dState.plane
+            eng.shared.uDetailUvBounds.value.set(...dState.uvBounds)
+
+            const gl = renderer.getContext()
+            const uploadPatchList = (
+              tex: T.CanvasTexture,
+              patches: Array<{ dx: number; dy: number; canvas: HTMLCanvasElement }>,
+            ) => {
+              if (!patches.length) return
+              hadSubUpload = true
+              const texProps = renderer.properties.get(tex) as
+                | { __webglTexture?: WebGLTexture; __version?: number }
+                | undefined
+              const glTex = texProps?.__webglTexture
+              if (glTex && texProps.__version === tex.version) {
+                const prevTex = gl.getParameter(gl.TEXTURE_BINDING_2D)
+                const prevFlipY = gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL)
+                const prevPremul = gl.getParameter(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL)
+                const prevColorspace = gl.getParameter(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL)
+                gl.bindTexture(gl.TEXTURE_2D, glTex)
+                gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0)
+                gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0)
+                gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE)
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+                for (const p of patches) {
+                  gl.texSubImage2D(gl.TEXTURE_2D, 0, p.dx, p.dy, gl.RGBA, gl.UNSIGNED_BYTE, p.canvas)
+                }
+                gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, prevFlipY)
+                gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, prevPremul)
+                gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, prevColorspace)
+                gl.bindTexture(gl.TEXTURE_2D, prevTex)
+              } else {
+                tex.needsUpdate = true
+              }
+            }
+            for (const plane of [0, 1] as const) {
+              const patches = curBakerTick.consumeDirtySubUploads(plane)
+              if (patches.length) {
+                uploadPatchList(plane === 0 ? curBakerTick.paintTexture : curBakerTick.glassTexture, patches)
+              }
+            }
+            const detailPatches = curBakerTick.consumeDirtyDetailUploads()
+            if (detailPatches.length) {
+              uploadPatchList(curBakerTick.detailTexture, detailPatches)
+            }
+
+            const restoreMip = (tex: T.CanvasTexture) => {
+              const texProps = renderer.properties.get(tex) as
+                | { __webglTexture?: WebGLTexture; __version?: number }
+                | undefined
+              const glTex = texProps?.__webglTexture
+              if (glTex && texProps.__version === tex.version) {
+                const prevTex = gl.getParameter(gl.TEXTURE_BINDING_2D)
+                gl.bindTexture(gl.TEXTURE_2D, glTex)
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR)
+                gl.generateMipmap(gl.TEXTURE_2D)
+                gl.bindTexture(gl.TEXTURE_2D, prevTex)
+              }
+            }
+            const mipRestores = curBakerTick.consumeMipmapRestores()
+            for (const plane of mipRestores) {
+              restoreMip(plane === 0 ? curBakerTick.paintTexture : curBakerTick.glassTexture)
+            }
+            if (curBakerTick.consumeDetailMipmapRestore()) {
+              restoreMip(curBakerTick.detailTexture)
+            }
+          }
+          const wantDpr = moved || hadSubUpload ? Math.min(baseDpr, 1.2) : baseDpr
+          if (Math.abs(wantDpr - activeDpr) > 0.01) {
+            activeDpr = wantDpr
+            renderer.setPixelRatio(activeDpr)
+          }
+          renderer.render(stage, viewCamera)
+          eng.gizmoDirty = true
+        }
+        if (eng.gizmoDirty) {
+          eng.gizmoDirty = false
+          updateGizmoOverlay()
+          updateKitHotspots()
+        }
+      }
+      rafId = requestAnimationFrame(tick)
+
+      return () => {
+        alive = false
+        loadSeqRef.current += 1
+        eng.ambientCancelToken.cancelled = true
+        if (eng.loadedOrdinal !== null) {
+          preservedCamRef.current = {
+            ordinal: eng.loadedOrdinal,
+            pos: [camera.position.x, camera.position.y, camera.position.z],
+            target: [controls.target.x, controls.target.y, controls.target.z],
+          }
+        }
+        activeGizmoCleanupRef.current?.()
+        canvas.removeEventListener('pointerdown', onPointerDown)
+        canvas.removeEventListener('pointerup', onPointerUp)
+        canvas.removeEventListener('dblclick', onDoubleClick)
+        canvas.removeEventListener('contextmenu', onContextMenu)
+        canvas.removeEventListener('webglcontextlost', onContextLost, false)
+        canvas.removeEventListener('webglcontextrestored', onContextRestored, false)
+        if (rafId) cancelAnimationFrame(rafId)
+        observer.disconnect()
+        controls.dispose()
+        rig.dispose()
+        if (eng.modelRoot) {
+          stage.remove(eng.modelRoot)
+          disposeModelObject(eng.modelRoot)
+          eng.modelRoot = null
+        }
+        eng.shared.uSectionMaskMap.value?.dispose()
+        eng.shared.uSectionMaskMap.value = null
+        renderer.dispose()
+        if (renderer.domElement.parentNode === host) {
+          host.removeChild(renderer.domElement)
+        }
+        if (engineRef.current === eng) engineRef.current = null
+      }
+    }, [])
+
+    // Load or hot-swap vehicle GLB without ever tearing down WebGLRenderer / Scene / StudioRig / OrbitControls
+    useEffect(() => {
+      const eng = engineRef.current
+      if (!eng) return
+      const modelUrl = layout?.model_url ?? null
+      const modelSha = layout?.model_sha256 ?? null
+      const nextOrdinal = layout?.vehicle?.ordinal ?? null
+      const seq = ++loadSeqRef.current
+
+      if (!modelUrl) {
+        eng.ambientCancelToken.cancelled = true
+        if (eng.modelRoot) {
+          eng.stage.remove(eng.modelRoot)
+          disposeModelObject(eng.modelRoot)
+          eng.modelRoot = null
+          eng.entries = []
+          eng.decalMeshes = []
+          eng.decalMeshSet = new Set()
+          eng.uvGridByPlane = createEmptyUvGrid()
+          eng.loadedOrdinal = null
+          eng.loadedModelUrl = null
+          eng.loadedModelSha = null
+          eng.dirty = true
+          eng.gizmoDirty = true
+        }
+        setLoading(false)
+        setErrText('')
+        return
+      }
+
+      if (
+        eng.modelRoot &&
+        eng.loadedModelUrl === modelUrl &&
+        eng.loadedModelSha === modelSha &&
+        eng.loadedOrdinal === nextOrdinal
+      ) {
+        setLoading(false)
+        setErrText('')
+        return
+      }
+
+      // Same vehicle already mounted -> seamless background exterior kit hot-swap (zero blank screen, zero camera jump)
+      const isHotSwap = Boolean(eng.modelRoot) && nextOrdinal !== null && eng.loadedOrdinal === nextOrdinal
+      if (!isHotSwap) {
+        setLoading(true)
+        setErrText('')
       }
 
       ;(async () => {
         try {
-          const buf = await fetchGlbCached(modelUrl, layout.model_sha256)
-          if (!alive) return
+          const buf = await fetchGlbCached(modelUrl, modelSha)
+          if (seq !== loadSeqRef.current || engineRef.current !== eng) return
           const gltf = await new GLTFLoader().parseAsync(buf, '')
-          if (!alive) return
-
-          modelRoot = gltf.scene
-          // Convert Forza's DirectX left-handed car coordinates (+X right, +Z front) to physical right-handed Three.js space
-          // so every body panel, wheel, interior, and decal text reads forward left-to-right identically to in-game FH6.
-          modelRoot.scale.set(-1, 1, 1)
-          modelRoot.updateMatrixWorld(true)
-          const bounds = new T.Box3().setFromObject(modelRoot)
-          if (bounds.isEmpty()) throw new Error('车辆模型不包含有效几何网格')
-
-          renderer = new T.WebGLRenderer({
-            antialias: true,
-            alpha: true,
-            preserveDrawingBuffer: false,
-            powerPreference: 'high-performance',
-          })
-          const baseDpr = Math.min(window.devicePixelRatio || 1, 1.5)
-          let activeDpr = baseDpr
-          renderer.setPixelRatio(baseDpr)
-          renderer.setClearColor(0x000000, 0)
-          const canvas = renderer.domElement
-          canvas.className = 'fl-livery3d-canvas'
-          canvas.setAttribute('aria-label', '3D 整车涂装展厅，左键环视，右键平移，滚轮缩放')
-          host.appendChild(canvas)
-
-          const stage = new T.Scene()
-          const camera = new T.PerspectiveCamera(32, Math.max(1, host.clientWidth) / Math.max(1, host.clientHeight), 0.04, 180)
-          const overview = new T.PerspectiveCamera()
-          let viewCamera = camera
-          rig = createStudioRig(renderer, stage, stateRef.current.theme, stateRef.current.preset)
-          rig.fitToVehicle(bounds)
-
-          const shared = createSharedDecalUniforms()
-          const curBaker = stateRef.current.baker
-          if (curBaker) {
-            shared.uPaintDecalMap.value = curBaker.paintTexture
-            shared.uGlassDecalMap.value = curBaker.glassTexture
-            shared.uHasPaintDecal.value = 1
-            shared.uHasGlassDecal.value = 1
+          if (seq !== loadSeqRef.current || engineRef.current !== eng) {
+            disposeModelObject(gltf.scene)
+            return
           }
 
-          const entries: ShowroomMaterialEntry[] = []
-          const decalMeshes: T.Mesh[] = []
+          const nextRoot = gltf.scene
+          // Convert Forza's DirectX left-handed car coordinates (+X right, +Z front) to physical right-handed Three.js space
+          // so every body panel, wheel, interior, and decal text reads forward left-to-right identically to in-game FH6.
+          nextRoot.scale.set(-1, 1, 1)
+          nextRoot.updateMatrixWorld(true)
+          const nextBounds = new T.Box3().setFromObject(nextRoot)
+          if (nextBounds.isEmpty()) {
+            disposeModelObject(nextRoot)
+            throw new Error('车辆模型不包含有效几何网格')
+          }
+
+          const curLayout = stateRef.current.layout ?? layout
+          const glbAtlas = gltf.parser.json.extras?.livery_atlas as { width?: number; height?: number } | undefined
+          const atlasW = glbAtlas?.width || curLayout?.atlas_size_px[0] || 1
+          const atlasH = glbAtlas?.height || curLayout?.atlas_units_per_uv3 || curLayout?.atlas_size_px[1] || 1
+          const uvXScale = atlasH / Math.max(1, atlasW)
+
+          const nextEntries: ShowroomMaterialEntry[] = []
+          const nextDecalMeshes: T.Mesh[] = []
           const zoneSet = new Set<string>()
           let hasWheels = false
 
-          const glbAtlas = gltf.parser.json.extras?.livery_atlas as { width?: number; height?: number } | undefined
-          const atlasW = glbAtlas?.width || layout.atlas_size_px[0] || 1
-          const atlasH = glbAtlas?.height || layout.atlas_units_per_uv3 || layout.atlas_size_px[1] || 1
-          const uvXScale = atlasH / Math.max(1, atlasW)
-
-          modelRoot.traverse((obj) => {
+          nextRoot.traverse((obj) => {
             if (!(obj instanceof T.Mesh)) return
             const assoc = gltf.parser.associations.get(obj) as { meshes?: number; primitives?: number } | undefined
             const primExtras =
@@ -532,678 +1880,113 @@ export const ShowroomCanvas = memo(
                     | Record<string, unknown>
                     | undefined)
                 : (obj.geometry.userData as Record<string, unknown> | undefined)
-            const entry = createShowroomMaterial(obj, primExtras, shared, uvXScale)
-            entries.push(entry)
+            const entry = createShowroomMaterial(obj, primExtras, eng.shared, uvXScale)
+            nextEntries.push(entry)
             // Cast grounded single-frame static shadow onto floor without self-shadowing glossy carpaint
-            obj.castShadow = entry.role !== 'glass' && entry.role !== 'light_lens'
+            obj.castShadow = entry.role !== 'glass' && entry.role !== 'light_lens' && entry.role !== 'badge_textured'
             obj.receiveShadow = false
+            if (entry.role === 'badge_textured' && primExtras?.badge_has_alpha !== false) {
+              obj.renderOrder = 2
+            }
             if (entry.zone !== 'none') zoneSet.add(entry.zone)
             if (entry.role === 'wheel_rim' || entry.role === 'tire_rubber') hasWheels = true
-            if (entry.decalPlane !== null) decalMeshes.push(obj)
+            if (entry.decalPlane !== null) nextDecalMeshes.push(obj)
           })
 
-          applyShowroomPaint(entries, shared, stateRef.current.paint)
-          stage.add(modelRoot)
-          rig.bakeShadow()
+          // Ensure current baker decal textures + live paint are attached before swapping into scene
+          const curBakerNow = stateRef.current.baker
+          if (curBakerNow) {
+            curBakerNow.setMaxAnisotropy(eng.renderer.capabilities.getMaxAnisotropy())
+            eng.shared.uPaintDecalMap.value = curBakerNow.paintTexture
+            eng.shared.uGlassDecalMap.value = curBakerNow.glassTexture
+            eng.shared.uHasPaintDecal.value = 1
+            eng.shared.uHasGlassDecal.value = 1
+            eng.shared.uDetailDecalMap.value = curBakerNow.detailTexture
+            eng.shared.uDetailMaskMap.value = curBakerNow.detailMaskTexture
+            const dState = curBakerNow.getDetailUniformState()
+            eng.shared.uDetailPlane.value = dState.plane
+            eng.shared.uDetailUvBounds.value.set(...dState.uvBounds)
+          }
+          applyShowroomPaint(nextEntries, eng.shared, stateRef.current.paint)
 
-          const center = bounds.getCenter(new T.Vector3())
-          const size = bounds.getSize(new T.Vector3())
-          const radius = Math.max(size.length() * 0.5, 1.0)
+          const nextCenter = nextBounds.getCenter(new T.Vector3())
+          const nextSize = nextBounds.getSize(new T.Vector3())
+          const nextRadius = Math.max(nextSize.length() * 0.5, 1.0)
+          const nextUvGrid = buildUvGrid(nextDecalMeshes, nextCenter)
 
-          controls = new OrbitControls(camera, canvas)
-          controls.enableDamping = true
-          controls.dampingFactor = 0.09
-          controls.minDistance = radius * 0.62
-          controls.maxDistance = radius * EDIT_MAX_ORBIT
-          controls.maxPolarAngle = Math.PI * 0.482
-          controls.target.copy(center)
-
-          const focus = (preset: ShowroomCameraPreset, instant = false) => {
-            const d = CAMERA_DIRS[preset] || CAMERA_DIRS.hero
-            const dir = new T.Vector3(d[0], d[1], d[2]).normalize()
-            const distScale =
-              preset === 'Top' || preset === 'Glass_Top'
-                ? 1.18
-                : preset === 'paint_wheel'
-                  ? 0.56
-                  : preset === 'paint_mirror'
-                    ? 0.58
-                    : preset === 'paint_hood' || preset === 'paint_wing'
-                      ? 0.72
-                      : preset === 'paint_window'
-                        ? 0.84
-                        : preset === 'hero' || preset === 'paint_body'
-                          ? 1.04
-                          : 1.08
-            const dist = radius * Math.min(EDIT_MAX_ORBIT, distScale / Math.sin(T.MathUtils.degToRad(camera.fov * 0.5)))
-            const goalTarget = center.clone()
-            if (preset === 'Left' || preset === 'Right' || preset === 'hero' || preset === 'paint_body') {
-              goalTarget.y -= size.y * 0.04
-            } else if (preset === 'paint_hood') {
-              goalTarget.z += size.z * 0.24
-              goalTarget.y += size.y * 0.08
-            } else if (preset === 'paint_wing') {
-              goalTarget.z -= size.z * 0.36
-              goalTarget.y += size.y * 0.18
-            } else if (preset === 'paint_mirror') {
-              goalTarget.x += size.x * 0.36
-              goalTarget.z += size.z * 0.08
-              goalTarget.y += size.y * 0.14
-            } else if (preset === 'paint_wheel') {
-              goalTarget.x += size.x * 0.34
-              goalTarget.z += size.z * 0.29
-              goalTarget.y = bounds.min.y + size.y * 0.24
-            } else if (preset === 'paint_window') {
-              goalTarget.y += size.y * 0.16
-            }
-            const goalPos = goalTarget.clone().addScaledVector(dir, dist)
-            if (instant) {
-              camera.position.copy(goalPos)
-              controls!.target.copy(goalTarget)
-              controls!.update()
-              if (engineRef.current) {
-                engineRef.current.targetCamPos = null
-                engineRef.current.targetLookAt = null
-                engineRef.current.dirty = true
-              }
-            } else if (engineRef.current) {
-              engineRef.current.targetCamPos = goalPos
-              engineRef.current.targetLookAt = goalTarget
-              engineRef.current.dirty = true
-            }
+          // Atomic synchronous swap: zero empty frames, zero WebGL context tear-down
+          eng.ambientCancelToken.cancelled = true
+          if (eng.modelRoot) {
+            eng.stage.remove(eng.modelRoot)
+            disposeModelObject(eng.modelRoot)
           }
 
-          // Build 64x64 UV spatial hash grid per plane for O(1) gizmo projection (<0.02ms/frame vs 15ms full scan)
-          type UvTri = {
-            u0: number; v0: number
-            u1: number; v1: number
-            u2: number; v2: number
-            minU: number; maxU: number
-            minV: number; maxV: number
-            p0: T.Vector3; p1: T.Vector3; p2: T.Vector3
-            normal: T.Vector3
-            dpdu: T.Vector3; dpdv: T.Vector3
-          }
-          const GRID_N = 64
-          const uvGridByPlane: [Array<UvTri[] | null>, Array<UvTri[] | null>] = [
-            new Array(GRID_N * GRID_N).fill(null),
-            new Array(GRID_N * GRID_N).fill(null),
-          ]
-          const carCenter = bounds.getCenter(new T.Vector3())
-          for (const mesh of decalMeshes) {
-            const posAttr = mesh.geometry.getAttribute('position')
-            const flAttr = mesh.geometry.getAttribute('flDecalUv')
-            if (!posAttr || !flAttr) continue
-            const idxAttr = mesh.geometry.index
-            const triCount = idxAttr ? Math.floor(idxAttr.count / 3) : Math.floor(posAttr.count / 3)
-            for (let t = 0; t < triCount; t++) {
-              const i0 = idxAttr ? idxAttr.getX(t * 3) : t * 3
-              const i1 = idxAttr ? idxAttr.getX(t * 3 + 1) : t * 3 + 1
-              const i2 = idxAttr ? idxAttr.getX(t * 3 + 2) : t * 3 + 2
-              const z0 = flAttr.getZ(i0)
-              const z1 = flAttr.getZ(i1)
-              const z2 = flAttr.getZ(i2)
-              if (z0 < 0.5 || z1 < 0.5 || z2 < 0.5) continue
-              const plane: 0 | 1 = z0 > 1.5 ? 1 : 0
-              const u0 = flAttr.getX(i0), v0 = flAttr.getY(i0)
-              const u1 = flAttr.getX(i1), v1 = flAttr.getY(i1)
-              const u2 = flAttr.getX(i2), v2 = flAttr.getY(i2)
-              const du1 = u1 - u0, dv1 = v1 - v0
-              const du2 = u2 - u0, dv2 = v2 - v0
-              const det = du1 * dv2 - du2 * dv1
-              if (Math.abs(det) < 1e-10) continue
-              const p0 = new T.Vector3().fromBufferAttribute(posAttr, i0).applyMatrix4(mesh.matrixWorld)
-              const p1 = new T.Vector3().fromBufferAttribute(posAttr, i1).applyMatrix4(mesh.matrixWorld)
-              const p2 = new T.Vector3().fromBufferAttribute(posAttr, i2).applyMatrix4(mesh.matrixWorld)
-              const e1 = p1.clone().sub(p0)
-              const e2 = p2.clone().sub(p0)
-              const normal = e1.clone().cross(e2).normalize()
-              const triCenter = p0.clone().add(p1).add(p2).multiplyScalar(1 / 3)
-              if (normal.dot(triCenter.sub(carCenter)) < 0) normal.negate()
-              const invDet = 1 / det
-              const dpdu = e1.clone().multiplyScalar(dv2).addScaledVector(e2, -dv1).multiplyScalar(invDet)
-              const dpdv = e2.clone().multiplyScalar(du1).addScaledVector(e1, -du2).multiplyScalar(invDet)
-              const minU = Math.min(u0, u1, u2), maxU = Math.max(u0, u1, u2)
-              const minV = Math.min(v0, v1, v2), maxV = Math.max(v0, v1, v2)
-              const tri: UvTri = { u0, v0, u1, v1, u2, v2, minU, maxU, minV, maxV, p0, p1, p2, normal, dpdu, dpdv }
-              const gx0 = Math.max(0, Math.min(GRID_N - 1, Math.floor(minU * GRID_N)))
-              const gx1 = Math.max(0, Math.min(GRID_N - 1, Math.floor(maxU * GRID_N)))
-              const gy0 = Math.max(0, Math.min(GRID_N - 1, Math.floor(minV * GRID_N)))
-              const gy1 = Math.max(0, Math.min(GRID_N - 1, Math.floor(maxV * GRID_N)))
-              const grid = uvGridByPlane[plane]
-              for (let gy = gy0; gy <= gy1; gy++) {
-                const rowOff = gy * GRID_N
-                for (let gx = gx0; gx <= gx1; gx++) {
-                  let cell = grid[rowOff + gx]
-                  if (!cell) {
-                    cell = []
-                    grid[rowOff + gx] = cell
-                  }
-                  cell.push(tri)
-                }
-              }
+          eng.stage.add(nextRoot)
+          eng.modelRoot = nextRoot
+          eng.bounds = nextBounds
+          eng.center.copy(nextCenter)
+          eng.size.copy(nextSize)
+          eng.radius = nextRadius
+          eng.entries = nextEntries
+          eng.decalMeshes = nextDecalMeshes
+          eng.decalMeshSet = new Set(nextDecalMeshes)
+          eng.uvGridByPlane = nextUvGrid
+          eng.loadedOrdinal = nextOrdinal
+          eng.loadedModelUrl = modelUrl
+          eng.loadedModelSha = modelSha
+          eng.controls.minDistance = nextRadius * 0.62
+
+          eng.rig.fitToVehicle(nextBounds)
+          eng.rig.bakeShadow()
+
+          if (isHotSwap) {
+            // Preserve exact camera position & controls.target (zero camera jump!)
+            eng.rig.updateCamera(eng.camera)
+          } else {
+            const savedCam = preservedCamRef.current
+            if (savedCam && nextOrdinal !== null && savedCam.ordinal === nextOrdinal) {
+              eng.camera.position.set(savedCam.pos[0], savedCam.pos[1], savedCam.pos[2])
+              eng.controls.target.set(savedCam.target[0], savedCam.target[1], savedCam.target[2])
+              eng.controls.update()
+            } else {
+              preservedCamRef.current = null
+              eng.focus('hero', true)
             }
+            eng.rig.updateCamera(eng.camera)
           }
 
-          const findSurfaceFrame = (plane: 0 | 1, u: number, v: number) => {
-            const grid = uvGridByPlane[plane]
-            const cx = Math.max(0, Math.min(GRID_N - 1, Math.floor(u * GRID_N)))
-            const cy = Math.max(0, Math.min(GRID_N - 1, Math.floor(v * GRID_N)))
-            let bestNearest: UvTri | null = null
-            let bestDistSq = Infinity
-
-            // Fast O(1) lookup in target cell + 3x3 ring
-            for (let dy = -1; dy <= 1; dy++) {
-              const ny = cy + dy
-              if (ny < 0 || ny >= GRID_N) continue
-              const rowOff = ny * GRID_N
-              for (let dx = -1; dx <= 1; dx++) {
-                const nx = cx + dx
-                if (nx < 0 || nx >= GRID_N) continue
-                const cell = grid[rowOff + nx]
-                if (!cell) continue
-                for (let i = 0; i < cell.length; i++) {
-                  const tr = cell[i]
-                  if (u >= tr.minU - 1e-4 && u <= tr.maxU + 1e-4 && v >= tr.minV - 1e-4 && v <= tr.maxV + 1e-4) {
-                    const v0u = tr.u2 - tr.u0, v0v = tr.v2 - tr.v0
-                    const v1u = tr.u1 - tr.u0, v1v = tr.v1 - tr.v0
-                    const v2u = u - tr.u0, v2v = v - tr.v0
-                    const dot00 = v0u * v0u + v0v * v0v
-                    const dot01 = v0u * v1u + v0v * v1v
-                    const dot02 = v0u * v2u + v0v * v2v
-                    const dot11 = v1u * v1u + v1v * v1v
-                    const dot12 = v1u * v2u + v1v * v2v
-                    const denom = dot00 * dot11 - dot01 * dot01
-                    if (Math.abs(denom) > 1e-12) {
-                      const inv = 1 / denom
-                      const bw = (dot11 * dot02 - dot01 * dot12) * inv
-                      const bv = (dot00 * dot12 - dot01 * dot02) * inv
-                      const bu = 1 - bv - bw
-                      if (bu >= -0.02 && bv >= -0.02 && bw >= -0.02) {
-                        const pos = tr.p0.clone().multiplyScalar(bu).addScaledVector(tr.p1, bv).addScaledVector(tr.p2, bw)
-                        return { pos, normal: tr.normal, dpdu: tr.dpdu, dpdv: tr.dpdv }
-                      }
-                    }
-                  }
-                  const cu = (tr.u0 + tr.u1 + tr.u2) / 3
-                  const cv = (tr.v0 + tr.v1 + tr.v2) / 3
-                  const dSq = (cu - u) * (cu - u) + (cv - v) * (cv - v)
-                  if (dSq < bestDistSq) {
-                    bestDistSq = dSq
-                    bestNearest = tr
-                  }
-                }
-              }
-            }
-            if (bestNearest && bestDistSq < 0.008) {
-              const du = u - bestNearest.u0
-              const dv = v - bestNearest.v0
-              const pos = bestNearest.p0.clone().addScaledVector(bestNearest.dpdu, du).addScaledVector(bestNearest.dpdv, dv)
-              return { pos, normal: bestNearest.normal, dpdu: bestNearest.dpdu, dpdv: bestNearest.dpdv }
-            }
-            return null
-          }
-
-          const updateGizmoOverlay = () => {
-            const els = gizmoElsRef.current
-            if (!els.group || !els.poly || !els.rotStem || !els.rotHandle) return
-            const box = stateRef.current.gizmoBox
-            const curLayout = stateRef.current.layout
-            if (!box || !curLayout) {
-              els.group.style.display = 'none'
-              gizmoStateRef.current.visible = false
-              return
-            }
-            const spec = curLayout.sections.find((s) => s.id === stateRef.current.activeSection)
-            if (!spec || !spec.available) {
-              els.group.style.display = 'none'
-              gizmoStateRef.current.visible = false
-              return
-            }
-            const [aw, ah] = curLayout.atlas_size_px
-            const [m0, m1, m2, m3, m4, m5] = spec.editor_to_atlas
-            const ax = m0 * box.x + m1 * box.y + m2
-            const ay = m3 * box.x + m4 * box.y + m5
-            const u = ax / Math.max(1, aw)
-            const v = ay / Math.max(1, ah)
-            const frame = findSurfaceFrame(spec.plane, u, v)
-            if (!frame) {
-              els.group.style.display = 'none'
-              gizmoStateRef.current.visible = false
-              return
-            }
-            const camToPt = viewCamera.position.clone().sub(frame.pos).normalize()
-            if (frame.normal.dot(camToPt) < -0.08) {
-              els.group.style.display = 'none'
-              gizmoStateRef.current.visible = false
-              return
-            }
-
-            // World derivatives per 1 editor unit along X and Y
-            const dPdEx = frame.dpdu.clone().multiplyScalar(m0 / Math.max(1, aw)).addScaledVector(frame.dpdv, m3 / Math.max(1, ah))
-            const dPdEy = frame.dpdu.clone().multiplyScalar(m1 / Math.max(1, aw)).addScaledVector(frame.dpdv, m4 / Math.max(1, ah))
-            const rad = (box.rot * Math.PI) / 180
-            const cosR = Math.cos(rad)
-            const sinR = Math.sin(rad)
-            // Editor local X/Y axes rotated by box.rot
-            const axisX = dPdEx.clone().multiplyScalar(cosR).addScaledVector(dPdEy, sinR)
-            const axisY = dPdEx.clone().multiplyScalar(-sinR).addScaledVector(dPdEy, cosR)
-
-            const hw = Math.max(8, box.halfW * Math.max(0.06, Math.abs(box.sx)))
-            const hh = Math.max(8, box.halfH * Math.max(0.06, Math.abs(box.sy)))
-            const lift = frame.normal.clone().multiplyScalar(0.012)
-            const origin = frame.pos.clone().add(lift)
-
-            const w = host.clientWidth
-            const h = host.clientHeight
-            const project = (pt: T.Vector3): [number, number] | null => {
-              const p = pt.clone().project(viewCamera)
-              if (p.z > 1 || p.z < -1) return null
-              return [(p.x * 0.5 + 0.5) * w, (-p.y * 0.5 + 0.5) * h]
-            }
-
-            const cScreen = project(origin)
-            const c0 = project(origin.clone().addScaledVector(axisX, -hw).addScaledVector(axisY, -hh))
-            const c1 = project(origin.clone().addScaledVector(axisX, hw).addScaledVector(axisY, -hh))
-            const c2 = project(origin.clone().addScaledVector(axisX, hw).addScaledVector(axisY, hh))
-            const c3 = project(origin.clone().addScaledVector(axisX, -hw).addScaledVector(axisY, hh))
-            if (!cScreen || !c0 || !c1 || !c2 || !c3) {
-              els.group.style.display = 'none'
-              gizmoStateRef.current.visible = false
-              return
-            }
-
-            els.group.style.display = ''
-            els.poly.setAttribute(
-              'points',
-              `${c0[0].toFixed(1)},${c0[1].toFixed(1)} ${c1[0].toFixed(1)},${c1[1].toFixed(1)} ${c2[0].toFixed(1)},${c2[1].toFixed(1)} ${c3[0].toFixed(1)},${c3[1].toFixed(1)}`,
-            )
-            const corners = [c0, c1, c2, c3]
-            for (let i = 0; i < 4; i++) {
-              const el = els.corners[i]
-              if (el) {
-                el.setAttribute('cx', corners[i][0].toFixed(1))
-                el.setAttribute('cy', corners[i][1].toFixed(1))
-              }
-            }
-            const edges: Array<[number, number]> = [
-              [(c0[0] + c1[0]) * 0.5, (c0[1] + c1[1]) * 0.5],
-              [(c1[0] + c2[0]) * 0.5, (c1[1] + c2[1]) * 0.5],
-              [(c2[0] + c3[0]) * 0.5, (c2[1] + c3[1]) * 0.5],
-              [(c3[0] + c0[0]) * 0.5, (c3[1] + c0[1]) * 0.5],
-            ]
-            for (let i = 0; i < 4; i++) {
-              const el = els.edges[i]
-              if (el) {
-                el.setAttribute('x', (edges[i][0] - 4.5).toFixed(1))
-                el.setAttribute('y', (edges[i][1] - 4.5).toFixed(1))
-              }
-            }
-            const topMid = edges[2]
-            let upX = topMid[0] - cScreen[0]
-            let upY = topMid[1] - cScreen[1]
-            const upLen = Math.hypot(upX, upY) || 1
-            upX /= upLen
-            upY /= upLen
-            const rotX = topMid[0] + upX * 26
-            const rotY = topMid[1] + upY * 26
-            els.rotStem.setAttribute('x1', topMid[0].toFixed(1))
-            els.rotStem.setAttribute('y1', topMid[1].toFixed(1))
-            els.rotStem.setAttribute('x2', rotX.toFixed(1))
-            els.rotStem.setAttribute('y2', rotY.toFixed(1))
-            els.rotHandle.setAttribute('cx', rotX.toFixed(1))
-            els.rotHandle.setAttribute('cy', rotY.toFixed(1))
-
-            // Save unit screen vectors for smooth fallback drag & axis projection
-            const exP = project(origin.clone().addScaledVector(dPdEx, 10))
-            const eyP = project(origin.clone().addScaledVector(dPdEy, 10))
-            gizmoStateRef.current = {
-              centerScreen: cScreen,
-              uxScreen: exP ? [(exP[0] - cScreen[0]) / 10, (exP[1] - cScreen[1]) / 10] : [1, 0],
-              uyScreen: eyP ? [(eyP[0] - cScreen[0]) / 10, (eyP[1] - cScreen[1]) / 10] : [0, 1],
-              visible: true,
-            }
-          }
-
-          // Pointer click -> 3D surface raycast -> native FH6 section (x, y)
-          const raycaster = new T.Raycaster()
-          const pickSurfaceAt = (clientX: number, clientY: number): SurfacePickHit | null => {
-            const curLayout = stateRef.current.layout
-            if (!curLayout) return null
-            const rect = canvas.getBoundingClientRect()
-            if (rect.width <= 0 || rect.height <= 0) return null
-            const ndc = new T.Vector2(
-              ((clientX - rect.left) / rect.width) * 2 - 1,
-              -((clientY - rect.top) / rect.height) * 2 + 1,
-            )
-            raycaster.setFromCamera(ndc, viewCamera)
-            const checkOcclusion = stateRef.current.theme === 'light' && stateRef.current.preset === 'area'
-            const hits = checkOcclusion && modelRoot
-              ? raycaster.intersectObject(modelRoot, true)
-              : raycaster.intersectObjects(decalMeshes, false)
-            const first = hits[0]
-            if (!first || !first.face) return null
-            const mesh = first.object as T.Mesh
-            if (checkOcclusion && !decalMeshes.includes(mesh)) return null
-            const flAttr = mesh.geometry.getAttribute('flDecalUv')
-            if (!flAttr) return null
-            const { a, b, c } = first.face
-            const bary = new T.Vector3()
-            const posAttr = mesh.geometry.getAttribute('position')
-            const va = new T.Vector3().fromBufferAttribute(posAttr, a).applyMatrix4(mesh.matrixWorld)
-            const vb = new T.Vector3().fromBufferAttribute(posAttr, b).applyMatrix4(mesh.matrixWorld)
-            const vc = new T.Vector3().fromBufferAttribute(posAttr, c).applyMatrix4(mesh.matrixWorld)
-            T.Triangle.getBarycoord(first.point, va, vb, vc, bary)
-
-            const za = flAttr.getZ(a)
-            const zb = flAttr.getZ(b)
-            const zc = flAttr.getZ(c)
-            if (za < 0.5 || zb < 0.5 || zc < 0.5) return null
-            const u = flAttr.getX(a) * bary.x + flAttr.getX(b) * bary.y + flAttr.getX(c) * bary.z
-            const v = flAttr.getY(a) * bary.x + flAttr.getY(b) * bary.y + flAttr.getY(c) * bary.z
-            const plane = za > 1.5 ? 1 : 0
-            const [aw, ah] = curLayout.atlas_size_px
-            const ax = u * aw
-            const ay = v * ah
-
-            const matched = curLayout.sections.find((sec) => {
-              if (!sec.available || sec.plane !== plane) return false
-              const [l, t, r, bot] = sec.atlas_bounds_inclusive_xyxy
-              return ax >= l && ax <= r && ay >= t && ay <= bot
-            })
-            if (!matched) return null
-            const [m0, m1, m2, m3, m4, m5] = matched.atlas_to_editor
-            const ex = m0 * ax + m1 * ay + m2
-            const ey = m3 * ax + m4 * ay + m5
-            if (!Number.isFinite(ex) || !Number.isFinite(ey)) return null
-            return { section: matched.id, x: ex, y: ey }
-          }
-
-          engineRef.current = {
-            renderer,
-            stage,
-            camera,
-            controls,
-            rig,
-            shared,
-            entries,
-            bounds,
-            decalMeshes,
-            targetCamPos: null,
-            targetLookAt: null,
-            dirty: true,
-            gizmoDirty: true,
-            pickSurfaceAt,
-            focus,
-          }
-          setEngineReadySeq((n) => n + 1)
-
-          focus('hero', true)
-          rig.updateCamera(camera)
+          const ambientToken = { cancelled: false }
+          eng.ambientCancelToken = ambientToken
           void bakeAmbientAsync(
-            entries,
-            bounds,
-            rig.shadowPlane,
-            () => alive,
+            nextEntries,
+            nextBounds,
+            eng.rig.shadowPlane,
+            () => !ambientToken.cancelled && engineRef.current === eng,
             () => {
-              if (alive && engineRef.current) engineRef.current.dirty = true
+              if (!ambientToken.cancelled && engineRef.current === eng) eng.dirty = true
             },
           )
 
-          let downPos = { x: 0, y: 0 }
-          let rightDownPos = { x: 0, y: 0 }
-          const onPointerDown = (e: PointerEvent) => {
-            if (e.button === 2) rightDownPos = { x: e.clientX, y: e.clientY }
-            else downPos = { x: e.clientX, y: e.clientY }
-            if (engineRef.current) {
-              engineRef.current.targetCamPos = null
-              engineRef.current.targetLookAt = null
-            }
-          }
-          const onPointerUp = (e: PointerEvent) => {
-            if (e.button !== 0 || !stateRef.current.onSurfaceClick) return
-            if (Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y) > 5) return
-            const hit = pickSurfaceAt(e.clientX, e.clientY)
-            if (hit) stateRef.current.onSurfaceClick(hit)
-          }
-          const onContextMenu = (e: MouseEvent) => {
-            if (!stateRef.current.onSurfaceContextMenu) return
-            if (Math.hypot(e.clientX - rightDownPos.x, e.clientY - rightDownPos.y) > 6) return
-            const hit = pickSurfaceAt(e.clientX, e.clientY)
-            if (hit) {
-              e.preventDefault()
-              stateRef.current.onSurfaceContextMenu(hit, e.clientX, e.clientY)
-            }
-          }
-
-          canvas.addEventListener('pointerdown', onPointerDown)
-          canvas.addEventListener('pointerup', onPointerUp)
-          canvas.addEventListener('contextmenu', onContextMenu)
-          canvasListenersCleanup = () => {
-            canvas.removeEventListener('pointerdown', onPointerDown)
-            canvas.removeEventListener('pointerup', onPointerUp)
-            canvas.removeEventListener('contextmenu', onContextMenu)
-          }
-
-          const resize = () => {
-            if (!renderer || !host) return
-            const w = Math.max(1, host.clientWidth)
-            const h = Math.max(1, host.clientHeight)
-            camera.aspect = w / h
-            camera.updateProjectionMatrix()
-            renderer.setSize(w, h, false)
-            if (engineRef.current) engineRef.current.dirty = true
-          }
-          resize()
-          observer = new ResizeObserver(resize)
-          observer.observe(host)
-
-          controls.addEventListener('change', () => {
-            if (engineRef.current) engineRef.current.dirty = true
-          })
-
-          // Notify dominant facing body section when user finishes orbiting (powers 3D <-> 2D split camera sync)
-          controls.addEventListener('end', () => {
-            const cb = stateRef.current.onCameraSectionHint
-            if (!cb) return
-            const dir = camera.position.clone().sub(controls!.target).normalize()
-            const ax = Math.abs(dir.x)
-            const ay = Math.abs(dir.y)
-            const az = Math.abs(dir.z)
-            let nextSec: SectionId
-            if (ay > 0.68) nextSec = 'Top'
-            else if (ax >= az) nextSec = dir.x >= 0 ? 'Left' : 'Right'
-            else nextSec = dir.z >= 0 ? 'Front' : 'Back'
-            cb(nextSec)
-          })
-
-          let lastTickAt = performance.now()
-          const tick = () => {
-            if (!alive) return
-            rafId = requestAnimationFrame(tick)
-            const now = performance.now()
-            const dt = Math.min(0.08, Math.max(0.004, (now - lastTickAt) / 1000))
-            lastTickAt = now
-            if (!stateRef.current.active) return
-            const eng = engineRef.current
-            if (!eng) return
-
-            if (eng.targetCamPos && eng.targetLookAt) {
-              // Frame-rate-independent spherical orbit around controls.target so Front <-> Back /
-              // Left <-> Right sweeps smoothly outside the car body at both 15fps and 144fps!
-              const alpha = 1 - Math.exp(-9.5 * dt)
-              const curOff = camera.position.clone().sub(controls!.target)
-              const goalOff = eng.targetCamPos.clone().sub(eng.targetLookAt)
-              controls!.target.lerp(eng.targetLookAt, alpha)
-
-              if (curOff.lengthSq() > 1e-4 && goalOff.lengthSq() > 1e-4) {
-                const curSph = new T.Spherical().setFromVector3(curOff)
-                const goalSph = new T.Spherical().setFromVector3(goalOff)
-                let dTheta = ((goalSph.theta - curSph.theta + Math.PI * 3) % (Math.PI * 2)) - Math.PI
-                if (Math.abs(Math.abs(dTheta) - Math.PI) < 0.04) {
-                  dTheta = dTheta >= 0 ? Math.PI - 0.015 : -Math.PI + 0.015
-                }
-                curSph.theta += dTheta * alpha
-                curSph.phi += (goalSph.phi - curSph.phi) * alpha
-                curSph.radius += (goalSph.radius - curSph.radius) * alpha
-                // Top is ~0.02 rad from vertical. A larger lower bound keeps
-                // the transition alive forever after returning from the wide view.
-                curSph.makeSafe()
-                camera.position.copy(controls!.target).add(new T.Vector3().setFromSpherical(curSph))
-              } else {
-                camera.position.lerp(eng.targetCamPos, alpha)
-              }
-
-              if (
-                camera.position.distanceToSquared(eng.targetCamPos) < 9e-4 &&
-                controls!.target.distanceToSquared(eng.targetLookAt) < 9e-4
-              ) {
-                camera.position.copy(eng.targetCamPos)
-                controls!.target.copy(eng.targetLookAt)
-                eng.targetCamPos = null
-                eng.targetLookAt = null
-              }
-              eng.dirty = true
-            }
-
-            const atriumView = stateRef.current.theme === 'light' && stateRef.current.preset === 'area'
-            controls!.maxDistance = radius * (atriumView ? ATRIUM_MAX_ORBIT : EDIT_MAX_ORBIT)
-            const moved = controls!.update()
-
-            // Soft anti-clipping clamp: keep right-click pan & camera safely inside the grand gallery envelope
-            const maxPanXZ = radius * STUDIO_MAX_PAN
-            const minTargetY = bounds.min.y + 0.08
-            const maxTargetY = bounds.max.y + radius * 0.48
-            const prevTx = controls!.target.x
-            const prevTy = controls!.target.y
-            const prevTz = controls!.target.z
-            const panDx = prevTx - center.x
-            const panDz = prevTz - center.z
-            const panDistXZ = Math.hypot(panDx, panDz)
-            if (panDistXZ > maxPanXZ) {
-              const k = maxPanXZ / panDistXZ
-              controls!.target.x = center.x + panDx * k
-              controls!.target.z = center.z + panDz * k
-            }
-            if (controls!.target.y < minTargetY) controls!.target.y = minTargetY
-            if (controls!.target.y > maxTargetY) controls!.target.y = maxTargetY
-            const shiftX = controls!.target.x - prevTx
-            const shiftY = controls!.target.y - prevTy
-            const shiftZ = controls!.target.z - prevTz
-            if (shiftX !== 0 || shiftY !== 0 || shiftZ !== 0) {
-              camera.position.x += shiftX
-              camera.position.y += shiftY
-              camera.position.z += shiftZ
-            }
-            const minCamY = bounds.min.y + 0.08
-            if (camera.position.y < minCamY) camera.position.y = minCamY
-
-            const needSharpRestore = !moved && Math.abs(activeDpr - baseDpr) > 0.01
-            if (moved || eng.dirty || needSharpRestore) {
-              eng.dirty = false
-              // Only the extra zoom-out range frames the skylight. Keep OrbitControls
-              // and all editing presets on their original lens, including Top.
-              viewCamera = camera
-              const distance = camera.position.distanceTo(controls!.target)
-              if (atriumView && distance > radius * EDIT_MAX_ORBIT) {
-                const elevation = (camera.position.y - controls!.target.y) / distance
-                const pullback = T.MathUtils.smoothstep(distance / radius, EDIT_MAX_ORBIT, ATRIUM_MAX_ORBIT)
-                const wide = pullback * (1 - T.MathUtils.smoothstep(elevation, 0.26, 0.46))
-                if (wide > 0) {
-                  overview.copy(camera, false)
-                  overview.fov = T.MathUtils.lerp(camera.fov, 74, wide)
-                  overview.updateProjectionMatrix()
-                  overview.position.y -= distance * 0.12 * wide * T.MathUtils.smoothstep(elevation, 0.055, 0.25)
-                  overview.lookAt(controls!.target)
-                  overview.rotateX(T.MathUtils.degToRad(17.6) * wide)
-                  viewCamera = overview
-                }
-              }
-              rig!.updateCamera(viewCamera)
-              // Fast WebGL2 texSubImage2D partial dirty-section upload during interactive drags (16MB -> ~1.5MB/frame)
-              const curBaker = stateRef.current.baker
-              if (curBaker) {
-                const gl = renderer!.getContext()
-                for (const plane of [0, 1] as const) {
-                  const patches = curBaker.consumeDirtySubUploads(plane)
-                  if (!patches.length) continue
-                  const tex = plane === 0 ? curBaker.paintTexture : curBaker.glassTexture
-                  const texProps = renderer!.properties.get(tex) as
-                    | { __webglTexture?: WebGLTexture; __version?: number }
-                    | undefined
-                  const glTex = texProps?.__webglTexture
-                  if (glTex && texProps.__version === tex.version) {
-                    const prevTex = gl.getParameter(gl.TEXTURE_BINDING_2D)
-                    const prevFlipY = gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL)
-                    const prevPremul = gl.getParameter(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL)
-                    const prevColorspace = gl.getParameter(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL)
-                    gl.bindTexture(gl.TEXTURE_2D, glTex)
-                    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0)
-                    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0)
-                    gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE)
-                    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
-                    for (const p of patches) {
-                      gl.texSubImage2D(gl.TEXTURE_2D, 0, p.dx, p.dy, gl.RGBA, gl.UNSIGNED_BYTE, p.canvas)
-                    }
-                    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, prevFlipY)
-                    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, prevPremul)
-                    gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, prevColorspace)
-                    gl.bindTexture(gl.TEXTURE_2D, prevTex)
-                  } else {
-                    tex.needsUpdate = true
-                  }
-                }
-                const mipRestores = curBaker.consumeMipmapRestores()
-                for (const plane of mipRestores) {
-                  const tex = plane === 0 ? curBaker.paintTexture : curBaker.glassTexture
-                  const texProps = renderer!.properties.get(tex) as
-                    | { __webglTexture?: WebGLTexture; __version?: number }
-                    | undefined
-                  const glTex = texProps?.__webglTexture
-                  if (glTex && texProps.__version === tex.version) {
-                    const prevTex = gl.getParameter(gl.TEXTURE_BINDING_2D)
-                    gl.bindTexture(gl.TEXTURE_2D, glTex)
-                    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR)
-                    gl.generateMipmap(gl.TEXTURE_2D)
-                    gl.bindTexture(gl.TEXTURE_2D, prevTex)
-                  }
-                }
-              }
-              const wantDpr = moved ? Math.min(baseDpr, 1.15) : baseDpr
-              if (Math.abs(wantDpr - activeDpr) > 0.01) {
-                activeDpr = wantDpr
-                renderer!.setPixelRatio(activeDpr)
-              }
-              renderer!.render(stage, viewCamera)
-              eng.gizmoDirty = true
-            }
-            if (eng.gizmoDirty) {
-              eng.gizmoDirty = false
-              updateGizmoOverlay()
-            }
-          }
-          rafId = requestAnimationFrame(tick)
-
+          eng.dirty = true
+          eng.gizmoDirty = true
+          setErrText('')
           setLoading(false)
           stateRef.current.onModelLoaded?.({
-            meshes: entries.length,
+            meshes: nextEntries.length,
             zones: [...zoneSet],
             hasWheels,
           })
         } catch (err) {
-          if (!alive) return
+          if (seq !== loadSeqRef.current || engineRef.current !== eng) return
           const msg = err instanceof Error ? err.message : String(err)
-          setErrText(msg)
-          setLoading(false)
+          if (!isHotSwap) {
+            setErrText(msg)
+            setLoading(false)
+          }
           stateRef.current.onError?.(msg)
         }
       })()
-
-      return () => {
-        alive = false
-        disposeAll()
-      }
-    }, [layout?.model_url, layout?.model_sha256])
+    }, [layout?.model_url, layout?.model_sha256, layout?.vehicle?.ordinal, engineReadySeq])
 
     const startGizmoDrag = (mode: 'move' | 'scale' | 'scaleX' | 'scaleY' | 'rotate', e: React.PointerEvent) => {
       if (e.button !== 0 || spaceHeldRef.current) return
@@ -1257,29 +2040,43 @@ export const ShowroomCanvas = memo(
         if (wantAltClone && !altCloned) {
           if (Math.hypot(dxPx, dyPx) <= 3) return
           altCloned = true
-          stateRef.current.onGizmoAltClone?.()
+          if (stateRef.current.onGizmoAltClone?.() === false) {
+            cleanup(false)
+            return
+          }
         }
         movedAny = true
         if (mode === 'move') {
           // O(1) zero-raycast tangent projection (0.001ms vs 50ms full-mesh CPU raycast)
           if (Math.abs(det2) > 1e-4) {
-            const dEx = (dxPx * uyY - dyPx * uyX) / det2
-            const dEy = (uxX * dyPx - uxY * dxPx) / det2
+            let dEx = (dxPx * uyY - dyPx * uyX) / det2
+            let dEy = (uxX * dyPx - uxY * dxPx) / det2
+            let axisLock: '' | 'X' | 'Y' = ''
+            if (ev.shiftKey) {
+              if (Math.abs(dEx) >= Math.abs(dEy)) {
+                dEy = 0
+                axisLock = 'X'
+              } else {
+                dEx = 0
+                axisLock = 'Y'
+              }
+            }
             let nx = origX + dEx
             let ny = origY + dEy
-            let snapped = false
+            let snapped = Boolean(axisLock)
             // Soft centerline magnetic snap at X=0 / Y=0 (hold Alt to bypass)
             if (!ev.altKey) {
-              if (Math.abs(nx) < 6) { nx = 0; snapped = true }
-              if (Math.abs(ny) < 6) { ny = 0; snapped = true }
+              if (axisLock !== 'Y' && Math.abs(nx) < 6) { nx = 0; snapped = true }
+              if (axisLock !== 'X' && Math.abs(ny) < 6) { ny = 0; snapped = true }
             }
             const rx = Number(nx.toFixed(1))
             const ry = Number(ny.toFixed(1))
             stateRef.current.onGizmoPatch?.({ x: rx, y: ry })
+            const snapTag = axisLock ? ` · 锁${axisLock}` : snapped ? ' · 中线' : ''
             showHud(
               ev.clientX,
               ev.clientY,
-              `X ${rx.toFixed(1)} · Y ${ry.toFixed(1)}${snapped ? ' · 中线' : ''}`,
+              `X ${rx.toFixed(1)} · Y ${ry.toFixed(1)}${snapTag}`,
               snapped,
             )
           }
@@ -1327,24 +2124,27 @@ export const ShowroomCanvas = memo(
         window.removeEventListener('pointermove', onMove)
         window.removeEventListener('pointerup', onUp)
         window.removeEventListener('pointercancel', onUp)
+        window.removeEventListener('blur', onBlur)
         eng.controls.enabled = prevControlsEnabled
         if (gizmoElsRef.current.poly) gizmoElsRef.current.poly.classList.remove('is-dragging')
         hideHud()
         if (commit && movedAny) stateRef.current.onGizmoCommit?.()
       }
       const onUp = () => cleanup(true)
-      const forceCleanup = () => cleanup(false)
+      const onBlur = () => cleanup(movedAny)
+      const forceCleanup = () => cleanup(movedAny)
       activeGizmoCleanupRef.current = forceCleanup
 
       window.addEventListener('pointermove', onMove)
       window.addEventListener('pointerup', onUp)
       window.addEventListener('pointercancel', onUp)
+      window.addEventListener('blur', onBlur)
     }
 
     return (
       <div
         ref={hostRef}
-        className={`fl-livery3d-stage is-${theme}`}
+        className={`fl-livery3d-stage is-${theme}${cursorCrosshair ? ' is-stamp-cursor' : ''}`}
         data-active-section={activeSection}
       >
         <svg ref={gizmoSvgRef} className="fl-livery3d-gizmo" aria-hidden="true">
@@ -1384,6 +2184,94 @@ export const ShowroomCanvas = memo(
           </g>
         </svg>
         <div ref={hudRef} className="fl-livery3d-drag-hud" style={{ display: 'none' }} aria-hidden="true" />
+        {kitHotspots.length > 0 && !loading && !errText && (
+          <div className="fl-livery3d-kit-hotspots" role="group" aria-label="可更换的外观改件部位">
+            {kitHotspots.map((spot) => (
+              <div
+                key={spot.id}
+                ref={(el) => {
+                  if (el) hotspotElsRef.current.set(spot.id, el)
+                  else hotspotElsRef.current.delete(spot.id)
+                }}
+                className={
+                  'fl-kit-pin' +
+                  (spot.active ? ' is-active' : '') +
+                  (spot.modified ? ' is-modified' : '') +
+                  (spot.disabled ? ' is-busy' : '')
+                }
+                style={{ opacity: 0, pointerEvents: 'none' }}
+              >
+                <button
+                  type="button"
+                  className="fl-kit-pin-main"
+                  disabled={spot.disabled}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    if (spot.active) onKitHotspotCycle?.(spot.id, 1)
+                    else onKitHotspotClick?.(spot.id)
+                  }}
+                >
+                  <span className="fl-kit-pin-dot" aria-hidden="true" />
+                  <span className="fl-kit-pin-label">{spot.label}</span>
+                  {spot.modified && <span className="fl-kit-pin-val">{spot.valueLabel}</span>}
+                </button>
+                {spot.active && spot.count > 1 && (
+                  <div className="fl-kit-pin-step" onPointerDown={(e) => e.stopPropagation()}>
+                    <button
+                      type="button"
+                      className="fl-kit-pin-nav"
+                      disabled={spot.disabled}
+                      aria-label={`上一个${spot.label}`}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        onKitHotspotCycle?.(spot.id, -1)
+                      }}
+                    >
+                      <svg
+                        width="10"
+                        height="10"
+                        viewBox="0 0 12 12"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.8"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="M7.5 2.5L4 6l3.5 3.5" />
+                      </svg>
+                    </button>
+                    <button
+                      type="button"
+                      className="fl-kit-pin-nav"
+                      disabled={spot.disabled}
+                      aria-label={`下一个${spot.label}`}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        onKitHotspotCycle?.(spot.id, 1)
+                      }}
+                    >
+                      <svg
+                        width="10"
+                        height="10"
+                        viewBox="0 0 12 12"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.8"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="M4.5 2.5L8 6l-3.5 3.5" />
+                      </svg>
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
         {loading && (
           <div className="fl-livery3d-stage-overlay" role="status">
             <LatticeLoader label="正在装配展厅 3D 实车…" size={20} showTimer />

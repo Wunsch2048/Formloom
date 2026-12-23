@@ -10,7 +10,7 @@ import type { LiveryPaintState } from './paintCatalog'
 
 export type LiveryTriage = 'none' | 'keep' | 'trash_candidate'
 export type LiveryView = 'own_original' | 'all' | 'in_game' | 'archived' | 'readonly_external'
-export type LiverySort = 'updated' | 'in_game' | 'layers' | 'name' | 'car'
+export type LiverySort = 'updated' | 'in_game' | 'custom' | 'layers' | 'name' | 'car'
 
 export interface LiveryRef {
   slot: string
@@ -76,13 +76,17 @@ export interface LiveryLibraryItem {
   in_game: boolean
   archived: boolean
   has_backup?: boolean
+  slot_occupied?: boolean
   is_auction?: boolean
+  is_shared?: boolean
+  ugc_id?: string | null
   applied_on_car?: boolean | null
   in_game_index?: number | null
   in_game_index_basis?: string | null
   thumb_phash?: string | null
   thumb_url?: string | null
   favorite?: boolean
+  pinned?: boolean
   triage?: LiveryTriage
   note?: string
   folder_ids?: string[]
@@ -321,13 +325,17 @@ export function normalizeLiveryItem(raw: Data): LiveryLibraryItem {
     in_game: inGame,
     archived,
     has_backup: Boolean(raw.has_backup),
+    slot_occupied: typeof raw.slot_occupied === 'boolean' ? raw.slot_occupied : undefined,
     is_auction: Boolean(raw.is_auction || String(raw.slot || '').startsWith('SoulBoundLivery_')),
+    is_shared: Boolean(raw.is_shared),
+    ugc_id: raw.ugc_id ? String(raw.ugc_id) : null,
     applied_on_car: raw.applied_on_car === true ? true : raw.applied_on_car === false ? false : null,
     in_game_index: typeof raw.in_game_index === 'number' ? raw.in_game_index : null,
     in_game_index_basis: raw.in_game_index_basis ?? null,
     thumb_phash: raw.thumb_phash ?? null,
     thumb_url: raw.thumb_url ?? null,
     favorite: Boolean(raw.favorite),
+    pinned: Boolean(raw.pinned),
     triage: raw.triage === 'keep' || raw.triage === 'trash_candidate' ? raw.triage : 'none',
     note: typeof raw.note === 'string' ? raw.note : '',
     folder_ids: Array.isArray(raw.folder_ids) ? raw.folder_ids : [],
@@ -570,12 +578,18 @@ export async function browseLiveries(
     triage?: LiveryTriage
     favorite?: boolean
   } = {},
-): Promise<{ items: LiveryLibraryItem[]; total?: number; unreadable?: number; vault_available?: boolean }> {
+): Promise<{
+  items: LiveryLibraryItem[]
+  total?: number
+  unreadable?: number
+  vault_available?: boolean
+  custom_orders?: Record<string, string[]>
+}> {
   const qs = new URLSearchParams()
   if (params.q) qs.set('q', params.q)
   if (params.car_ordinal) qs.set('car_ordinal', String(params.car_ordinal))
   if (params.folder_id) qs.set('folder_id', params.folder_id)
-  if (params.sort && params.sort !== 'in_game') qs.set('sort', params.sort)
+  if (params.sort && params.sort !== 'in_game' && params.sort !== 'custom') qs.set('sort', params.sort)
   if (params.view) qs.set('view', params.view)
   if (params.triage && params.triage !== 'none') qs.set('triage', params.triage)
   if (params.favorite) qs.set('favorite', 'true')
@@ -594,7 +608,20 @@ export async function browseLiveries(
     total: raw.total,
     unreadable: raw.unreadable,
     vault_available: typeof raw.vault_available === 'boolean' ? raw.vault_available : true,
+    custom_orders: raw.custom_orders && typeof raw.custom_orders === 'object' ? raw.custom_orders : {},
   }
+}
+
+export function saveLiveryCustomOrder(
+  account: string,
+  scopeKey: string,
+  itemKeys: string[],
+): Promise<{ scope_key: string; item_keys: string[]; count: number }> {
+  return api(
+    `/livery-library/${encodeURIComponent(account)}/custom-order`,
+    { scope_key: scopeKey, item_keys: itemKeys },
+    'PUT',
+  )
 }
 
 export async function fetchLiveryFolders(account: string): Promise<{ folders: LiveryFolder[] }> {
@@ -690,7 +717,7 @@ export function setLiveryItemFolders(
 export function updateLiveryItemMeta(
   account: string,
   ref: LiveryRef,
-  meta: { favorite?: boolean; triage?: LiveryTriage; note?: string },
+  meta: { favorite?: boolean; triage?: LiveryTriage; note?: string; pinned?: boolean },
 ): Promise<Data> {
   const { slot, ...refBody } = ref
   return api(
@@ -708,8 +735,12 @@ export function archiveLiverySlot(account: string, ref: LiveryRef, release = fal
   )
 }
 
-export function restoreLiverySlot(account: string, ref: LiveryRef): Promise<Data> {
-  return api(`/livery-library/${encodeURIComponent(account)}/restore`, ref, 'POST')
+export function restoreLiverySlot(account: string, ref: LiveryRef, bumpToTop = true): Promise<Data> {
+  return api(
+    `/livery-library/${encodeURIComponent(account)}/restore`,
+    { ...ref, bump_to_top: bumpToTop },
+    'POST',
+  )
 }
 
 export function renameLiverySlot(account: string, ref: LiveryRef, name: string): Promise<Data> {
@@ -745,18 +776,64 @@ export async function openLiveryInEditor(account: string, ref: LiveryRef): Promi
   return { document: doc }
 }
 
+export interface LiveryWriteDocumentResponse extends Data {
+  revision?: number
+  slot?: string
+  source_livery_slot?: string
+  guid?: string
+  source_livery_guid?: string
+  stamp?: string
+  source_revision?: string
+  paint?: LiveryPaintState
+  cleared_shared?: boolean
+}
+
 export function writeDocumentToGame(
   account: string,
   body: {
     document_id: string
     revision: number
-    mode: 'overwrite_source' | 'create_new'
+    mode: 'overwrite_source' | 'create_new' | 'replace_slot'
     name?: string
     screenshot_base64?: string
     allow_ultra_layers?: boolean
+    target_slot?: string
+    target_stamp?: string
+    refresh_timestamp?: boolean
   },
-): Promise<Data> {
-  return api(`/livery-library/${encodeURIComponent(account)}/write-document`, body, 'POST')
+): Promise<LiveryWriteDocumentResponse> {
+  return api<LiveryWriteDocumentResponse>(
+    `/livery-library/${encodeURIComponent(account)}/write-document`,
+    body,
+    'POST',
+  )
+}
+
+export interface UsedNativeDecalItem {
+  word: number
+  count: number
+  livery_count: number
+  sample_livery: string
+  sources: string[]
+}
+
+export interface UsedNativeDecalsResponse {
+  items: UsedNativeDecalItem[]
+  scanned_liveries: number
+  scanned_drafts: number
+  missing_count?: number
+  media_available: boolean
+}
+
+export function fetchUsedNativeDecals(opts?: {
+  account?: string
+  refresh?: boolean
+}): Promise<UsedNativeDecalsResponse> {
+  const qs = new URLSearchParams()
+  if (opts?.account) qs.set('account', opts.account)
+  if (opts?.refresh) qs.set('refresh', '1')
+  const suffix = qs.toString() ? `?${qs.toString()}` : ''
+  return api<UsedNativeDecalsResponse>(`/livery-library/used-native-decals${suffix}`)
 }
 
 export async function exportLiveryPack(

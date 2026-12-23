@@ -44,10 +44,11 @@ const regionLooks: Record<string, Look> = {
 const riskSides: Partial<Record<Look, string>> = {
   left: '左车身', right: '右车身', front: '车头', rear: '车尾', top_rear: '顶部',
 }
-const riskCopy = {
+const riskCopy: Record<RiskFocus['kind'], [string, string]> = {
   blocked: ['车漆截断区', '车漆贴花遇到玻璃、胶条或饰件会被截断。其中前/后挡风与车窗支持独立贴花或跨窗生成，胶条与饰件无法喷涂。'],
   stretch: ['拉伸变形区', '这些外露车漆上的图案可能被拉长两倍或更多。脸、眼睛和文字尽量避开。'],
   seam: ['接缝与串色风险', '贴花跨区或落在重叠处时，边缘可能断开或串色。重要线条旁留一点空白。'],
+  side_top: ['侧身借顶（跨顶拼接）', '车窗下方或车肩一带有部分车漆原生归属「车顶（Top）」，需要在立绘生图开启「跨车身裁切」（自动包含共享顶部），否则这块会被裁空。'],
 }
 
 function HazardView({ project }: { project: Data | null }) {
@@ -204,10 +205,10 @@ function HazardView({ project }: { project: Data | null }) {
               setReset(n => n + 1)
               setTrySquare(false)
             }}>
-              <strong>{riskCopy[card.kind][0]}</strong>
+              <strong>{riskCopy[card.kind]?.[0] || card.kind}</strong>
               <span className="section-meta">{riskSides[card.view]} · {card.share < 1 ? '<1' : Math.round(card.share)}%</span>
             </button>
-            <Info text={riskCopy[card.kind][1]} />
+            <Info text={riskCopy[card.kind]?.[1] || ''} />
           </div>)}
           {regions && !!regionColors.length && <div className="studio-region-legend">
             <strong>原厂贴花部位</strong>
@@ -912,7 +913,7 @@ export function Garage() {
             }}
             options={[
               { value: 'manual', label: '车库目录' },
-              { value: 'udp', label: '自动识车（UDP）', disabled: Boolean(liveryPick) },
+              { value: 'udp', label: 'UDP 自动识车', disabled: Boolean(liveryPick) },
             ]}
           />
           <Info text="从游戏接收当前驾驶车型。Steam 版在 FH6 Data Out 将 IP 设为 127.0.0.1；Xbox / 微软商店版若因系统回环隔离收不到，请改填下方显示的本机局域网 IP。端口请避开 5200–5300，换车后需把车开出车库上路行驶才会发包。" />
@@ -1100,7 +1101,7 @@ export function Garage() {
                       <span className="fl-about-ver-pill">非必需</span>
                     </div>
                     <p className="fl-garage-guide-desc">
-                      不配置此项也完全不影响正常使用：你可以直接在「全部」中搜索全部车型，或在设置中开启 <strong>自动识车（UDP）</strong> 实现换车自动识别。
+                      不配置此项也完全不影响正常使用：你可以直接在「全部」中搜索全部车型，或在设置中开启 <strong>UDP 自动识车</strong> 实现换车自动识别。
                     </p>
                     <p className="fl-garage-guide-warn">
                       风险提示：同步游戏车库需要对本地主存档 <code>C_ProfileData</code> 做离线只读解密。织形官方不内置、不分发任何第三方解密组件，是否自行配置由你自主决定并自担风险。

@@ -82,6 +82,58 @@ const editorSourceLabels: Record<string, string> = {
 }
 const pageSize = 36
 const listCache = new Map<string, Data[]>()
+const VINYL_SNAP_KEY = 'formloom.vinylLibrary.snapshot.v1'
+
+type VinylLibrarySnapshot = {
+  v: 1
+  account: string
+  accounts: Data[]
+  rows: Data[]
+  folders: CustomFolder[]
+}
+
+function readVinylSnapshot(): VinylLibrarySnapshot | null {
+  try {
+    const raw = localStorage.getItem(VINYL_SNAP_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    if (
+      !parsed ||
+      parsed.v !== 1 ||
+      typeof parsed.account !== 'string' ||
+      !parsed.account ||
+      !Array.isArray(parsed.accounts) ||
+      !Array.isArray(parsed.rows) ||
+      !Array.isArray(parsed.folders)
+    ) {
+      return null
+    }
+    return parsed as VinylLibrarySnapshot
+  } catch {
+    return null
+  }
+}
+
+function writeVinylSnapshot(snap: Omit<VinylLibrarySnapshot, 'v'> | null): void {
+  try {
+    if (!snap || !snap.account) {
+      localStorage.removeItem(VINYL_SNAP_KEY)
+      return
+    }
+    localStorage.setItem(
+      VINYL_SNAP_KEY,
+      JSON.stringify({
+        v: 1,
+        account: snap.account,
+        accounts: snap.accounts,
+        rows: snap.rows.slice(0, 1000),
+        folders: snap.folders,
+      }),
+    )
+  } catch {
+    // ignore storage quota errors
+  }
+}
 const keyOf = (row: Data) => row.slot + ':' + (row.revision || row.live_revision || row.thumbnail_revision || '')
 const eligible = (row: Data) => Boolean(row.revision || row.live_revision)
 const groupRef = (account: string, row: Data) => ({
@@ -143,8 +195,15 @@ export function MarkLibrary() {
   const canEditor = pageAvailable('06', settings)
   const canLivery3D = pageAvailable('livery3d', settings)
   const canProjects = pageAvailable('projects', settings)
-  const [accounts, setAccounts] = useState<Data[]>([])
-  const [account, setAccount] = useState('')
+  const initialVinylSnap = useMemo(() => {
+    const snap = readVinylSnapshot()
+    if (snap && snap.account && !listCache.has(snap.account)) {
+      listCache.set(snap.account, snap.rows)
+    }
+    return snap
+  }, [])
+  const [accounts, setAccounts] = useState<Data[]>(() => initialVinylSnap?.accounts ?? [])
+  const [account, setAccount] = useState(() => initialVinylSnap?.account ?? '')
   const [scope, setScope] = useState(librarySavedRequest ? 'editor' : 'all')
   const [query, setQuery] = useState('')
   const deferredQuery = useDeferredValue(query)
@@ -156,7 +215,7 @@ export function MarkLibrary() {
       return 'name'
     }
   })
-  const [customFolders, setCustomFolders] = useState<CustomFolder[]>([])
+  const [customFolders, setCustomFolders] = useState<CustomFolder[]>(() => initialVinylSnap?.folders ?? [])
   const [foldersCollapsed, setFoldersCollapsed] = useState(false)
   const [creatingFolder, setCreatingFolder] = useState(false)
   const [newFolderName, setNewFolderName] = useState('')
@@ -265,9 +324,9 @@ export function MarkLibrary() {
   const draftCursor = scope === 'editor' ? draftCursors.at(-1) : undefined
   const [draftProjects, setDraftProjects] = useState<Record<string, string>>({})
   const [editorLoading, setEditorLoading] = useState(false)
-  const [rows, setRows] = useState<Data[]>([]), [checked, setChecked] = useState<string[]>([])
+  const [rows, setRows] = useState<Data[]>(() => initialVinylSnap?.rows ?? []), [checked, setChecked] = useState<string[]>([])
   const [limit, setLimit] = useState(pageSize), [multiple, setMultiple] = useState(false)
-  const [busy, setBusy] = useState(false), [reading, setReading] = useState(true), [error, setError] = useState('')
+  const [busy, setBusy] = useState(false), [reading, setReading] = useState(() => !initialVinylSnap), [error, setError] = useState('')
   const [vaultStatus, setVaultStatus] = useState<{ available: boolean; directory: string; custom: boolean; error?: string | null } | null>(null)
   const vaultUnavailable = vaultStatus?.available === false
   const vaultWritable = vaultStatus?.available === true
@@ -439,6 +498,7 @@ export function MarkLibrary() {
         const active = accounts.some(a => a.account === account) ? account
           : accounts.length === 1 ? accounts[0].account : ''
         if (!active || active !== account) {
+          if (!active) writeVinylSnapshot(null)
           setRows([])
           setCustomFolders([])
           setAccount(active)
@@ -460,6 +520,7 @@ export function MarkLibrary() {
         listCache.set(account, list)
         setRows(list)
         setError('')
+        writeVinylSnapshot({ account, accounts, rows: list, folders: categories })
         const keys = new Set(list.map(keyOf))
         setChecked(old => old.filter(key => keys.has(key)))
       } catch (err) {
@@ -534,6 +595,7 @@ export function MarkLibrary() {
   }, [confirm, confirmDraft, confirmBatchDrafts])
   useEffect(() => {
     if (!menu && !folderMenu && !draftMenu) return
+    window.dispatchEvent(new CustomEvent('formloom:clear-tooltip'))
     if (menu) menuButton.current?.focus({ preventScroll: true })
     if (folderMenu) folderMenuButton.current?.focus({ preventScroll: true })
     const dismiss = (event: PointerEvent) => {
@@ -545,7 +607,10 @@ export function MarkLibrary() {
     }
     const key = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        if (folderMenu) folderMenuAnchor.current?.focus({ preventScroll: true })
+        if (folderMenu) {
+          window.dispatchEvent(new CustomEvent('formloom:clear-tooltip'))
+          folderMenuAnchor.current?.focus({ preventScroll: true })
+        }
         setMenu(null)
         setFolderMenu(null)
         setDraftMenu(null)
@@ -2248,6 +2313,7 @@ export function MarkLibrary() {
             <button ref={folderMenuButton} type="button" className="btn-secondary" onClick={() => {
               setScope('folder:' + folderMenu.folder.id)
               setFolderMenu(null)
+              window.dispatchEvent(new CustomEvent('formloom:clear-tooltip'))
               folderMenuAnchor.current?.focus({ preventScroll: true })
             }}>
               打开文件夹

@@ -187,6 +187,10 @@
   align-items: center;
   gap: 6px;
 }
+.studio-risk-row[data-kind="blocked"] .studio-defect { border-left: 3px solid #ff584f; }
+.studio-risk-row[data-kind="stretch"] .studio-defect { border-left: 3px solid #ffae51; }
+.studio-risk-row[data-kind="seam"] .studio-defect { border-left: 3px solid #c084fc; }
+.studio-risk-row[data-kind="side_top"] .studio-defect { border-left: 3px solid #38bdf8; }
 .studio-defect strong, .studio-defect .section-meta { white-space: nowrap; }
 .studio-risk-summary { padding-inline: 2px; font-size: 13px; }
 .studio-region-legend {
@@ -454,9 +458,11 @@
 .studio-refine-badge.is-right { right: 10px; }
 .studio-refine-stage-tip {
   position: absolute;
-  left: 50%;
+  left: 0;
+  right: 0;
   bottom: 12px;
-  transform: translateX(-50%);
+  width: max-content;
+  margin-inline: auto;
   padding: 5px 12px;
   border-radius: var(--r-pill);
   background: color-mix(in srgb, var(--surface-solid) 86%, transparent);

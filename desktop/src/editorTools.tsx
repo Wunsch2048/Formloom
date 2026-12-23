@@ -339,7 +339,7 @@ export const tools={
 } as const
 export type Tool = keyof typeof tools
 export function ToolGlyph({path}:{path:string}) {
-  return <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={path}/></svg>
+  return <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" shapeRendering="geometricPrecision" aria-hidden="true"><path d={path}/></svg>
 }
 export const keys = {
   duplicate: 'Ctrl+D', copy: 'Ctrl+C', paste: 'Ctrl+V', undo: 'Ctrl+Z', redo: 'Ctrl+Y', save: 'Ctrl+S',
@@ -450,7 +450,10 @@ function Popup({anchor,close,label,className,menu=false,pinned=false,boundary,ch
     return ()=>{
       window.removeEventListener('pointerdown',outside,true)
       window.removeEventListener('keydown',escape,true)
-      if(el.contains(document.activeElement) && restore.current instanceof HTMLElement)restore.current.focus({preventScroll:true})
+      if(el.contains(document.activeElement) && restore.current instanceof HTMLElement){
+        window.dispatchEvent(new CustomEvent('formloom:clear-tooltip'))
+        restore.current.focus({preventScroll:true})
+      }
     }
   },[])
   const popOrigin = `${anchor.above ? 'bottom' : 'top'} ${anchor.fromRight ? 'right' : 'left'}`

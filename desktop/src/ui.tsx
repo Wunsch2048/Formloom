@@ -37,9 +37,10 @@ export function Icon({ name, size = 16 }: { name: string; size?: number }) {
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
-      strokeWidth="1.7"
+      strokeWidth="1.9"
       strokeLinejoin="round"
       strokeLinecap="round"
+      shapeRendering="geometricPrecision"
     >
       <path d={strokes[name] ?? strokes.image} />
     </svg>
@@ -149,6 +150,9 @@ export function Seg<T extends string>({
       role="group"
       aria-label={label}
       onPointerLeave={() => moveHover(null)}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) moveHover(null)
+      }}
     >
       <span ref={hoverPill} className="spring-hover-pill" aria-hidden="true" />
       <span ref={thumb} className="spring-thumb" aria-hidden="true" />

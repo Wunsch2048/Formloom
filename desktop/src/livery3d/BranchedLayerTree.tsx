@@ -34,6 +34,7 @@ import {
   setLocalMatrix,
 } from '../editorModel'
 import { Icon } from '../ui'
+import { useShapeCatalogVersion } from '../shapeNamesZh'
 import { cloneGroupSpriteCache, getCachedNodePreview, renderLayerNodePreview } from './liveryAtlasBaker'
 
 export const ROW_HEIGHT = 34
@@ -348,6 +349,23 @@ function colorArrayToHex(c?: number[]): string {
   return `#${h(c[0])}${h(c[1])}${h(c[2])}`.toUpperCase()
 }
 
+function isDarkColorHex(hex: string): boolean {
+  const m = hex.match(/^#([0-9a-fA-F]{6})$/)
+  if (!m) return false
+  const n = parseInt(m[1], 16)
+  const r = (n >> 16) & 255
+  const g = (n >> 8) & 255
+  const b = n & 255
+  return (0.299 * r + 0.587 * g + 0.114 * b) / 255 < 0.28
+}
+
+function isDarkNodeInk(node: Layer): boolean {
+  if (node.is_mask || node.type === 'group') return false
+  const nw = (node as { native_word?: number }).native_word
+  if (typeof nw === 'number' && nw !== 0) return false
+  return isDarkColorHex(colorArrayToHex(node.color))
+}
+
 function nodeLabel(node: Layer): string {
   if (node.name && node.name.trim()) return node.name.trim()
   if (node.type === 'group') return `图层组 (${countLayers([node])})`
@@ -407,7 +425,7 @@ function NodeThumbBox({
     let alive = true
     const raf = requestAnimationFrame(() => {
       void renderLayerNodePreview(node, 48).then((url) => {
-        if (alive && url) setSrc(url)
+        if (alive) setSrc(url ?? null)
       })
     })
     return () => {
@@ -454,11 +472,23 @@ function NodeThumbBox({
     )
   }
 
+  const darkInk = isDarkNodeInk(node)
   return (
     <span
-      className={`fl-ed3d-layer-swatch${node.is_mask ? ' is-mask' : ''}`}
-      style={!node.is_mask ? { background: colorArrayToHex(node.color) } : undefined}
-    />
+      className={`fl-bm-thumb-box is-leaf${node.is_mask ? ' is-mask' : ''}${darkInk ? ' is-dark-ink' : ''}`}
+      onMouseEnter={(e) => onPeekStart(node, e.currentTarget.getBoundingClientRect())}
+      onMouseLeave={onPeekEnd}
+    >
+      {src ? (
+        <img src={src} alt="" draggable={false} />
+      ) : (
+        <span
+          className={`fl-ed3d-layer-swatch${node.is_mask ? ' is-mask' : ''}`}
+          style={!node.is_mask ? { background: colorArrayToHex(node.color) } : undefined}
+        />
+      )}
+      {node.is_mask && <span className="fl-bm-mask-pip" aria-hidden="true" />}
+    </span>
   )
 }
 
@@ -527,6 +557,7 @@ export const BranchedLayerTree = memo(function BranchedLayerTree({
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
   const [recentExpandKey, setRecentExpandKey] = useState<string | null>(null)
+  const shapeCatalogVer = useShapeCatalogVersion()
   const [scrollTop, setScrollTop] = useState(0)
   const [peek, setPeek] = useState<{
     node: Layer
@@ -787,7 +818,7 @@ export const BranchedLayerTree = memo(function BranchedLayerTree({
     }
     walk(layers, [], 0, '', [], [])
     return rows
-  }, [layers, expandedKeys, isFiltering, normalizedQuery])
+  }, [layers, expandedKeys, isFiltering, normalizedQuery, shapeCatalogVer])
 
   // Precompute active visual index & exact path for O(1) Branched Menu ink trace highlighting
   const activeTrace = useMemo(() => {
@@ -1079,7 +1110,7 @@ export const BranchedLayerTree = memo(function BranchedLayerTree({
               })
             }}
           >
-            <svg width="12.5" height="12.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <circle cx="7" cy="7" r="4.5" />
               <path d="m10.5 10.5 3.2 3.2" />
             </svg>
@@ -1095,7 +1126,7 @@ export const BranchedLayerTree = memo(function BranchedLayerTree({
               if (target.length) onGroupPaths(target)
             }}
           >
-            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z" />
               <path d="M8 7.2v3.6M6.2 9h3.6" />
             </svg>
@@ -1110,7 +1141,7 @@ export const BranchedLayerTree = memo(function BranchedLayerTree({
               if (selectedPath) onUngroupPath(selectedPath)
             }}
           >
-            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z" />
               <path d="M6.2 9h3.6" />
             </svg>
@@ -1123,7 +1154,7 @@ export const BranchedLayerTree = memo(function BranchedLayerTree({
             data-tooltip="上移层级 (])"
             onClick={() => selectedPath && onNudgePath(selectedPath, 'up')}
           >
-            <svg width="12.5" height="12.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <path d="M8 12.5V3.5M4.5 7 8 3.5 11.5 7" />
             </svg>
           </button>
@@ -1135,7 +1166,7 @@ export const BranchedLayerTree = memo(function BranchedLayerTree({
             data-tooltip="下移层级 ([)"
             onClick={() => selectedPath && onNudgePath(selectedPath, 'down')}
           >
-            <svg width="12.5" height="12.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <path d="M8 3.5v9M4.5 9 8 12.5 11.5 9" />
             </svg>
           </button>
@@ -1148,7 +1179,7 @@ export const BranchedLayerTree = memo(function BranchedLayerTree({
               data-tooltip="闪现定位所选图层 (G)"
               onClick={onLocateSelection}
             >
-              <svg width="12.5" height="12.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <circle cx="8" cy="8" r="4" />
                 <path d="M8 1.5v2.2M8 12.3v2.2M1.5 8h2.2M12.3 8h2.2" />
               </svg>
@@ -1176,7 +1207,7 @@ export const BranchedLayerTree = memo(function BranchedLayerTree({
               data-tooltip="仅对所选组/层按当前色卡智能重绘"
               onClick={onRecolorSelection}
             >
-              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="M8 2a6 6 0 1 0 0 12 1.7 1.7 0 0 0 1.4-2.6 1.5 1.5 0 0 1 1.2-2.4H12a2 2 0 0 0 2-2A6 6 0 0 0 8 2Z" />
                 <circle cx="5.5" cy="7.5" r=".7" fill="currentColor" />
                 <circle cx="7.8" cy="5.3" r=".7" fill="currentColor" />
@@ -1192,7 +1223,7 @@ export const BranchedLayerTree = memo(function BranchedLayerTree({
               data-tooltip={expandedKeys.size > 0 ? '全部折叠' : '全部展开'}
               onClick={toggleAllGroups}
             >
-              <svg width="12.5" height="12.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 {expandedKeys.size > 0 ? (
                   <path d="M4.5 6.5 8 3.5l3.5 3M4.5 12.5 8 9.5l3.5 3" />
                 ) : (
@@ -1526,7 +1557,7 @@ export const BranchedLayerTree = memo(function BranchedLayerTree({
                           toggleExpand(row.key)
                         }}
                       >
-                        <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                           <path d="M4.5 6.5 8 10l3.5-3.5" />
                         </svg>
                       </button>
@@ -1564,7 +1595,7 @@ export const BranchedLayerTree = memo(function BranchedLayerTree({
                 {dragSourceSrc ? (
                   <img src={dragSourceSrc} alt="" draggable={false} />
                 ) : (
-                  <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6">
+                  <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6">
                     <path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z" />
                   </svg>
                 )}
@@ -1586,10 +1617,17 @@ export const BranchedLayerTree = memo(function BranchedLayerTree({
         document.body,
       )}
 
-      {/* Hover Adaptive Composite Group Quick-Peek Popover (Warm vertical glide + ±2.2° restrained lean) */}
+      {/* Hover Adaptive Composite Group / Layer Quick-Peek Popover (Warm vertical glide + ±2.2° restrained lean) */}
       {peek && (
         <WarmPeekCard x={peek.x} y={peek.y} className="fl-bm-peek-pop">
-          <div className="fl-bm-peek-stage">
+          <div
+            className={`fl-bm-peek-stage${
+              isDarkNodeInk(peek.node) ||
+              (peek.node.type === 'group' && peek.colors.length > 0 && peek.colors.every(isDarkColorHex))
+                ? ' is-dark-ink'
+                : ''
+            }`}
+          >
             {peek.src ? (
               <img src={peek.src} alt="" draggable={false} />
             ) : (
@@ -1598,7 +1636,9 @@ export const BranchedLayerTree = memo(function BranchedLayerTree({
           </div>
           <div className="fl-bm-peek-meta">
             <strong>{nodeLabel(peek.node)}</strong>
-            <span className="dot-num">{countLayers([peek.node])} 层</span>
+            <span className="dot-num">
+              {peek.node.is_mask ? '蒙版' : `${countLayers([peek.node])} 层`}
+            </span>
           </div>
           {peek.colors.length > 0 && (
             <div className="fl-bm-peek-dots" aria-hidden="true">

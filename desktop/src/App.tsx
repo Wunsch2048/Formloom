@@ -310,7 +310,7 @@ function Splash({ tone, motion, manual, ready, done, error, retry, close, skip, 
               aria-label="最小化"
               onClick={() => { if (isTauriEnv()) void getCurrentWindow().minimize().catch(() => {}) }}
             >
-              <svg viewBox="0 0 12 12" width="11" height="11" stroke="currentColor" strokeWidth="1.35" aria-hidden="true">
+              <svg viewBox="0 0 12 12" width="12" height="12" stroke="currentColor" strokeWidth="1.35" aria-hidden="true">
                 <line x1="2" y1="6" x2="10" y2="6" />
               </svg>
             </button>
@@ -320,7 +320,7 @@ function Splash({ tone, motion, manual, ready, done, error, retry, close, skip, 
               aria-label="退出织形"
               onClick={() => { if (isTauriEnv()) void getCurrentWindow().close().catch(() => {}) }}
             >
-              <svg viewBox="0 0 12 12" width="11" height="11" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" aria-hidden="true">
+              <svg viewBox="0 0 12 12" width="12" height="12" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" aria-hidden="true">
                 <line x1="2.5" y1="2.5" x2="9.5" y2="9.5" />
                 <line x1="9.5" y1="2.5" x2="2.5" y2="9.5" />
               </svg>
@@ -2580,7 +2580,7 @@ export default function App() {
                 aria-label="最小化"
                 onClick={() => { if (isTauriEnv()) void getCurrentWindow().minimize().catch(() => {}) }}
               >
-                <svg viewBox="0 0 12 12" width="11" height="11" stroke="currentColor" strokeWidth="1.35" aria-hidden="true">
+                <svg viewBox="0 0 12 12" width="12" height="12" stroke="currentColor" strokeWidth="1.35" aria-hidden="true">
                   <line x1="2" y1="6" x2="10" y2="6" />
                 </svg>
               </button>
@@ -2591,12 +2591,12 @@ export default function App() {
                 onClick={() => { if (isTauriEnv()) void getCurrentWindow().toggleMaximize().catch(() => {}) }}
               >
                 {maximized ? (
-                  <svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.25" aria-hidden="true">
+                  <svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="1.25" aria-hidden="true">
                     <rect x="2" y="3.6" width="6.4" height="6.4" rx="1" />
                     <path d="M4 3.6V2.4a1 1 0 0 1 1-1h4.6a1 1 0 0 1 1 1V7a1 1 0 0 1-1 1H8.4" />
                   </svg>
                 ) : (
-                  <svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.25" aria-hidden="true">
+                  <svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="1.25" aria-hidden="true">
                     <rect x="2" y="2" width="8" height="8" rx="1.2" />
                   </svg>
                 )}
@@ -2607,7 +2607,7 @@ export default function App() {
                 aria-label="关闭"
                 onClick={requestCloseWindow}
               >
-                <svg viewBox="0 0 12 12" width="11" height="11" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" aria-hidden="true">
+                <svg viewBox="0 0 12 12" width="12" height="12" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" aria-hidden="true">
                   <line x1="2.5" y1="2.5" x2="9.5" y2="9.5" />
                   <line x1="9.5" y1="2.5" x2="2.5" y2="9.5" />
                 </svg>
@@ -2718,7 +2718,7 @@ export default function App() {
                   onPointerEnter={(e) => moveRailHover(e.currentTarget)}
                   onClick={() => go('telemetry')}
                 >
-                  <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                     <path d="M4.5 16.5a8.5 8.5 0 1 1 15 0" />
                     <path d="M12 14l4.2-4.6" />
                     <circle cx="12" cy="14" r="1.4" fill="currentColor" stroke="none" />

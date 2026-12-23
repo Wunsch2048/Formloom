@@ -58,6 +58,7 @@ export interface Settings {
   splash: boolean
   notifications: boolean
   ultraLayers: boolean
+  expCrossSeamProject: boolean
   safeLimit: number
   udpPort: number
   pgsPath: string

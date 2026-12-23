@@ -2659,17 +2659,28 @@ export function Editor() {
     if (!created.length) return
     change({ layers: nodes, selected: created[0], extra: created.slice(1) }, base)
   }
-  function copyLayers(unlockedOnly = false) {
+  function copyLayers(unlockedOnly = false): number {
     const current = frame.current
     const paths = [...independent(selections(current))]
       .filter(path => !unlockedOnly || !lockedPath(current.layers, path))
       .sort((a, b) => a.join('.').localeCompare(b.join('.'), undefined, { numeric: true }))
-    clipboard.current = paths.flatMap(path => {
+    const items = paths.flatMap(path => {
       const node = lookup(current.layers, path)
       if (!node) return []
       const world = parentMatrix(current.layers, path).multiply(localMatrix(node))
       return [{ layer: structuredClone(node), world }]
     })
+    if (items.length > 0) clipboard.current = items
+    return items.length
+  }
+  function cutLayers() {
+    const nCut = copyLayers(true)
+    if (!nCut) {
+      if (selections(frame.current).length) notify('所选图层已锁定，请先解锁后再剪切')
+      return
+    }
+    remove()
+    notify(`已剪切 ${nCut} 项图层（可 ${shortcutLabel(keys.paste)} 粘贴，或 ${shortcutLabel(keys.undo)} 撤销）`)
   }
   function remove() {
     const base = frame.current
@@ -2678,6 +2689,12 @@ export function Editor() {
     if (!paths.length) return
     const refs = captureScopeRefs(nodes)
     setRename(null)
+    const countLeavesOf = (node: Layer | undefined): number => {
+      if (!node) return 0
+      if (node.type !== 'group') return 1
+      return Array.isArray(node.children) ? node.children.reduce((s, c) => s + countLeavesOf(c), 0) : 0
+    }
+    const deletedLeaves = paths.reduce((sum, p) => sum + countLeavesOf(lookup(nodes, p)), 0)
     if (paths.length > 1) {
       paths.sort((a, b) => b.join('.').localeCompare(a.join('.'), undefined, { numeric: true }))
       for (const p of paths) {
@@ -2687,6 +2704,7 @@ export function Editor() {
       }
       restoreScopeRefs(nodes, refs)
       change({ layers: nodes, selected: null }, base)
+      if (deletedLeaves >= 50) notify(`已删除 ${deletedLeaves} 层（可 ${shortcutLabel(keys.undo)} 撤销）`)
       return
     }
     const p = paths[0]
@@ -2700,6 +2718,7 @@ export function Editor() {
         ? p.slice(0, -1)
         : null
     change({ layers: nodes, selected: nextSel }, base)
+    if (deletedLeaves >= 50) notify(`已删除 ${deletedLeaves} 层（可 ${shortcutLabel(keys.undo)} 撤销）`)
   }
   function duplicate(mirror = false, axis: 'x' | 'y' = 'x') {
     if (!mirror) {
@@ -2889,7 +2908,8 @@ export function Editor() {
       if(e.code==='Backslash'||k===keys.peek)action=()=>setFocusMode(value=>!value)
       else if(k==='r')action=renameSelected
       else if(k==='z'||k==='y')action=()=>travel(k==='z'&&!e.shiftKey)
-      else if(k==='c')action=copyLayers
+      else if(k==='c')action=()=>{ const nCopy = copyLayers(); if (nCopy) notify(`已复制 ${nCopy} 项图层到剪贴板`) }
+      else if(k==='x')action=cutLayers
       else if(k==='v')action=pasteLayers
       else if(k==='d')action=()=>duplicate()
       else if(k==='g')action=()=>groupSelection(e.shiftKey)
@@ -2935,7 +2955,7 @@ export function Editor() {
       else if(k==='['||k===']')action=()=>raise(k===']'?'up':'down')
       else if(k==='0')action=fitCanvas
       else if(k===' '&&!target.closest('button,[role=treeitem]'))action=()=>{space.current=true}
-      else if(n&&(k==='delete'||k==='backspace'))action=remove
+      else if(n&&k==='delete')action=remove
       else if(n&&k.startsWith('arrow'))action=()=>{
         const v=e.shiftKey?10:1
         shift(k==='arrowright'?v:k==='arrowleft'?-v:0,k==='arrowup'?v:k==='arrowdown'?-v:0)
@@ -4414,7 +4434,10 @@ export function Editor() {
       {label:'透视底图',run:()=>setStickyPeek(!stickyPeek),shortcut:keys.peek,checked:stickyPeek,disabled:!refPic}],
   ]
   const layerMenu:MenuAction[][]=[
-    [action('复制',()=>duplicate(),keys.duplicate,transformLocked),action('粘贴',pasteLayers,keys.paste,!clipboard.current.length)],
+    [action('剪切',cutLayers,'Ctrl+X',transformLocked),
+      action('复制',()=>{ const nCopy = copyLayers(); if (nCopy) notify(`已复制 ${nCopy} 项图层到剪贴板`) },'Ctrl+C',!n),
+      action('复制副本',()=>duplicate(),keys.duplicate,transformLocked),
+      action('粘贴',pasteLayers,keys.paste,!clipboard.current.length)],
     [action('移至顶层',()=>raise('top'),keys.top,transformLocked),action('上移一层',()=>raise('up'),keys.up,transformLocked),
       action('下移一层',()=>raise('down'),keys.down,transformLocked),action('移至底层',()=>raise('bottom'),keys.bottom,transformLocked)],
     [action('编组',()=>groupSelection(false),keys.group,transformLocked),
@@ -4515,7 +4538,7 @@ export function Editor() {
               data-tooltip="按名称、状态或颜色筛选图层"
               onClick={toggleFilterPanel}
             >
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="M3 6h18M6 12h12M10 18h4" />
               </svg>
               <span>筛选</span>
@@ -4529,7 +4552,7 @@ export function Editor() {
               disabled={!chosenPaths.length}
               onClick={() => { if (chosenPaths[0]) revealRow(chosenPaths[0]) }}
             >
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <circle cx="12" cy="12" r="6" />
                 <circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none" />
                 <path d="M12 2v3M12 19v3M2 12h3M19 12h3" />
@@ -4543,7 +4566,7 @@ export function Editor() {
               disabled={busy || !doc}
               onClick={() => groupSelection(false)}
             >
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9L9.6 3.9A2 2 0 0 0 7.9 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
                 <path d="M12 10.5v5M9.5 13h5" />
               </svg>
@@ -4556,7 +4579,7 @@ export function Editor() {
               disabled={busy || n?.type !== 'group'}
               onClick={() => groupSelection(true)}
             >
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <rect x="3" y="3" width="8" height="8" rx="1.8" />
                 <rect x="13" y="13" width="8" height="8" rx="1.8" />
                 <path d="M15 5h4v4M9 19H5v-4" />
@@ -4569,7 +4592,7 @@ export function Editor() {
               data-tooltip={'折叠全部图层组 · ' + shortcutLabel(keys.collapse)}
               onClick={collapseAll}
             >
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="m7 20 5-5 5 5M7 4l5 5 5-5" />
               </svg>
               <span>折叠</span>
@@ -4582,7 +4605,7 @@ export function Editor() {
               disabled={busy || !n}
               onClick={remove}
             >
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6M10 11v6M14 11v6" />
               </svg>
               <span>删除</span>
@@ -5280,7 +5303,7 @@ export function Editor() {
                   setRightTab('shapes')
                 }}
               >
-                <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                   <rect x="2.5" y="2.5" width="5.5" height="5.5" rx="1.2" />
                   <rect x="11" y="2.5" width="5.5" height="5.5" rx="1.2" />
                   <rect x="2.5" y="11" width="5.5" height="5.5" rx="1.2" />

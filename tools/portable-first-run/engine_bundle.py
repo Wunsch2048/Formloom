@@ -18,7 +18,7 @@ HERE = Path(__file__).resolve().parent
 H2_CATALOG = "3b8f67bf5ccabda901b47d81f5aecf2250e6a82af40e8f8aa9e492b212a5bf0c"
 SERVICE = "service/unified/service/"
 H2_OVERLAYS = (
-    "service.py", "editor.py", "portrait_patch_api.py",
+    "service.py", "editor.py", "editor_native.py", "portrait_patch_api.py",
     "probe_vulkan.py", "probe_mark_vulkan.py", "marks_vulkan_api.py",
 )
 PORTRAIT_VK_PREFIX = "service/unified/portrait-vulkan/"
@@ -154,6 +154,7 @@ def add_vulkan(starter, manifest, identity, standard, h2_app, staging, runtime, 
                  SERVICE + "art_effect_cache.py", SERVICE + "oneclick_tint.py",
                  SERVICE + "module_c_routing.py", SERVICE + "module_c_small_pixels.py", SERVICE + "module_c_undercoat.py",
                  SERVICE + "module_c_mark21.py", SERVICE + "module_c_compact.py", SERVICE + "module_c_extract.py", SERVICE + "portrait_patch.py",
+                 SERVICE + "editor_resources/shape-catalog.json", SERVICE + "editor_resources/shape_geometry.json.gz",
                  SERVICE + "subject_models/README.md"):
         files[name] = standard[name]
     for mod in ("ai-models", "prereq-webview2"):
@@ -162,7 +163,7 @@ def add_vulkan(starter, manifest, identity, standard, h2_app, staging, runtime, 
         if wanted != actual:
             raise ValueError(f"H2 cannot share a different {mod} archive")
     backend = HERE.parents[1] / "backend"
-    for name in ("service.py", "module_c.py", "editor.py", "fp_export.py",
+    for name in ("service.py", "module_c.py", "editor.py", "editor_native.py", "fp_export.py",
                  "app_updater.py", "gpu_platform.py", "unified_runtime.py", "vinyl_library.py",
                  "vehicles.py", "vehicle_sources.py", "vehicle_projection.py", "vehicle_split.py",
                  "car_scene.py", "scene_hazards.py", "projects.py", "player_garage.py",
@@ -176,6 +177,10 @@ def add_vulkan(starter, manifest, identity, standard, h2_app, staging, runtime, 
                  "module_c_mark21.py", "module_c_compact.py", "portrait_patch.py", "portrait_patch_api.py"):
         if standard[SERVICE + name][1]["sha256"] != sha256_file(backend / name):
             raise ValueError(f"Re-stage the standard engine with the current {name}")
+    for name in ("shape-catalog.json", "shape_geometry.json.gz"):
+        source = backend / "editor_resources" / name
+        if standard[SERVICE + "editor_resources/" + name][1]["sha256"] != sha256_file(source):
+            raise ValueError(f"Re-stage the standard engine with the current editor_resources/{name}")
     for name in LIVERY_GEOMETRY:
         source = HERE.parents[1] / "vehicle_geometry" / name
         if standard[SERVICE + "vehicle_geometry/" + name][1]["sha256"] != sha256_file(source):

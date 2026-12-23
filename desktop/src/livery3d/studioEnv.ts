@@ -23,7 +23,28 @@
 import * as T from 'three'
 
 export type StudioTheme = 'dark' | 'light'
-export type StudioPreset = 'area' | 'frame' | 'cove'
+export type StudioPreset = 'area' | 'frame' | 'cove' | 'daylight' | 'sunset' | 'neon'
+
+export interface StudioPresetOption {
+  id: StudioPreset
+  label: string
+  hint: string
+  group: 'studio' | 'outdoor'
+  swatch: string
+}
+
+export const STUDIO_PRESETS: StudioPresetOption[] = [
+  { id: 'area', label: '面性天幕', hint: '柔光大顶棚 · 默认精修', group: 'studio', swatch: 'linear-gradient(135deg,#2a3140,#e6eef9)' },
+  { id: 'frame', label: '条形灯框', hint: '锐利线光 · 检曲面折线', group: 'studio', swatch: 'linear-gradient(135deg,#171b24,#9ab4d8)' },
+  { id: 'cove', label: '纯净影棚', hint: '无干扰纯底 · 校色对缝', group: 'studio', swatch: 'linear-gradient(135deg,#353a44,#c4ccd8)' },
+  { id: 'daylight', label: '晴空正午', hint: '强直射日光 · 验浅色过曝', group: 'outdoor', swatch: 'linear-gradient(135deg,#3b82f6,#dbeafe)' },
+  { id: 'sunset', label: '黄昏落日', hint: '暖金低斜光 · 验珠光变色', group: 'outdoor', swatch: 'linear-gradient(135deg,#4c1d95,#f97316)' },
+  { id: 'neon', label: '首都高霓虹', hint: '青粉双霓虹 · 验夜拍质感', group: 'outdoor', swatch: 'linear-gradient(135deg,#06b6d4,#ec4899)' },
+]
+
+export function isOutdoorPreset(preset: StudioPreset): boolean {
+  return preset === 'daylight' || preset === 'sunset' || preset === 'neon'
+}
 
 // Distances in bounding-sphere radii. Keep the full orbit and pan inside the walls.
 export const ATRIUM_MAX_ORBIT = 6.1
@@ -195,6 +216,7 @@ varying vec3 vRay;
 uniform float uNight;
 uniform float uFrame;
 uniform float uCove;
+uniform float uSceneMode;
 
 float strip(float x, float halfWidth, float feather) {
   return 1.0 - smoothstep(halfWidth, halfWidth + feather, abs(x));
@@ -202,6 +224,68 @@ float strip(float x, float halfWidth, float feather) {
 
 void main() {
   vec3 d = normalize(vRay);
+
+  if (uSceneMode > 0.5) {
+    vec3 col = vec3(0.0);
+    if (uSceneMode < 1.5) {
+      // 1: Crisp Midday Daylight Sky ('daylight') — high sun key + azure zenith + asphalt bounce
+      float up = clamp(d.y, 0.0, 1.0);
+      vec3 zenith = vec3(0.24, 0.50, 0.94);
+      vec3 horizon = vec3(0.86, 0.93, 1.0);
+      vec3 sky = mix(horizon, zenith, pow(up, 0.58));
+      float haze = exp(-pow(abs(d.y) / 0.14, 2.0));
+      sky += vec3(0.24, 0.26, 0.28) * haze;
+      vec3 sunDir = normalize(vec3(-0.36, 0.84, 0.40));
+      float sunDot = max(dot(d, sunDir), 0.0);
+      sky += vec3(1.0, 0.97, 0.91) * (12.0 * pow(sunDot, 180.0) + 1.55 * pow(sunDot, 12.0));
+      // Subtle high-altitude soft cloud bands
+      float cloudBand = smoothstep(0.16, 0.42, d.y) * (1.0 - smoothstep(0.48, 0.72, d.y));
+      sky += vec3(0.32, 0.35, 0.40) * cloudBand * (0.5 + 0.5 * sin(d.x * 5.0 + d.z * 3.2));
+      vec3 ground = mix(vec3(0.38, 0.40, 0.43), vec3(0.18, 0.20, 0.23), clamp(-d.y, 0.0, 1.0));
+      col = mix(ground, sky, smoothstep(-0.04, 0.04, d.y));
+    } else if (uSceneMode < 2.5) {
+      // 2: Golden Hour Sunset ('sunset') — indigo twilight zenith + coral/amber horizon + low golden sun
+      float up = clamp(d.y, 0.0, 1.0);
+      vec3 zenith = vec3(0.11, 0.12, 0.28);
+      vec3 midSky = vec3(0.76, 0.34, 0.34);
+      vec3 glowHoriz = vec3(1.55, 0.76, 0.30);
+      vec3 sky = mix(glowHoriz, midSky, smoothstep(0.0, 0.24, up));
+      sky = mix(sky, zenith, smoothstep(0.18, 0.78, up));
+      vec3 sunDir = normalize(vec3(-0.76, 0.22, 0.61));
+      float sunDot = max(dot(d, sunDir), 0.0);
+      sky += vec3(1.0, 0.68, 0.32) * (15.0 * pow(sunDot, 140.0) + 2.4 * pow(sunDot, 9.0));
+      vec3 oppDir = normalize(vec3(0.76, 0.18, -0.61));
+      float oppDot = max(dot(d, oppDir), 0.0);
+      sky += vec3(0.26, 0.30, 0.56) * pow(oppDot, 3.0) * 0.55;
+      vec3 ground = mix(vec3(0.24, 0.16, 0.15), vec3(0.06, 0.05, 0.07), clamp(-d.y, 0.0, 1.0));
+      col = mix(ground, sky, smoothstep(-0.05, 0.05, d.y));
+    } else {
+      // 3: Shuto Expressway Neon Night ('neon') — cyan & magenta highway strips + sodium tunnel lamps
+      vec3 nightBase = mix(vec3(0.035, 0.045, 0.075), vec3(0.012, 0.015, 0.028), clamp(abs(d.y), 0.0, 1.0));
+      col = nightBase;
+      // Left-flank electric cyan neon ribbon + upper reflection bar
+      float cyanRibbon = strip(d.y - 0.14, 0.065, 0.055) * smoothstep(-0.1, 0.75, -d.x);
+      float cyanTop = strip(d.y - 0.52, 0.045, 0.04) * smoothstep(-0.2, 0.65, -d.x + 0.3 * d.z);
+      col += vec3(0.14, 2.05, 2.75) * (cyanRibbon * 1.15 + cyanTop * 0.75);
+      // Right-flank Tokyo magenta-crimson neon billboard strips
+      float magRibbon = strip(d.y - 0.16, 0.075, 0.06) * smoothstep(-0.1, 0.75, d.x);
+      float magHigh = strip(d.y - 0.44, 0.04, 0.04) * smoothstep(0.0, 0.8, d.x - 0.25 * d.z);
+      col += vec3(2.55, 0.24, 1.05) * (magRibbon * 1.05 + magHigh * 0.72);
+      // Overhead amber sodium highway lamps (crisp specular sweeps along roof & hood)
+      if (d.y > 0.02) {
+        vec2 sp = d.xz / d.y;
+        float lane = strip(abs(sp.x) - 0.42, 0.06, 0.035);
+        float dash = smoothstep(0.25, 0.75, cos(sp.y * 2.8));
+        col += vec3(2.35, 1.35, 0.46) * lane * (0.35 + 0.65 * dash) * smoothstep(0.02, 0.25, d.y);
+      }
+      // Wet asphalt colored bounce underneath
+      float wet = 1.0 - smoothstep(-0.35, 0.0, d.y);
+      col += wet * mix(vec3(0.05, 0.28, 0.38), vec3(0.34, 0.05, 0.18), smoothstep(-0.5, 0.5, d.x));
+    }
+    gl_FragColor = vec4(col, 1.0);
+    return;
+  }
+
   vec2 h = abs(d.xz);
   float night = uNight;
   float side = smoothstep(0.28, 0.78, h.x);
@@ -271,6 +355,9 @@ function buildStudioEnv(
         uNight: { value: theme === 'dark' ? 1 : 0 },
         uFrame: { value: preset === 'frame' ? 1 : 0 },
         uCove: { value: preset === 'cove' ? 1 : 0 },
+        uSceneMode: {
+          value: preset === 'daylight' ? 1 : preset === 'sunset' ? 2 : preset === 'neon' ? 3 : 0,
+        },
       },
       vertexShader: `
         varying vec3 vRay;
@@ -1282,12 +1369,14 @@ export function createStudioRig(
     roughness: pal.trussRoughness,
     envMapIntensity: pal.trussEnvIntensity,
     transparent: true,
+    depthWrite: false,
     opacity: 0.96,
   })
   const MAX_TRUSS_BARS = 420
   const trussInstanced = new T.InstancedMesh(trussTubeGeo, trussMat, MAX_TRUSS_BARS)
   trussInstanced.name = 'formloom-overhead-box-truss'
   trussInstanced.frustumCulled = false
+  trussInstanced.renderOrder = -6
   overheadRigGroup.add(trussInstanced)
 
   const cableMat = new T.MeshStandardMaterial({
@@ -1295,11 +1384,13 @@ export function createStudioRig(
     metalness: 0.65,
     roughness: 0.4,
     transparent: true,
+    depthWrite: false,
     opacity: 0.85,
   })
   const cableInstanced = new T.InstancedMesh(trussTubeGeo, cableMat, 8)
   cableInstanced.name = 'formloom-suspension-cables'
   cableInstanced.frustumCulled = false
+  cableInstanced.renderOrder = -6
   overheadRigGroup.add(cableInstanced)
 
   // Shared housing & luminous materials for both suspended light rigs
@@ -1309,6 +1400,7 @@ export function createStudioRig(
     roughness: 0.42,
     envMapIntensity: 0.65,
     transparent: true,
+    depthWrite: false,
     opacity: 0.98,
   })
   const monolithTex = createMonolithSoftboxTexture()
@@ -1316,6 +1408,7 @@ export function createStudioRig(
     map: monolithTex,
     color: pal.rigLightColor,
     transparent: true,
+    depthWrite: false,
     opacity: 0.98,
     side: T.FrontSide,
   })
@@ -1339,10 +1432,13 @@ export function createStudioRig(
   const unitPlaneGeo = new T.PlaneGeometry(1, 1)
 
   const areaBezel = new T.Mesh(unitBoxGeo, rigHousingMat)
+  areaBezel.renderOrder = -5
   const areaDiffuser = new T.Mesh(unitPlaneGeo, areaFaceMat)
   areaDiffuser.rotation.x = Math.PI / 2
+  areaDiffuser.renderOrder = -4
   const areaHalo = new T.Mesh(unitPlaneGeo, areaHaloMat)
   areaHalo.rotation.x = Math.PI / 2
+  areaHalo.renderOrder = -4
   areaRigGroup.add(areaBezel, areaDiffuser, areaHalo)
 
   // 1e. Light Rig #2: 'frame' — Floating Hollow Rectangular LED Light-Frame (Image 4 Right)
@@ -1353,6 +1449,7 @@ export function createStudioRig(
   const frameTubeMat = new T.MeshBasicMaterial({
     color: pal.rigLightColor,
     transparent: true,
+    depthWrite: false,
     opacity: 0.99,
   })
   const frameHaloTex = createSoftHaloTexture(true)
@@ -1370,13 +1467,16 @@ export function createStudioRig(
   const frameLedBars: T.Mesh[] = []
   for (let i = 0; i < 4; i++) {
     const back = new T.Mesh(unitBoxGeo, rigHousingMat)
+    back.renderOrder = -5
     const led = new T.Mesh(unitBoxGeo, frameTubeMat)
+    led.renderOrder = -4
     frameBackingBars.push(back)
     frameLedBars.push(led)
     frameRigGroup.add(back, led)
   }
   const frameHalo = new T.Mesh(unitPlaneGeo, frameHaloMat)
   frameHalo.rotation.x = Math.PI / 2
+  frameHalo.renderOrder = -4
   frameRigGroup.add(frameHalo)
 
   /* ==========================================================================
@@ -1571,18 +1671,22 @@ export function createStudioRig(
     metalness: 0.62,
     roughness: 0.36,
     transparent: true,
+    depthWrite: false,
     opacity: 0.96,
   })
   const atriumFrameLedMat = new T.MeshBasicMaterial({
     color: 0xffffff,
     transparent: true,
+    depthWrite: false,
     opacity: 0.98,
   })
   const atriumFrameBacks: T.Mesh[] = []
   const atriumFrameLeds: T.Mesh[] = []
   for (let i = 0; i < 4; i++) {
     const b = new T.Mesh(unitBoxGeo, atriumFrameHousingMat)
+    b.renderOrder = -5
     const l = new T.Mesh(unitBoxGeo, atriumFrameLedMat)
+    l.renderOrder = -4
     atriumFrameBacks.push(b)
     atriumFrameLeds.push(l)
     atriumFrameGroup.add(b, l)
@@ -1658,48 +1762,56 @@ export function createStudioRig(
   softboxRig.name = 'formloom-studio-softboxes'
   const leftBank = new T.Mesh(unitPlaneGeo, softboxMat)
   leftBank.rotation.x = Math.PI / 2
+  leftBank.renderOrder = -4
   const rightBank = new T.Mesh(unitPlaneGeo, softboxMat)
   rightBank.rotation.x = Math.PI / 2
+  rightBank.renderOrder = -4
   softboxRig.add(leftBank, rightBank)
   coveGroup.add(softboxRig)
 
   const backdropColor = new T.Color(currentPreset === 'cove' ? pal.coveMid : pal.voidHorizon)
 
   const fittedCenter = new T.Vector3(0, 0.7, 0)
+  let fittedRigY = 4.2
   let fittedAtriumCeilY = 5.8
   let fittedRadius = 2.5
   let overheadFade = 1.0
+  let rigFade = 1.0
 
   const applyOverheadFade = () => {
     const p = PALETTES[currentTheme]
     const f = overheadFade
-    const isDarkStage = currentTheme === 'dark' && currentPreset !== 'cove'
-    const isLightAtrium = currentTheme === 'light' && currentPreset !== 'cove'
+    const rf = rigFade
+    const useCoveStage = currentPreset === 'cove' || isOutdoorPreset(currentPreset)
+    const isDarkStage = currentTheme === 'dark' && !useCoveStage
+    const isLightAtrium = currentTheme === 'light' && !useCoveStage
 
-    overheadRigGroup.visible = isDarkStage && f > 0.015
-    trussMat.opacity = 0.96 * f
-    cableMat.opacity = 0.85 * f
-    rigHousingMat.opacity = 0.98 * f
-    areaFaceMat.opacity = 0.98 * f
-    areaHaloMat.opacity = p.rigHaloOpacity * f
-    frameTubeMat.opacity = 0.99 * f
-    frameHaloMat.opacity = p.rigHaloOpacity * 1.15 * f
+    overheadRigGroup.visible = isDarkStage && rf > 0.015
+    trussMat.opacity = 0.96 * rf
+    cableMat.opacity = 0.85 * rf
+    rigHousingMat.opacity = 0.98 * rf
+    areaFaceMat.opacity = 0.98 * rf
+    areaHaloMat.opacity = p.rigHaloOpacity * rf
+    frameTubeMat.opacity = 0.99 * rf
+    frameHaloMat.opacity = p.rigHaloOpacity * 1.15 * rf
 
     atriumCeilingGroup.visible = isLightAtrium && f > 0.015
     atriumSoffitUniforms.uFade.value = f
     atriumShaftUniforms.uFade.value = f
     atriumSkyCapMat.opacity = f
-    atriumFrameHousingMat.opacity = 0.96 * f
-    atriumFrameLedMat.opacity = 0.98 * f
+    atriumFrameGroup.visible = isLightAtrium && currentPreset === 'frame' && rf > 0.015
+    atriumFrameHousingMat.opacity = 0.96 * rf
+    atriumFrameLedMat.opacity = 0.98 * rf
   }
 
   const syncVisibility = () => {
-    const isCove = currentPreset === 'cove'
-    const isDarkStage = !isCove && currentTheme === 'dark'
-    const isLightAtrium = !isCove && currentTheme === 'light'
+    const useCoveStage = currentPreset === 'cove' || isOutdoorPreset(currentPreset)
+    const isDarkStage = !useCoveStage && currentTheme === 'dark'
+    const isLightAtrium = !useCoveStage && currentTheme === 'light'
     blackboxGroup.visible = isDarkStage
     atriumGroup.visible = isLightAtrium
-    coveGroup.visible = isCove
+    coveGroup.visible = useCoveStage
+    softboxRig.visible = currentPreset === 'cove'
 
     areaRigGroup.visible = currentPreset === 'area'
     frameRigGroup.visible = currentPreset === 'frame'
@@ -1756,10 +1868,11 @@ export function createStudioRig(
     )
     microCementTex.repeat.set(Math.max(8, Math.round(floorR * 0.52)), Math.max(8, Math.round(floorR * 0.52)))
 
-    // Suspended light rig height: sits cleanly above 45° hero car, sweeps dramatically across low & wide angles!
+    // Suspended light rig height: spacious clearance above elevated 3/4 angles, still frames low & hero angles cleanly
     const rigW = Math.max(3.6, size.x * 2.1)
     const rigL = Math.max(5.8, size.z * 1.38)
-    const rigY = bounds.max.y + Math.max(1.65, radius * 0.78)
+    const rigY = bounds.max.y + Math.max(2.45, radius * 1.18)
+    fittedRigY = rigY
     stageFloorUniforms.uStageFrameHalfSize.value.set(rigW * 0.5, rigL * 0.5)
 
     // Light Rig #1: Monolithic Silk-Diffuser Area Softbox ('area')
@@ -1927,7 +2040,7 @@ export function createStudioRig(
     coveFloorUniforms.uFlPoolRadius.value = footprintRadius * 1.35
     coveFloorUniforms.uFlFadeEnd.value = Math.min(25.0, Math.max(12.0, footprintRadius * 6.0))
 
-    const bankY = bounds.max.y + Math.max(2.1, size.y * 1.95)
+    const bankY = bounds.max.y + Math.max(2.65, size.y * 2.35)
     const bankLen = Math.max(4.4, size.z * 1.18)
     const bankW = Math.max(1.0, size.x * 0.52)
     const bankOffset = Math.max(0.9, size.x * 0.56)
@@ -1941,15 +2054,27 @@ export function createStudioRig(
 
   /**
    * Smoothly fades the overhead truss & floating light rig as camera rises toward Top / Glass_Top
-   * so top-down decal editing is 100% unobstructed while hero/side/low angles showcase the full photo-studio rig.
+   * or approaches the suspended rig height, so the camera never collides with the rig and window
+   * decals are never occluded.
    */
   const updateCamera = (camera: T.Camera) => {
-    if (currentPreset === 'cove') return
+    if (currentPreset === 'cove' || isOutdoorPreset(currentPreset)) return
     const dy = camera.position.y - fittedCenter.y
     const dist = Math.max(0.001, camera.position.distanceTo(fittedCenter))
     const elevDeg = T.MathUtils.radToDeg(Math.asin(T.MathUtils.clamp(dy / dist, -1, 1)))
-    const tElev = T.MathUtils.clamp((elevDeg - 32) / (52 - 32), 0, 1)
-    let t = tElev
+    const tElev = T.MathUtils.clamp((elevDeg - 28) / (46 - 28), 0, 1)
+
+    // Fade suspended light rig smoothly before camera.y reaches fittedRigY (even at zoomed-out shallow angles)
+    const rigBand = Math.max(0.85, fittedRadius * 0.36)
+    const targetRigY = currentTheme === 'light' ? fittedRigY + 0.35 : fittedRigY
+    const tRigHeight = T.MathUtils.clamp(
+      (camera.position.y - (targetRigY - rigBand * 1.45)) / rigBand,
+      0,
+      1,
+    )
+    const tRig = Math.max(tElev, tRigHeight)
+
+    let tCeil = tElev
     // In Light Atrium mode, also fade the concrete ceiling smoothly if camera height approaches ceilingY
     if (currentTheme === 'light') {
       const ceilMargin = Math.max(0.9, fittedRadius * 0.42)
@@ -1958,22 +2083,22 @@ export function createStudioRig(
         0,
         1,
       )
-      t = Math.max(t, tHeight)
+      tCeil = Math.max(tCeil, tHeight)
     }
-    const nextFade = 1 - t * t * (3 - 2 * t)
-    if (Math.abs(nextFade - overheadFade) > 0.002) {
-      overheadFade = nextFade
+    const nextOverheadFade = 1 - tCeil * tCeil * (3 - 2 * tCeil)
+    const nextRigFade = 1 - tRig * tRig * (3 - 2 * tRig)
+    if (
+      Math.abs(nextOverheadFade - overheadFade) > 0.002 ||
+      Math.abs(nextRigFade - rigFade) > 0.002
+    ) {
+      overheadFade = nextOverheadFade
+      rigFade = nextRigFade
       applyOverheadFade()
     }
   }
 
-  const refreshEnvAndPalette = () => {
+  const applyLightingAndMaterials = () => {
     const p = PALETTES[currentTheme]
-    const nextEnv = buildStudioEnv(renderer, currentTheme, currentPreset)
-    const oldEnv = envTarget
-    envTarget = nextEnv
-    stage.environment = envTarget.texture
-    oldEnv.dispose()
 
     renderer.toneMappingExposure = p.exposure
     hemi.color.setHex(p.hemiSky)
@@ -2029,9 +2154,106 @@ export function createStudioRig(
     softboxMat.color.setHex(p.softboxColor)
     softboxMat.opacity = p.softboxOpacity
 
-    backdropColor.setHex(currentPreset === 'cove' ? p.coveMid : p.voidHorizon)
+    // Reset studio light positions & tints before applying outdoor overrides
+    key.color.setHex(0xffffff)
+    key.position.set(-4.6, 6.8, 5.4)
+    fill.color.setHex(0xe4ecfa)
+    fill.position.set(5.4, 3.6, -4.6)
+    rim.color.setHex(0xfffaf2)
+    rim.position.set(0.6, 4.4, -7.0)
+
+    if (currentPreset === 'daylight') {
+      renderer.toneMappingExposure = 1.02
+      hemi.color.setHex(0xdbeafe)
+      hemi.groundColor.setHex(0x525760)
+      hemi.intensity = 0.72
+      key.color.setHex(0xfffaf0)
+      key.position.set(-4.8, 9.2, 5.2)
+      key.intensity = 1.25
+      fill.color.setHex(0x9ec5fe)
+      fill.intensity = 0.25
+      rim.intensity = 0.0
+      domeUniforms.uCoveCenter.value.setHex(0xbcd8f6)
+      domeUniforms.uCoveMid.value.setHex(0x8bb7e8)
+      domeUniforms.uCoveEdge.value.setHex(0x4c80c6)
+      domeUniforms.uCoveFloor.value.setHex(0x6d747f)
+      coveFloorMat.color.setHex(0x656c77)
+      coveFloorMat.roughness = 0.76
+      coveFloorMat.metalness = 0.03
+      coveFloorMat.envMapIntensity = 0.28
+      coveFloorUniforms.uFlCoveFloor.value.setHex(0x6d747f)
+      castShadowMat.color.setHex(0x0c1320)
+      castShadowMat.opacity = 0.22
+      backdropColor.setHex(0x8bb7e8)
+    } else if (currentPreset === 'sunset') {
+      renderer.toneMappingExposure = 1.06
+      hemi.color.setHex(0xffbe8a)
+      hemi.groundColor.setHex(0x281e2b)
+      hemi.intensity = 0.56
+      key.color.setHex(0xff9b4a)
+      key.position.set(-7.2, 2.3, 5.4)
+      key.intensity = 1.48
+      fill.color.setHex(0x7c93d8)
+      fill.position.set(6.0, 4.2, -4.5)
+      fill.intensity = 0.48
+      rim.color.setHex(0xffd088)
+      rim.intensity = 0.42
+      domeUniforms.uCoveCenter.value.setHex(0xc96b45)
+      domeUniforms.uCoveMid.value.setHex(0x44304c)
+      domeUniforms.uCoveEdge.value.setHex(0x161428)
+      domeUniforms.uCoveFloor.value.setHex(0x231d24)
+      coveFloorMat.color.setHex(0x29222a)
+      coveFloorMat.roughness = 0.56
+      coveFloorMat.metalness = 0.08
+      coveFloorMat.envMapIntensity = 0.46
+      coveFloorUniforms.uFlCoveFloor.value.setHex(0x231d24)
+      castShadowMat.color.setHex(0x120a14)
+      castShadowMat.opacity = 0.20
+      backdropColor.setHex(0x44304c)
+    } else if (currentPreset === 'neon') {
+      renderer.toneMappingExposure = 1.08
+      hemi.color.setHex(0x304868)
+      hemi.groundColor.setHex(0x120b18)
+      hemi.intensity = 0.36
+      key.color.setHex(0x32d6ff)
+      key.position.set(-5.6, 3.6, 4.8)
+      key.intensity = 0.92
+      fill.color.setHex(0xff3898)
+      fill.position.set(5.8, 3.2, -3.5)
+      fill.intensity = 0.85
+      rim.color.setHex(0xffcf88)
+      rim.position.set(0.4, 5.4, -6.5)
+      rim.intensity = 0.52
+      domeUniforms.uCoveCenter.value.setHex(0x17243b)
+      domeUniforms.uCoveMid.value.setHex(0x0b0e18)
+      domeUniforms.uCoveEdge.value.setHex(0x05060b)
+      domeUniforms.uCoveFloor.value.setHex(0x0a0d14)
+      coveFloorMat.color.setHex(0x121620)
+      coveFloorMat.roughness = 0.28
+      coveFloorMat.metalness = 0.18
+      coveFloorMat.envMapIntensity = 0.78
+      coveFloorUniforms.uFlCoveFloor.value.setHex(0x0a0d14)
+      castShadowMat.color.setHex(0x020307)
+      castShadowMat.opacity = 0.18
+      backdropColor.setHex(0x0b0e18)
+    } else {
+      backdropColor.setHex(currentPreset === 'cove' ? p.coveMid : p.voidHorizon)
+    }
     syncVisibility()
     bakeShadow()
+  }
+
+  if (isOutdoorPreset(currentPreset)) {
+    applyLightingAndMaterials()
+  }
+
+  const refreshEnvAndPalette = () => {
+    const nextEnv = buildStudioEnv(renderer, currentTheme, currentPreset)
+    const oldEnv = envTarget
+    envTarget = nextEnv
+    stage.environment = envTarget.texture
+    oldEnv.dispose()
+    applyLightingAndMaterials()
   }
 
   const setTheme = (theme: StudioTheme) => {

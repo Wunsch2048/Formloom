@@ -39,7 +39,10 @@ export function ContributorPlaqueModal({ open, onClose }: ContributorPlaqueModal
     element?.showModal()
     return () => {
       element?.close()
-      if (opener instanceof HTMLElement && opener.isConnected) opener.focus({ preventScroll: true })
+      if (opener instanceof HTMLElement && opener.isConnected) {
+        window.dispatchEvent(new CustomEvent('formloom:clear-tooltip'))
+        opener.focus({ preventScroll: true })
+      }
     }
   }, [open])
 

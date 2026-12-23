@@ -554,7 +554,8 @@ input[type="range"]::-webkit-slider-thumb{ -webkit-appearance: none; appearance:
 .shape-bank{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
 .shape-tile{ padding: 8px 4px; border-radius: var(--r-md); background: var(--surface-subtle); border: 1px solid var(--border); display: flex; flex-direction: column; align-items: center; gap: 4px; font-size: 11px; color: var(--text-2); }
 .shape-tile:hover{ background: var(--surface-hover); color: var(--text-1); border-color: var(--border-strong); }
-.shape-tile svg{ width: 19px; height: 19px; }
+.shape-tile svg{ width: 20px; height: 20px; }
+button svg, .fl-icon svg{ display: block; shape-rendering: geometricPrecision; }
 .layer-stack{ display: flex; flex-direction: column; gap: 4px; flex: 1; min-height: 180px; overflow-y: auto; }
 .layer-row{ display: grid; grid-template-columns: 14px 1fr auto; align-items: center; gap: 7px; padding: 6px 8px; border-radius: var(--r-sm); background: var(--surface-subtle); border: 1px solid transparent; font-size: 11.5px; cursor: pointer; }
 .layer-row.active{ background: var(--surface-solid); border-color: var(--nothing-red); }

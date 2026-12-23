@@ -1,3 +1,6 @@
+import { useEffect, useState } from 'react'
+import { api } from './api'
+
 const BASE_ZH: Record<string, string> = {
   'Abstract Branch': '抽象枝条',
   'Abstract Flame': '抽象火焰',
@@ -337,10 +340,58 @@ const catalogZh = new Map<number, string>(
   Object.entries(PIN_FALLBACK_ZH).map(([k, v]) => [Number(k), v]),
 )
 
+let catalogVersion = 0
+let catalogLoadPromise: Promise<void> | null = null
+const catalogListeners = new Set<() => void>()
+
+function emitCatalogUpdate() {
+  catalogVersion += 1
+  for (const fn of catalogListeners) fn()
+}
+
 export function registerShapeCatalog(items: { id: number; name: string }[]) {
+  let changed = false
   for (const item of items) {
-    catalogZh.set(item.id, translateShapeName(item.name))
+    const next = translateShapeName(item.name)
+    if (catalogZh.get(item.id) !== next) {
+      catalogZh.set(item.id, next)
+      changed = true
+    }
   }
+  if (changed) emitCatalogUpdate()
+}
+
+export function ensureShapeCatalogLoaded(): Promise<void> {
+  if (catalogZh.size >= 1000) return Promise.resolve()
+  if (catalogLoadPromise) return catalogLoadPromise
+  catalogLoadPromise = api('/editor/documents/shapes')
+    .then((res) => {
+      if (Array.isArray(res?.items) && res.items.length) {
+        registerShapeCatalog(res.items)
+      }
+      if (catalogZh.size < 1000) {
+        catalogLoadPromise = null
+      }
+    })
+    .catch(() => {
+      // Allow retry later if backend wasn't ready yet
+      catalogLoadPromise = null
+    })
+  return catalogLoadPromise
+}
+
+export function useShapeCatalogVersion(): number {
+  const [ver, setVer] = useState(catalogVersion)
+  useEffect(() => {
+    const onUpdate = () => setVer(catalogVersion)
+    catalogListeners.add(onUpdate)
+    void ensureShapeCatalogLoaded()
+    if (catalogVersion !== ver) setVer(catalogVersion)
+    return () => {
+      catalogListeners.delete(onUpdate)
+    }
+  }, [])
+  return ver
 }
 
 export function getShapeZhName(id: number): string {

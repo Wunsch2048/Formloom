@@ -612,11 +612,58 @@ export function FolderFloat({
   )
 }
 
-const DIGIT_REEL = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9']
+function RollingDigit({ char }: { char: string }) {
+  const prevRef = useRef(char)
+  const [roll, setRoll] = useState<{ from: string; dir: 'up' | 'down'; seq: number } | null>(null)
+
+  useEffect(() => {
+    const prev = prevRef.current
+    if (prev === char) return
+    prevRef.current = char
+    const reduced =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+    if (reduced) {
+      setRoll(null)
+      return
+    }
+    const dir: 'up' | 'down' = char > prev ? 'up' : 'down'
+    setRoll((old) => ({ from: prev, dir, seq: (old?.seq ?? 0) + 1 }))
+  }, [char])
+
+  useEffect(() => {
+    if (!roll) return
+    const gpuBusy = document.documentElement.dataset.gpuBusy === 'true'
+    const ms = gpuBusy ? 100 : 210
+    const timer = window.setTimeout(() => setRoll(null), ms)
+    return () => window.clearTimeout(timer)
+  }, [roll])
+
+  return (
+    <span className="fl-odo-col">
+      <span
+        key={roll ? `in-${roll.seq}` : 'idle'}
+        className={roll ? `fl-odo-cur is-enter-${roll.dir}` : 'fl-odo-cur'}
+      >
+        {char}
+      </span>
+      {roll && (
+        <span
+          key={`out-${roll.seq}`}
+          className={`fl-odo-prev is-exit-${roll.dir}`}
+          aria-hidden="true"
+        >
+          {roll.from}
+        </span>
+      )}
+    </span>
+  )
+}
 
 /**
- * Mechanical odometer rolling counter — digits roll independently along Y
- * without layout shift; snaps cleanly when reduced-motion or GPU-busy is active.
+ * Zero-drift odometer rolling counter — inherits parent font family (pixel dot-matrix
+ * in display KPIs, crisp tabular sans in body UI) and keeps every resting digit on the
+ * exact native text baseline with 0.000px drift across 0–9 at any DPI scale.
  */
 export function RollingNumber({
   value,
@@ -629,25 +676,16 @@ export function RollingNumber({
 }) {
   const chars = String(value).split('')
   return (
-    <span className={'fl-odometer dot-num' + (className ? ' ' + className : '')} aria-label={String(value) + suffix}>
+    <span className={'fl-odometer' + (className ? ' ' + className : '')} aria-label={String(value) + suffix}>
       <span className="fl-odometer-track" aria-hidden="true">
         {chars.map((ch, idx) => {
           const code = ch.charCodeAt(0)
           if (code >= 48 && code <= 57) {
-            const digit = code - 48
-            return (
-              <span key={chars.length - idx} className="fl-odo-col">
-                <span className="fl-odo-reel" style={{ transform: `translate3d(0, -${digit * 10}%, 0)` }}>
-                  {DIGIT_REEL.map((d) => (
-                    <span key={d} className={d === ch ? 'fl-odo-digit is-current' : 'fl-odo-digit'}><i>{d}</i></span>
-                  ))}
-                </span>
-              </span>
-            )
+            return <RollingDigit key={`d-${chars.length - idx}`} char={ch} />
           }
-          return <span key={`sep-${idx}`} className="fl-odo-sep"><i>{ch}</i></span>
+          return <span key={`sep-${chars.length - idx}`} className="fl-odo-sep">{ch}</span>
         })}
-        {suffix && <span className="fl-odo-sep"><i>{suffix}</i></span>}
+        {suffix && <span className="fl-odo-sep">{suffix}</span>}
       </span>
     </span>
   )

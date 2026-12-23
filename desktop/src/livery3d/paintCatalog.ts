@@ -748,9 +748,17 @@ const ZONE_MATERIAL_NAMES: Record<CorePaintZone, string[]> = {
     ),
   ],
   brakes: ['Brakes'],
-  rims: ['Front', 'Rear'].flatMap((axle) =>
-    ['', '0', '1', '2', '3', '4', '5'].map((suffix) => `Rims_${axle}${suffix}`),
-  ),
+  rims: [
+    'Rims',
+    ...Array.from({ length: 6 }, (_, i) => `Rims${i}`),
+    'RimsInner',
+    'RimsLip',
+    'Wheel1',
+    'Wheel2',
+    ...['Front', 'Rear'].flatMap((axle) =>
+      ['', '0', '1', '2', '3', '4', '5'].map((suffix) => `Rims_${axle}${suffix}`),
+    ),
+  ],
 }
 
 export const ZONE_HASH_TO_ZONE: Record<string, CorePaintZone> = (() => {
@@ -775,6 +783,12 @@ const HASH_FRIENDLY_LABELS: Record<string, string> = (() => {
   }
   out[fnv1a64Hex('Brakes')] = '刹车卡钳'
   out[fnv1a64Hex('WindowTint')] = '车窗贴膜'
+  out[fnv1a64Hex('Rims')] = '轮毂主组'
+  for (let i = 0; i <= 5; i++) out[fnv1a64Hex(`Rims${i}`)] = `轮毂涂装组 ${i + 1}`
+  out[fnv1a64Hex('RimsInner')] = '轮毂内桶'
+  out[fnv1a64Hex('RimsLip')] = '轮毂外唇'
+  out[fnv1a64Hex('Wheel1')] = '轮毂配色组 1'
+  out[fnv1a64Hex('Wheel2')] = '轮毂配色组 2'
   for (const [axle, aLbl] of [['Front', '前轮毂'], ['Rear', '后轮毂']] as const) {
     out[fnv1a64Hex(`Rims_${axle}`)] = `${aLbl}主组`
     for (let i = 0; i <= 5; i++) out[fnv1a64Hex(`Rims_${axle}${i}`)] = `${aLbl}涂装组 ${i + 1}`

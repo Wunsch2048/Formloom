@@ -5,7 +5,7 @@ import { registerShapeCatalog, translateShapeName } from './shapeNamesZh'
 
 type Shape = { id: number; name: string; family: string; model: string }
 type Catalog = { version: number; count: number; geometry_sha256: string; items: Shape[] }
-type TilePath = { d: string; box: string }
+type TilePath = { d: string; box: string; yDown?: boolean; evenOdd?: boolean }
 export const shapeDragType = 'application/x-formloom-native-shape'
 const pageSize = 64
 const pendingTiles: (() => Promise<void>)[] = []
@@ -61,7 +61,7 @@ export function ShapePreview({id,vector,visible,version='',raster=false}:{
     return ()=>{live=false;if(url)URL.revokeObjectURL(url)}
   },[id,path,visible,version])
   return path?<svg viewBox={path.box} aria-hidden="true" shapeRendering="geometricPrecision">
-    <path d={path.d} transform="scale(1,-1)" fill="currentColor"/>
+    <path d={path.d} transform={path.yDown?undefined:'scale(1,-1)'} fill="currentColor" fillRule={path.evenOdd?'evenodd':undefined}/>
   </svg>:preview?<img alt="" src={preview} draggable={false} width={34} height={34}/>:
     failed?<span role="img" aria-label="预览未加载">–</span>:
     <span className="ed-shape-placeholder" aria-hidden="true" />
@@ -149,12 +149,17 @@ export function ShapeBank({ disabled, add, replace, enabled, pins, pinnedPaths, 
     <div className="ed-quick-grid" aria-label="常用钉选（1–9）">
     {pins.slice(0,9).map((id,index)=>{
       const shape=byId.get(id)
-      return shape&&catalog&&<div className={active===id?'active':''} key={id}>
+      return shape&&catalog&&<div className={'ed-quick-slot'+(active===id?' active':'')} key={id}>
         <Tile shape={shape} version={catalog.geometry_sha256} disabled={disabled} add={add} replace={replace}
           active={active===id} vector={pinnedPaths[id]} priority shortcut={index+1}/>
-        <small>{index+1}</small>
+        <span className="ed-quick-key" aria-hidden="true">{index+1}</span>
       </div>
     })}
+    {catalog && <div className="ed-quick-legend" aria-hidden="true"
+      data-tooltip="按数字键 1–9 快速选用，点击下方形状卡片右上角 ★ 自定义常用位">
+      <span className="ed-quick-legend-k">1–9</span>
+      <span className="ed-quick-legend-sub">常用</span>
+    </div>}
     </div>
     <div className="ed-shape-filters">
       <input type="search" aria-label="搜索游戏形状" className="text-input"

@@ -1,5 +1,5 @@
 import { version as appVersion } from '../package.json'
-import release from '../../docs/release-2.0.0.json'
+import release from '../../docs/release-2.1.0.json'
 import { Check, Choice, Info, Range, SelectMenu, SliderReset } from './controls'
 import { RoboText, RoboUltraPill } from './RoboMaxBadge'
 import wechatRewardQr from './design/wechat-reward-qr.webp'
@@ -162,7 +162,7 @@ const CURRENT_RELEASE_NOTES: {
 const AFDIAN_URL = 'https://ifdian.net/a/Wunsch2048'
 
 const PREVIEW_NOTES: Record<number, typeof CURRENT_RELEASE_NOTES> = {
-  20: CURRENT_RELEASE_NOTES,
+  1: CURRENT_RELEASE_NOTES,
 }
 
 type PgsLocation = { path?: string | null; configured: boolean; available: boolean; next_path?: string | null }
@@ -233,6 +233,7 @@ function CustomAccentPicker({
       if (e.key === 'Escape') {
         e.preventDefault()
         onClose()
+        window.dispatchEvent(new CustomEvent('formloom:clear-tooltip'))
         anchor.focus()
       }
     }
@@ -1249,36 +1250,76 @@ export function Preferences({
         </div>
         <div className="ctrl-card fl-about-card">
           <div className="fl-about-ver-banner">
-            <span className="fl-about-engine-label">软件版本</span>
-            <span className="fl-about-ver-val fl-about-robo-ver" title={`v${appVer}`}>
-              <RoboText text={`V${appVer}`} height={14} accent label={`软件版本 v${appVer}`} />
-            </span>
-            <div className="fl-about-ver-pills fl-about-banner-pills">
-              {previewBuildBadge && (
-                <span className="fl-about-ver-pill" data-tooltip="当前为本机预览构建">
-                  <span>{previewBuildBadge}</span>
-                </span>
-              )}
-              {updateSummary && (
-                !updateAvailable ? (
-                  <span
-                    role="status"
-                    className={updateSummary === '已是最新' ? 'fl-about-ver-pill' : 'fl-about-banner-meta'}
-                    data-tooltip={update.error || undefined}
-                  >
-                    <span>{updateSummary}</span>
+            <div className="fl-about-banner-lead">
+              <span className="fl-about-engine-label">
+                软件版本
+                <Info text="同意使用约定后，启动时会自动从 GitHub 读取版本清单。检查更新无需上传账号、素材或存档。" />
+              </span>
+              <span className="fl-about-ver-val fl-about-robo-ver" title={`v${appVer}`}>
+                <RoboText text={`V${appVer}`} height={14} accent label={`软件版本 v${appVer}`} />
+              </span>
+              <div className="fl-about-ver-pills">
+                {previewBuildBadge && (
+                  <span className="fl-about-ver-pill" data-tooltip="当前为本机预览构建">
+                    <span>{previewBuildBadge}</span>
                   </span>
-                ) : (
-                  <button
-                    type="button"
-                    className="fl-about-ver-pill is-action"
-                    onClick={() => window.dispatchEvent(new CustomEvent('formloom:open-update-modal'))}
-                    data-tooltip="点击查看更新内容"
-                  >
-                    <span>{updateSummary} · 查看</span>
-                  </button>
-                )
-              )}
+                )}
+                {updateSummary && (
+                  !updateAvailable ? (
+                    <span
+                      role="status"
+                      className={updateSummary === '已是最新' ? 'fl-about-ver-pill' : 'fl-about-banner-meta'}
+                      data-tooltip={update.error || undefined}
+                    >
+                      <span>{updateSummary}</span>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="fl-about-ver-pill is-action"
+                      onClick={() => window.dispatchEvent(new CustomEvent('formloom:open-update-modal'))}
+                      data-tooltip="点击查看更新内容"
+                    >
+                      <span>{updateSummary} · 查看</span>
+                    </button>
+                  )
+                )}
+              </div>
+            </div>
+            <div className="fl-about-banner-actions">
+              <button
+                type="button"
+                className="btn-secondary btn-compact"
+                data-tooltip="查看当前已安装版本的更新亮点"
+                onClick={() => setNotesOpen(true)}
+              >
+                更新日志
+              </button>
+              <button
+                type="button"
+                className="btn-secondary btn-compact"
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true)
+                  try {
+                    const res = await checkUpdate()
+                    const labels = formatUpgradeSummary(res, appVer)
+                    if (res.error) {
+                      notify(res.error.includes('身份') ? res.error : '未能检查新版，请检查网络后重试。')
+                    } else if (res.state === 'manual') {
+                      notify(`发现新版本 ${labels.latestLabel}`)
+                    } else if (res.checked_at) {
+                      notify(`当前已是最新版本（软件 ${labels.currentLabel} · 引擎 ${engineVer}）`)
+                    } else {
+                      notify('正在检查版本，请稍候')
+                    }
+                  } finally {
+                    setBusy(false)
+                  }
+                }}
+              >
+                检查更新
+              </button>
             </div>
           </div>
           {(() => {
@@ -1386,45 +1427,6 @@ export function Preferences({
               </div>
             )
           })()}
-          <div className="divider" />
-          <div className="toggle-row">
-            <span className="ctrl-label">检查软件更新 <Info text="同意使用约定后，启动时会自动从 GitHub 读取版本清单。检查更新无需上传账号、素材或存档。" /></span>
-            <div className="fl-inline">
-              <button
-                type="button"
-                className="btn-secondary"
-                data-tooltip="查看当前已安装版本的更新亮点"
-                onClick={() => setNotesOpen(true)}
-              >
-                当前版本更新内容
-              </button>
-              <button
-                type="button"
-                className="btn-secondary"
-                disabled={busy}
-                onClick={async () => {
-                  setBusy(true)
-                  try {
-                    const res = await checkUpdate()
-                    const labels = formatUpgradeSummary(res, appVer)
-                    if (res.error) {
-                      notify(res.error.includes('身份') ? res.error : '未能检查新版，请检查网络后重试。')
-                    } else if (res.state === 'manual') {
-                      notify(`发现新版本 ${labels.latestLabel}`)
-                    } else if (res.checked_at) {
-                      notify(`当前已是最新版本（软件 ${labels.currentLabel} · 引擎 ${engineVer}）`)
-                    } else {
-                      notify('正在检查版本，请稍候')
-                    }
-                  } finally {
-                    setBusy(false)
-                  }
-                }}
-              >
-                检查更新
-              </button>
-            </div>
-          </div>
           <div className="divider" />
           <div className="fl-about-section-label">创作者与社区</div>
           <div className="fl-about-links">
@@ -1904,7 +1906,7 @@ export function Preferences({
                 className="fl-hard-alert-card" tabIndex={-1} onClick={e => e.stopPropagation()}>
                 <div className="fl-hard-alert-head">
                   <span className="fl-hard-alert-icon" aria-hidden="true">
-                    <svg viewBox="0 0 18 18" width="17" height="17" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+                    <svg viewBox="0 0 18 18" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
                       <path d="M9 2.6 16.2 15H1.8L9 2.6Z" />
                       <line x1="9" y1="7" x2="9" y2="10.8" />
                       <circle cx="9" cy="13.2" r="0.7" fill="currentColor" stroke="none" />
@@ -1942,6 +1944,19 @@ export function Preferences({
                 </div>
               </div>
             </div>, document.body)}
+          <div className="divider" />
+          <div className="toggle-row fl-ultra-lab-row">
+            <span className="ctrl-label fl-ultra-lab-label">
+              <span>3D 跨接缝投影贴花</span>
+              <span className="badge" style={{ fontSize: 10, padding: '1px 6px', letterSpacing: '0.06em' }}>实验</span>
+              <Info text="开启后，在 3D 涂装编辑器落笔（贴图形）或选中贴纸点击「跨缝补投」时，将沿当前 3D 镜头视角自动采样相邻车漆、车顶或车窗分区，按局部仿射变换同步对齐落位到多面（依靠游戏原生分区边界裁边，绝不挖穿底层）。大曲率折角处可能存在轻微拉伸误差。" />
+            </span>
+            <Switch
+              label="3D 跨接缝投影贴花"
+              checked={settings.expCrossSeamProject}
+              onChange={(on) => setSettings({ expCrossSeamProject: on })}
+            />
+          </div>
           <div className="divider" />
           <div className="toggle-row">
             <span className="ctrl-label">运行环境与日志诊断</span>

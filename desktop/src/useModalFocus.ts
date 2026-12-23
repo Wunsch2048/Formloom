@@ -17,6 +17,7 @@ export function useModalFocus(ref: RefObject<HTMLElement | null>, open: boolean,
     const dialog = ref.current
     if (!open || !dialog) return
     const returnTo = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    window.dispatchEvent(new CustomEvent('formloom:clear-tooltip'))
     const addedTabIndex = !dialog.hasAttribute('tabindex')
     if (addedTabIndex) dialog.tabIndex = -1
     openDialogs.push(dialog)
@@ -65,6 +66,7 @@ export function useModalFocus(ref: RefObject<HTMLElement | null>, open: boolean,
       if (index >= 0) openDialogs.splice(index, 1)
       if (addedTabIndex) dialog.removeAttribute('tabindex')
       if (top && returnTo) queueMicrotask(() => {
+        window.dispatchEvent(new CustomEvent('formloom:clear-tooltip'))
         const current = openDialogs.at(-1)
         if (returnTo.isConnected && isAvailable(returnTo) && (!current || current.contains(returnTo))) {
           returnTo.focus({ preventScroll: true })

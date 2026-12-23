@@ -125,7 +125,7 @@ type Props = {
 }
 
 export type RiskFocus = {
-  kind: 'blocked' | 'stretch' | 'seam'
+  kind: 'blocked' | 'stretch' | 'seam' | 'side_top'
   view: Look
   share: number
   chart_axes: [number[], number[]]
@@ -481,7 +481,7 @@ export function Scene({
             uniforms.focusMask.value = mask
             uniforms.focusU.value.fromArray(lastFocus.chart_axes[0])
             uniforms.focusV.value.fromArray(lastFocus.chart_axes[1])
-            uniforms.focusColor.value.set({blocked:'#ff584f',stretch:'#ffae51',seam:'#d494ff'}[lastFocus.kind])
+            uniforms.focusColor.value.set({blocked:'#ff584f',stretch:'#ffae51',seam:'#d494ff',side_top:'#38bdf8'}[lastFocus.kind])
           }
           for (const {start, flag, confirmedBlocked} of focusMeshes) {
             const values = flag.array as Float32Array
