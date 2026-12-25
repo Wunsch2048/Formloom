@@ -32,6 +32,8 @@ export type PaintPatternKind =
 
 export type PaintCategory = 'normal' | 'two_tone' | 'metal' | 'carbon' | 'pattern'
 
+export type PaintFinishSource = 'builtin' | 'remote' | 'learned'
+
 export type QualityTier = 'fast' | 'balanced' | 'sharp'
 
 export const QUALITY_ATLAS_SIZE: Record<QualityTier, number> = {
@@ -106,6 +108,59 @@ export interface PaintFinishPreset {
   flakeScale: number
   defaultHex: string
   defaultSecondaryHex?: string
+  source?: PaintFinishSource
+  userNamed?: boolean
+  sampleCar?: string
+  sampleLivery?: string
+  sampleHex?: string
+  sampleSecondaryHex?: string | null
+  firstSeenAt?: string
+  lastSeenAt?: string
+  seenCount?: number
+}
+
+export interface RemotePaintFinishEntry {
+  code: number
+  id: string
+  label: string
+  category: PaintCategory
+  materialName?: string
+  twoTone?: boolean
+  tintable?: boolean
+  pattern?: PaintPatternKind
+  metallic?: number
+  roughness?: number
+  clearcoat?: number
+  clearcoatRoughness?: number
+  flopPower?: number
+  flakeIntensity?: number
+  flakeScale?: number
+  defaultHex?: string
+  defaultSecondaryHex?: string | null
+}
+
+export interface LearnedPaintFinishEntry extends Partial<RemotePaintFinishEntry> {
+  code: number
+  label?: string
+  category?: PaintCategory
+  sampleHex?: string
+  sampleSecondaryHex?: string | null
+  sampleCar?: string
+  sampleLivery?: string
+  firstSeenAt?: string
+  lastSeenAt?: string
+  seenCount?: number
+  userNamed?: boolean
+}
+
+export interface PaintFinishDictionaryMeta {
+  source?: string
+  updated_at?: string | null
+  fetched_at?: number | null
+  remote_count: number
+  learned_count: number
+  remote_url: string
+  error?: string | null
 }
 
 export const PAINT_ZONE_LABELS: Record<CorePaintZone, string> = {
@@ -568,26 +623,354 @@ export const BUILTIN_FINISH_PRESETS: PaintFinishPreset[] = [
   },
 ]
 
-const presetById = new Map<string, PaintFinishPreset>(
+const builtinPresetById = new Map<string, PaintFinishPreset>(
   BUILTIN_FINISH_PRESETS.map((p) => [p.id, p]),
 )
-const presetByMaterial = new Map<string, PaintFinishPreset>(
+const builtinPresetByMaterial = new Map<string, PaintFinishPreset>(
   BUILTIN_FINISH_PRESETS.map((p) => [p.materialName.toLowerCase(), p]),
 )
-const presetByCode = new Map<number, PaintFinishPreset>(
+const builtinPresetByCode = new Map<number, PaintFinishPreset>(
   BUILTIN_FINISH_PRESETS.filter((p) => typeof p.finishCode === 'number').map((p) => [
     p.finishCode!,
     p,
   ]),
 )
 
-export function resolveFinishPreset(
+const VALID_PAINT_CATEGORIES = new Set<PaintCategory>([
+  'normal',
+  'two_tone',
+  'metal',
+  'carbon',
+  'pattern',
+])
+const VALID_PAINT_PATTERNS = new Set<PaintPatternKind>([
+  'solid',
+  'metallic',
+  'two_tone',
+  'flake',
+  'prisma',
+  'carbon',
+  'kevlar',
+  'brushed',
+  'chrome',
+  'camo',
+  'wood',
+])
+const SAFE_FINISH_ID_RE = /^[a-zA-Z][a-zA-Z0-9_-]{0,31}$/
+const SAFE_HEX_RE = /^#[0-9a-fA-F]{6}$/
+
+let dynamicRemotePresets: PaintFinishPreset[] = []
+let dynamicLearnedPresets: PaintFinishPreset[] = []
+let dynamicRemoteCodeSet = new Set<number>()
+let mergedFinishPresets: PaintFinishPreset[] = [...BUILTIN_FINISH_PRESETS]
+let presetById = new Map<string, PaintFinishPreset>(builtinPresetById)
+let presetByMaterial = new Map<string, PaintFinishPreset>(builtinPresetByMaterial)
+let presetByCode = new Map<number, PaintFinishPreset>(builtinPresetByCode)
+
+function clampNumber(value: unknown, lo: number, hi: number, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
+  return Math.max(lo, Math.min(hi, value))
+}
+
+function safeHex(value: unknown, fallback?: string): string | undefined {
+  if (typeof value === 'string' && SAFE_HEX_RE.test(value.trim())) {
+    return value.trim().toUpperCase()
+  }
+  return fallback
+}
+
+function defaultPatternForCategory(category: PaintCategory, twoTone: boolean): PaintPatternKind {
+  if (twoTone || category === 'two_tone') return 'two_tone'
+  if (category === 'metal') return 'metallic'
+  if (category === 'carbon') return 'carbon'
+  if (category === 'pattern') return 'camo'
+  return 'solid'
+}
+
+function normalizeDynamicFinishPreset(
+  raw: RemotePaintFinishEntry | LearnedPaintFinishEntry | null | undefined,
+  source: 'remote' | 'learned',
+): PaintFinishPreset | null {
+  if (!raw || typeof raw !== 'object') return null
+  const code = raw.code
+  if (typeof code !== 'number' || !Number.isInteger(code) || code < 1 || code > 4294967295) {
+    return null
+  }
+  const rawLabel = typeof raw.label === 'string' ? raw.label.trim() : ''
+  const label = rawLabel || (source === 'learned' ? `未知新车漆 #${code}` : '')
+  if (!label) return null
+
+  const rawId = typeof raw.id === 'string' ? raw.id.trim() : ''
+  const id = SAFE_FINISH_ID_RE.test(rawId) ? rawId : `${source}_${code}`
+  const category: PaintCategory =
+    typeof raw.category === 'string' && VALID_PAINT_CATEGORIES.has(raw.category as PaintCategory)
+      ? (raw.category as PaintCategory)
+      : 'normal'
+
+  const learnedRaw = raw as LearnedPaintFinishEntry
+  const sampleHex = safeHex(learnedRaw.sampleHex)
+  const sampleSecondaryHex = safeHex(learnedRaw.sampleSecondaryHex) ?? null
+  const defaultHex = safeHex(raw.defaultHex, sampleHex ?? '#E8EAEE') ?? '#E8EAEE'
+  const defaultSecondaryHex = safeHex(raw.defaultSecondaryHex, sampleSecondaryHex ?? undefined)
+  const twoTone =
+    typeof raw.twoTone === 'boolean' ? raw.twoTone : Boolean(defaultSecondaryHex || category === 'two_tone')
+  const tintable = typeof raw.tintable === 'boolean' ? raw.tintable : true
+  const pattern: PaintPatternKind =
+    typeof raw.pattern === 'string' && VALID_PAINT_PATTERNS.has(raw.pattern as PaintPatternKind)
+      ? (raw.pattern as PaintPatternKind)
+      : defaultPatternForCategory(category, twoTone)
+
+  const materialName =
+    typeof raw.materialName === 'string' && raw.materialName.trim()
+      ? raw.materialName.trim()
+      : `${source}_finish_${code}`
+
+  const preset: PaintFinishPreset = {
+    id,
+    label,
+    category,
+    materialName,
+    finishCode: code,
+    twoTone,
+    tintable,
+    pattern,
+    metallic: clampNumber(raw.metallic, 0, 1, category === 'metal' ? 0.92 : twoTone ? 0.62 : 0.12),
+    roughness: clampNumber(raw.roughness, 0, 1, category === 'carbon' ? 0.3 : 0.22),
+    clearcoat: clampNumber(raw.clearcoat, 0, 1, category === 'metal' ? 0.3 : 0.9),
+    clearcoatRoughness: clampNumber(raw.clearcoatRoughness, 0, 1, 0.06),
+    flopPower: clampNumber(raw.flopPower, 0, 8, twoTone ? 2.1 : 0),
+    flakeIntensity: clampNumber(raw.flakeIntensity, 0, 1, 0),
+    flakeScale: clampNumber(raw.flakeScale, 0.1, 512, 1),
+    defaultHex,
+    ...(defaultSecondaryHex ? { defaultSecondaryHex } : {}),
+    source,
+  }
+
+  if (source === 'learned') {
+    preset.userNamed = Boolean(learnedRaw.userNamed)
+    if (typeof learnedRaw.sampleCar === 'string' && learnedRaw.sampleCar.trim()) {
+      preset.sampleCar = learnedRaw.sampleCar.trim()
+    }
+    if (typeof learnedRaw.sampleLivery === 'string' && learnedRaw.sampleLivery.trim()) {
+      preset.sampleLivery = learnedRaw.sampleLivery.trim()
+    }
+    if (sampleHex) preset.sampleHex = sampleHex
+    if (sampleSecondaryHex !== null) preset.sampleSecondaryHex = sampleSecondaryHex
+    if (typeof learnedRaw.firstSeenAt === 'string') preset.firstSeenAt = learnedRaw.firstSeenAt
+    if (typeof learnedRaw.lastSeenAt === 'string') preset.lastSeenAt = learnedRaw.lastSeenAt
+    if (typeof learnedRaw.seenCount === 'number' && Number.isFinite(learnedRaw.seenCount)) {
+      preset.seenCount = Math.max(1, Math.round(learnedRaw.seenCount))
+    }
+  }
+  return preset
+}
+
+/**
+ * Merge runtime remote hot-reload finishes and locally learned finishes on top of
+ * immutable BUILTIN_FINISH_PRESETS without mutating the builtin array.
+ */
+export function mergeDynamicFinishPresets(
+  remoteFinishes?: RemotePaintFinishEntry[] | null,
+  learnedFinishes?: LearnedPaintFinishEntry[] | null,
+): PaintFinishPreset[] {
+  const nextById = new Map<string, PaintFinishPreset>(builtinPresetById)
+  const nextByMaterial = new Map<string, PaintFinishPreset>(builtinPresetByMaterial)
+  const nextByCode = new Map<number, PaintFinishPreset>(builtinPresetByCode)
+  const nextMerged: PaintFinishPreset[] = [...BUILTIN_FINISH_PRESETS]
+
+  const remoteByCode = new Map<number, PaintFinishPreset>()
+  for (const item of remoteFinishes || []) {
+    const preset = normalizeDynamicFinishPreset(item, 'remote')
+    if (preset && typeof preset.finishCode === 'number') {
+      remoteByCode.set(preset.finishCode, preset)
+    }
+  }
+  const nextRemoteList = Array.from(remoteByCode.values()).sort(
+    (a, b) => (a.finishCode ?? 0) - (b.finishCode ?? 0),
+  )
+
+  const ensureNonConflictingId = (
+    preset: PaintFinishPreset,
+    source: 'remote' | 'learned',
+    code: number,
+  ): PaintFinishPreset => {
+    const existing = nextById.get(preset.id)
+    if (!existing || existing.finishCode === code) {
+      return preset
+    }
+    let fallbackId = `${source}_${code}`
+    const fallbackExisting = nextById.get(fallbackId)
+    if (fallbackExisting && fallbackExisting.finishCode !== code) {
+      let suffix = 2
+      while (nextById.has(`${fallbackId}_${suffix}`)) {
+        suffix += 1
+      }
+      fallbackId = `${fallbackId}_${suffix}`
+    }
+    return { ...preset, id: fallbackId }
+  }
+
+  const resolvedRemoteList: PaintFinishPreset[] = []
+
+  for (const rawPreset of nextRemoteList) {
+    const code = rawPreset.finishCode!
+    if (builtinPresetByCode.has(code)) continue
+
+    // Hot-fill a codeless builtin preset when the remote dictionary matches its id.
+    const builtinTarget = builtinPresetById.get(rawPreset.id)
+    if (builtinTarget && builtinTarget.finishCode == null) {
+      const currentTarget = nextById.get(builtinTarget.id)
+      if (currentTarget && currentTarget.finishCode == null) {
+        const enriched: PaintFinishPreset = { ...builtinTarget, finishCode: code }
+        const idx = nextMerged.findIndex((p) => p.id === builtinTarget.id)
+        if (idx >= 0) {
+          nextMerged[idx] = enriched
+        }
+        nextById.set(enriched.id, enriched)
+        nextByCode.set(code, enriched)
+        nextByMaterial.set(enriched.materialName.toLowerCase(), enriched)
+        resolvedRemoteList.push(enriched)
+        continue
+      }
+    }
+
+    const preset = ensureNonConflictingId(rawPreset, 'remote', code)
+    if (!nextById.has(preset.id)) {
+      nextMerged.push(preset)
+      nextById.set(preset.id, preset)
+    } else {
+      const idx = nextMerged.findIndex((p) => p.id === preset.id)
+      if (idx >= 0 && !builtinPresetById.has(preset.id)) {
+        nextMerged[idx] = preset
+        nextById.set(preset.id, preset)
+      }
+    }
+    nextByCode.set(code, preset)
+    const matKey = preset.materialName.toLowerCase()
+    if (!builtinPresetByMaterial.has(matKey)) {
+      nextByMaterial.set(matKey, preset)
+    }
+    resolvedRemoteList.push(preset)
+  }
+
+  const learnedByCode = new Map<number, PaintFinishPreset>()
+  for (const item of learnedFinishes || []) {
+    const preset = normalizeDynamicFinishPreset(item, 'learned')
+    if (preset && typeof preset.finishCode === 'number') {
+      learnedByCode.set(preset.finishCode, preset)
+    }
+  }
+  const nextLearnedList = Array.from(learnedByCode.values()).sort(
+    (a, b) => (a.finishCode ?? 0) - (b.finishCode ?? 0),
+  )
+  const resolvedLearnedList: PaintFinishPreset[] = []
+
+  for (const rawPreset of nextLearnedList) {
+    const code = rawPreset.finishCode!
+    // Builtin coded presets (and remote-enriched codeless builtins) cannot be overwritten by learned entries.
+    if (builtinPresetByCode.has(code)) {
+      resolvedLearnedList.push(rawPreset)
+      continue
+    }
+    const existingCodeOwner = nextByCode.get(code)
+    if (existingCodeOwner && builtinPresetById.has(existingCodeOwner.id)) {
+      resolvedLearnedList.push(rawPreset)
+      continue
+    }
+    const isRemoteCode = remoteByCode.has(code)
+    if (isRemoteCode && !rawPreset.userNamed) {
+      resolvedLearnedList.push(rawPreset)
+      continue
+    }
+
+    const existingIdx = nextMerged.findIndex(
+      (p) => p.finishCode === code && !builtinPresetById.has(p.id),
+    )
+    if (existingIdx >= 0) {
+      const prev = nextMerged[existingIdx]
+      if (!builtinPresetById.has(prev.id)) {
+        nextById.delete(prev.id)
+      }
+      const prevMatKey = prev.materialName.toLowerCase()
+      if (!builtinPresetByMaterial.has(prevMatKey) && nextByMaterial.get(prevMatKey) === prev) {
+        nextByMaterial.delete(prevMatKey)
+      }
+    }
+
+    const preset = ensureNonConflictingId(rawPreset, 'learned', code)
+    if (existingIdx >= 0) {
+      nextMerged[existingIdx] = preset
+    } else {
+      nextMerged.push(preset)
+    }
+    if (!builtinPresetById.has(preset.id)) {
+      nextById.set(preset.id, preset)
+    }
+    const matKey = preset.materialName.toLowerCase()
+    if (!builtinPresetByMaterial.has(matKey)) {
+      nextByMaterial.set(matKey, preset)
+    }
+    nextByCode.set(code, preset)
+    resolvedLearnedList.push(preset)
+  }
+
+  dynamicRemotePresets = resolvedRemoteList
+  dynamicLearnedPresets = resolvedLearnedList
+  dynamicRemoteCodeSet = new Set<number>(remoteByCode.keys())
+  mergedFinishPresets = nextMerged
+  presetById = nextById
+  presetByMaterial = nextByMaterial
+  presetByCode = nextByCode
+  return [...mergedFinishPresets]
+}
+
+export function getAllFinishPresets(): PaintFinishPreset[] {
+  return [...mergedFinishPresets]
+}
+
+export function getRemoteFinishPresets(): PaintFinishPreset[] {
+  return [...dynamicRemotePresets]
+}
+
+export function getLearnedFinishPresets(): PaintFinishPreset[] {
+  return dynamicLearnedPresets.filter((p) => {
+    const code = p.finishCode
+    if (typeof code !== 'number') return false
+    if (!p.userNamed && (builtinPresetByCode.has(code) || dynamicRemoteCodeSet.has(code))) {
+      return false
+    }
+    return true
+  })
+}
+
+export function getUnknownFinishCodes(): number[] {
+  const codes: number[] = []
+  for (const preset of dynamicLearnedPresets) {
+    const code = preset.finishCode
+    if (
+      typeof code === 'number' &&
+      !preset.userNamed &&
+      !builtinPresetByCode.has(code) &&
+      !dynamicRemoteCodeSet.has(code)
+    ) {
+      codes.push(code)
+    }
+  }
+  return codes.sort((a, b) => a - b)
+}
+
+export function finishCodeToPreset(finishCode?: number | null): PaintFinishPreset | undefined {
+  if (typeof finishCode !== 'number' || !Number.isFinite(finishCode)) return undefined
+  return presetByCode.get(finishCode)
+}
+
+export function findFinishPreset(
   finish?: string | null,
   finishCode?: number | null,
-): PaintFinishPreset {
+): PaintFinishPreset | undefined {
   const key = (finish || '').toLowerCase().trim()
   // Decoded C_livery slots carry backend default finish='gloss' alongside an authoritative FH6 finish_code
-  // (e.g. 6 = matte carbon fiber, 7 = matte, 16 = metallic, 50/51/52 = two-tone). Honor non-default codes first!
+  // (e.g. 6 = matte carbon fiber, 7 = matte, 16 = metallic, 50/51/52 = two-tone, or dynamic remote/learned codes).
   if (typeof finishCode === 'number' && finishCode > 1 && (!key || key === 'gloss' || key === 'normalpaint')) {
     const byCode = presetByCode.get(finishCode)
     if (byCode) return byCode
@@ -595,22 +978,33 @@ export function resolveFinishPreset(
   if (key) {
     const direct = presetById.get(key) || presetByMaterial.get(key)
     if (direct) return direct
-    if (key.includes('carbon')) return key.includes('matte') ? presetById.get('carbon_matte')! : presetById.get('carbon_polished')!
-    if (key.includes('kevlar')) return presetById.get('kevlar_polished')!
-    if (key.includes('chrome') || key.includes('chromium')) return presetById.get('chrome')!
-    if (key.includes('two') || key.includes('pearl')) return key.includes('matte') ? presetById.get('two_tone_matte')! : presetById.get('two_tone_polished')!
-    if (key.includes('flake')) return presetById.get('metal_flake')!
-    if (key.includes('prisma')) return key.includes('white') ? presetById.get('prisma_white')! : presetById.get('prisma_black')!
-    if (key.includes('brushed')) return presetById.get('aluminum_brushed')!
-    if (key.includes('matte')) return presetById.get('matte')!
-    if (key.includes('satin') || key.includes('semi')) return presetById.get('semigloss')!
-    if (key.includes('metal')) return presetById.get('metallic')!
+    if (typeof finishCode === 'number') {
+      const byCode = presetByCode.get(finishCode)
+      if (byCode) return byCode
+    }
+    if (key.includes('carbon')) return key.includes('matte') ? presetById.get('carbon_matte') : presetById.get('carbon_polished')
+    if (key.includes('kevlar')) return presetById.get('kevlar_polished')
+    if (key.includes('chrome') || key.includes('chromium')) return presetById.get('chrome')
+    if (key.includes('two') || key.includes('pearl')) return key.includes('matte') ? presetById.get('two_tone_matte') : presetById.get('two_tone_polished')
+    if (key.includes('flake')) return presetById.get('metal_flake')
+    if (key.includes('prisma')) return key.includes('white') ? presetById.get('prisma_white') : presetById.get('prisma_black')
+    if (key.includes('brushed')) return presetById.get('aluminum_brushed')
+    if (key.includes('matte')) return presetById.get('matte')
+    if (key.includes('satin') || key.includes('semi')) return presetById.get('semigloss')
+    if (key.includes('metal')) return presetById.get('metallic')
   }
   if (typeof finishCode === 'number') {
     const byCode = presetByCode.get(finishCode)
     if (byCode) return byCode
   }
-  return BUILTIN_FINISH_PRESETS[0]
+  return undefined
+}
+
+export function resolveFinishPreset(
+  finish?: string | null,
+  finishCode?: number | null,
+): PaintFinishPreset {
+  return findFinishPreset(finish, finishCode) ?? BUILTIN_FINISH_PRESETS[0]
 }
 
 export function defaultPaintState(): LiveryPaintState {
@@ -728,7 +1122,7 @@ export function normalizePaintState(raw?: Partial<LiveryPaintState> | null): Liv
   }
 }
 
-function fnv1a64Hex(name: string): string {
+export function fnv1a64Hex(name: string): string {
   let value = 0xcbf29ce484222325n
   for (let i = 0; i < name.length; i++) {
     value ^= BigInt(name.charCodeAt(i) & 0xff)
@@ -856,14 +1250,28 @@ export function resolveEffectivePaintSlot(
     const override = state.advanced_groups[paintHash.toLowerCase()] || state.advanced_groups[paintHash]
     if (override) {
       if (override.mode === 'custom') return override
-      if (override.mode === 'stock') return resolveStockSpecialSlot(override)
+      if (override.mode === 'stock' || override.mode === 'manufacturer') {
+        return resolveStockSpecialSlot(override)
+      }
     }
   }
   if (zone === 'none') return null
-  if (zone === 'body') return state.body
+  if (zone === 'body') {
+    if (state.body.mode === 'stock' || state.body.mode === 'manufacturer') {
+      return resolveStockSpecialSlot(state.body)
+    }
+    return state.body
+  }
   const slot = state[zone]
-  if (!slot || slot.mode === 'inherit_body') return state.body
-  if (slot.mode === 'stock') return resolveStockSpecialSlot(slot)
+  if (!slot || slot.mode === 'inherit_body') {
+    if (state.body.mode === 'stock' || state.body.mode === 'manufacturer') {
+      return resolveStockSpecialSlot(state.body)
+    }
+    return state.body
+  }
+  if (slot.mode === 'stock' || slot.mode === 'manufacturer') {
+    return resolveStockSpecialSlot(slot)
+  }
   return slot
 }
 

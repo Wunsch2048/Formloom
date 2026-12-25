@@ -3,12 +3,29 @@ import type { Data, Side } from './types'
 
 const colorKey = (id: string, side: string) =>
   'formloom.backingColor.' + id + '.' + side
+
+function safeGetStorage(key: string): string | null {
+  try {
+    return localStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+
+function safeSetStorage(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value)
+  } catch {
+    // Storage can be full or restricted; keep the session usable.
+  }
+}
+
 export function rememberBackingColor(
   project: string,
   side: string,
   color: string,
 ) {
-  localStorage.setItem(colorKey(project, side), color)
+  safeSetStorage(colorKey(project, side), color)
 }
 export function leafCount(layers: Data[]): number {
   return layers.reduce(
@@ -25,7 +42,7 @@ export async function applyBackingColor(
   const spec = face.backing
   if (!face.accepted || !spec || !['shadow', 'soft'].includes(spec.config.mode))
     return project
-  const hex = color || localStorage.getItem(colorKey(project.id, side))
+  const hex = color || safeGetStorage(colorKey(project.id, side))
   if (!hex || !/^#[0-9a-f]{6}$/i.test(hex)) return project
   const rgb = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16))
   const savedKey = colorKey(project.id, side) + '.applied'
@@ -36,7 +53,7 @@ export async function applyBackingColor(
   ])
   if (
     face.accepted.editor_artifact &&
-    localStorage.getItem(savedKey) === signature
+    safeGetStorage(savedKey) === signature
   )
     return project
   if (!face.accepted.editor_artifact && spec.rgb?.join() === rgb.join())
@@ -71,12 +88,12 @@ export async function applyBackingColor(
     })
   recolor(backing.children)
   if (!changed) {
-    localStorage.setItem(savedKey, signature)
+    safeSetStorage(savedKey, signature)
     return project
   }
   const path = '/editor/documents/' + doc.id
   const saved = await api(path + '/layers', { revision: doc.revision, layers })
   await api(path + '/writeback', { revision: saved.revision, name: 'FLback' })
-  localStorage.setItem(savedKey, signature)
+  safeSetStorage(savedKey, signature)
   return api('/projects/' + project.id)
 }

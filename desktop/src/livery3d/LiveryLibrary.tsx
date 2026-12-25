@@ -18,7 +18,9 @@ import { Choice, Info, SelectMenu } from '../controls'
 import { LatticeLoader } from '../motion/MicroPrimitives'
 import { pageAvailable, useApp } from '../store'
 import type { Data } from '../types'
+import { Icon } from '../ui'
 import { useModalFocus } from '../useModalFocus'
+import { useToolbarFlip } from '../useToolbarFlip'
 import {
   archiveLiverySlot,
   batchArchiveLiverySlots,
@@ -62,13 +64,151 @@ import {
   type LiveryVaultHealth,
   type LiveryView,
 } from './liveryApi'
+import { TransplantLiveryModal, type TransplantSource } from './TransplantLiveryModal'
 import './livery3d.css'
 
 const LIVERY_REORDER_MIME = 'application/x-formloom-livery-reorder'
 
 const LIVERY_DRAG_MIME = 'application/x-formloom-livery-slots'
+const TOOLBAR_PIN_MIME = 'application/x-formloom-livery-pin'
+const MAX_PINNED = 3
+const PINNED_STORAGE_KEY = 'formloom.liveryLibrary.pinnedControls.v1'
 const SLOT_OCCUPIED_RESTORE_TIP = '该槽位当前已被在线涂装占用，请先归档或移出在线槽位后再恢复'
 type ScopeMode = LiveryView
+type LiveryShareFilter = 'all' | 'shared' | 'unshared'
+
+type LiveryPinId =
+  | 'applied'
+  | 'favorite'
+  | 'safe_archive'
+  | 'trash'
+  | 'shared'
+  | 'unshared'
+  | 'ultra'
+  | 'group_car'
+  | 'dup'
+
+const VALID_LIVERY_PIN_IDS = new Set<LiveryPinId>([
+  'applied',
+  'favorite',
+  'safe_archive',
+  'trash',
+  'shared',
+  'unshared',
+  'ultra',
+  'group_car',
+  'dup',
+])
+
+const LIVERY_SORT_OPTIONS: Array<{ value: LiverySort; label: string; shortLabel: string }> = [
+  { value: 'updated', label: '更新时间', shortLabel: '更新时间' },
+  { value: 'in_game', label: '游戏内排位', shortLabel: '排位' },
+  { value: 'custom', label: '自定义', shortLabel: '自定义' },
+  { value: 'layers', label: '层数', shortLabel: '层数' },
+  { value: 'car', label: '车型', shortLabel: '车型' },
+  { value: 'name', label: '名称', shortLabel: '名称' },
+]
+
+function readPinnedControls(): LiveryPinId[] {
+  try {
+    const raw = localStorage.getItem(PINNED_STORAGE_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    const out: LiveryPinId[] = []
+    for (const item of parsed) {
+      if (typeof item === 'string' && VALID_LIVERY_PIN_IDS.has(item as LiveryPinId)) {
+        const id = item as LiveryPinId
+        if (!out.includes(id)) out.push(id)
+      }
+      if (out.length >= MAX_PINNED) break
+    }
+    return out
+  } catch {
+    return []
+  }
+}
+
+function writePinnedControls(ids: LiveryPinId[]): void {
+  try {
+    localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify(ids.slice(0, MAX_PINNED)))
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+const NATIVE_SECTION_LIMITS: Record<string, number> = {
+  Left: 3000,
+  Right: 3000,
+  Top: 3000,
+}
+
+function isUltraLivery(item: LiveryLibraryItem): boolean {
+  if (item.section_counts && typeof item.section_counts === 'object') {
+    for (const [sec, cnt] of Object.entries(item.section_counts)) {
+      const limit = NATIVE_SECTION_LIMITS[sec] ?? 1000
+      if (Number(cnt || 0) > limit) return true
+    }
+    return false
+  }
+  return false
+}
+
+const KNOWN_MULTIWORD_MAKES = [
+  'Alfa Romeo',
+  'Aston Martin',
+  'Auto Union',
+  'Formula Drift',
+  'Hot Wheels',
+  'Land Rover',
+  'Lynk & Co',
+  'Mercedes-AMG',
+  'Mercedes-Benz',
+  'Rolls-Royce',
+  'Morris Minor',
+  'DeLorean',
+  'Donkervoort',
+  'Koenigsegg',
+  'Lamborghini',
+  'Mitsubishi',
+  'Oldsmobile',
+  'Volkswagen',
+  'Pininfarina',
+  'Penhall',
+  'Polaris',
+  'Pontiac',
+  'Porsche',
+  'Renault',
+  'Saleen',
+  'Shelby',
+  'Subaru',
+  'Suzuki',
+  'Toyota',
+  'Vauxhall',
+  'Zenvo',
+]
+
+function inferMakeFromCarName(carName?: string | null): string {
+  const raw = String(carName || '').trim()
+  if (!raw || raw.startsWith('车型 #') || raw === '未知车型') return ''
+  const noYear = raw.replace(/^\d{4}\s+/, '').trim()
+  if (!noYear) return ''
+  const lower = noYear.toLowerCase()
+  for (const make of KNOWN_MULTIWORD_MAKES) {
+    if (lower === make.toLowerCase() || lower.startsWith(make.toLowerCase() + ' ')) {
+      return make
+    }
+  }
+  const firstToken = noYear.split(/\s+/)[0] || ''
+  if (!firstToken || /^#?\d+$/.test(firstToken)) return ''
+  return firstToken
+}
+
+let cachedVehicleBrandMap: Record<number, string> | null = null
+
+function clearFloatingTooltips(): void {
+  window.dispatchEvent(new CustomEvent('formloom:clear-tooltip'))
+}
 
 function isSlotOccupied(item: LiveryLibraryItem): boolean {
   return (item as { slot_occupied?: boolean }).slot_occupied === true
@@ -399,7 +539,23 @@ export function LiveryLibrary() {
   const [scope, setScope] = useState<ScopeMode>('own_original')
   const prevNonFolderScopeRef = useRef<ScopeMode>('own_original')
   const [folderId, setFolderId] = useState<string>('')
+  const folderIdRef = useRef(folderId)
+  folderIdRef.current = folderId
   const [folders, setFolders] = useState<LiveryFolder[]>(() => initialSnap?.folders ?? [])
+  const foldersRef = useRef<LiveryFolder[]>(folders)
+  foldersRef.current = folders
+  const vaultAvailableRef = useRef(vaultHealth.vault_available)
+  vaultAvailableRef.current = vaultHealth.vault_available
+
+  const exitFolder = useCallback((opts?: { vaultAvailable?: boolean }) => {
+    setFolderId('')
+    const canUseArchive = opts?.vaultAvailable ?? vaultAvailableRef.current
+    setScope((prev) => {
+      if (prev !== 'all') return !canUseArchive && prev === 'archived' ? 'own_original' : prev
+      const fallback = prevNonFolderScopeRef.current || 'own_original'
+      return !canUseArchive && fallback === 'archived' ? 'own_original' : fallback
+    })
+  }, [])
   const [shelfCollapsed, setShelfCollapsed] = useState(false)
   const [dragFolderTarget, setDragFolderTarget] = useState<string | null>(null)
   const [cardCtxMenu, setCardCtxMenu] = useState<{ x: number; y: number; item: LiveryLibraryItem } | null>(null)
@@ -432,12 +588,67 @@ export function LiveryLibrary() {
   const [dragReorderKey, setDragReorderKey] = useState<string | null>(null)
   const [dragOverKey, setDragOverKey] = useState<string | null>(null)
   const [triageFilter, setTriageFilter] = useState<LiveryTriage>('none')
+  const [shareFilter, setShareFilter] = useState<LiveryShareFilter>('all')
+  const [onlyUltra, setOnlyUltra] = useState(false)
+  const [makeFilter, setMakeFilter] = useState('')
+  const [groupByCar, setGroupByCar] = useState(false)
+  const [collapsedCarGroups, setCollapsedCarGroups] = useState<Record<string, boolean>>({})
   const [dupMode, setDupMode] = useState(false)
   const [onlyCurrentCar, setOnlyCurrentCar] = useState(false)
   const [autoRefresh, setAutoRefresh] = useState(true)
+  const [vehicleBrandMap, setVehicleBrandMap] = useState<Record<number, string>>(() => cachedVehicleBrandMap || {})
+
+  const [filterOpen, setFilterOpen] = useState(false)
+  const [viewOpen, setViewOpen] = useState(false)
+  const filterBtnRef = useRef<HTMLButtonElement>(null)
+  const toolbarRef = useRef<HTMLDivElement>(null)
+  const filterPopoverRef = useRef<HTMLDivElement>(null)
+  const [filterPos, setFilterPos] = useState<{ top: number; left: number; width: number }>({ top: 0, left: 0, width: 384 })
+  const viewBtnRef = useRef<HTMLButtonElement>(null)
+  const viewPopoverRef = useRef<HTMLDivElement>(null)
+  const [viewPos, setViewPos] = useState<{ top: number; left: number; width: number }>({ top: 0, left: 0, width: 296 })
+
+  const [pinnedControls, setPinnedControls] = useState<LiveryPinId[]>(() => readPinnedControls())
+  const [editingPins, setEditingPins] = useState(false)
+  const [pressingPinId, setPressingPinId] = useState<LiveryPinId | null>(null)
+  const [draggingPinId, setDraggingPinId] = useState<LiveryPinId | null>(null)
+  const [draggingPinSource, setDraggingPinSource] = useState<'popover' | 'toolbar' | null>(null)
+  const draggingPinIdRef = useRef<LiveryPinId | null>(null)
+  const draggingPinSourceRef = useRef<'popover' | 'toolbar' | null>(null)
+  const pinZoneRef = useRef<HTMLDivElement>(null)
+  const pinLongPressTimerRef = useRef<number | null>(null)
+  const pinPressOriginRef = useRef<{ x: number; y: number } | null>(null)
+  const suppressNextPinClickRef = useRef<LiveryPinId | null>(null)
+  const suppressReleaseCleanupRef = useRef<(() => void) | null>(null)
+  const suppressClearTimerRef = useRef<number | null>(null)
+  const cancelPinLongPress = useCallback(() => {
+    if (pinLongPressTimerRef.current !== null) {
+      window.clearTimeout(pinLongPressTimerRef.current)
+      pinLongPressTimerRef.current = null
+    }
+    pinPressOriginRef.current = null
+    setPressingPinId(null)
+  }, [])
+  const clearPinSuppress = useCallback(() => {
+    if (suppressReleaseCleanupRef.current !== null) {
+      const cleanup = suppressReleaseCleanupRef.current
+      suppressReleaseCleanupRef.current = null
+      cleanup()
+    }
+    if (suppressClearTimerRef.current !== null) {
+      window.clearTimeout(suppressClearTimerRef.current)
+      suppressClearTimerRef.current = null
+    }
+    suppressNextPinClickRef.current = null
+  }, [])
+  const [pinDropOver, setPinDropOver] = useState(false)
+  const [pinReorderTarget, setPinReorderTarget] = useState<{ id: LiveryPinId; pos: 'before' | 'after' } | null>(null)
+  const [pinCtxMenu, setPinCtxMenu] = useState<{ x: number; y: number; id: LiveryPinId } | null>(null)
+  const [manualRefreshing, setManualRefreshing] = useState(false)
 
   const [selectedKeys, setSelectedKeys] = useState<string[]>([])
   const [previewItem, setPreviewItem] = useState<LiveryLibraryItem | null>(null)
+  const [transplantSource, setTransplantSource] = useState<TransplantSource | null>(null)
   const [previewZoom, setPreviewZoom] = useState(1)
   const [previewPan, setPreviewPan] = useState({ x: 0, y: 0 })
   const panDragRef = useRef<{ x: number; y: number; px: number; py: number } | null>(null)
@@ -593,24 +804,206 @@ export function LiveryLibrary() {
   useEffect(() => {
     setSelectedKeys([])
     lastAnchorKeyRef.current = ''
-    setFolderId('')
+    exitFolder()
     setPreviewItem(null)
+    setTransplantSource(null)
     setRenameTarget(null)
     setDeleteConfirm(null)
     setFolderDeleteConfirm(null)
     setNewFolderOpen(false)
     setEditFolderTarget(null)
     setCardCtxMenu(null)
-  }, [account])
+    setPinCtxMenu(null)
+    setEditingPins(false)
+    cancelPinLongPress()
+    clearPinSuppress()
+    setFilterOpen(false)
+    setViewOpen(false)
+    setMakeFilter('')
+    setCollapsedCarGroups({})
+  }, [account, exitFolder, cancelPinLongPress, clearPinSuppress])
+
+  useEffect(() => {
+    if (!active) {
+      setFilterOpen(false)
+      setViewOpen(false)
+      setPinCtxMenu(null)
+      setEditingPins(false)
+      cancelPinLongPress()
+      clearPinSuppress()
+      draggingPinIdRef.current = null
+      draggingPinSourceRef.current = null
+      setDraggingPinId(null)
+      setDraggingPinSource(null)
+      setPinDropOver(false)
+      setPinReorderTarget(null)
+    }
+  }, [active, cancelPinLongPress, clearPinSuppress])
+
+  useEffect(() => {
+    return () => {
+      if (pinLongPressTimerRef.current !== null) {
+        window.clearTimeout(pinLongPressTimerRef.current)
+        pinLongPressTimerRef.current = null
+      }
+      pinPressOriginRef.current = null
+      if (suppressReleaseCleanupRef.current !== null) {
+        const cleanup = suppressReleaseCleanupRef.current
+        suppressReleaseCleanupRef.current = null
+        cleanup()
+      }
+      if (suppressClearTimerRef.current !== null) {
+        window.clearTimeout(suppressClearTimerRef.current)
+        suppressClearTimerRef.current = null
+      }
+      suppressNextPinClickRef.current = null
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!editingPins) {
+      cancelPinLongPress()
+      clearPinSuppress()
+      return
+    }
+    const onPointerDown = (e: PointerEvent) => {
+      const t = e.target as Node | null
+      if (
+        pinZoneRef.current?.contains(t) ||
+        filterBtnRef.current?.contains(t) ||
+        viewBtnRef.current?.contains(t) ||
+        filterPopoverRef.current?.contains(t) ||
+        viewPopoverRef.current?.contains(t)
+      ) {
+        return
+      }
+      setEditingPins(false)
+      clearFloatingTooltips()
+    }
+    window.addEventListener('pointerdown', onPointerDown)
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown)
+    }
+  }, [editingPins, cancelPinLongPress, clearPinSuppress])
+
+  useEffect(() => {
+    if (!draggingPinId) return
+    const resetDrag = () => {
+      draggingPinIdRef.current = null
+      draggingPinSourceRef.current = null
+      setDraggingPinId(null)
+      setDraggingPinSource(null)
+      setPinDropOver(false)
+      setPinReorderTarget(null)
+    }
+    window.addEventListener('dragend', resetDrag)
+    window.addEventListener('drop', resetDrag)
+    return () => {
+      window.removeEventListener('dragend', resetDrag)
+      window.removeEventListener('drop', resetDrag)
+    }
+  }, [draggingPinId])
+
+  // Preload official vehicle brand map once for accurate brand filtering across all liveries
+  useEffect(() => {
+    if (!active || !backendReady || cachedVehicleBrandMap) return
+    let alive = true
+    void fetchVehiclesCatalog()
+      .then((res) => {
+        if (!alive) return
+        const list = Array.isArray(res) ? res : res.vehicles || res.items || []
+        const brandsDict = !Array.isArray(res) && res && typeof res === 'object'
+          ? ((res as Data).brands as Record<string, string> | undefined)
+          : undefined
+        const nextMap: Record<number, string> = {}
+        for (const v of list) {
+          const ord = Number(v?.ordinal || v?.car_id || 0)
+          if (!ord) continue
+          const brand = String(
+            v?.brand_name ||
+              (v?.brand_id && brandsDict?.[String(v.brand_id)]) ||
+              v?.make ||
+              v?.manufacturer ||
+              '',
+          ).trim()
+          if (brand) nextMap[ord] = brand
+        }
+        cachedVehicleBrandMap = nextMap
+        setVehicleBrandMap(nextMap)
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [active, backendReady])
+
+  useLayoutEffect(() => {
+    if (!filterOpen) return
+    clearFloatingTooltips()
+    const updatePos = () => {
+      const btn = filterBtnRef.current
+      if (!btn) return
+      const rect = btn.getBoundingClientRect()
+      const vw = window.innerWidth
+      const width = Math.min(384, Math.max(296, vw - 24))
+      let left = rect.left
+      if (left + width > vw - 12) left = Math.max(12, vw - width - 12)
+      const top = Math.min(rect.bottom + 6, Math.max(12, window.innerHeight - 160))
+      setFilterPos({ top, left, width })
+    }
+    updatePos()
+    const onPointerDown = (e: PointerEvent) => {
+      const t = e.target as Node | null
+      if (filterPopoverRef.current?.contains(t) || filterBtnRef.current?.contains(t)) return
+      if (editingPins && pinZoneRef.current?.contains(t)) return
+      setFilterOpen(false)
+      clearFloatingTooltips()
+    }
+    window.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('resize', updatePos)
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('resize', updatePos)
+    }
+  }, [filterOpen, editingPins])
+
+  useLayoutEffect(() => {
+    if (!viewOpen) return
+    clearFloatingTooltips()
+    const updatePos = () => {
+      const btn = viewBtnRef.current
+      if (!btn) return
+      const rect = btn.getBoundingClientRect()
+      const vw = window.innerWidth
+      const width = Math.min(308, Math.max(264, vw - 24))
+      let left = rect.left
+      if (left + width > vw - 12) left = Math.max(12, vw - width - 12)
+      const top = Math.min(rect.bottom + 6, Math.max(12, window.innerHeight - 180))
+      setViewPos({ top, left, width })
+    }
+    updatePos()
+    const onPointerDown = (e: PointerEvent) => {
+      const t = e.target as Node | null
+      if (viewPopoverRef.current?.contains(t) || viewBtnRef.current?.contains(t)) return
+      if (editingPins && pinZoneRef.current?.contains(t)) return
+      setViewOpen(false)
+      clearFloatingTooltips()
+    }
+    window.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('resize', updatePos)
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('resize', updatePos)
+    }
+  }, [viewOpen, editingPins])
 
   useLayoutEffect(() => {
     if (!vaultHealth.vault_available) {
       setNewFolderOpen(false)
       setEditFolderTarget(null)
-      setFolderId('')
-      setScope((prev) => (prev === 'archived' ? 'own_original' : prev))
+      exitFolder({ vaultAvailable: false })
     }
-  }, [vaultHealth.vault_available])
+  }, [vaultHealth.vault_available, exitFolder])
 
   // Live UDP current car ordinal or currently selected 「选车排雷」 project vehicle ordinal
   const udpCarOrdinal: number | null = useMemo(() => {
@@ -704,6 +1097,12 @@ export function LiveryLibrary() {
         listCacheRef.current.delete(key)
       }
     }
+    if (keepKey !== `${targetAccount}|own_original`) {
+      const snap = readLiverySnapshot()
+      if (snap?.account === targetAccount) {
+        writeLiverySnapshot(null)
+      }
+    }
   }, [])
 
   // Only account/scope/page state changes may update activeQueryKeyRef and bump epochs.
@@ -755,7 +1154,7 @@ export function LiveryLibrary() {
           browseLiveries(reqAccount, {
             view: reqScope,
           }),
-          fetchLiveryFolders(reqAccount).catch(() => ({ folders: [] })),
+          fetchLiveryFolders(reqAccount).catch(() => null),
         ])
         if (
           !activeRef.current ||
@@ -768,7 +1167,8 @@ export function LiveryLibrary() {
         ) {
           return
         }
-        const nextFolders = folRes.folders || []
+        const prevCachedFolders = listCacheRef.current.get(reqKey)?.folders
+        const nextFolders = folRes !== null ? folRes.folders || [] : (prevCachedFolders ?? foldersRef.current)
         const nextItems = livRes.items || []
         const nextCustomOrders = normalizeCustomOrdersMap(livRes.custom_orders)
         listCacheRef.current.set(reqKey, {
@@ -777,12 +1177,19 @@ export function LiveryLibrary() {
           customOrders: nextCustomOrders,
         })
         if (reqScope === 'own_original') {
+          const existingSnap = readLiverySnapshot()
+          const snapFolders =
+            folRes !== null
+              ? nextFolders
+              : existingSnap?.account === reqAccount
+                ? existingSnap.folders
+                : nextFolders
           writeLiverySnapshot({
             account: reqAccount,
             accounts: accountsRef.current,
             scope: 'own_original',
             items: nextItems,
-            folders: nextFolders,
+            folders: snapFolders,
             customOrders: nextCustomOrders,
           })
         }
@@ -806,7 +1213,9 @@ export function LiveryLibrary() {
           }
           return prev
         })
-        setFolders(nextFolders)
+        if (folRes !== null) {
+          setFolders(nextFolders)
+        }
         // 热刷新/重载后严格按完整版本键过滤旧选区，若同槽位换戳自动清除旧选择
         const validKeys = new Set(nextItems.map((it) => liveryItemKey(reqAccount, it)))
         setSelectedKeys((prev) => {
@@ -817,7 +1226,11 @@ export function LiveryLibrary() {
         if (lastAnchorKeyRef.current && !validKeys.has(lastAnchorKeyRef.current)) {
           lastAnchorKeyRef.current = ''
         }
-        setFolderId((cur) => (cur && !nextFolders.some((f) => f.id === cur) ? '' : cur))
+        if (folRes !== null && folderIdRef.current && !nextFolders.some((f) => f.id === folderIdRef.current)) {
+          exitFolder({
+            vaultAvailable: typeof livRes.vault_available === 'boolean' ? livRes.vault_available : undefined,
+          })
+        }
         if (typeof livRes.vault_available === 'boolean') {
           setVaultHealth((prev) => ({
             ...prev,
@@ -854,7 +1267,7 @@ export function LiveryLibrary() {
         }
       }
     },
-    [account, backendReady, scope, notify],
+    [account, backendReady, scope, notify, exitFolder],
   )
   loadLiveriesRef.current = loadLiveries
 
@@ -909,7 +1322,7 @@ export function LiveryLibrary() {
     return () => window.removeEventListener(LIVERY_LIBRARY_REFRESH_EVENT, onRefresh)
   }, [loadDrafts])
 
-  // Non-overlapping 5-second silent hot-refresh polling while page is active and visible
+  // Non-overlapping 3.5-second silent hot-refresh polling while page is active and visible
   useEffect(() => {
     if (!active || !account || !backendReady) return
     let alive = true
@@ -920,7 +1333,7 @@ export function LiveryLibrary() {
       timer = window.setTimeout(() => {
         timer = null
         void tick()
-      }, 5000)
+      }, 3500)
     }
     const tick = async () => {
       if (!alive || document.hidden) return
@@ -1074,6 +1487,35 @@ export function LiveryLibrary() {
     customOrderKeyOf,
   ])
 
+  const getItemMake = useCallback(
+    (it: LiveryLibraryItem): string => {
+      const direct = it.car_make?.trim()
+      if (direct) return direct
+      const fromCatalog = it.car_id ? vehicleBrandMap[it.car_id] : ''
+      if (fromCatalog) return fromCatalog
+      return inferMakeFromCarName(it.car_name)
+    },
+    [vehicleBrandMap],
+  )
+
+  const filterStats = useMemo(() => {
+    let shared = 0
+    let unshared = 0
+    let ultra = 0
+    const makeCounts = new Map<string, number>()
+    for (const it of scopeOrderedItems) {
+      if (it.is_shared) shared += 1
+      else unshared += 1
+      if (isUltraLivery(it)) ultra += 1
+      const mk = getItemMake(it)
+      if (mk) makeCounts.set(mk, (makeCounts.get(mk) || 0) + 1)
+    }
+    const makes = Array.from(makeCounts.entries())
+      .map(([make, count]) => ({ make, count }))
+      .sort((a, b) => b.count - a.count || a.make.localeCompare(b.make, 'zh-Hans-CN'))
+    return { shared, unshared, ultra, makes }
+  }, [scopeOrderedItems, getItemMake])
+
   const filteredItems = useMemo(() => {
     const q = deferredQuery.trim().toLowerCase()
     return scopeOrderedItems.filter((it) => {
@@ -1087,8 +1529,13 @@ export function LiveryLibrary() {
       if (onlyFav && !it.favorite) return false
       if (triageFilter !== 'none' && (it.triage || 'none') !== triageFilter) return false
       if (onlyCurrentCar && udpCarOrdinal && it.car_id !== udpCarOrdinal) return false
+      if (shareFilter === 'shared' && !it.is_shared) return false
+      if (shareFilter === 'unshared' && it.is_shared) return false
+      if (onlyUltra && !isUltraLivery(it)) return false
+      const make = getItemMake(it)
+      if (makeFilter && make !== makeFilter) return false
       if (q) {
-        const hay = `${it.name} ${it.car_name || ''} ${it.car_make || ''} ${it.creator || ''} ${it.car_id}`.toLowerCase()
+        const hay = `${it.name} ${it.car_name || ''} ${make} ${it.creator || ''} ${it.car_id}`.toLowerCase()
         if (!hay.includes(q)) return false
       }
       return true
@@ -1101,12 +1548,142 @@ export function LiveryLibrary() {
     triageFilter,
     onlyCurrentCar,
     udpCarOrdinal,
+    shareFilter,
+    onlyUltra,
+    makeFilter,
+    getItemMake,
     deferredQuery,
   ])
 
+  const carGroups = useMemo(() => {
+    if (!groupByCar || dupMode) return []
+    const buckets = new Map<
+      string,
+      { key: string; carId: number; carName: string; make: string; items: LiveryLibraryItem[] }
+    >()
+    for (const it of filteredItems) {
+      const gKey = it.car_id > 0 ? `car:${it.car_id}` : `name:${it.car_name || 'unknown'}`
+      const existing = buckets.get(gKey)
+      if (existing) {
+        existing.items.push(it)
+      } else {
+        buckets.set(gKey, {
+          key: gKey,
+          carId: it.car_id,
+          carName: it.car_name || `车型 #${it.car_id}`,
+          make: getItemMake(it),
+          items: [it],
+        })
+      }
+    }
+    return Array.from(buckets.values())
+  }, [groupByCar, dupMode, filteredItems, getItemMake])
+
+  const pinnedSet = useMemo(() => new Set<LiveryPinId>(pinnedControls), [pinnedControls])
+
+  const filterOnlyCount = useMemo(() => {
+    let count = 0
+    if (onlyApplied) count += 1
+    if (onlySafeArchive) count += 1
+    if (onlyFav) count += 1
+    if (triageFilter === 'trash_candidate') count += 1
+    if (shareFilter !== 'all') count += 1
+    if (onlyUltra) count += 1
+    if (makeFilter) count += 1
+    return count
+  }, [onlyApplied, onlySafeArchive, onlyFav, triageFilter, shareFilter, onlyUltra, makeFilter])
+
+  const activeFilterChips = useMemo(() => {
+    const chips: Array<{
+      id: string
+      pinId?: LiveryPinId
+      label: string
+      tone?: 'amber' | 'emerald' | 'warn' | 'accent'
+      onRemove: () => void
+    }> = []
+    if (onlyApplied) {
+      chips.push({ id: 'applied', pinId: 'applied', label: '已上车', tone: 'amber', onRemove: () => setOnlyApplied(false) })
+    }
+    if (onlySafeArchive) {
+      chips.push({ id: 'safe', pinId: 'safe_archive', label: '可收纳', tone: 'emerald', onRemove: () => setOnlySafeArchive(false) })
+    }
+    if (onlyFav) {
+      chips.push({ id: 'fav', pinId: 'favorite', label: '★ 收藏', tone: 'amber', onRemove: () => setOnlyFav(false) })
+    }
+    if (triageFilter === 'trash_candidate') {
+      chips.push({ id: 'trash', pinId: 'trash', label: '待清理', tone: 'warn', onRemove: () => setTriageFilter('none') })
+    }
+    if (onlyCurrentCar && udpCarOrdinal) {
+      chips.push({ id: 'car', label: '当前座驾', onRemove: () => setOnlyCurrentCar(false) })
+    }
+    if (shareFilter === 'shared') {
+      chips.push({ id: 'shared', pinId: 'shared', label: '已分享', onRemove: () => setShareFilter('all') })
+    } else if (shareFilter === 'unshared') {
+      chips.push({ id: 'unshared', pinId: 'unshared', label: '未分享', onRemove: () => setShareFilter('all') })
+    }
+    if (onlyUltra) {
+      chips.push({ id: 'ultra', pinId: 'ultra', label: '超限 30K (MAX)', tone: 'accent', onRemove: () => setOnlyUltra(false) })
+    }
+    if (makeFilter) {
+      chips.push({ id: 'make', label: `品牌：${makeFilter}`, onRemove: () => setMakeFilter('') })
+    }
+    if (groupByCar) {
+      chips.push({ id: 'groupCar', pinId: 'group_car', label: '按车型分组', onRemove: () => setGroupByCar(false) })
+    }
+    if (dupMode) {
+      chips.push({ id: 'dup', pinId: 'dup', label: '查重复', onRemove: () => setDupMode(false) })
+    }
+    return chips
+  }, [
+    onlyApplied,
+    onlySafeArchive,
+    onlyFav,
+    triageFilter,
+    onlyCurrentCar,
+    udpCarOrdinal,
+    shareFilter,
+    onlyUltra,
+    makeFilter,
+    groupByCar,
+    dupMode,
+  ])
+
+  const activeFilterCount = activeFilterChips.length
+
+  const visibleActiveChips = useMemo(
+    () => activeFilterChips.filter((chip) => !(chip.pinId && pinnedSet.has(chip.pinId)) && chip.id !== 'car'),
+    [activeFilterChips, pinnedSet],
+  )
+
+  const resetFilterConditions = useCallback(() => {
+    setOnlyApplied(false)
+    setOnlySafeArchive(false)
+    setOnlyFav(false)
+    setTriageFilter('none')
+    setShareFilter('all')
+    setOnlyUltra(false)
+    setMakeFilter('')
+    clearFloatingTooltips()
+  }, [])
+
+  const resetAllFilters = useCallback(() => {
+    setOnlyApplied(false)
+    setOnlySafeArchive(false)
+    setOnlyFav(false)
+    setTriageFilter('none')
+    setOnlyCurrentCar(false)
+    setShareFilter('all')
+    setOnlyUltra(false)
+    setMakeFilter('')
+    setGroupByCar(false)
+    setDupMode(false)
+    setCollapsedCarGroups({})
+    clearFloatingTooltips()
+  }, [])
+
   // Group duplicate / multi-revision liveries using pHash + same-car/layer-count clustering
   const duplicateGroups = useMemo(() => {
-    if (!dupMode) return []
+    if (!dupMode && !viewOpen) return []
     const n = filteredItems.length
     const parent = Array.from({ length: n }, (_, i) => i)
     const find = (x: number): number => (parent[x] === x ? x : (parent[x] = find(parent[x])))
@@ -1136,11 +1713,330 @@ export function LiveryLibrary() {
       buckets.set(r, list)
     }
     return [...buckets.values()].filter((g) => g.length >= 2)
-  }, [dupMode, filteredItems])
+  }, [dupMode, viewOpen, filteredItems])
+
+  const getPinLabel = useCallback(
+    (id: LiveryPinId): string => {
+      switch (id) {
+        case 'applied':
+          return '已上车'
+        case 'favorite':
+          return '★ 收藏'
+        case 'safe_archive':
+          return '可收纳'
+        case 'trash':
+          return '待清理'
+        case 'shared':
+          return '已分享'
+        case 'unshared':
+          return '未分享'
+        case 'ultra':
+          return 'MAX 30K'
+        case 'group_car':
+          return '车型分组'
+        case 'dup':
+          return dupMode ? `查重复 (${duplicateGroups.length})` : '查重复'
+      }
+    },
+    [dupMode, duplicateGroups.length],
+  )
+
+  const getPinToneClass = useCallback((id: LiveryPinId): string => {
+    switch (id) {
+      case 'applied':
+      case 'favorite':
+        return ' is-amber'
+      case 'safe_archive':
+        return ' is-emerald'
+      case 'trash':
+        return ' is-warn'
+      case 'ultra':
+        return ' is-ultra'
+      default:
+        return ''
+    }
+  }, [])
+
+  const isPinActive = useCallback(
+    (id: LiveryPinId): boolean => {
+      switch (id) {
+        case 'applied':
+          return onlyApplied
+        case 'favorite':
+          return onlyFav
+        case 'safe_archive':
+          return onlySafeArchive
+        case 'trash':
+          return triageFilter === 'trash_candidate'
+        case 'shared':
+          return shareFilter === 'shared'
+        case 'unshared':
+          return shareFilter === 'unshared'
+        case 'ultra':
+          return onlyUltra
+        case 'group_car':
+          return groupByCar
+        case 'dup':
+          return dupMode
+      }
+    },
+    [onlyApplied, onlyFav, onlySafeArchive, triageFilter, shareFilter, onlyUltra, groupByCar, dupMode],
+  )
+
+  const togglePinControl = useCallback((id: LiveryPinId) => {
+    switch (id) {
+      case 'applied':
+        setOnlyApplied((v) => {
+          const next = !v
+          if (next) setOnlySafeArchive(false)
+          return next
+        })
+        return
+      case 'safe_archive':
+        setOnlySafeArchive((v) => {
+          const next = !v
+          if (next) {
+            setOnlyApplied(false)
+            setOnlyFav(false)
+          }
+          return next
+        })
+        return
+      case 'favorite':
+        setOnlyFav((v) => {
+          const next = !v
+          if (next) setOnlySafeArchive(false)
+          return next
+        })
+        return
+      case 'trash':
+        setTriageFilter((t) => (t === 'trash_candidate' ? 'none' : 'trash_candidate'))
+        return
+      case 'shared':
+        setShareFilter((s) => (s === 'shared' ? 'all' : 'shared'))
+        return
+      case 'unshared':
+        setShareFilter((s) => (s === 'unshared' ? 'all' : 'unshared'))
+        return
+      case 'ultra':
+        setOnlyUltra((v) => !v)
+        return
+      case 'group_car':
+        setGroupByCar((v) => {
+          const next = !v
+          if (next) setDupMode(false)
+          return next
+        })
+        return
+      case 'dup':
+        setDupMode((v) => {
+          const next = !v
+          if (next) setGroupByCar(false)
+          return next
+        })
+        return
+    }
+  }, [])
+
+  const updatePinnedControls = useCallback((updater: (prev: LiveryPinId[]) => LiveryPinId[]) => {
+    setPinnedControls((prev) => {
+      const next = updater(prev).slice(0, MAX_PINNED)
+      writePinnedControls(next)
+      return next
+    })
+  }, [])
+
+  const pinControl = useCallback(
+    (id: LiveryPinId, insertAt?: { targetId: LiveryPinId; pos: 'before' | 'after' }) => {
+      if (pinnedControls.includes(id)) {
+        if (insertAt && insertAt.targetId !== id) {
+          updatePinnedControls((prev) => {
+            const without = prev.filter((x) => x !== id)
+            const idx = without.indexOf(insertAt.targetId)
+            if (idx < 0) return [...without, id]
+            const nextIdx = insertAt.pos === 'after' ? idx + 1 : idx
+            without.splice(nextIdx, 0, id)
+            return without
+          })
+        }
+        return true
+      }
+      if (pinnedControls.length >= MAX_PINNED) {
+        notify('顶栏最多固定 3 个快捷项，请先移除一项再固定')
+        return false
+      }
+      updatePinnedControls((prev) => {
+        if (prev.includes(id) || prev.length >= MAX_PINNED) return prev
+        if (insertAt) {
+          const idx = prev.indexOf(insertAt.targetId)
+          if (idx >= 0) {
+            const next = [...prev]
+            next.splice(insertAt.pos === 'after' ? idx + 1 : idx, 0, id)
+            return next
+          }
+        }
+        return [...prev, id]
+      })
+      return true
+    },
+    [pinnedControls, updatePinnedControls, notify],
+  )
+
+  const unpinControl = useCallback(
+    (id: LiveryPinId) => {
+      clearFloatingTooltips()
+      setPinCtxMenu((cur) => (cur?.id === id ? null : cur))
+      updatePinnedControls((prev) => prev.filter((x) => x !== id))
+    },
+    [updatePinnedControls],
+  )
+
+  const togglePinAssignment = useCallback(
+    (id: LiveryPinId) => {
+      clearFloatingTooltips()
+      if (pinnedControls.includes(id)) {
+        unpinControl(id)
+      } else {
+        pinControl(id)
+      }
+    },
+    [pinnedControls, pinControl, unpinControl],
+  )
+
+  const handlePinnedChipPointerDown = useCallback(
+    (e: React.PointerEvent, pinId: LiveryPinId) => {
+      if (editingPins || e.button !== 0) return
+      const targetEl = e.target as HTMLElement | null
+      if (targetEl?.closest('.fl-liv-pinned-unpin')) return
+      cancelPinLongPress()
+      pinPressOriginRef.current = { x: e.clientX, y: e.clientY }
+      setPressingPinId(pinId)
+      pinLongPressTimerRef.current = window.setTimeout(() => {
+        pinLongPressTimerRef.current = null
+        pinPressOriginRef.current = null
+        clearPinSuppress()
+        suppressNextPinClickRef.current = pinId
+        setPressingPinId(null)
+        setPinCtxMenu(null)
+        setEditingPins(true)
+        clearFloatingTooltips()
+        const onRelease = () => {
+          cleanup()
+          suppressClearTimerRef.current = window.setTimeout(() => {
+            suppressNextPinClickRef.current = null
+            suppressClearTimerRef.current = null
+          }, 0)
+        }
+        const cleanup = () => {
+          window.removeEventListener('pointerup', onRelease)
+          window.removeEventListener('pointercancel', onRelease)
+          if (suppressReleaseCleanupRef.current === cleanup) {
+            suppressReleaseCleanupRef.current = null
+          }
+        }
+        suppressReleaseCleanupRef.current = cleanup
+        window.addEventListener('pointerup', onRelease)
+        window.addEventListener('pointercancel', onRelease)
+      }, 380)
+    },
+    [editingPins, cancelPinLongPress, clearPinSuppress],
+  )
+
+  const handlePinnedChipPointerMove = useCallback(
+    (e: React.PointerEvent) => {
+      const origin = pinPressOriginRef.current
+      if (!origin) return
+      if (Math.hypot(e.clientX - origin.x, e.clientY - origin.y) > 6) {
+        cancelPinLongPress()
+      }
+    },
+    [cancelPinLongPress],
+  )
+
+  const handlePinnedChipPointerUp = useCallback(() => {
+    cancelPinLongPress()
+  }, [cancelPinLongPress])
+
+  const startPinDrag = useCallback(
+    (e: React.DragEvent, id: LiveryPinId, source: 'popover' | 'toolbar') => {
+      cancelPinLongPress()
+      clearFloatingTooltips()
+      setPinCtxMenu(null)
+      e.stopPropagation()
+      e.dataTransfer.effectAllowed = source === 'toolbar' ? 'move' : 'copyMove'
+      e.dataTransfer.setData(TOOLBAR_PIN_MIME, id)
+      draggingPinIdRef.current = id
+      draggingPinSourceRef.current = source
+      setDraggingPinId(id)
+      setDraggingPinSource(source)
+    },
+    [cancelPinLongPress],
+  )
+
+  const endPinDrag = useCallback(() => {
+    draggingPinIdRef.current = null
+    draggingPinSourceRef.current = null
+    setDraggingPinId(null)
+    setDraggingPinSource(null)
+    setPinDropOver(false)
+    setPinReorderTarget(null)
+  }, [])
+
+  const resolveDraggedPinId = useCallback((e: React.DragEvent): LiveryPinId | null => {
+    const raw = e.dataTransfer.getData(TOOLBAR_PIN_MIME) as LiveryPinId | ''
+    if (raw && VALID_LIVERY_PIN_IDS.has(raw)) return raw
+    return draggingPinIdRef.current
+  }, [])
+
+  const isDraggingToolbarPin = useCallback(
+    (e: React.DragEvent) =>
+      draggingPinIdRef.current !== null || e.dataTransfer.types.includes(TOOLBAR_PIN_MIME),
+    [],
+  )
+
+  const handleSortChange = useCallback((next: LiverySort) => {
+    setSortBy(next)
+    try {
+      localStorage.setItem('liveryLibrary.sortBy', next)
+    } catch {}
+  }, [])
+
+  const handleManualRefresh = useCallback(async () => {
+    if (manualRefreshing || !account || !backendReady) return
+    clearFloatingTooltips()
+    setManualRefreshing(true)
+    try {
+      await Promise.all([
+        refreshGameStatus(),
+        loadDrafts(),
+        loadLiveries(items.length > 0, { forceNew: true }),
+      ])
+    } finally {
+      setManualRefreshing(false)
+    }
+  }, [manualRefreshing, account, backendReady, refreshGameStatus, loadDrafts, loadLiveries, items.length])
+
+  const currentSortMeta = useMemo(
+    () => LIVERY_SORT_OPTIONS.find((opt) => opt.value === sortBy) || LIVERY_SORT_OPTIONS[0],
+    [sortBy],
+  )
+  const viewHasDisplayMode = groupByCar || dupMode
+  const viewButtonLabel = dupMode
+    ? '视图 · 查重复'
+    : groupByCar
+      ? '视图 · 车型分组'
+      : sortBy !== 'updated'
+        ? `视图 · ${currentSortMeta.shortLabel}`
+        : '视图'
 
   const visibleList = useMemo(
-    () => (dupMode ? duplicateGroups.flat() : filteredItems),
-    [dupMode, duplicateGroups, filteredItems],
+    () =>
+      dupMode
+        ? duplicateGroups.flat()
+        : groupByCar
+          ? carGroups.flatMap((g) => (collapsedCarGroups[g.key] ? [] : g.items))
+          : filteredItems,
+    [dupMode, duplicateGroups, groupByCar, carGroups, collapsedCarGroups, filteredItems],
   )
 
   const selectedItems = useMemo(
@@ -1151,18 +2047,104 @@ export function LiveryLibrary() {
   useEffect(() => {
     setSelectedKeys([])
     lastAnchorKeyRef.current = ''
-  }, [scope, folderId, onlyApplied, onlySafeArchive, onlyFav, triageFilter, onlyCurrentCar, dupMode, deferredQuery])
+  }, [
+    scope,
+    folderId,
+    onlyApplied,
+    onlySafeArchive,
+    onlyFav,
+    triageFilter,
+    onlyCurrentCar,
+    shareFilter,
+    onlyUltra,
+    makeFilter,
+    groupByCar,
+    dupMode,
+    deferredQuery,
+  ])
 
-  // Spacebar Lightbox + ArrowLeft / ArrowRight navigation + Escape to close menu / clear selection
+  // Unified window keydown dispatcher: Spacebar Lightbox + ArrowLeft/ArrowRight + prioritized Escape
   useEffect(() => {
     if (!active) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && cardCtxMenu) {
-        setCardCtxMenu(null)
+      if (e.isComposing) return
+      const targetEl = e.target as HTMLElement | null
+      const tag = targetEl?.tagName
+      const inInput =
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        Boolean(targetEl?.isContentEditable)
+
+      if (e.key === 'Escape') {
+        if (
+          e.defaultPrevented ||
+          previewItem ||
+          deleteConfirm ||
+          folderDeleteConfirm ||
+          newDraftOpen ||
+          renameTarget ||
+          newFolderOpen ||
+          editFolderTarget ||
+          transplantSource ||
+          document.querySelector('[aria-modal="true"], dialog[open]')
+        ) {
+          return
+        }
+        // Priority 1: Context menus
+        if (pinCtxMenu) {
+          e.preventDefault()
+          e.stopImmediatePropagation()
+          setPinCtxMenu(null)
+          return
+        }
+        if (cardCtxMenu) {
+          e.preventDefault()
+          e.stopImmediatePropagation()
+          setCardCtxMenu(null)
+          return
+        }
+        // Priority 2: Filter / View popovers
+        if (filterOpen) {
+          e.preventDefault()
+          e.stopImmediatePropagation()
+          setFilterOpen(false)
+          clearFloatingTooltips()
+          filterBtnRef.current?.focus({ preventScroll: true })
+          return
+        }
+        if (viewOpen) {
+          e.preventDefault()
+          e.stopImmediatePropagation()
+          setViewOpen(false)
+          clearFloatingTooltips()
+          viewBtnRef.current?.focus({ preventScroll: true })
+          return
+        }
+        // Priority 3: Toolbar pin edit mode
+        if (editingPins) {
+          e.preventDefault()
+          e.stopImmediatePropagation()
+          setEditingPins(false)
+          clearFloatingTooltips()
+          return
+        }
+        // Priority 4: Clear livery card selection
+        if (
+          !inInput &&
+          !filterOpen &&
+          !viewOpen &&
+          !editingPins &&
+          selectedKeys.length > 0
+        ) {
+          e.preventDefault()
+          e.stopImmediatePropagation()
+          setSelectedKeys([])
+        }
         return
       }
-      const tag = (e.target as HTMLElement)?.tagName
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
+
+      if (inInput) return
       if (previewItem) {
         if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
           const navItems = visibleList
@@ -1183,25 +2165,20 @@ export function LiveryLibrary() {
           return
         }
       } else if (
-        e.key === 'Escape' &&
+        e.key === ' ' &&
+        !editingPins &&
+        !filterOpen &&
+        !viewOpen &&
+        !pinCtxMenu &&
+        !cardCtxMenu &&
         !deleteConfirm &&
         !folderDeleteConfirm &&
         !newDraftOpen &&
         !renameTarget &&
         !newFolderOpen &&
         !editFolderTarget &&
-        selectedKeys.length > 0
-      ) {
-        setSelectedKeys([])
-        return
-      } else if (
-        e.key === ' ' &&
-        !deleteConfirm &&
-        !folderDeleteConfirm &&
-        !newDraftOpen &&
-        !renameTarget &&
-        !newFolderOpen &&
-        !editFolderTarget
+        !transplantSource &&
+        !document.querySelector('[aria-modal="true"], dialog[open]')
       ) {
         const target = selectedItems[0] || visibleList[0]
         if (target) {
@@ -1218,7 +2195,11 @@ export function LiveryLibrary() {
     active,
     cardCtxMenu,
     deleteConfirm,
+    editingPins,
     editFolderTarget,
+    filterOpen,
+    viewOpen,
+    pinCtxMenu,
     visibleList,
     folderDeleteConfirm,
     itemKeyOf,
@@ -1228,6 +2209,7 @@ export function LiveryLibrary() {
     renameTarget,
     selectedItems,
     selectedKeys.length,
+    transplantSource,
   ])
 
   const handleBatchFolders = async (
@@ -1281,6 +2263,7 @@ export function LiveryLibrary() {
   }
 
   const handleDropSlotsToFolder = async (e: React.DragEvent, targetFolderId: string) => {
+    if (e.dataTransfer.types.includes(TOOLBAR_PIN_MIME) || draggingPinIdRef.current !== null) return
     e.preventDefault()
     e.stopPropagation()
     setDragFolderTarget(null)
@@ -1341,6 +2324,28 @@ export function LiveryLibrary() {
     }
   }
 
+  const openTransplantFromItem = useCallback(
+    (item: LiveryLibraryItem) => {
+      if (!item.own_original) {
+        notify('仅支持移植你本账号原创且未锁定的涂装')
+        return
+      }
+      if (!account) return
+      clearFloatingTooltips()
+      setTransplantSource({
+        kind: 'library',
+        account,
+        slot: item.slot,
+        ...(item.stamp ? { stamp: item.stamp } : {}),
+        archived: Boolean(item.archived),
+        name: item.name || 'Forza Livery',
+        carId: item.car_id,
+        carName: item.car_name,
+      })
+    },
+    [account, notify],
+  )
+
   const handleToggleMeta = async (
     item: LiveryLibraryItem,
     patch: { favorite?: boolean; triage?: LiveryTriage; pinned?: boolean },
@@ -1356,7 +2361,31 @@ export function LiveryLibrary() {
     inFlightKeyRef.current = null
     pendingRefreshRef.current = false
     setLoading(false)
-    patchCachedItems(reqAccount, reqEpoch, (x) => (liveryItemKey(reqAccount, x) === targetKey ? { ...x, ...patch } : x))
+    const updater = (x: LiveryLibraryItem) => (liveryItemKey(reqAccount, x) === targetKey ? { ...x, ...patch } : x)
+    patchCachedItems(reqAccount, reqEpoch, updater)
+    const ownEntry = listCacheRef.current.get(`${reqAccount}|own_original`)
+    if (ownEntry) {
+      writeLiverySnapshot({
+        account: reqAccount,
+        accounts: accountsRef.current,
+        scope: 'own_original',
+        items: ownEntry.items,
+        folders: ownEntry.folders,
+        customOrders: ownEntry.customOrders,
+      })
+    } else {
+      const snap = readLiverySnapshot()
+      if (snap?.account === reqAccount) {
+        writeLiverySnapshot({
+          account: reqAccount,
+          accounts: accountsRef.current.length ? accountsRef.current : snap.accounts,
+          scope: 'own_original',
+          items: snap.items.map(updater),
+          folders: snap.folders,
+          customOrders: snap.customOrders,
+        })
+      }
+    }
     try {
       await updateLiveryItemMeta(reqAccount, refOf(item), patch)
       notifyExternalLibraryRefresh()
@@ -1410,6 +2439,7 @@ export function LiveryLibrary() {
     loadSeqRef.current += 1
     inFlightKeyRef.current = null
     pendingRefreshRef.current = false
+    setLoading(false)
     latestCustomOrdersRef.current = nextMap
     setCustomOrders(nextMap)
     syncCachedCustomOrders(reqAccount, nextMap)
@@ -1459,6 +2489,7 @@ export function LiveryLibrary() {
     loadSeqRef.current += 1
     inFlightKeyRef.current = null
     pendingRefreshRef.current = false
+    setLoading(false)
     latestCustomOrdersRef.current = nextMap
     setCustomOrders(nextMap)
     syncCachedCustomOrders(reqAccount, nextMap)
@@ -1693,7 +2724,10 @@ export function LiveryLibrary() {
         invalidateAccountCaches(reqAccount)
         return
       }
-      if (folderId === target.id) setFolderId(target.parentId || '')
+      if (folderId === target.id) {
+        if (target.parentId) setFolderId(target.parentId)
+        else exitFolder()
+      }
       setFolderDeleteConfirm(null)
       notify(`已删除${target.isChild ? '子' : ''}文件夹「${target.name}」`)
       invalidateAccountCaches(reqAccount)
@@ -1740,10 +2774,12 @@ export function LiveryLibrary() {
   }
 
   const handleExportZip = async (item: LiveryLibraryItem) => {
+    if (busy) return
     if (!item.own_original) {
       notify('仅支持导出本账号原创涂装分享包')
       return
     }
+    beginBusy()
     try {
       const pack = await exportLiveryPack(account, refOf(item))
       const filename = pack.filename || `${item.name || item.slot}.livery.zip`
@@ -1762,6 +2798,8 @@ export function LiveryLibrary() {
       notify(`已导出「${item.name}」整车涂装包`)
     } catch (err) {
       notify(err instanceof Error ? err.message : '导出涂装包失败')
+    } finally {
+      endBusy()
     }
   }
 
@@ -1823,50 +2861,64 @@ export function LiveryLibrary() {
     const reqAccount = account
     const reqEpoch = accountEpochRef.current
     beginBusy()
+    let okCount = 0
+    const failedErrors: string[] = []
     try {
-      let okCount = 0
       if (rawLivery && rawHeader) {
-        const [clBuf, hdBuf] = await Promise.all([rawLivery.arrayBuffer(), rawHeader.arrayBuffer()])
-        await importLiveryPack(reqAccount, {
-          c_livery_base64: fileToBase64(new Uint8Array(clBuf)),
-          header_base64: fileToBase64(new Uint8Array(hdBuf)),
-          mode,
-          allow_ultra_layers: ultraMode,
-        })
-        okCount++
+        try {
+          const [clBuf, hdBuf] = await Promise.all([rawLivery.arrayBuffer(), rawHeader.arrayBuffer()])
+          await importLiveryPack(reqAccount, {
+            c_livery_base64: fileToBase64(new Uint8Array(clBuf)),
+            header_base64: fileToBase64(new Uint8Array(hdBuf)),
+            mode,
+            allow_ultra_layers: ultraMode,
+          })
+          okCount++
+        } catch (err) {
+          failedErrors.push(err instanceof Error ? err.message : '导入原件失败')
+        }
       } else if (rawLivery && !rawHeader) {
         notify('已跳过缺少配对 header 的 C_livery 原件，仅导入同批 .zip 涂装包')
       }
       for (const zf of zipFiles) {
-        const buf = new Uint8Array(await zf.arrayBuffer())
-        await importLiveryPack(reqAccount, {
-          zip_base64: fileToBase64(buf),
-          mode,
-          allow_ultra_layers: ultraMode,
-        })
-        okCount++
-      }
-      if (okCount) {
-        await loadDrafts()
-        notifyExternalLibraryRefresh()
-        if (!isSameContext(reqAccount, reqEpoch)) {
-          invalidateAccountCaches(reqAccount)
-          return
+        try {
+          const buf = new Uint8Array(await zf.arrayBuffer())
+          await importLiveryPack(reqAccount, {
+            zip_base64: fileToBase64(buf),
+            mode,
+            allow_ultra_layers: ultraMode,
+          })
+          okCount++
+        } catch (err) {
+          failedErrors.push(`${zf.name}：${err instanceof Error ? err.message : '导入失败'}`)
         }
-        notify(
-          mode === 'archive'
-            ? `已导入 ${okCount} 份整车涂装包至本地备份库`
-            : `已将 ${okCount} 份整车涂装包导入为 3D 涂装草稿`,
-        )
-        invalidateAccountCaches(reqAccount)
-        await loadLiveriesRef.current?.(true, { forceNew: true, expectedAccountEpoch: reqEpoch })
       }
     } catch (err) {
-      if (isSameContext(reqAccount, reqEpoch)) {
-        notify(err instanceof Error ? err.message : '导入整车包失败')
-      }
+      failedErrors.push(err instanceof Error ? err.message : '导入整车包失败')
     } finally {
-      endBusy()
+      try {
+        if (okCount > 0) {
+          await loadDrafts()
+          notifyExternalLibraryRefresh()
+          invalidateAccountCaches(reqAccount)
+          if (isSameContext(reqAccount, reqEpoch)) {
+            if (failedErrors.length > 0) {
+              notify(`已成功导入 ${okCount} 份，另有 ${failedErrors.length} 份失败：${failedErrors[0]}`)
+            } else {
+              notify(
+                mode === 'archive'
+                  ? `已导入 ${okCount} 份整车涂装包至本地备份库`
+                  : `已将 ${okCount} 份整车涂装包导入为 3D 涂装草稿`,
+              )
+            }
+            await loadLiveriesRef.current?.(true, { forceNew: true, expectedAccountEpoch: reqEpoch })
+          }
+        } else if (failedErrors.length > 0 && isSameContext(reqAccount, reqEpoch)) {
+          notify(failedErrors[0])
+        }
+      } finally {
+        endBusy()
+      }
     }
   }
 
@@ -1904,7 +2956,8 @@ export function LiveryLibrary() {
     const orderKey = customOrderKeyOf(item)
     const isSel = selectedKeys.includes(key)
     const posText = formatGameSlotPos(item.in_game_index)
-    const canReorder = sortBy === 'custom' && !dupMode && vaultHealth.vault_available
+    const canReorder = sortBy === 'custom' && !dupMode && !groupByCar && vaultHealth.vault_available
+    const ultra = isUltraLivery(item)
     return (
       <article
         key={key}
@@ -1991,6 +3044,11 @@ export function LiveryLibrary() {
                 已上传
               </span>
             )}
+            {ultra && (
+              <span className="fl-liv-badge is-ultra" data-tooltip="单面已突破原生层数上限（MAX 30K 规格）">
+                MAX
+              </span>
+            )}
             {item.is_auction && <span className="fl-liv-badge">拍卖</span>}
             {item.triage === 'trash_candidate' && <span className="fl-liv-badge is-trash">待清理</span>}
           </div>
@@ -2024,8 +3082,9 @@ export function LiveryLibrary() {
               <button
                 type="button"
                 className={`fl-liv-icon-btn${item.pinned ? ' is-pin' : ''}`}
+                disabled={!vaultHealth.vault_available}
                 aria-label={item.pinned ? '取消置顶' : '置顶'}
-                data-tooltip={item.pinned ? '取消置顶' : '置顶到最前'}
+                data-tooltip={!vaultHealth.vault_available ? '本地备份库暂不可用（只读浏览模式）' : item.pinned ? '取消置顶' : '置顶到最前'}
                 onClick={() => void handleToggleMeta(item, { pinned: !item.pinned })}
               >
                 <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -2041,7 +3100,8 @@ export function LiveryLibrary() {
               <button
                 type="button"
                 className={`fl-liv-icon-btn${item.favorite ? ' is-fav' : ''}`}
-                data-tooltip={item.favorite ? '取消收藏' : '收藏'}
+                disabled={!vaultHealth.vault_available}
+                data-tooltip={!vaultHealth.vault_available ? '本地备份库暂不可用（只读浏览模式）' : item.favorite ? '取消收藏' : '收藏'}
                 onClick={() => void handleToggleMeta(item, { favorite: !item.favorite })}
               >
                 {item.favorite ? '★' : '☆'}
@@ -2049,7 +3109,8 @@ export function LiveryLibrary() {
               <button
                 type="button"
                 className={`fl-liv-icon-btn${item.triage === 'trash_candidate' ? ' is-trash' : ''}`}
-                data-tooltip={item.triage === 'trash_candidate' ? '取消待清理标记' : '标为待清理'}
+                disabled={!vaultHealth.vault_available}
+                data-tooltip={!vaultHealth.vault_available ? '本地备份库暂不可用（只读浏览模式）' : item.triage === 'trash_candidate' ? '取消待清理标记' : '标为待清理'}
                 onClick={() =>
                   void handleToggleMeta(item, {
                     triage: item.triage === 'trash_candidate' ? 'none' : 'trash_candidate',
@@ -2093,11 +3154,23 @@ export function LiveryLibrary() {
     )
   }
 
+  useToolbarFlip(toolbarRef, [
+    pinnedControls.join(','),
+    editingPins,
+    draggingPinId,
+    groupByCar,
+    dupMode,
+    sortBy,
+    filterOnlyCount,
+    Boolean(udpCarOrdinal),
+  ])
+
   return (
     <div
       className={`fl-liv-shell${dropOver ? ' fl-file-over' : ''}`}
       data-drop-label="拖放整车涂装包（.zip / C_livery）导入涂装库"
       onDragOver={(e) => {
+        if (e.dataTransfer.types.includes(TOOLBAR_PIN_MIME) || draggingPinIdRef.current !== null) return
         if (e.dataTransfer.types.includes('Files')) {
           e.preventDefault()
           setDropOver(true)
@@ -2107,6 +3180,8 @@ export function LiveryLibrary() {
         if (!e.currentTarget.contains(e.relatedTarget as Node)) setDropOver(false)
       }}
       onDrop={(e) => {
+        if (e.dataTransfer.types.includes(TOOLBAR_PIN_MIME) || draggingPinIdRef.current !== null) return
+        if (!e.dataTransfer.types.includes('Files')) return
         e.preventDefault()
         setDropOver(false)
         void handleDropFiles(e.dataTransfer.files)
@@ -2235,9 +3310,9 @@ export function LiveryLibrary() {
                       style={{ flex: 1 }}
                       onClick={() => {
                         if (folderId === f.id) {
-                          setFolderId('')
-                          setScope(prevNonFolderScopeRef.current)
+                          exitFolder()
                         } else {
+                          if (scope !== 'all') prevNonFolderScopeRef.current = scope
                           setScope('all')
                           setFolderId(f.id)
                         }
@@ -2306,9 +3381,9 @@ export function LiveryLibrary() {
                           style={{ flex: 1 }}
                           onClick={() => {
                             if (folderId === ch.id) {
-                              setFolderId('')
-                              setScope(prevNonFolderScopeRef.current)
+                              exitFolder()
                             } else {
+                              if (scope !== 'all') prevNonFolderScopeRef.current = scope
                               setScope('all')
                               setFolderId(ch.id)
                             }
@@ -2398,135 +3473,363 @@ export function LiveryLibrary() {
 
       {/* Main Gallery Area */}
       <section className="fl-liv-main">
-        <div className="fl-liv-toolbar">
-          <input
-            type="search"
-            className="fl-liv-search"
-            placeholder="搜索涂装名、车型、品牌或作者…"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-          />
-          <SelectMenu
-            className="fl-select-compact"
-            aria-label="排序方式"
-            value={sortBy}
-            onValueChange={(v) => {
-              const next = v as LiverySort
-              setSortBy(next)
-              try {
-                localStorage.setItem('liveryLibrary.sortBy', next)
-              } catch {}
-            }}
-          >
-            <Choice value="updated">排序：更新时间</Choice>
-            <Choice value="in_game">排序：游戏内排位</Choice>
-            <Choice value="custom">排序：自定义</Choice>
-            <Choice value="layers">排序：层数</Choice>
-            <Choice value="car">排序：车型</Choice>
-            <Choice value="name">排序：名称</Choice>
-          </SelectMenu>
+        <div ref={toolbarRef} className="fl-liv-toolbar">
+          <div className="fl-liv-search-wrap" data-tb-flip="search">
+            <svg className="fl-liv-search-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <circle cx="7.2" cy="7.2" r="4.8" stroke="currentColor" strokeWidth="1.5" />
+              <path d="M10.9 10.9L14 14" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+            </svg>
+            <input
+              type="search"
+              className="fl-liv-search"
+              placeholder="搜索涂装名、车型、品牌或作者…"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+            {query && (
+              <button
+                type="button"
+                className="fl-liv-search-clear"
+                data-tb-search-clear="1"
+                aria-label="清空搜索"
+                onClick={() => setQuery('')}
+              >
+                ×
+              </button>
+            )}
+          </div>
 
           <button
+            ref={filterBtnRef}
             type="button"
-            className={`fl-liv-chip is-amber${onlyApplied ? ' active' : ''}`}
+            data-tb-flip="filter"
+            className={`fl-liv-filter-trigger${filterOnlyCount > 0 ? ' active' : ''}${filterOpen ? ' is-open' : ''}`}
+            aria-expanded={filterOpen}
+            aria-haspopup="dialog"
             onClick={() => {
-              const next = !onlyApplied
-              setOnlyApplied(next)
-              if (next) setOnlySafeArchive(false)
-            }}
-            data-tooltip="仅查看当前正喷在实车上的涂装"
-          >
-            已上车
-          </button>
-          <button
-            type="button"
-            className={`fl-liv-chip is-emerald${onlySafeArchive ? ' active' : ''}`}
-            onClick={() => {
-              const next = !onlySafeArchive
-              setOnlySafeArchive(next)
-              if (next) {
-                setOnlyApplied(false)
-                setOnlyFav(false)
-              }
-            }}
-            data-tooltip="一键筛出未上车、未上传社区且未收藏的闲置原创涂装，可放心批量备份并移出游戏腾出槽位"
-          >
-            可收纳
-          </button>
-          <button
-            type="button"
-            className={`fl-liv-chip${onlyFav ? ' active' : ''}`}
-            onClick={() => {
-              const next = !onlyFav
-              setOnlyFav(next)
-              if (next) setOnlySafeArchive(false)
+              setViewOpen(false)
+              setPinCtxMenu(null)
+              setFilterOpen((v) => !v)
+              clearFloatingTooltips()
             }}
           >
-            ★ 收藏
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M2.2 3.4h11.6L9.4 8.5v4.1l-2.8-1.4V8.5L2.2 3.4Z" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" />
+            </svg>
+            <span>{filterOnlyCount > 0 ? `筛选 · ${filterOnlyCount}` : '筛选'}</span>
+            <span className="fl-liv-caret" aria-hidden="true">▾</span>
           </button>
+
           <button
+            ref={viewBtnRef}
             type="button"
-            className={`fl-liv-chip is-warn${triageFilter === 'trash_candidate' ? ' active' : ''}`}
-            onClick={() => setTriageFilter((t) => (t === 'trash_candidate' ? 'none' : 'trash_candidate'))}
+            data-tb-flip="view"
+            className={`fl-liv-filter-trigger fl-liv-view-trigger${viewHasDisplayMode ? ' active' : ''}${viewOpen ? ' is-open' : ''}`}
+            aria-expanded={viewOpen}
+            aria-haspopup="dialog"
+            data-tooltip={`当前排序：${currentSortMeta.label} · 展示：${dupMode ? '按疑似重复聚组' : groupByCar ? '按车型分组折叠' : '平铺网格'}`}
+            onClick={() => {
+              setFilterOpen(false)
+              setPinCtxMenu(null)
+              setViewOpen((v) => !v)
+              clearFloatingTooltips()
+            }}
           >
-            待清理
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="2.2" y="2.4" width="4.8" height="4.8" rx="1.2" stroke="currentColor" strokeWidth="1.35" />
+              <rect x="9" y="2.4" width="4.8" height="4.8" rx="1.2" stroke="currentColor" strokeWidth="1.35" />
+              <rect x="2.2" y="9" width="4.8" height="4.8" rx="1.2" stroke="currentColor" strokeWidth="1.35" />
+              <rect x="9" y="9" width="4.8" height="4.8" rx="1.2" stroke="currentColor" strokeWidth="1.35" />
+            </svg>
+            <span>{viewButtonLabel}</span>
+            {viewHasDisplayMode && <i className="fl-liv-view-dot" aria-hidden="true" />}
+            <span className="fl-liv-caret" aria-hidden="true">▾</span>
           </button>
-          <button
-            type="button"
-            className={`fl-liv-chip${dupMode ? ' active' : ''}`}
-            onClick={() => setDupMode((v) => !v)}
-            data-tooltip="按同车型 + 封面感知哈希 / 同层数聚组疑似重复与多版本"
-          >
-            {dupMode ? `查重复 (${duplicateGroups.length})` : '查重复'}
-          </button>
+
+          {(pinnedControls.length > 0 || draggingPinId !== null || editingPins) && (() => {
+            const draggingNewItem = draggingPinId !== null && !pinnedControls.includes(draggingPinId)
+            const isPinZoneFull = draggingNewItem && pinnedControls.length >= MAX_PINNED
+            const isAtLimit = pinnedControls.length >= MAX_PINNED
+            const showDropSlot =
+              (editingPins && !isAtLimit) ||
+              (draggingPinId !== null && (draggingNewItem || pinnedControls.length === 0))
+            return (
+              <div
+                ref={pinZoneRef}
+                data-tb-flip="pins"
+                className={`fl-liv-pin-zone${editingPins ? ' is-editing' : ''}${draggingPinId ? ' is-drag-active' : ''}${pinDropOver ? ' is-drop-over' : ''}${isPinZoneFull ? ' is-drop-full' : ''}`}
+                role="group"
+                aria-label="顶栏自定义快捷固定区"
+                onDragOver={(e) => {
+                  if (!isDraggingToolbarPin(e)) return
+                  e.preventDefault()
+                  e.stopPropagation()
+                  e.dataTransfer.dropEffect = isPinZoneFull ? 'none' : draggingPinSourceRef.current === 'toolbar' ? 'move' : 'copy'
+                  if (!pinDropOver) setPinDropOver(true)
+                }}
+                onDragLeave={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    setPinDropOver(false)
+                    setPinReorderTarget(null)
+                  }
+                }}
+                onDrop={(e) => {
+                  if (!isDraggingToolbarPin(e)) return
+                  e.preventDefault()
+                  e.stopPropagation()
+                  const draggedId = resolveDraggedPinId(e)
+                  const dragSource = draggingPinSourceRef.current
+                  endPinDrag()
+                  if (!draggedId) return
+                  if (pinnedControls.includes(draggedId)) {
+                    if (dragSource === 'toolbar') {
+                      updatePinnedControls((prev) => [...prev.filter((x) => x !== draggedId), draggedId])
+                    }
+                    return
+                  }
+                  pinControl(draggedId)
+                }}
+              >
+                {pinnedControls.map((pinId) => {
+                  const activeState = isPinActive(pinId)
+                  const toneClass = getPinToneClass(pinId)
+                  const isDraggingThis = draggingPinId === pinId && draggingPinSource === 'toolbar'
+                  const isPressingThis = pressingPinId === pinId && !editingPins
+                  const reorderPos = pinReorderTarget?.id === pinId ? pinReorderTarget.pos : null
+                  return (
+                    <div
+                      key={pinId}
+                      draggable
+                      className={`fl-liv-pinned-chip${toneClass}${activeState ? ' active' : ''}${editingPins ? ' is-editing' : ''}${isPressingThis ? ' is-pressing' : ''}${isDraggingThis ? ' is-dragging' : ''}${reorderPos === 'before' ? ' is-insert-before' : ''}${reorderPos === 'after' ? ' is-insert-after' : ''}`}
+                      onPointerDown={(e) => handlePinnedChipPointerDown(e, pinId)}
+                      onPointerMove={handlePinnedChipPointerMove}
+                      onPointerUp={handlePinnedChipPointerUp}
+                      onPointerCancel={cancelPinLongPress}
+                      onPointerLeave={cancelPinLongPress}
+                      onDragStart={(e) => startPinDrag(e, pinId, 'toolbar')}
+                      onDragOver={(e) => {
+                        if (!isDraggingToolbarPin(e)) return
+                        const curDrag = draggingPinIdRef.current
+                        if (curDrag === pinId) return
+                        e.preventDefault()
+                        e.stopPropagation()
+                        const rect = e.currentTarget.getBoundingClientRect()
+                        const pos: 'before' | 'after' = e.clientX - rect.left < rect.width / 2 ? 'before' : 'after'
+                        e.dataTransfer.dropEffect = isPinZoneFull ? 'none' : draggingPinSourceRef.current === 'toolbar' ? 'move' : 'copy'
+                        if (!pinDropOver) setPinDropOver(true)
+                        if (!pinReorderTarget || pinReorderTarget.id !== pinId || pinReorderTarget.pos !== pos) {
+                          setPinReorderTarget({ id: pinId, pos })
+                        }
+                      }}
+                      onDragLeave={(e) => {
+                        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                          setPinReorderTarget((cur) => (cur?.id === pinId ? null : cur))
+                        }
+                      }}
+                      onDrop={(e) => {
+                        if (!isDraggingToolbarPin(e)) return
+                        e.preventDefault()
+                        e.stopPropagation()
+                        const draggedId = resolveDraggedPinId(e)
+                        const rect = e.currentTarget.getBoundingClientRect()
+                        const pos: 'before' | 'after' = e.clientX - rect.left < rect.width / 2 ? 'before' : 'after'
+                        endPinDrag()
+                        if (!draggedId || draggedId === pinId) return
+                        pinControl(draggedId, { targetId: pinId, pos })
+                      }}
+                      onDragEnd={endPinDrag}
+                      onContextMenu={(e) => {
+                        e.preventDefault()
+                        e.stopPropagation()
+                        cancelPinLongPress()
+                        clearFloatingTooltips()
+                        setFilterOpen(false)
+                        setViewOpen(false)
+                        setCardCtxMenu(null)
+                        setPinCtxMenu({ x: e.clientX, y: e.clientY, id: pinId })
+                      }}
+                    >
+                      <button
+                        type="button"
+                        className="fl-liv-pinned-main"
+                        aria-pressed={activeState}
+                        data-tooltip={
+                          editingPins
+                            ? '拖动可调整顺序 · 点右上角 × 移除固定'
+                            : '点击切换 · 长按进入编辑态 · 拖动可调整顺序'
+                        }
+                        onClick={() => {
+                          if (suppressNextPinClickRef.current === pinId) {
+                            clearPinSuppress()
+                            return
+                          }
+                          if (editingPins) return
+                          togglePinControl(pinId)
+                        }}
+                      >
+                        <span>{getPinLabel(pinId)}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`fl-liv-pinned-unpin${editingPins ? ' is-badge' : ''}`}
+                        draggable={false}
+                        aria-label={`从顶栏取消固定：${getPinLabel(pinId)}`}
+                        data-tooltip="从顶栏取消固定"
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          unpinControl(pinId)
+                        }}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  )
+                })}
+                {showDropSlot && (
+                  <button
+                    type="button"
+                    className={`fl-liv-pin-drop-slot${pinDropOver ? ' is-over' : ''}${isPinZoneFull || (editingPins && isAtLimit) ? ' is-full' : ''}${editingPins && !draggingPinId ? ' is-interactive' : ''}`}
+                    data-tooltip={
+                      isAtLimit
+                        ? `顶栏最多固定 ${MAX_PINNED} 项，请先移除一项`
+                        : '从「筛选」或「视图」弹层拖入或点选添加快捷项'
+                    }
+                    onClick={() => {
+                      if (!editingPins) return
+                      clearFloatingTooltips()
+                      if (isAtLimit) {
+                        notify('顶栏最多固定 3 个快捷项，请先移除一项再固定')
+                        return
+                      }
+                      if (!filterOpen && !viewOpen) {
+                        setFilterOpen(true)
+                      }
+                    }}
+                  >
+                    <span>
+                      {isPinZoneFull
+                        ? `已达 ${MAX_PINNED} 项上限`
+                        : draggingPinId !== null
+                          ? `拖到此处固定（${pinnedControls.length}/${MAX_PINNED}）`
+                          : isAtLimit
+                            ? `已满 (${pinnedControls.length}/${MAX_PINNED})`
+                            : `+ 拖入或点选 (${pinnedControls.length}/${MAX_PINNED})`}
+                    </span>
+                  </button>
+                )}
+                {editingPins && (
+                  <button
+                    type="button"
+                    className="fl-liv-pin-done-btn"
+                    onClick={() => {
+                      setEditingPins(false)
+                      clearFloatingTooltips()
+                    }}
+                  >
+                    完成
+                  </button>
+                )}
+              </div>
+            )
+          })()}
+
           {udpCarOrdinal && (
             <button
               type="button"
-              className={`fl-liv-chip${onlyCurrentCar ? ' active' : ''}`}
+              data-tb-flip="car"
+              className={`fl-liv-chip fl-liv-current-car-btn${onlyCurrentCar ? ' active' : ''}`}
+              aria-pressed={onlyCurrentCar}
+              data-tooltip="仅显示当前正在驾驶或选中座驾的涂装"
               onClick={() => setOnlyCurrentCar((v) => !v)}
-              data-tooltip="联动当前驾驶/工程车型"
             >
-              当前座驾
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M2.5 9.5 3.8 5.6A1.4 1.4 0 0 1 5.1 4.6h5.8a1.4 1.4 0 0 1 1.3 1l1.3 3.9v2.3a.8.8 0 0 1-.8.8h-.9a.8.8 0 0 1-.8-.8v-.6H5v.6a.8.8 0 0 1-.8.8h-.9a.8.8 0 0 1-.8-.8V9.5Z" stroke="currentColor" strokeWidth="1.25" strokeLinejoin="round" />
+                <circle cx="4.8" cy="9.2" r="0.85" fill="currentColor" />
+                <circle cx="11.2" cy="9.2" r="0.85" fill="currentColor" />
+              </svg>
+              <span>当前座驾</span>
             </button>
           )}
-          <button
-            type="button"
-            className={`fl-liv-chip${autoRefresh ? ' active' : ''}`}
-            onClick={() => setAutoRefresh((v) => !v)}
-            data-tooltip="后台 3.5 秒无感监听存档变动"
-          >
-            热刷新
-          </button>
-          <input
-            ref={importInputRef}
-            type="file"
-            multiple
-            style={{ display: 'none' }}
-            onChange={(e) => {
-              void handleDropFiles(e.target.files)
-              e.target.value = ''
-            }}
-          />
-          <button
-            type="button"
-            className="btn-secondary"
-            disabled={busy || !account || !backendReady}
-            data-tooltip="选择整车涂装包（.zip）或原件 C_livery + header（也可直接拖入窗口）"
-            onClick={() => importInputRef.current?.click()}
-          >
-            导入涂装
-          </button>
-          <button
-            type="button"
-            className="btn-secondary"
-            onClick={() => {
-              void refreshGameStatus()
-              void loadLiveries(items.length > 0, { forceNew: true })
-            }}
-          >
-            刷新
-          </button>
+
+          <div className="fl-liv-actions-right">
+            <span className="fl-liv-vsep" aria-hidden="true" />
+            <input
+              ref={importInputRef}
+              type="file"
+              multiple
+              style={{ display: 'none' }}
+              onChange={(e) => {
+                void handleDropFiles(e.target.files)
+                e.target.value = ''
+              }}
+            />
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={busy || !account || !backendReady}
+              data-tooltip="选择整车涂装包（.zip）或原件 C_livery + header（也可直接拖入窗口）"
+              onClick={() => importInputRef.current?.click()}
+            >
+              导入涂装
+            </button>
+
+            <button
+              type="button"
+              className={`fl-liv-refresh-btn${manualRefreshing || loading ? ' is-spinning' : ''}`}
+              disabled={!account || !backendReady}
+              aria-label="刷新涂装库与存档状态"
+              data-tooltip="刷新涂装库与存档状态"
+              onClick={() => void handleManualRefresh()}
+            >
+              <Icon name="refresh" size={14} />
+            </button>
+
+            <button
+              type="button"
+              className={`fl-liv-hot-toggle${autoRefresh ? ' active' : ''}`}
+              aria-pressed={autoRefresh}
+              data-tooltip="后台 3.5 秒无感监听存档变动"
+              onClick={() => setAutoRefresh((v) => !v)}
+            >
+              <i className={`fl-liv-hot-dot${autoRefresh ? ' is-on' : ''}`} aria-hidden="true" />
+              <span>热刷新</span>
+            </button>
+          </div>
         </div>
+
+        {/* Active Filters Strip (0px footprint when idle or all active filters are already visible on toolbar) */}
+        {visibleActiveChips.length > 0 && (
+          <div className="fl-liv-active-bar" role="region" aria-label="已启用的筛选条件">
+            <div className="fl-liv-active-chips">
+              {visibleActiveChips.map((chip) => (
+                <span
+                  key={chip.id}
+                  className={`fl-liv-active-pill${chip.tone ? ` is-${chip.tone}` : ''}`}
+                >
+                  <span>{chip.label}</span>
+                  <button
+                    type="button"
+                    aria-label={`移除筛选：${chip.label}`}
+                    onClick={() => {
+                      chip.onRemove()
+                      clearFloatingTooltips()
+                    }}
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+            </div>
+            <button
+              type="button"
+              className="fl-liv-active-clear"
+              onClick={resetAllFilters}
+            >
+              {activeFilterCount > visibleActiveChips.length ? `清除全部 (${activeFilterCount})` : '清除全部'}
+            </button>
+          </div>
+        )}
 
         {/* Vault Offline Degraded Banner (safe read-only browsing fallback) */}
         {!vaultHealth.vault_available && (
@@ -2562,10 +3865,7 @@ export function LiveryLibrary() {
                       <button
                         type="button"
                         className="fl-liv-crumb-btn"
-                        onClick={() => {
-                          setFolderId('')
-                          if (scope === 'all') setScope(prevNonFolderScopeRef.current)
-                        }}
+                        onClick={() => exitFolder()}
                       >
                         全部涂装
                       </button>
@@ -2719,7 +4019,79 @@ export function LiveryLibrary() {
           ) : filteredItems.length === 0 ? (
             <div className="fl-liv-empty">
               <strong>当前筛选下没有匹配的涂装</strong>
-              <span>试试清空关键字或切换左侧视图。</span>
+              <span>试试调整筛选条件、清空关键字或切换左侧视图。</span>
+              {(activeFilterCount > 0 || query.trim()) && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => {
+                    setQuery('')
+                    resetAllFilters()
+                  }}
+                >
+                  重置筛选与搜索
+                </button>
+              )}
+            </div>
+          ) : groupByCar ? (
+            <div className="fl-liv-car-groups">
+              <div className="fl-liv-group-toolbar">
+                <span>
+                  已按车型分组 · 共 <strong>{carGroups.length}</strong> 款车型，{filteredItems.length} 套涂装
+                </span>
+                <div className="fl-liv-group-toolbar-acts">
+                  <button
+                    type="button"
+                    className="fl-liv-icon-btn"
+                    onClick={() => setCollapsedCarGroups({})}
+                  >
+                    全部展开
+                  </button>
+                  <button
+                    type="button"
+                    className="fl-liv-icon-btn"
+                    onClick={() => {
+                      const next: Record<string, boolean> = {}
+                      for (const g of carGroups) next[g.key] = true
+                      setCollapsedCarGroups(next)
+                    }}
+                  >
+                    全部折叠
+                  </button>
+                </div>
+              </div>
+              {carGroups.map((group) => {
+                const isCollapsed = Boolean(collapsedCarGroups[group.key])
+                return (
+                  <section key={group.key} className={`fl-liv-car-group${isCollapsed ? ' is-collapsed' : ''}`}>
+                    <button
+                      type="button"
+                      className="fl-liv-car-group-head"
+                      aria-expanded={!isCollapsed}
+                      onClick={() =>
+                        setCollapsedCarGroups((prev) => ({ ...prev, [group.key]: !prev[group.key] }))
+                      }
+                    >
+                      <span className="fl-liv-car-group-title">
+                        <span className="fl-liv-car-group-arrow" aria-hidden="true">▾</span>
+                        <strong>{group.carName}</strong>
+                        {group.make && <span className="fl-liv-car-group-make">{group.make}</span>}
+                      </span>
+                      <span className="fl-liv-car-group-count">{group.items.length} 套</span>
+                    </button>
+                    {!isCollapsed && (
+                      <div
+                        className="fl-liv-grid"
+                        onClick={(e) => {
+                          if (e.target === e.currentTarget && selectedKeys.length > 0) setSelectedKeys([])
+                        }}
+                      >
+                        {group.items.map(renderCard)}
+                      </div>
+                    )}
+                  </section>
+                )
+              })}
             </div>
           ) : (
             <>
@@ -2766,6 +4138,15 @@ export function LiveryLibrary() {
                   onClick={() => void handleOpenIn3D(selectedItems[0])}
                 >
                   在涂装编辑器中打开
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={busy}
+                  data-tooltip="将拉花或整车涂装移植到其他车型并生成新草稿"
+                  onClick={() => openTransplantFromItem(selectedItems[0])}
+                >
+                  移植到其他车
                 </button>
                 {selectedItems[0].in_game && !selectedItems[0].archived && (
                   <button
@@ -2892,6 +4273,569 @@ export function LiveryLibrary() {
         )}
       </section>
 
+      {/* Advanced Filter Popover (Pure Filter Conditions Only) */}
+      {active && filterOpen &&
+        createPortal(
+          <div
+            ref={filterPopoverRef}
+            className={`fl-liv-popover${editingPins ? ' is-edit-pins' : ''}${draggingPinId !== null && draggingPinSource === 'popover' ? ' is-pin-dragging' : ''}`}
+            role="dialog"
+            aria-label="条件筛选"
+            style={{ top: filterPos.top, left: filterPos.left, width: filterPos.width }}
+          >
+            <div className="fl-liv-pop-section">
+              <div className="fl-liv-pop-label">
+                <span>状态筛选</span>
+                {editingPins && <span className="fl-liv-pop-edit-tag">点选固定</span>}
+              </div>
+              <div className="fl-liv-pop-pills">
+                {(
+                  [
+                    { id: 'applied', label: '已上车', tone: ' is-amber' },
+                    { id: 'favorite', label: '★ 收藏', tone: ' is-amber' },
+                    { id: 'safe_archive', label: '可收纳', tone: ' is-emerald' },
+                    { id: 'trash', label: '待清理', tone: ' is-warn' },
+                  ] as Array<{ id: LiveryPinId; label: string; tone: string }>
+                ).map((entry) => {
+                  const activeItem = isPinActive(entry.id)
+                  const isPinned = pinnedSet.has(entry.id)
+                  const maxDimmed = editingPins && !isPinned && pinnedControls.length >= MAX_PINNED
+                  return (
+                    <div
+                      key={entry.id}
+                      draggable
+                      className={`fl-liv-pinnable-chip${entry.tone}${activeItem && !editingPins ? ' active' : ''}${isPinned ? ' is-pinned' : ''}${editingPins ? ' is-edit-mode' : ''}${maxDimmed ? ' is-max-dimmed' : ''}${draggingPinId === entry.id ? ' is-dragging' : ''}`}
+                      onDragStart={(e) => startPinDrag(e, entry.id, 'popover')}
+                      onDragEnd={endPinDrag}
+                    >
+                      <button
+                        type="button"
+                        className="fl-liv-pinnable-main"
+                        aria-pressed={editingPins ? isPinned : activeItem}
+                        onClick={() => {
+                          if (editingPins) {
+                            togglePinAssignment(entry.id)
+                          } else {
+                            togglePinControl(entry.id)
+                          }
+                        }}
+                      >
+                        {entry.label}
+                      </button>
+                      <button
+                        type="button"
+                        className={`fl-liv-pin-btn${isPinned ? ' is-pinned' : ''}${editingPins ? ' is-edit-badge' : ''}${maxDimmed ? ' is-max-dimmed' : ''}`}
+                        draggable={false}
+                        aria-label={isPinned ? `取消固定「${entry.label}」` : `固定「${entry.label}」到顶栏`}
+                        data-tooltip={
+                          isPinned
+                            ? '已固定到顶栏（点击取消）'
+                            : maxDimmed
+                              ? '已达 3 项上限，请先移除一项'
+                              : '固定到顶栏（或直接拖到顶栏）'
+                        }
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          togglePinAssignment(entry.id)
+                        }}
+                      >
+                        {editingPins ? (
+                          <span className="fl-liv-pin-glyph" aria-hidden="true">{isPinned ? '✓' : '+'}</span>
+                        ) : (
+                          <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                            <path
+                              d="M5.5 2.5h5l-.6 3.6 2.1 2.2v1.2H8.7V14l-.7.8-.7-.8V9.5H4V8.3l2.1-2.2-.6-3.6Z"
+                              fill={isPinned ? 'currentColor' : 'none'}
+                              stroke="currentColor"
+                              strokeWidth="1.4"
+                              strokeLinejoin="round"
+                            />
+                          </svg>
+                        )}
+                      </button>
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+
+            <div className="fl-liv-pop-section">
+              <div className="fl-liv-pop-label">分享与规格</div>
+              <div className="fl-liv-pop-row">
+                <div className="fl-liv-seg-mini" role="radiogroup" aria-label="分享状态筛选">
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={shareFilter === 'all'}
+                    disabled={editingPins}
+                    className={`fl-liv-seg-opt${shareFilter === 'all' && !editingPins ? ' active' : ''}`}
+                    onClick={() => {
+                      if (!editingPins) setShareFilter('all')
+                    }}
+                  >
+                    全部
+                  </button>
+                  {(
+                    [
+                      ['shared', `已分享 (${filterStats.shared})`],
+                      ['unshared', `未分享 (${filterStats.unshared})`],
+                    ] as Array<['shared' | 'unshared', string]>
+                  ).map(([val, lbl]) => {
+                    const isPinned = pinnedSet.has(val)
+                    const activeOpt = shareFilter === val
+                    const maxDimmed = editingPins && !isPinned && pinnedControls.length >= MAX_PINNED
+                    return (
+                      <div
+                        key={val}
+                        draggable
+                        className={`fl-liv-seg-cell${activeOpt && !editingPins ? ' active' : ''}${isPinned ? ' is-pinned' : ''}${editingPins ? ' is-edit-mode' : ''}${maxDimmed ? ' is-max-dimmed' : ''}${draggingPinId === val ? ' is-dragging' : ''}`}
+                        onDragStart={(e) => startPinDrag(e, val, 'popover')}
+                        onDragEnd={endPinDrag}
+                      >
+                        <button
+                          type="button"
+                          role={editingPins ? undefined : 'radio'}
+                          aria-checked={editingPins ? undefined : activeOpt}
+                          aria-pressed={editingPins ? isPinned : undefined}
+                          className={`fl-liv-seg-opt${(editingPins ? isPinned : activeOpt) ? ' active' : ''}`}
+                          onClick={() => {
+                            if (editingPins) {
+                              togglePinAssignment(val)
+                            } else {
+                              setShareFilter(val)
+                            }
+                          }}
+                        >
+                          {lbl}
+                        </button>
+                        <button
+                          type="button"
+                          className={`fl-liv-pin-btn is-seg${isPinned ? ' is-pinned' : ''}${editingPins ? ' is-edit-badge' : ''}${maxDimmed ? ' is-max-dimmed' : ''}`}
+                          draggable={false}
+                          aria-label={isPinned ? `取消固定「${val === 'shared' ? '已分享' : '未分享'}」` : `固定「${val === 'shared' ? '已分享' : '未分享'}」到顶栏`}
+                          data-tooltip={
+                            isPinned
+                              ? '已固定到顶栏（点击取消）'
+                              : maxDimmed
+                                ? '已达 3 项上限，请先移除一项'
+                                : '固定到顶栏（或直接拖到顶栏）'
+                          }
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            togglePinAssignment(val)
+                          }}
+                        >
+                          {editingPins ? (
+                            <span className="fl-liv-pin-glyph" aria-hidden="true">{isPinned ? '✓' : '+'}</span>
+                          ) : (
+                            <svg width="10" height="10" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                              <path
+                                d="M5.5 2.5h5l-.6 3.6 2.1 2.2v1.2H8.7V14l-.7.8-.7-.8V9.5H4V8.3l2.1-2.2-.6-3.6Z"
+                                fill={isPinned ? 'currentColor' : 'none'}
+                                stroke="currentColor"
+                                strokeWidth="1.45"
+                                strokeLinejoin="round"
+                              />
+                            </svg>
+                          )}
+                        </button>
+                      </div>
+                    )
+                  })}
+                </div>
+
+                {(() => {
+                  const isPinned = pinnedSet.has('ultra')
+                  const maxDimmed = editingPins && !isPinned && pinnedControls.length >= MAX_PINNED
+                  return (
+                    <div
+                      draggable
+                      className={`fl-liv-pinnable-chip is-ultra${onlyUltra && !editingPins ? ' active' : ''}${isPinned ? ' is-pinned' : ''}${editingPins ? ' is-edit-mode' : ''}${maxDimmed ? ' is-max-dimmed' : ''}${draggingPinId === 'ultra' ? ' is-dragging' : ''}`}
+                      onDragStart={(e) => startPinDrag(e, 'ultra', 'popover')}
+                      onDragEnd={endPinDrag}
+                    >
+                      <button
+                        type="button"
+                        className="fl-liv-pinnable-main"
+                        aria-pressed={editingPins ? isPinned : onlyUltra}
+                        data-tooltip={editingPins ? undefined : '筛选任意车面突破原生层数上限的涂装'}
+                        onClick={() => {
+                          if (editingPins) {
+                            togglePinAssignment('ultra')
+                          } else {
+                            togglePinControl('ultra')
+                          }
+                        }}
+                      >
+                        超限 30K (MAX){filterStats.ultra > 0 ? ` · ${filterStats.ultra}` : ''}
+                      </button>
+                      <button
+                        type="button"
+                        className={`fl-liv-pin-btn${isPinned ? ' is-pinned' : ''}${editingPins ? ' is-edit-badge' : ''}${maxDimmed ? ' is-max-dimmed' : ''}`}
+                        draggable={false}
+                        aria-label={isPinned ? '取消固定「MAX 30K」' : '固定「MAX 30K」到顶栏'}
+                        data-tooltip={
+                          isPinned
+                            ? '已固定到顶栏（点击取消）'
+                            : maxDimmed
+                              ? '已达 3 项上限，请先移除一项'
+                              : '固定到顶栏（或直接拖到顶栏）'
+                        }
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          togglePinAssignment('ultra')
+                        }}
+                      >
+                        {editingPins ? (
+                          <span className="fl-liv-pin-glyph" aria-hidden="true">{isPinned ? '✓' : '+'}</span>
+                        ) : (
+                          <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                            <path
+                              d="M5.5 2.5h5l-.6 3.6 2.1 2.2v1.2H8.7V14l-.7.8-.7-.8V9.5H4V8.3l2.1-2.2-.6-3.6Z"
+                              fill={isPinned ? 'currentColor' : 'none'}
+                              stroke="currentColor"
+                              strokeWidth="1.4"
+                              strokeLinejoin="round"
+                            />
+                          </svg>
+                        )}
+                      </button>
+                    </div>
+                  )
+                })()}
+              </div>
+            </div>
+
+            {filterStats.makes.length > 0 && (
+              <div className={`fl-liv-pop-section${editingPins ? ' is-edit-muted' : ''}`}>
+                <div className="fl-liv-pop-label">
+                  <span>按品牌筛选</span>
+                  <span className="fl-liv-pop-hint">{filterStats.makes.length} 个品牌</span>
+                </div>
+                <div className="fl-liv-make-scroll">
+                  <button
+                    type="button"
+                    className={`fl-liv-chip is-sm${!makeFilter ? ' active' : ''}`}
+                    disabled={editingPins}
+                    onClick={() => setMakeFilter('')}
+                  >
+                    全部品牌
+                  </button>
+                  {filterStats.makes.map(({ make, count }) => (
+                    <button
+                      key={make}
+                      type="button"
+                      className={`fl-liv-chip is-sm${makeFilter === make ? ' active' : ''}`}
+                      disabled={editingPins}
+                      onClick={() => setMakeFilter((cur) => (cur === make ? '' : make))}
+                    >
+                      <span>{make}</span>
+                      <span className="fl-liv-chip-cnt">{count}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="fl-liv-pop-foot">
+              <span className="fl-liv-pop-summary">
+                {editingPins
+                  ? <>点选或拖至顶栏固定 <strong>{pinnedControls.length}</strong> / {MAX_PINNED}</>
+                  : <>命中 <strong>{filteredItems.length}</strong> / {scopeOrderedItems.length} 套</>}
+              </span>
+              <div className="fl-liv-pop-foot-acts">
+                <button
+                  type="button"
+                  className={`fl-liv-pop-custom-btn${editingPins ? ' active' : ''}`}
+                  onClick={() => {
+                    setEditingPins((v) => !v)
+                    clearFloatingTooltips()
+                  }}
+                >
+                  {editingPins ? '完成自定义' : '自定义顶栏'}
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary btn-compact"
+                  disabled={filterOnlyCount === 0}
+                  onClick={resetFilterConditions}
+                >
+                  重置筛选
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
+
+      {/* View Popover (Sort + Mutually Exclusive Display Mode) */}
+      {active && viewOpen &&
+        createPortal(
+          <div
+            ref={viewPopoverRef}
+            className={`fl-liv-popover fl-liv-view-popover${editingPins ? ' is-edit-pins' : ''}${draggingPinId !== null && draggingPinSource === 'popover' ? ' is-pin-dragging' : ''}`}
+            role="dialog"
+            aria-label="排序与展示视图"
+            style={{ top: viewPos.top, left: viewPos.left, width: viewPos.width }}
+          >
+            <div className={`fl-liv-pop-section${editingPins ? ' is-edit-muted' : ''}`}>
+              <div className="fl-liv-pop-label">
+                <span>排序方式</span>
+                <span className="fl-liv-pop-hint">{currentSortMeta.label}</span>
+              </div>
+              <div className="fl-liv-sort-grid" role="radiogroup" aria-label="排序方式">
+                {LIVERY_SORT_OPTIONS.map((opt) => {
+                  const selected = sortBy === opt.value
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      disabled={editingPins}
+                      className={`fl-liv-sort-opt${selected ? ' active' : ''}`}
+                      onClick={() => handleSortChange(opt.value)}
+                    >
+                      <span>{opt.label}</span>
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+
+            <div className="fl-liv-pop-section">
+              <div className="fl-liv-pop-label">
+                <span>展示模式</span>
+                {editingPins && <span className="fl-liv-pop-edit-tag">点选固定</span>}
+              </div>
+              <div className="fl-liv-mode-list" role="radiogroup" aria-label="展示模式">
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={!groupByCar && !dupMode}
+                  disabled={editingPins}
+                  className={`fl-liv-mode-row${!groupByCar && !dupMode && !editingPins ? ' active' : ''}`}
+                  onClick={() => {
+                    setGroupByCar(false)
+                    setDupMode(false)
+                  }}
+                >
+                  <span className="fl-liv-mode-row-lead">
+                    <i className={`fl-liv-radio-dot${!groupByCar && !dupMode ? ' is-on' : ''}`} aria-hidden="true" />
+                    <span>平铺网格</span>
+                  </span>
+                  <span className="fl-liv-mode-row-meta">默认</span>
+                </button>
+
+                {(() => {
+                  const isPinned = pinnedSet.has('group_car')
+                  const maxDimmed = editingPins && !isPinned && pinnedControls.length >= MAX_PINNED
+                  return (
+                    <div
+                      draggable
+                      className={`fl-liv-mode-row-wrap${(editingPins ? isPinned : groupByCar) ? ' active' : ''}${isPinned ? ' is-pinned' : ''}${editingPins ? ' is-edit-mode' : ''}${maxDimmed ? ' is-max-dimmed' : ''}${draggingPinId === 'group_car' ? ' is-dragging' : ''}`}
+                      onDragStart={(e) => startPinDrag(e, 'group_car', 'popover')}
+                      onDragEnd={endPinDrag}
+                    >
+                      <button
+                        type="button"
+                        role={editingPins ? undefined : 'radio'}
+                        aria-checked={editingPins ? undefined : groupByCar}
+                        aria-pressed={editingPins ? isPinned : undefined}
+                        className="fl-liv-mode-row-main"
+                        onClick={() => {
+                          if (editingPins) {
+                            togglePinAssignment('group_car')
+                          } else {
+                            setGroupByCar(true)
+                            setDupMode(false)
+                          }
+                        }}
+                      >
+                        <span className="fl-liv-mode-row-lead">
+                          <i className={`fl-liv-radio-dot${groupByCar ? ' is-on' : ''}`} aria-hidden="true" />
+                          <span>按车型分组折叠</span>
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`fl-liv-pin-btn${isPinned ? ' is-pinned' : ''}${editingPins ? ' is-edit-badge' : ''}${maxDimmed ? ' is-max-dimmed' : ''}`}
+                        draggable={false}
+                        aria-label={isPinned ? '取消固定「按车型分组」' : '固定「按车型分组」到顶栏'}
+                        data-tooltip={
+                          isPinned
+                            ? '已固定到顶栏（点击取消）'
+                            : maxDimmed
+                              ? '已达 3 项上限，请先移除一项'
+                              : '固定到顶栏（或直接拖到顶栏）'
+                        }
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          togglePinAssignment('group_car')
+                        }}
+                      >
+                        {editingPins ? (
+                          <span className="fl-liv-pin-glyph" aria-hidden="true">{isPinned ? '✓' : '+'}</span>
+                        ) : (
+                          <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                            <path
+                              d="M5.5 2.5h5l-.6 3.6 2.1 2.2v1.2H8.7V14l-.7.8-.7-.8V9.5H4V8.3l2.1-2.2-.6-3.6Z"
+                              fill={isPinned ? 'currentColor' : 'none'}
+                              stroke="currentColor"
+                              strokeWidth="1.4"
+                              strokeLinejoin="round"
+                            />
+                          </svg>
+                        )}
+                      </button>
+                    </div>
+                  )
+                })()}
+
+                {(() => {
+                  const isPinned = pinnedSet.has('dup')
+                  const maxDimmed = editingPins && !isPinned && pinnedControls.length >= MAX_PINNED
+                  return (
+                    <div
+                      draggable
+                      className={`fl-liv-mode-row-wrap${(editingPins ? isPinned : dupMode) ? ' active' : ''}${isPinned ? ' is-pinned' : ''}${editingPins ? ' is-edit-mode' : ''}${maxDimmed ? ' is-max-dimmed' : ''}${draggingPinId === 'dup' ? ' is-dragging' : ''}`}
+                      onDragStart={(e) => startPinDrag(e, 'dup', 'popover')}
+                      onDragEnd={endPinDrag}
+                    >
+                      <button
+                        type="button"
+                        role={editingPins ? undefined : 'radio'}
+                        aria-checked={editingPins ? undefined : dupMode}
+                        aria-pressed={editingPins ? isPinned : undefined}
+                        className="fl-liv-mode-row-main"
+                        onClick={() => {
+                          if (editingPins) {
+                            togglePinAssignment('dup')
+                          } else {
+                            setDupMode(true)
+                            setGroupByCar(false)
+                          }
+                        }}
+                      >
+                        <span className="fl-liv-mode-row-lead">
+                          <i className={`fl-liv-radio-dot${dupMode ? ' is-on' : ''}`} aria-hidden="true" />
+                          <span>按疑似重复聚组</span>
+                        </span>
+                        <span className="fl-liv-mode-row-meta">{duplicateGroups.length} 组</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`fl-liv-pin-btn${isPinned ? ' is-pinned' : ''}${editingPins ? ' is-edit-badge' : ''}${maxDimmed ? ' is-max-dimmed' : ''}`}
+                        draggable={false}
+                        aria-label={isPinned ? '取消固定「查重复」' : '固定「查重复」到顶栏'}
+                        data-tooltip={
+                          isPinned
+                            ? '已固定到顶栏（点击取消）'
+                            : maxDimmed
+                              ? '已达 3 项上限，请先移除一项'
+                              : '固定到顶栏（或直接拖到顶栏）'
+                        }
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          togglePinAssignment('dup')
+                        }}
+                      >
+                        {editingPins ? (
+                          <span className="fl-liv-pin-glyph" aria-hidden="true">{isPinned ? '✓' : '+'}</span>
+                        ) : (
+                          <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                            <path
+                              d="M5.5 2.5h5l-.6 3.6 2.1 2.2v1.2H8.7V14l-.7.8-.7-.8V9.5H4V8.3l2.1-2.2-.6-3.6Z"
+                              fill={isPinned ? 'currentColor' : 'none'}
+                              stroke="currentColor"
+                              strokeWidth="1.4"
+                              strokeLinejoin="round"
+                            />
+                          </svg>
+                        )}
+                      </button>
+                    </div>
+                  )
+                })()}
+              </div>
+            </div>
+
+            <div className="fl-liv-pop-foot">
+              <span className="fl-liv-pop-summary">
+                {editingPins
+                  ? <>点选或拖至顶栏固定 <strong>{pinnedControls.length}</strong> / {MAX_PINNED}</>
+                  : <>可拖至顶栏固定 · <strong>{pinnedControls.length}</strong> / {MAX_PINNED}</>}
+              </span>
+              <button
+                type="button"
+                className={`fl-liv-pop-custom-btn${editingPins ? ' active' : ''}`}
+                onClick={() => {
+                  setEditingPins((v) => !v)
+                  clearFloatingTooltips()
+                }}
+              >
+                {editingPins ? '完成自定义' : '自定义顶栏'}
+              </button>
+            </div>
+          </div>,
+          document.body,
+        )}
+
+      {/* Pinned Toolbar Chip Context Menu */}
+      {active && pinCtxMenu &&
+        createPortal(
+          (() => {
+            const left = Math.max(8, Math.min(pinCtxMenu.x, window.innerWidth - 184))
+            const top = Math.max(8, Math.min(pinCtxMenu.y, window.innerHeight - 104))
+            const close = () => setPinCtxMenu(null)
+            return (
+              <>
+                <div
+                  className="fl-liv-pin-ctx-scrim"
+                  onClick={close}
+                  onContextMenu={(e) => {
+                    e.preventDefault()
+                    close()
+                  }}
+                />
+                <div
+                  className="fl-liv-pin-ctx-menu"
+                  role="menu"
+                  aria-label="固定项快捷菜单"
+                  style={{ left, top }}
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="fl-liv-pin-ctx-item"
+                    onClick={() => {
+                      unpinControl(pinCtxMenu.id)
+                      close()
+                    }}
+                  >
+                    从顶栏取消固定
+                  </button>
+                  {pinnedControls.length > 1 && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="fl-liv-pin-ctx-item is-muted"
+                      onClick={() => {
+                        clearFloatingTooltips()
+                        updatePinnedControls(() => [])
+                        close()
+                      }}
+                    >
+                      清空全部固定项
+                    </button>
+                  )}
+                </div>
+              </>
+            )
+          })(),
+          document.body,
+        )}
+
       {/* Zoomable Detail & 11-Section Preview Modal */}
       {active && previewItem &&
         createPortal(
@@ -2977,10 +4921,19 @@ export function LiveryLibrary() {
                     y: panDragRef.current.py + (e.clientY - panDragRef.current.y),
                   })
                 }}
-                onPointerUp={() => {
+                onPointerUp={(e) => {
                   panDragRef.current = null
+                  if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                    e.currentTarget.releasePointerCapture(e.pointerId)
+                  }
                 }}
-                onPointerCancel={() => {
+                onPointerCancel={(e) => {
+                  panDragRef.current = null
+                  if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                    e.currentTarget.releasePointerCapture(e.pointerId)
+                  }
+                }}
+                onLostPointerCapture={() => {
                   panDragRef.current = null
                 }}
               >
@@ -3030,6 +4983,19 @@ export function LiveryLibrary() {
                       onClick={() => void handleExportZip(previewItem)}
                     >
                       导出分享包
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      disabled={busy}
+                      data-tooltip="将拉花或整车涂装移植到其他车型并生成新草稿"
+                      onClick={() => {
+                        const target = previewItem
+                        setPreviewItem(null)
+                        openTransplantFromItem(target)
+                      }}
+                    >
+                      移植到其他车
                     </button>
                     <button
                       type="button"
@@ -3254,16 +5220,32 @@ export function LiveryLibrary() {
                   style={{ left, top, maxHeight: 'calc(100vh - 24px)', overflowY: 'auto' }}
                 >
                   {it.own_original && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        close()
-                        void handleOpenIn3D(it)
-                      }}
-                    >
-                      <span>在涂装编辑器中打开</span>
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={busy}
+                        onClick={() => {
+                          if (busy) return
+                          close()
+                          void handleOpenIn3D(it)
+                        }}
+                      >
+                        <span>在涂装编辑器中打开</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={busy}
+                        onClick={() => {
+                          if (busy) return
+                          close()
+                          openTransplantFromItem(it)
+                        }}
+                      >
+                        <span>移植到其他车</span>
+                      </button>
+                    </>
                   )}
                   <button
                     type="button"
@@ -3282,7 +5264,10 @@ export function LiveryLibrary() {
                   <button
                     type="button"
                     role="menuitem"
+                    disabled={!vaultHealth.vault_available}
+                    data-tooltip={!vaultHealth.vault_available ? '本地备份库暂不可用（只读浏览模式）' : undefined}
                     onClick={() => {
+                      if (!vaultHealth.vault_available) return
                       close()
                       void handleToggleMeta(it, { pinned: !it.pinned })
                     }}
@@ -3292,7 +5277,10 @@ export function LiveryLibrary() {
                   <button
                     type="button"
                     role="menuitem"
+                    disabled={!vaultHealth.vault_available}
+                    data-tooltip={!vaultHealth.vault_available ? '本地备份库暂不可用（只读浏览模式）' : undefined}
                     onClick={() => {
+                      if (!vaultHealth.vault_available) return
                       close()
                       void handleToggleMeta(it, { favorite: !it.favorite })
                     }}
@@ -3302,7 +5290,10 @@ export function LiveryLibrary() {
                   <button
                     type="button"
                     role="menuitem"
+                    disabled={!vaultHealth.vault_available}
+                    data-tooltip={!vaultHealth.vault_available ? '本地备份库暂不可用（只读浏览模式）' : undefined}
                     onClick={() => {
+                      if (!vaultHealth.vault_available) return
                       close()
                       void handleToggleMeta(it, {
                         triage: it.triage === 'trash_candidate' ? 'none' : 'trash_candidate',
@@ -3315,7 +5306,9 @@ export function LiveryLibrary() {
                     <button
                       type="button"
                       role="menuitem"
+                      disabled={busy}
                       onClick={() => {
+                        if (busy) return
                         close()
                         void handleBatchFolders([it], activeFolder.id, 'remove')
                       }}
@@ -3352,7 +5345,9 @@ export function LiveryLibrary() {
                             key={f.id}
                             type="button"
                             role="menuitem"
+                            disabled={busy}
                             onClick={() => {
+                              if (busy) return
                               close()
                               void handleBatchFolders([it], f.id, 'add')
                             }}
@@ -3392,7 +5387,9 @@ export function LiveryLibrary() {
                       <button
                         type="button"
                         role="menuitem"
+                        disabled={busy}
                         onClick={() => {
+                          if (busy) return
                           close()
                           void handleExportZip(it)
                         }}
@@ -3406,7 +5403,9 @@ export function LiveryLibrary() {
                       <button
                         type="button"
                         role="menuitem"
+                        disabled={busy}
                         onClick={() => {
+                          if (busy) return
                           close()
                           void handleArchive([it], false)
                         }}
@@ -3638,6 +5637,25 @@ export function LiveryLibrary() {
           </div>,
           document.body,
         )}
+
+      <TransplantLiveryModal
+        open={active && Boolean(transplantSource)}
+        source={transplantSource}
+        onClose={() => setTransplantSource(null)}
+        onSuccess={(res) => {
+          setTransplantSource(null)
+          dispatchLiveryLibraryRefresh()
+          void loadDrafts()
+          if (pageAvailable('livery3d', settings)) {
+            dispatchLivery3DTransfer({ kind: 'open_document', documentId: res.document_id })
+            go('livery3d')
+          } else {
+            notify(
+              `已为「${res.target_car_name}」生成移植草稿（迁入 ${res.copied_layers.toLocaleString()} 层），请先在「设置」中开启涂装编辑器或前往「工程与草稿」查看`,
+            )
+          }
+        }}
+      />
     </div>
   )
 }

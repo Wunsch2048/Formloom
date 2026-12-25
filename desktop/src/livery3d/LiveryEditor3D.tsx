@@ -18,6 +18,7 @@ import { Check, Choice, Range, SelectMenu, SliderReset } from '../controls'
 import { ScrubField } from '../motion/MicroPrimitives'
 import { countLayers, localMatrix, lockedPath, lookup, parentMatrix, setLocalMatrix, type Layer, type Path } from '../editorModel'
 import { HsvControls, ToolGlyph, relocateLayers, type DropMode } from '../editorTools'
+import type { FavoriteStickerItem } from '../favoriteAssets'
 import { ResourceImage } from '../sceneAssets'
 import { ShapeBank, ShapePreview } from '../ShapeBank'
 import { getShapeZhName, useShapeCatalogVersion } from '../shapeNamesZh'
@@ -39,6 +40,28 @@ import {
   updateLayerAtPath,
 } from './BranchedLayerTree'
 import { NATIVE_FONTS } from './nativeFontsData'
+import {
+  analyzeNativeTextStyle,
+  buildStyledNativeTextGroup,
+  DEFAULT_NATIVE_TEXT_STYLE_OPTIONS,
+  NATIVE_TEXT_LIMITS,
+  type NativeTextStyleOptions,
+} from './nativeTextEffects'
+import {
+  analyzeLiveryPreflight,
+  cleanPreflightWasteLayers,
+  fixMirroredTextLayers,
+  type PreflightReport,
+  type UnloadedSectionInfo,
+} from './liveryPreflight'
+import { PaintExtrasBar } from './PaintExtrasBar'
+import { paintStatesEqual, usePaintHistory } from './paintHistory'
+import {
+  favoriteStickerToImportSource,
+  QuickAssetTray,
+  type QuickProjectAsset,
+} from './QuickAssetTray'
+import { TransplantLiveryModal } from './TransplantLiveryModal'
 import {
   applyAdvancedGroupsQuickStyle,
   applySmartPaintRecipe,
@@ -62,6 +85,7 @@ import {
   exportLiverySection,
   fetchLiveryAccounts,
   fetchLiveryGameStatus,
+  fetchPaintCatalog,
   fetchThumbBlobUrl,
   fetchUsedNativeDecals,
   fetchVehicleLiveryLayout,
@@ -85,6 +109,7 @@ import {
   type LiveryDocument,
   type LiveryGameWriteStatus,
   type LiveryLibraryItem,
+  type LiveryTransplantResult,
   type Pending3DTransfer,
   type UsedNativeDecalItem,
   type UsedNativeDecalsResponse,
@@ -100,16 +125,18 @@ import {
   type SectionId,
 } from './liveryAtlasBaker'
 import {
-  BUILTIN_FINISH_PRESETS,
   type CorePaintZone,
   defaultPaintState,
   describePaintHash,
+  getAllFinishPresets,
   hexToHsb,
   hsbToHex,
   type LiveryPaintState,
   normalizePaintState,
   PAINT_CATEGORY_LABELS,
   type PaintCategory,
+  type PaintFinishDictionaryMeta,
+  type PaintFinishPreset,
   type PaintSlot,
   type QualityTier,
   resolveFinishPreset,
@@ -631,34 +658,196 @@ function inLocalShapeBounds(shapeId: unknown, lx: number, ly: number, nativeWord
   return true
 }
 
-/** Hit-test top-most visible unlocked layer/group at editor coords (edX, edY). deepLeafOnly penetrates groups. */
-function findLayerAtPoint(layers: Layer[], edX: number, edY: number, deepLeafOnly: boolean): Path | null {
-  let budget = 32000
-  const walk = (nodes: Layer[], parentMat: DOMMatrix, prefix: Path): Path | null => {
-    for (let i = nodes.length - 1; i >= 0; i -= 1) {
-      if (budget <= 0) return null
-      budget -= 1
-      const node = nodes[i]
-      if (!node || node.hidden || node.locked) continue
-      const path = [...prefix, i]
-      const worldMat = parentMat.multiply(localMatrix(node))
-      if (node.type === 'group' && node.children?.length) {
-        const childHit = walk(node.children, worldMat, path)
-        if (childHit) return deepLeafOnly ? childHit : prefix.length === 0 ? path : childHit
+/** Compute axis-aligned world bounds [minX, minY, maxX, maxY] for a visible node under parentMat. */
+function computeLayerWorldBounds(
+  node: Layer | undefined,
+  parentMat: DOMMatrix,
+  budgetRef: { n: number } = { n: 4000 },
+): [number, number, number, number] | null {
+  if (!node || node.hidden || budgetRef.n <= 0) return null
+  budgetRef.n -= 1
+  const worldMat = parentMat.multiply(localMatrix(node))
+  if (node.type === 'group') {
+    const kids = Array.isArray(node.children) ? node.children : []
+    let minX = Infinity
+    let minY = Infinity
+    let maxX = -Infinity
+    let maxY = -Infinity
+    if (kids.length > 0) {
+      const stride = Math.max(1, Math.floor(kids.length / 200))
+      for (let i = 0; i < kids.length; i += stride) {
+        if (budgetRef.n <= 0) break
+        const cb = computeLayerWorldBounds(kids[i], worldMat, budgetRef)
+        if (!cb) continue
+        if (cb[0] < minX) minX = cb[0]
+        if (cb[1] < minY) minY = cb[1]
+        if (cb[2] > maxX) maxX = cb[2]
+        if (cb[3] > maxY) maxY = cb[3]
+      }
+      if (stride > 1 && budgetRef.n > 0) {
+        const lastCb = computeLayerWorldBounds(kids[kids.length - 1], worldMat, budgetRef)
+        if (lastCb) {
+          if (lastCb[0] < minX) minX = lastCb[0]
+          if (lastCb[1] < minY) minY = lastCb[1]
+          if (lastCb[2] > maxX) maxX = lastCb[2]
+          if (lastCb[3] > maxY) maxY = lastCb[3]
+        }
+      }
+    }
+    if (Number.isFinite(minX) && Number.isFinite(minY) && Number.isFinite(maxX) && Number.isFinite(maxY)) {
+      return [minX, minY, maxX, maxY]
+    }
+    const [hw, hh] = estimateLayerHalfExtents(node)
+    const c0 = worldMat.transformPoint({ x: -hw, y: -hh })
+    const c1 = worldMat.transformPoint({ x: hw, y: -hh })
+    const c2 = worldMat.transformPoint({ x: hw, y: hh })
+    const c3 = worldMat.transformPoint({ x: -hw, y: hh })
+    const xs = [c0.x, c1.x, c2.x, c3.x]
+    const ys = [c0.y, c1.y, c2.y, c3.y]
+    if (!xs.every(Number.isFinite) || !ys.every(Number.isFinite)) return null
+    return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]
+  }
+  const nw = (node as { native_word?: number }).native_word
+  const half = nw === 0x8000 ? 108 : 60
+  const c0 = worldMat.transformPoint({ x: -half, y: -half })
+  const c1 = worldMat.transformPoint({ x: half, y: -half })
+  const c2 = worldMat.transformPoint({ x: half, y: half })
+  const c3 = worldMat.transformPoint({ x: -half, y: half })
+  const xs = [c0.x, c1.x, c2.x, c3.x]
+  const ys = [c0.y, c1.y, c2.y, c3.y]
+  if (!xs.every(Number.isFinite) || !ys.every(Number.isFinite)) return null
+  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]
+}
+
+function layerWorldBounds(layers: Layer[], path: Path): [number, number, number, number] | null {
+  const node = lookup(layers, path)
+  if (!node || node.hidden) return null
+  return computeLayerWorldBounds(node, parentMatrix(layers, path))
+}
+
+function findDirectChildAtPoint(
+  nodes: Layer[],
+  parentMat: DOMMatrix,
+  prefix: Path,
+  edX: number,
+  edY: number,
+  penetrateLeaf: boolean,
+  budgetRef: { n: number } = { n: 32000 },
+): Path | null {
+  const hitLeafInSubtree = (list: Layer[], pMat: DOMMatrix, pre: Path): Path | null => {
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      if (budgetRef.n <= 0) return null
+      budgetRef.n -= 1
+      const n = list[i]
+      if (!n || n.hidden || n.locked) continue
+      const p = [...pre, i]
+      const wMat = pMat.multiply(localMatrix(n))
+      if (n.type === 'group' && n.children?.length) {
+        const sub = hitLeafInSubtree(n.children, wMat, p)
+        if (sub) return sub
         continue
       }
-      if (!node.is_mask && (node.alpha ?? 255) <= 0) continue
-      const inv = worldMat.inverse()
+      if (!n.is_mask && (n.alpha ?? 255) <= 0) continue
+      const inv = wMat.inverse()
       if (!Number.isFinite(inv.a)) continue
       const localPt = inv.transformPoint({ x: edX, y: edY })
-      const nw = (node as { native_word?: number }).native_word
-      if (inLocalShapeBounds(node.type, localPt.x, localPt.y, nw)) {
-        return path
+      const nw = (n as { native_word?: number }).native_word
+      if (inLocalShapeBounds(n.type, localPt.x, localPt.y, nw)) {
+        return p
       }
     }
     return null
   }
-  return walk(layers, new DOMMatrix(), [])
+
+  for (let i = nodes.length - 1; i >= 0; i -= 1) {
+    if (budgetRef.n <= 0) return null
+    budgetRef.n -= 1
+    const node = nodes[i]
+    if (!node || node.hidden || node.locked) continue
+    const path = [...prefix, i]
+    const worldMat = parentMat.multiply(localMatrix(node))
+    if (node.type === 'group' && node.children?.length) {
+      const leafHit = hitLeafInSubtree(node.children, worldMat, path)
+      if (leafHit) return penetrateLeaf ? leafHit : path
+      continue
+    }
+    if (!node.is_mask && (node.alpha ?? 255) <= 0) continue
+    const inv = worldMat.inverse()
+    if (!Number.isFinite(inv.a)) continue
+    const localPt = inv.transformPoint({ x: edX, y: edY })
+    const nw = (node as { native_word?: number }).native_word
+    if (inLocalShapeBounds(node.type, localPt.x, localPt.y, nw)) {
+      return path
+    }
+  }
+  return null
+}
+
+/**
+ * Scope-aware hit-test at editor coords (edX, edY).
+ * - When `scopeGroupPath` is null: picks top-level nodes (or deepest leaf when `penetrateLeaf` is true).
+ * - When `scopeGroupPath` is active: picks direct children inside that group first; if click falls outside
+ *   the active group onto another top-level layer, falls back to top-level with `exitedGroup: true`.
+ */
+function findLayerAtPointInScope(
+  layers: Layer[],
+  edX: number,
+  edY: number,
+  scopeGroupPath: Path | null,
+  penetrateLeaf: boolean,
+): { path: Path; exitedGroup: boolean } | null {
+  const budgetRef = { n: 32000 }
+  if (scopeGroupPath && scopeGroupPath.length > 0) {
+    const scopeNode = lookup(layers, scopeGroupPath)
+    if (
+      scopeNode &&
+      scopeNode.type === 'group' &&
+      !scopeNode.hidden &&
+      !lockedPath(layers, scopeGroupPath) &&
+      Array.isArray(scopeNode.children) &&
+      scopeNode.children.length > 0
+    ) {
+      const scopeWorldMat = parentMatrix(layers, scopeGroupPath).multiply(localMatrix(scopeNode))
+      const inScope = findDirectChildAtPoint(
+        scopeNode.children,
+        scopeWorldMat,
+        scopeGroupPath,
+        edX,
+        edY,
+        penetrateLeaf,
+        budgetRef,
+      )
+      if (inScope) {
+        return { path: inScope, exitedGroup: false }
+      }
+      const outer = findDirectChildAtPoint(layers, new DOMMatrix(), [], edX, edY, penetrateLeaf, budgetRef)
+      if (outer) {
+        return { path: outer, exitedGroup: true }
+      }
+      return null
+    }
+  }
+  const hit = findDirectChildAtPoint(layers, new DOMMatrix(), [], edX, edY, penetrateLeaf, budgetRef)
+  return hit ? { path: hit, exitedGroup: false } : null
+}
+
+/** Hit-test top-most visible unlocked layer/group at editor coords (edX, edY). deepLeafOnly penetrates groups. */
+function findLayerAtPoint(layers: Layer[], edX: number, edY: number, deepLeafOnly: boolean): Path | null {
+  return findLayerAtPointInScope(layers, edX, edY, null, deepLeafOnly)?.path ?? null
+}
+
+function toggleSelectionPaths(
+  current: Path[],
+  target: Path,
+): { next: Path[]; primary: Path | null; added: boolean } {
+  const exists = current.some((p) => pathsEqual(p, target))
+  if (exists) {
+    const next = current.filter((p) => !pathsEqual(p, target))
+    return { next, primary: next.length ? next[next.length - 1] : null, added: false }
+  }
+  const cleaned = current.filter((p) => !isAncestorPath(p, target) && !isAncestorPath(target, p))
+  const next = pruneTopPaths([...cleaned, target])
+  return { next, primary: target, added: true }
 }
 
 const PAINT_ZONE_CAMERA: Partial<Record<PaintEditorTab, ShowroomCameraPreset>> = {
@@ -893,11 +1082,22 @@ function setNodeAlphaUniform(node: Layer, alpha: number): Layer {
   if (node.type === 'group') {
     return {
       ...node,
-      alpha: clamped,
+      alpha: 255,
       children: Array.isArray(node.children) ? node.children.map((c) => setNodeAlphaUniform(c, clamped)) : [],
     }
   }
   return { ...node, alpha: clamped }
+}
+
+function readNodeDisplayAlpha(node: Layer): number {
+  if (node.type === 'group' && Array.isArray(node.children)) {
+    for (const child of node.children) {
+      const a = readNodeDisplayAlpha(child)
+      if (Number.isFinite(a)) return a
+    }
+    return node.alpha ?? 255
+  }
+  return node.alpha ?? 255
 }
 
 function pruneTopPaths(rawPaths: Path[]): Path[] {
@@ -1053,7 +1253,7 @@ const QUICK_SHAPES: Array<{ id: number; name: string; svg: string }> = [
   { id: 228, name: '柔边', svg: 'M12 6a6 6 0 1 0 0 12 6 6 0 0 0 0-12z' },
 ]
 
-function finishOrbBackground(preset: (typeof BUILTIN_FINISH_PRESETS)[number]): string {
+function finishOrbBackground(preset: PaintFinishPreset): string {
   const base = preset.defaultHex
   const sec = preset.defaultSecondaryHex
   if (preset.pattern === 'carbon') {
@@ -1232,6 +1432,7 @@ const HsbPickerBlock = memo(function HsbPickerBlock({
               className="fl-ed3d-wheel-pop ed-hsv-popup"
               style={{ left: wheelAnchor.left, top: wheelAnchor.top }}
               role="dialog"
+              aria-modal="true"
               aria-label={`${title}圆环拾色器`}
               onClick={(e) => e.stopPropagation()}
             >
@@ -1436,6 +1637,17 @@ export function LiveryEditor3D() {
   selectedPathRef.current = selectedPath
   const selectedPathsRef = useRef<Path[]>(selectedPaths)
   selectedPathsRef.current = selectedPaths
+  const [activeGroupPath, setActiveGroupPath] = useState<Path | null>(null)
+  const activeGroupPathRef = useRef<Path | null>(activeGroupPath)
+  activeGroupPathRef.current = activeGroupPath
+  const setActiveGroupPathSync = useCallback((next: Path | null) => {
+    activeGroupPathRef.current = next
+    setActiveGroupPath(next)
+  }, [])
+  const gizmoMultiDragOriginsRef = useRef<Map<
+    string,
+    { x: number; y: number; parentInv?: [number, number, number, number] }
+  > | null>(null)
 
   // Undo / Redo stacks per section
   const undoRef = useRef<Partial<Record<SectionId, Layer[][]>>>({})
@@ -1495,6 +1707,17 @@ export function LiveryEditor3D() {
   const [textTracking, setTextTracking] = useState(0.12)
   const [textScale, setTextScale] = useState(0.55)
   const [textColor, setTextColor] = useState('#FFFFFF')
+  const [textSkewDeg, setTextSkewDeg] = useState(0)
+  const [textStrokeEnabled, setTextStrokeEnabled] = useState(false)
+  const [textStrokeColor, setTextStrokeColor] = useState(DEFAULT_NATIVE_TEXT_STYLE_OPTIONS.strokeColor)
+  const [textStrokeWidth, setTextStrokeWidth] = useState<number>(DEFAULT_NATIVE_TEXT_STYLE_OPTIONS.strokeWidth)
+  const [textStrokeDirections, setTextStrokeDirections] = useState<4 | 8>(8)
+  const [textStrokeDirsPinned, setTextStrokeDirsPinned] = useState(false)
+  const [textShadowEnabled, setTextShadowEnabled] = useState(false)
+  const [textShadowColor, setTextShadowColor] = useState(DEFAULT_NATIVE_TEXT_STYLE_OPTIONS.shadowColor)
+  const [textShadowOffsetX, setTextShadowOffsetX] = useState<number>(DEFAULT_NATIVE_TEXT_STYLE_OPTIONS.shadowOffsetX)
+  const [textShadowOffsetY, setTextShadowOffsetY] = useState<number>(DEFAULT_NATIVE_TEXT_STYLE_OPTIONS.shadowOffsetY)
+  const [textShadowOpacity, setTextShadowOpacity] = useState<number>(DEFAULT_NATIVE_TEXT_STYLE_OPTIONS.shadowOpacity)
   const [textWheelAnchor, setTextWheelAnchor] = useState<{ left: number; top: number } | null>(null)
   const textColorManualRef = useRef(false)
   const [shapePins, setShapePins] = useState<number[]>(() => {
@@ -1577,8 +1800,34 @@ export function LiveryEditor3D() {
   const [viewMode, setViewMode] = useState<ViewMode>('3d')
   const [quality, setQuality] = useState<QualityTier>('balanced')
   const [highlightSection, setHighlightSection] = useState(false)
+  const [showUvHeatmap, setShowUvHeatmap] = useState(false)
   const [showGuide, setShowGuide] = useState(true)
   const [focusMode, setFocusMode] = useState(false)
+  const [quickTrayOpen, setQuickTrayOpen] = useState(false)
+  const [transplantOpen, setTransplantOpen] = useState(false)
+  const [preflightReport, setPreflightReport] = useState<PreflightReport | null>(null)
+  const preflightModalRef = useRef<HTMLDivElement>(null)
+  useModalFocus(preflightModalRef, active && Boolean(preflightReport), () => setPreflightReport(null))
+  const [paintCatalogRev, setPaintCatalogRev] = useState(0)
+  const [paintCatalogMeta, setPaintCatalogMeta] = useState<PaintFinishDictionaryMeta | null>(null)
+  const paintCatalogFetchSeqRef = useRef(0)
+  const refreshPaintCatalog = useCallback(() => {
+    const reqSeq = ++paintCatalogFetchSeqRef.current
+    void fetchPaintCatalog()
+      .then((res) => {
+        if (paintCatalogFetchSeqRef.current !== reqSeq) return
+        if (res?.dictionary_meta) setPaintCatalogMeta(res.dictionary_meta)
+        setPaintCatalogRev((v) => v + 1)
+      })
+      .catch(() => {})
+  }, [])
+  useEffect(() => {
+    refreshPaintCatalog()
+    return () => {
+      paintCatalogFetchSeqRef.current += 1
+    }
+  }, [refreshPaintCatalog])
+  const paintGestureSnappedRef = useRef(false)
   const [showroomPreset, setShowroomPreset] = useState<StudioPreset>(() => {
     try {
       const saved = localStorage.getItem('formloom.livery3d.showroomPreset')
@@ -1635,6 +1884,7 @@ export function LiveryEditor3D() {
       setBatchWheelAnchor(null)
       setBrushWheelAnchor(null)
       setEnvMenuOpen(false)
+      setQuickTrayOpen(false)
     }
   }, [active])
 
@@ -1847,6 +2097,16 @@ export function LiveryEditor3D() {
     hud?: string
   } | null>(null)
   const flatHudElRef = useRef<HTMLDivElement>(null)
+  const flatFrameRef = useRef<HTMLDivElement>(null)
+  const flatMarqueeElRef = useRef<HTMLDivElement>(null)
+  const flatMarqueeRef = useRef<{
+    startClientX: number
+    startClientY: number
+    curClientX: number
+    curClientY: number
+    shiftKey: boolean
+    active: boolean
+  } | null>(null)
   const drawFlatCanvasRef = useRef<() => void>(() => {})
   const [liveInspectorLayer, setLiveInspectorLayer] = useState<Layer | null>(null)
   const flatPanRef = useRef<{
@@ -1900,8 +2160,40 @@ export function LiveryEditor3D() {
     deferReactSync?: boolean | 'inspector'
   } | null>(null)
   const computeGizmoLayerBox = useCallback(
-    (layers: Layer[], selPath: Path | null): GizmoLayerBox | null => {
-      if (studioMode !== 'decal' || tool !== 'select' || !selPath) return null
+    (layers: Layer[], selPath: Path | null, selPaths?: Path[]): GizmoLayerBox | null => {
+      if (studioMode !== 'decal' || tool !== 'select') return null
+      const topMulti = selPaths && selPaths.length >= 2 ? pruneTopPaths(selPaths) : []
+      if (topMulti.length >= 2) {
+        let minX = Infinity
+        let minY = Infinity
+        let maxX = -Infinity
+        let maxY = -Infinity
+        let anyUnlocked = false
+        for (const p of topMulti) {
+          const n = lookup(layers, p)
+          if (!n || n.hidden) continue
+          if (!lockedPath(layers, p)) anyUnlocked = true
+          const b = layerWorldBounds(layers, p)
+          if (!b) continue
+          if (b[0] < minX) minX = b[0]
+          if (b[1] < minY) minY = b[1]
+          if (b[2] > maxX) maxX = b[2]
+          if (b[3] > maxY) maxY = b[3]
+        }
+        if (!anyUnlocked || !Number.isFinite(minX) || !Number.isFinite(minY)) return null
+        return {
+          x: (minX + maxX) * 0.5,
+          y: (minY + maxY) * 0.5,
+          sx: 1,
+          sy: 1,
+          rot: 0,
+          halfW: Math.min(680, Math.max(20, (maxX - minX) * 0.5 + 4)),
+          halfH: Math.min(680, Math.max(20, (maxY - minY) * 0.5 + 4)),
+          multiMoveOnly: true,
+          multiCount: topMulti.length,
+        }
+      }
+      if (!selPath) return null
       const node = lookup(layers, selPath)
       if (!node || node.hidden || lockedPath(layers, selPath)) return null
       let halfW = 64
@@ -1949,7 +2241,7 @@ export function LiveryEditor3D() {
 
   const nativeLimitOf = (sec: SectionId) => (sec === 'Left' || sec === 'Right' || sec === 'Top' ? 3000 : 1000)
   const effectiveLimitOf = useCallback(
-    (sec: SectionId) => (ultraMode && (sec === 'Left' || sec === 'Right' || sec === 'Top') ? ultraCap : nativeLimitOf(sec)),
+    (sec: SectionId) => (ultraMode ? ultraCap : nativeLimitOf(sec)),
     [ultraMode, ultraCap],
   )
 
@@ -1963,7 +2255,10 @@ export function LiveryEditor3D() {
     gestureMirrorBaseRef.current = null
     lastUndoSnapRef.current = null
     symCapWarnedGestureRef.current = false
+    gizmoMultiDragOriginsRef.current = null
     flatDragRef.current = null
+    flatMarqueeRef.current = null
+    if (flatMarqueeElRef.current) flatMarqueeElRef.current.style.display = 'none'
     flatGuidesRef.current = null
     if (flatHudElRef.current) flatHudElRef.current.style.display = 'none'
     setLiveInspectorLayer(null)
@@ -1999,8 +2294,8 @@ export function LiveryEditor3D() {
 
   const updateSelectedLayerRef = useRef<(patch: Partial<Layer>, interactive?: boolean, deferReactSync?: boolean | 'inspector') => void>(() => {})
   const applyBatchToSelectedPathsRef = useRef<
-    (updater: (node: Layer, path: Path) => Layer, interactive?: boolean, allowLocked?: boolean) => void
-  >(() => {})
+    (updater: (node: Layer, path: Path) => Layer, interactive?: boolean, allowLocked?: boolean) => boolean
+  >(() => false)
   const finishInteractiveGestureRef = useRef<() => void>(() => {})
   const computeDirtyFromRefs = useCallback((): boolean => {
     const cur = docRef.current
@@ -2029,16 +2324,59 @@ export function LiveryEditor3D() {
     ;(window as Data).__FORMLOOM_LIVERY3D_DIRTY__ = true
   }, [])
 
-  const applyPaintUpdate = useCallback(
-    (updater: (prev: LiveryPaintState) => LiveryPaintState, shouldMarkDirty = true) => {
-      setPaint((prev) => {
-        const next = updater(prev)
-        paintRef.current = next
-        return next
-      })
-      if (shouldMarkDirty) markPaintDirty()
+  const applyPaintFromHistory = useCallback(
+    (nextPaint: LiveryPaintState) => {
+      paintGestureSnappedRef.current = false
+      paintRef.current = nextPaint
+      setPaint(nextPaint)
+      markPaintDirty()
     },
     [markPaintDirty],
+  )
+
+  const {
+    recordPaintSnapshot,
+    undoPaint,
+    redoPaint,
+    canUndoPaint,
+    canRedoPaint,
+    undoCount: paintUndoCount,
+    redoCount: paintRedoCount,
+    resetHistory: resetPaintHistory,
+    snapshots: paintSnapshots,
+    activeSlot: activePaintSlotId,
+    saveSlot: savePaintSlot,
+    applySlot: applyPaintSlot,
+    clearSlot: clearPaintSlot,
+  } = usePaintHistory(doc?.id, paint, applyPaintFromHistory)
+
+  const endPaintGesture = useCallback(() => {
+    paintGestureSnappedRef.current = false
+  }, [])
+
+  const applyPaintUpdate = useCallback(
+    (
+      updater: (prev: LiveryPaintState) => LiveryPaintState,
+      shouldMarkDirty = true,
+      opts?: { interactive?: boolean },
+    ) => {
+      const prev = paintRef.current
+      const next = updater(prev)
+      if (next === prev || paintStatesEqual(prev, next)) return
+      if (opts?.interactive) {
+        if (!paintGestureSnappedRef.current) {
+          recordPaintSnapshot(prev)
+          paintGestureSnappedRef.current = true
+        }
+      } else {
+        paintGestureSnappedRef.current = false
+        recordPaintSnapshot(prev)
+      }
+      paintRef.current = next
+      setPaint(next)
+      if (shouldMarkDirty) markPaintDirty()
+    },
+    [markPaintDirty, recordPaintSnapshot],
   )
 
   const updateDocName = useCallback((nextName: string) => {
@@ -2057,6 +2395,10 @@ export function LiveryEditor3D() {
   const guardSectionWritable = useCallback(
     (sec: SectionId, silent = false): boolean => {
       if (!docRef.current) return false
+      if (kitApplyingRef.current) {
+        if (!silent) notify('正在切换外观改件，请稍候片刻再修改')
+        return false
+      }
       if (savingRef.current) {
         if (!silent) notify('正在保存草稿，请稍候片刻再修改')
         return false
@@ -2188,7 +2530,7 @@ export function LiveryEditor3D() {
         setLiveInspectorLayer(lookup(nextActiveLayers, selectedPathRef.current) ?? null)
       }
       showroomRef.current?.setLiveGizmoBox(
-        computeGizmoLayerBox(nextActiveLayers, selectedPathRef.current),
+        computeGizmoLayerBox(nextActiveLayers, selectedPathRef.current, selectedPathsRef.current),
       )
     }
     markSectionDirty(pending.section)
@@ -2234,6 +2576,45 @@ export function LiveryEditor3D() {
     [liveInspectorLayer, currentLayers, selectedPath],
   )
   const selectedKey = pathKey(selectedPath)
+  const selectedPathsKey = useMemo(() => selectedPaths.map(pathKey).join('|'), [selectedPaths])
+
+  useEffect(() => {
+    setActiveGroupPathSync(null)
+  }, [activeSection, doc?.id, studioMode, setActiveGroupPathSync])
+
+  useEffect(() => {
+    if (!activeGroupPath) return
+    const node = lookup(currentLayers, activeGroupPath)
+    if (
+      !node ||
+      node.type !== 'group' ||
+      node.hidden ||
+      lockedPath(currentLayers, activeGroupPath) ||
+      !Array.isArray(node.children) ||
+      node.children.length === 0
+    ) {
+      setActiveGroupPathSync(null)
+    }
+  }, [activeGroupPath, currentLayers, setActiveGroupPathSync])
+
+  const activeGroupLabel = useMemo(() => {
+    if (!activeGroupPath || !activeGroupPath.length || studioMode !== 'decal') return null
+    const node = lookup(currentLayers, activeGroupPath)
+    if (!node || node.type !== 'group' || node.hidden || !node.children?.length) return null
+    const parts: string[] = []
+    for (let d = 1; d <= activeGroupPath.length; d++) {
+      const seg = lookup(currentLayers, activeGroupPath.slice(0, d))
+      if (seg) {
+        parts.push((seg.name && seg.name.trim()) || '图层组')
+      }
+    }
+    return parts.join(' / ') || '图层组'
+  }, [activeGroupPath, currentLayers, studioMode])
+
+  const multiSelectCount = useMemo(
+    () => (studioMode === 'decal' && selectedPaths.length >= 2 ? pruneTopPaths(selectedPaths).length : 0),
+    [studioMode, selectedPaths],
+  )
 
   useEffect(() => {
     setLiveInspectorLayer(null)
@@ -2318,7 +2699,7 @@ export function LiveryEditor3D() {
     const firstNode = lookup(currentLayers, selectedPaths[0])
     if (firstNode) {
       if (!firstNode.is_mask && firstNode.color) setBatchColorHex(colorArrayToHex(firstNode.color))
-      setBatchAlpha(firstNode.alpha ?? 255)
+      setBatchAlpha(readNodeDisplayAlpha(firstNode))
     }
   }, [selectedPaths])
 
@@ -2495,6 +2876,10 @@ export function LiveryEditor3D() {
       const cur = docRef.current
       let prefetchedMeta: LiveryDocument | null = null
       if (cur && cur.id === id && !opts?.discardLocal) {
+        if (kitApplyingRef.current) {
+          notify('正在切换外观改件，请稍候再刷新')
+          return
+        }
         const isExplicitRefresh = Boolean(
           opts?.forceReload ||
             typeof opts?.expectedRevision === 'number' ||
@@ -2576,8 +2961,12 @@ export function LiveryEditor3D() {
 
         setDoc(meta)
         setDocName(meta.name)
+        paintGestureSnappedRef.current = false
         setPaint(nextPaint)
         setPaintDirty(false)
+        resetPaintHistory()
+        setPaintCatalogRev((r) => r + 1)
+        refreshPaintCatalog()
         setDirtySections(new Set())
         layersBySectionRef.current = {}
         setLayersBySection({})
@@ -2697,7 +3086,7 @@ export function LiveryEditor3D() {
         if (seq === loadSeqRef.current) setBusy(false)
       }
     },
-    [notify, ultraMode],
+    [notify, refreshPaintCatalog, ultraMode],
   )
 
   // Bake fetched layers once when a new atlas baker instance mounts (never re-trigger full-car bakeAll on layer edits)
@@ -2828,6 +3217,7 @@ export function LiveryEditor3D() {
       const curDoc = docRef.current
       if (!curDoc?.vehicle?.ordinal || kitApplyingRef.current || savingRef.current) return
       if (appearanceKey(next) === appearanceKey(currentAppearance)) return
+      const capturedLoadSeq = loadSeqRef.current
       kitApplyingRef.current = true
       setKitApplying(true)
       setKitSaveError('')
@@ -2844,7 +3234,7 @@ export function LiveryEditor3D() {
             appearance: normalized,
           },
         })
-        if (docRef.current?.id !== curDoc.id) return
+        if (docRef.current?.id !== curDoc.id || loadSeqRef.current !== capturedLoadSeq) return
         const mergedDoc: LiveryDocument = {
           ...docRef.current,
           revision: updated.revision,
@@ -2864,7 +3254,7 @@ export function LiveryEditor3D() {
           curDoc.vehicle.ordinal,
           (updated.vehicle?.appearance as Record<string, unknown> | null | undefined) ?? normalized,
         )
-        if (docRef.current?.id !== curDoc.id) return
+        if (docRef.current?.id !== curDoc.id || loadSeqRef.current !== capturedLoadSeq) return
         setLayout(nextLayout)
         const avail = nextLayout.sections.filter((s) => s.available).map((s) => s.id)
         if (avail.length && !avail.includes(activeSectionRef.current)) {
@@ -2879,9 +3269,11 @@ export function LiveryEditor3D() {
         }
         notify(normalized ? '已即时切换 3D 展厅外观改件' : '已恢复原厂外观车壳')
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err)
-        setKitSaveError(msg)
-        notify(msg)
+        if (docRef.current?.id === curDoc.id && loadSeqRef.current === capturedLoadSeq) {
+          const msg = err instanceof Error ? err.message : String(err)
+          setKitSaveError(msg)
+          notify(msg)
+        }
       } finally {
         kitApplyingRef.current = false
         setKitApplying(false)
@@ -3111,6 +3503,7 @@ export function LiveryEditor3D() {
       opts?: { keepCamera?: boolean; pickPoint?: { x: number; y: number; ctrlKey?: boolean } },
     ) => {
       finishInteractiveGestureRef.current()
+      setActiveGroupPathSync(null)
       const prevSec = activeSectionRef.current
       const prevKey = pathKey(selectedPathRef.current)
       skipNextCameraFocusRef.current = Boolean(opts?.keepCamera)
@@ -3148,6 +3541,10 @@ export function LiveryEditor3D() {
   // Perform actual insertion of any supported source (vinyl_library / editor_document / portrait_job / module_c / project_face / c_group)
   const executeInsertOnDoc = useCallback(
     async (targetDoc: LiveryDocument, req: InsertAssetRequest): Promise<boolean> => {
+      if (kitApplyingRef.current) {
+        notify('正在切换外观改件，请稍候再插入素材')
+        return false
+      }
       const targetDocId = targetDoc.id
       const capturedLoadSeq = loadSeqRef.current
       setBusy(true)
@@ -3203,6 +3600,7 @@ export function LiveryEditor3D() {
           setSectionStatus((prev) => ({ ...prev, [req.section]: { status: 'loaded' } }))
           setActiveSection(req.section)
           setStudioMode('decal')
+          setActiveGroupPathSync(null)
           if (layers.length > 0) {
             const topPath: Path = [layers.length - 1]
             setSelectedPath(topPath)
@@ -3230,12 +3628,16 @@ export function LiveryEditor3D() {
         if (loadSeqRef.current === capturedLoadSeq) setBusy(false)
       }
     },
-    [notify, syncHistoryCounts, ultraMode],
+    [notify, setActiveGroupPathSync, syncHistoryCounts, ultraMode],
   )
 
   const handleInsertAsset = useCallback(
     async (req: InsertAssetRequest): Promise<boolean> => {
       if (!doc) return false
+      if (kitApplyingRef.current) {
+        notify('正在切换外观改件，请稍候再插入素材')
+        return false
+      }
       if (sectionStatusRef.current[req.section]?.status === 'error') {
         notify(`${SECTION_LABELS[req.section]}当前读取失败，请先点击「重试读取该面」再插入素材`)
         return false
@@ -3248,6 +3650,45 @@ export function LiveryEditor3D() {
     },
     [doc, executeInsertOnDoc, notify],
   )
+
+  const handleStampFavoriteSticker = useCallback(
+    (item: FavoriteStickerItem) => {
+      if (!doc || busy || saving) return
+      void handleInsertAsset({
+        source: favoriteStickerToImportSource(item),
+        name: item.name || '常用贴图',
+        section: activeSection,
+      })
+    },
+    [doc, busy, saving, handleInsertAsset, activeSection],
+  )
+
+  const handleStampProjectAsset = useCallback(
+    (asset: QuickProjectAsset) => {
+      if (!doc || busy || saving) return
+      void handleInsertAsset({
+        source: asset.source,
+        name: asset.title || '本车素材',
+        section: activeSection,
+      })
+    },
+    [doc, busy, saving, handleInsertAsset, activeSection],
+  )
+
+  const handleOpenTransplantModal = useCallback(async () => {
+    if (!doc || busy || saving) return
+    if (kitApplyingRef.current) {
+      notify('正在切换外观改件，请稍候再移植涂装')
+      return
+    }
+    finishInteractiveGestureRef.current()
+    if (isDirtyRef.current && saveAllRef.current) {
+      const saved = await saveAllRef.current()
+      if (!saved) return
+    }
+    setVehMenuOpen(false)
+    setTransplantOpen(true)
+  }, [doc, busy, saving, notify])
 
   // Handle cross-page transfer events (from LiveryLibrary / MarkLibrary / Export / Editor)
   const handleTransfer = useCallback(
@@ -3835,6 +4276,7 @@ export function LiveryEditor3D() {
     }
     pendingInteractiveRef.current = null
     symCapWarnedGestureRef.current = false
+    gizmoMultiDragOriginsRef.current = null
     const curDocId = docRef.current?.id
     if (!curDocId || !isSectionLoadedRef(activeSection)) {
       gestureBaseRef.current = null
@@ -3912,8 +4354,16 @@ export function LiveryEditor3D() {
     redoRef.current[activeSection] = redo
     syncHistoryCounts(activeSection)
     restorePairedUndoEntries(prevLayers, redoSnap)
+    setActiveGroupPathSync(null)
     commitSectionLayers(prevLayers, false)
-  }, [activeSection, commitSectionLayers, guardSectionWritable, restorePairedUndoEntries, syncHistoryCounts])
+  }, [
+    activeSection,
+    commitSectionLayers,
+    guardSectionWritable,
+    restorePairedUndoEntries,
+    setActiveGroupPathSync,
+    syncHistoryCounts,
+  ])
 
   const handleRedo = useCallback(() => {
     if (!guardSectionWritable(activeSection)) return
@@ -3927,8 +4377,16 @@ export function LiveryEditor3D() {
     undoRef.current[activeSection] = undo
     syncHistoryCounts(activeSection)
     restorePairedUndoEntries(nextLayers, undoSnap)
+    setActiveGroupPathSync(null)
     commitSectionLayers(nextLayers, false)
-  }, [activeSection, commitSectionLayers, guardSectionWritable, restorePairedUndoEntries, syncHistoryCounts])
+  }, [
+    activeSection,
+    commitSectionLayers,
+    guardSectionWritable,
+    restorePairedUndoEntries,
+    setActiveGroupPathSync,
+    syncHistoryCounts,
+  ])
 
   // Project 5-color extracted palette from 抠图配色 (paint / primary / secondary / accent / text)
   const projectRoleMap = useMemo<
@@ -4122,6 +4580,14 @@ export function LiveryEditor3D() {
   const handleSelectTree = useCallback(
     (primary: Path | null, multi: Path[]) => {
       finishInteractiveGestureRef.current()
+      const curGroup = activeGroupPathRef.current
+      if (curGroup) {
+        const insideGroup =
+          primary !== null && (pathsEqual(primary, curGroup) || isAncestorPath(curGroup, primary))
+        if (!insideGroup) {
+          setActiveGroupPathSync(null)
+        }
+      }
       const prevKey = pathKey(selectedPathRef.current)
       setSelectedPath(primary)
       setSelectedPaths(multi)
@@ -4132,13 +4598,19 @@ export function LiveryEditor3D() {
         }
       }
     },
-    [triggerSelectionFlash],
+    [setActiveGroupPathSync, triggerSelectionFlash],
   )
 
   const handleGroupPaths = useCallback(
     (paths: Path[]) => {
       if (!guardSectionWritable(activeSection)) return
-      const res = groupSiblingPaths(currentLayers, paths)
+      finishInteractiveGestureRef.current()
+      const liveLayers = layersBySectionRef.current[activeSection] || EMPTY_LAYERS
+      if (paths.some((p) => lockedPath(liveLayers, p))) {
+        notify('所选图层或所在图层组已锁定，请先解锁后再编组')
+        return
+      }
+      const res = groupSiblingPaths(liveLayers, paths)
       if (!res) {
         notify('请选中同一层级下的图层再编组')
         return
@@ -4148,20 +4620,30 @@ export function LiveryEditor3D() {
       setSelectedPaths([res.groupPath])
       notify(`已编为图层组（含 ${paths.length} 项），可双击组名重命名`)
     },
-    [activeSection, commitSectionLayers, currentLayers, guardSectionWritable, notify],
+    [activeSection, commitSectionLayers, guardSectionWritable, notify],
   )
 
   const handleUngroupPath = useCallback(
     (path: Path) => {
       if (!guardSectionWritable(activeSection)) return
-      const res = ungroupAtPath(currentLayers, path)
+      finishInteractiveGestureRef.current()
+      const liveLayers = layersBySectionRef.current[activeSection] || EMPTY_LAYERS
+      if (lockedPath(liveLayers, path)) {
+        notify('该图层组已锁定，请先解锁后再解散')
+        return
+      }
+      const res = ungroupAtPath(liveLayers, path)
       if (!res) return
+      const curGroup = activeGroupPathRef.current
+      if (curGroup && (pathsEqual(curGroup, path) || isAncestorPath(path, curGroup))) {
+        setActiveGroupPathSync(path.length > 1 ? path.slice(0, -1) : null)
+      }
       commitSectionLayers(res.next, true)
       setSelectedPath(res.childPaths[res.childPaths.length - 1] || null)
       setSelectedPaths(res.childPaths)
       notify(`已解散图层组并无损保留 ${res.childPaths.length} 项坐标`)
     },
-    [activeSection, commitSectionLayers, currentLayers, guardSectionWritable, notify],
+    [activeSection, commitSectionLayers, guardSectionWritable, notify, setActiveGroupPathSync],
   )
 
   const handleRenamePath = useCallback(
@@ -4169,34 +4651,40 @@ export function LiveryEditor3D() {
       if (!guardSectionWritable(activeSection)) return
       const safeName = name.trim().slice(0, 80)
       if (!safeName) return
-      const next = updateLayerAtPath(currentLayers, path, (l) => ({ ...l, name: safeName }))
+      finishInteractiveGestureRef.current()
+      const liveLayers = layersBySectionRef.current[activeSection] || EMPTY_LAYERS
+      const next = updateLayerAtPath(liveLayers, path, (l) => ({ ...l, name: safeName }))
       commitSectionLayers(next, true)
     },
-    [activeSection, commitSectionLayers, currentLayers, guardSectionWritable],
+    [activeSection, commitSectionLayers, guardSectionWritable],
   )
 
   const handleToggleHiddenPath = useCallback(
     (path: Path) => {
       if (!guardSectionWritable(activeSection)) return
-      const next = updateLayerAtPath(currentLayers, path, (l) => ({ ...l, hidden: !l.hidden }))
+      finishInteractiveGestureRef.current()
+      const liveLayers = layersBySectionRef.current[activeSection] || EMPTY_LAYERS
+      const next = updateLayerAtPath(liveLayers, path, (l) => ({ ...l, hidden: !l.hidden }))
       commitSectionLayers(next, true)
     },
-    [activeSection, commitSectionLayers, currentLayers, guardSectionWritable],
+    [activeSection, commitSectionLayers, guardSectionWritable],
   )
 
   const handleDeletePaths = useCallback(
     (paths: Path[]) => {
       if (!paths.length || !guardSectionWritable(activeSection)) return
-      const unlocked = paths.filter((p) => !lockedPath(currentLayers, p))
+      finishInteractiveGestureRef.current()
+      const liveLayers = layersBySectionRef.current[activeSection] || EMPTY_LAYERS
+      const unlocked = paths.filter((p) => !lockedPath(liveLayers, p))
       if (!unlocked.length) {
         notify('该图层已锁定，请先解锁后再编辑')
         return
       }
       const deletedNodes = pruneTopPaths(unlocked)
-        .map((p) => lookup(currentLayers, p))
+        .map((p) => lookup(liveLayers, p))
         .filter((n): n is Layer => Boolean(n))
       const deletedLeaves = countLayers(deletedNodes)
-      const next = removeLayerPaths(currentLayers, unlocked)
+      const next = removeLayerPaths(liveLayers, unlocked)
       commitSectionLayers(next, true)
       setSelectedPath(null)
       setSelectedPaths([])
@@ -4204,7 +4692,7 @@ export function LiveryEditor3D() {
         notify(`已删除 ${deletedLeaves} 层（可 Ctrl+Z 撤销）`)
       }
     },
-    [activeSection, commitSectionLayers, currentLayers, guardSectionWritable, notify],
+    [activeSection, commitSectionLayers, guardSectionWritable, notify],
   )
 
   const cloneNodeBakedAtRoot = useCallback((layers: Layer[], p: Path): Layer | null => {
@@ -4222,9 +4710,11 @@ export function LiveryEditor3D() {
     (paths: Path[]) => {
       const targets = pruneTopPaths(paths).sort(comparePathsAsc)
       if (!targets.length) return
+      finishInteractiveGestureRef.current()
+      const liveLayers = layersBySectionRef.current[activeSection] || EMPTY_LAYERS
       const copied = stripTransientLayerFields(
         targets
-          .map((p) => cloneNodeBakedAtRoot(currentLayers, p))
+          .map((p) => cloneNodeBakedAtRoot(liveLayers, p))
           .filter((n): n is Layer => Boolean(n)),
       )
       if (copied.length) {
@@ -4232,44 +4722,48 @@ export function LiveryEditor3D() {
         notify(`已复制 ${copied.length} 项图层到剪贴板（切面后可 Ctrl+V 粘贴）`)
       }
     },
-    [cloneNodeBakedAtRoot, currentLayers, notify],
+    [activeSection, cloneNodeBakedAtRoot, notify],
   )
 
   const handleCutPaths = useCallback(
     (paths: Path[]) => {
       if (!paths.length || !guardSectionWritable(activeSection)) return
+      finishInteractiveGestureRef.current()
+      const liveLayers = layersBySectionRef.current[activeSection] || EMPTY_LAYERS
       const targets = pruneTopPaths(paths).sort(comparePathsAsc)
-      const unlocked = targets.filter((p) => !lockedPath(currentLayers, p))
+      const unlocked = targets.filter((p) => !lockedPath(liveLayers, p))
       if (!unlocked.length) {
         notify('该图层已锁定，请先解锁后再剪切')
         return
       }
       const copied = stripTransientLayerFields(
         unlocked
-          .map((p) => cloneNodeBakedAtRoot(currentLayers, p))
+          .map((p) => cloneNodeBakedAtRoot(liveLayers, p))
           .filter((n): n is Layer => Boolean(n)),
       )
       if (!copied.length) return
       clipboardRef.current = copied
-      const next = removeLayerPaths(currentLayers, unlocked)
+      const next = removeLayerPaths(liveLayers, unlocked)
       commitSectionLayers(next, true)
       setSelectedPath(null)
       setSelectedPaths([])
       notify(`已剪切 ${copied.length} 项图层（切到目标车面按 Ctrl+V 粘贴，可 Ctrl+Z 撤销）`)
     },
-    [activeSection, cloneNodeBakedAtRoot, commitSectionLayers, currentLayers, guardSectionWritable, notify],
+    [activeSection, cloneNodeBakedAtRoot, commitSectionLayers, guardSectionWritable, notify],
   )
 
   const handlePasteClipboard = useCallback(() => {
     if (!clipboardRef.current.length) return
     if (!guardSectionWritable(activeSection)) return
+    finishInteractiveGestureRef.current()
+    const liveLayers = layersBySectionRef.current[activeSection] || EMPTY_LAYERS
     const addCount = clipboardRef.current.reduce((sum, n) => sum + countLayers([n]), 0)
     const cap = effectiveLimitOf(activeSection)
-    if (countLayers(currentLayers) + addCount > cap) {
+    if (countLayers(liveLayers) + addCount > cap) {
       notify(`粘贴后将超出当前面 ${cap} 层上限`)
       return
     }
-    let next = currentLayers
+    let next = liveLayers
     let cursor = selectedPath && selectedPath.length > 1 ? [selectedPath[0]] : selectedPath
     const pastedPaths: Path[] = []
     for (const raw of clipboardRef.current) {
@@ -4281,62 +4775,99 @@ export function LiveryEditor3D() {
     }
     commitSectionLayers(next, true)
     const last = pastedPaths[pastedPaths.length - 1] || null
+    if (!last || last.length <= 1) {
+      setActiveGroupPathSync(null)
+    }
     setSelectedPath(last)
     setSelectedPaths(pastedPaths)
     notify(`已粘贴 ${pastedPaths.length} 项到「${SECTION_LABELS[activeSection]}」`)
-  }, [activeSection, commitSectionLayers, currentLayers, effectiveLimitOf, guardSectionWritable, notify, selectedPath])
+  }, [
+    activeSection,
+    commitSectionLayers,
+    effectiveLimitOf,
+    guardSectionWritable,
+    notify,
+    selectedPath,
+    setActiveGroupPathSync,
+  ])
 
   const handleNudgePath = useCallback(
     (path: Path, dir: 'up' | 'down') => {
       if (!guardSectionWritable(activeSection)) return
-      const res = nudgeLayerPath(currentLayers, path, dir)
+      finishInteractiveGestureRef.current()
+      const liveLayers = layersBySectionRef.current[activeSection] || EMPTY_LAYERS
+      if (lockedPath(liveLayers, path)) {
+        notify('该图层已锁定，请先解锁后再编辑')
+        return
+      }
+      const res = nudgeLayerPath(liveLayers, path, dir)
       if (!res) return
       commitSectionLayers(res.next, true)
       setSelectedPath(res.nextPath)
       setSelectedPaths([res.nextPath])
     },
-    [activeSection, commitSectionLayers, currentLayers, guardSectionWritable],
+    [activeSection, commitSectionLayers, guardSectionWritable, notify],
   )
 
   const handleRelocatePaths = useCallback(
     (sources: Path[], target: Path | null, mode: DropMode) => {
       if (!sources.length || !guardSectionWritable(activeSection)) return
-      const next = structuredClone(currentLayers)
+      finishInteractiveGestureRef.current()
+      const liveLayers = layersBySectionRef.current[activeSection] || EMPTY_LAYERS
+      if (sources.some((p) => lockedPath(liveLayers, p))) {
+        notify('包含已锁定的图层，请先解锁后再调整层级')
+        return
+      }
+      const targetParent = target ? (mode === 'inside' ? target : target.slice(0, -1)) : []
+      if (targetParent.length > 0 && lockedPath(liveLayers, targetParent)) {
+        notify('目标图层组已锁定，请先解锁后再移入')
+        return
+      }
+      const next = structuredClone(liveLayers)
       const moved = relocateLayers(next, sources, target, mode)
       if (!moved.length) return
+      setActiveGroupPathSync(null)
       commitSectionLayers(next, true)
       setSelectedPath(moved[0])
       setSelectedPaths(moved)
     },
-    [activeSection, commitSectionLayers, currentLayers, guardSectionWritable],
+    [activeSection, commitSectionLayers, guardSectionWritable, notify, setActiveGroupPathSync],
   )
 
   const handleMoveLayerEdge = useCallback(
     (path: Path, edge: 'top' | 'bottom') => {
       if (!guardSectionWritable(activeSection)) return
-      const res = moveLayerToEdge(currentLayers, path, edge)
+      finishInteractiveGestureRef.current()
+      const liveLayers = layersBySectionRef.current[activeSection] || EMPTY_LAYERS
+      if (lockedPath(liveLayers, path)) {
+        notify('该图层已锁定，请先解锁后再编辑')
+        return
+      }
+      const res = moveLayerToEdge(liveLayers, path, edge)
       if (!res) return
       commitSectionLayers(res.next, true)
       setSelectedPath(res.nextPath)
       setSelectedPaths([res.nextPath])
       notify(edge === 'top' ? '已移至同级最顶层' : '已移至同级最底层')
     },
-    [activeSection, commitSectionLayers, currentLayers, guardSectionWritable, notify],
+    [activeSection, commitSectionLayers, guardSectionWritable, notify],
   )
 
   const handleDuplicatePaths = useCallback(
     (paths: Path[]) => {
       if (!paths.length || !guardSectionWritable(activeSection)) return
+      finishInteractiveGestureRef.current()
+      const liveLayers = layersBySectionRef.current[activeSection] || EMPTY_LAYERS
       const addCount = paths.reduce((sum, p) => {
-        const node = lookup(currentLayers, p)
+        const node = lookup(liveLayers, p)
         return sum + (node ? countLayers([node]) : 0)
       }, 0)
       const cap = effectiveLimitOf(activeSection)
-      if (countLayers(currentLayers) + addCount > cap) {
+      if (countLayers(liveLayers) + addCount > cap) {
         notify(`复制后将超出当前面 ${cap} 层上限`)
         return
       }
-      const res = duplicateLayerPaths(currentLayers, paths)
+      const res = duplicateLayerPaths(liveLayers, paths)
       if (!res) return
       let cleanedNext = res.next
       for (const dupPath of res.duplicatedPaths) {
@@ -4354,7 +4885,7 @@ export function LiveryEditor3D() {
       setSelectedPaths(res.duplicatedPaths)
       notify(`已复制 ${res.duplicatedPaths.length} 项副本（原位叠加，可直接平移或换色）`)
     },
-    [activeSection, commitSectionLayers, currentLayers, effectiveLimitOf, guardSectionWritable, notify],
+    [activeSection, commitSectionLayers, effectiveLimitOf, guardSectionWritable, notify],
   )
 
   const handleSmartRecolorSelection = useCallback(() => {
@@ -4368,12 +4899,14 @@ export function LiveryEditor3D() {
       notify('请先在左侧选中要重绘的图层或图层组')
       return
     }
-    const targets = rawTargets.filter((p) => !lockedPath(currentLayers, p))
+    finishInteractiveGestureRef.current()
+    const liveLayers = layersBySectionRef.current[activeSection] || EMPTY_LAYERS
+    const targets = rawTargets.filter((p) => !lockedPath(liveLayers, p))
     if (!targets.length) {
       notify('该图层已锁定，请先解锁后再编辑')
       return
     }
-    let next = currentLayers
+    let next = liveLayers
     let totalChanged = 0
     for (const p of targets) {
       next = updateLayerAtPath(next, p, (node) => {
@@ -4388,7 +4921,7 @@ export function LiveryEditor3D() {
     }
     commitSectionLayers(next, true)
     notify(`已按当前语义色卡智能重绘 ${totalChanged} 个图层（已自动跳过遮罩与原厂标）`)
-  }, [activeSection, commitSectionLayers, currentLayers, guardSectionWritable, notify, selectedPath, selectedPaths, semanticPalette])
+  }, [activeSection, commitSectionLayers, guardSectionWritable, notify, selectedPath, selectedPaths, semanticPalette])
 
   // Keyboard shortcuts: Ctrl+Z/Y, Ctrl+C/V/D/A, Ctrl+G/Shift+G, Ctrl+Shift+H, Ctrl+[/], [/] z-order, Shift+H/V flip, Tab cycle, Delete, Enter/Esc, H hide, F focus face, V/S/M, 1-9, 0 hero, Ctrl+\, G flash, smooth 60fps Arrow/Q/E/-/= nudges, Space 2D pan
   useEffect(() => {
@@ -4417,8 +4950,11 @@ export function LiveryEditor3D() {
       if (targets.length === 1) {
         handleToggleHiddenPath(targets[0])
       } else if (targets.length > 1) {
-        const anyVisible = targets.some((p) => !lookup(currentLayers, p)?.hidden)
-        let next = currentLayers
+        if (!guardSectionWritable(activeSection)) return
+        finishInteractiveGestureRef.current()
+        const liveLayers = layersBySectionRef.current[activeSection] || EMPTY_LAYERS
+        const anyVisible = targets.some((p) => !lookup(liveLayers, p)?.hidden)
+        let next = liveLayers
         for (const p of targets) {
           next = updateLayerAtPath(next, p, (l) => ({ ...l, hidden: anyVisible }))
         }
@@ -4433,6 +4969,8 @@ export function LiveryEditor3D() {
         !writeOpen &&
         !insertOpen &&
         !newCarModalOpen &&
+        !transplantOpen &&
+        !preflightReport &&
         !reloadConflict &&
         !document.querySelector('[aria-modal="true"]')
       const noOverlay =
@@ -4479,6 +5017,10 @@ export function LiveryEditor3D() {
           setHelpOpen(false)
           return
         }
+        if (quickTrayOpen) {
+          setQuickTrayOpen(false)
+          return
+        }
         if (
           tag !== 'INPUT' &&
           tag !== 'TEXTAREA' &&
@@ -4486,11 +5028,14 @@ export function LiveryEditor3D() {
           !targetEl?.isContentEditable &&
           !targetEl?.closest('[role="combobox"],[role="listbox"],[role="menu"]') &&
           noOverlay &&
-          (selectedPath || selectedPaths.length > 0)
+          (activeGroupPathRef.current || selectedPath || selectedPaths.length > 0)
         ) {
           e.preventDefault()
           keyboardNudgeActiveRef.current = false
           finishInteractiveGesture()
+          if (activeGroupPathRef.current) {
+            setActiveGroupPathSync(null)
+          }
           setSelectedPath(null)
           setSelectedPaths([])
           return
@@ -4522,11 +5067,25 @@ export function LiveryEditor3D() {
 
       const key = e.key.toLowerCase()
       if ((e.ctrlKey || e.metaKey) && key === 'z' && !e.shiftKey && noOverlay) {
-        e.preventDefault()
-        handleUndo()
+        if (studioMode === 'decal') {
+          e.preventDefault()
+          handleUndo()
+        } else if (studioMode === 'paint') {
+          e.preventDefault()
+          if (!savingRef.current && !busy && !kitApplyingRef.current && Boolean(doc) && undoPaint()) {
+            notify('已撤销上一步车漆修改')
+          }
+        }
       } else if ((e.ctrlKey || e.metaKey) && (key === 'y' || (e.shiftKey && key === 'z')) && noOverlay) {
-        e.preventDefault()
-        handleRedo()
+        if (studioMode === 'decal') {
+          e.preventDefault()
+          handleRedo()
+        } else if (studioMode === 'paint') {
+          e.preventDefault()
+          if (!savingRef.current && !busy && !kitApplyingRef.current && Boolean(doc) && redoPaint()) {
+            notify('已重做车漆修改')
+          }
+        }
       } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && key === 'c' && studioMode === 'decal' && noOverlay) {
         const targets = selectedPaths.length ? selectedPaths : selectedPath ? [selectedPath] : []
         if (targets.length) {
@@ -4545,9 +5104,18 @@ export function LiveryEditor3D() {
           handlePasteClipboard()
         }
       } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && key === 'a' && studioMode === 'decal' && noOverlay) {
-        if (currentLayers.length > 0) {
+        finishInteractiveGestureRef.current()
+        const liveLayers = layersBySectionRef.current[activeSection] || EMPTY_LAYERS
+        const curGroup = activeGroupPathRef.current
+        const groupNode = curGroup ? lookup(liveLayers, curGroup) : null
+        const scopeNodes =
+          curGroup && groupNode?.type === 'group' && Array.isArray(groupNode.children)
+            ? groupNode.children
+            : liveLayers
+        const scopePrefix = curGroup && groupNode?.type === 'group' ? curGroup : []
+        if (scopeNodes.length > 0) {
           e.preventDefault()
-          const allPaths: Path[] = currentLayers.map((_, i) => [i])
+          const allPaths: Path[] = scopeNodes.map((_, i) => [...scopePrefix, i])
           setSelectedPath(allPaths[allPaths.length - 1])
           setSelectedPaths(allPaths)
         }
@@ -4560,7 +5128,8 @@ export function LiveryEditor3D() {
       } else if ((e.ctrlKey || e.metaKey) && key === 'g' && studioMode === 'decal' && noOverlay) {
         e.preventDefault()
         if (e.shiftKey) {
-          if (selectedPath && lookup(currentLayers, selectedPath)?.type === 'group') {
+          const liveLayers = layersBySectionRef.current[activeSection] || EMPTY_LAYERS
+          if (selectedPath && lookup(liveLayers, selectedPath)?.type === 'group') {
             handleUngroupPath(selectedPath)
           }
         } else {
@@ -4771,12 +5340,14 @@ export function LiveryEditor3D() {
           if (targets.length) {
             e.preventDefault()
             if (!guardSectionWritable(activeSection)) return
-            const unlocked = targets.filter((p) => !lockedPath(currentLayers, p))
+            finishInteractiveGestureRef.current()
+            const liveLayers = layersBySectionRef.current[activeSection] || EMPTY_LAYERS
+            const unlocked = targets.filter((p) => !lockedPath(liveLayers, p))
             if (!unlocked.length) {
               notify('该图层已锁定，请先解锁后再编辑')
               return
             }
-            let next = currentLayers
+            let next = liveLayers
             for (const p of unlocked) {
               next = updateLayerAtPath(next, p, (l) =>
                 key === 'h' ? { ...l, sx: -(l.sx ?? 1) } : { ...l, sy: -(l.sy ?? 1) },
@@ -4880,8 +5451,10 @@ export function LiveryEditor3D() {
     activeSection,
     batchWheelAnchor,
     brushWheelAnchor,
+    busy,
     commitSectionLayers,
     currentLayers,
+    doc,
     effectiveLimitOf,
     finishInteractiveGesture,
     guardSectionWritable,
@@ -4904,15 +5477,21 @@ export function LiveryEditor3D() {
     newCarModalOpen,
     notify,
     pinnedHotbarIds,
+    preflightReport,
+    quickTrayOpen,
+    redoPaint,
     reloadConflict,
     selectedKey,
     selectedLayer,
     selectedPath,
     selectedPaths,
+    setActiveGroupPathSync,
     studioMode,
     surfaceCtxMenu,
     textWheelAnchor,
+    transplantOpen,
     triggerSelectionFlash,
+    undoPaint,
     vehMenuOpen,
     viewMode,
     writeOpen,
@@ -4958,17 +5537,21 @@ export function LiveryEditor3D() {
           if (layersSnapshot === undefined) {
             throw new Error(`${SECTION_LABELS[sec]}图层数据缺失，已中止保存`)
           }
-          const sectionAlreadyOver3000 = Boolean(
+          const snapshotCount = countLayers(layersSnapshot)
+          const sectionNeedsUltra = Boolean(
             caps?.ultra_layers?.supported &&
-              ((current.sections?.[sec]?.layer_count ?? 0) > 3000 ||
-                Object.values(current.sections || {}).some((s) => (s?.layer_count ?? 0) > 3000)),
+              (snapshotCount > nativeLimitOf(sec) ||
+                (current.sections?.[sec]?.layer_count ?? 0) > nativeLimitOf(sec) ||
+                (Object.entries(current.sections || {}) as Array<[SectionId, { layer_count?: number } | undefined]>).some(
+                  ([sId, sInfo]) => (sInfo?.layer_count ?? 0) > nativeLimitOf(sId),
+                )),
           )
           const secWrite = await saveLiverySection(
             current.id,
             sec,
             current.revision,
             stripTransientLayerFields(layersSnapshot),
-            ultraMode || sectionAlreadyOver3000,
+            ultraMode || sectionNeedsUltra,
           )
           if (docRef.current?.id !== targetDocId) return null
           // P1-01: 每一步成功后立刻把最新 revision 写回 docRef 与 state，避免后续失败重试携带旧版本 409
@@ -5105,9 +5688,11 @@ export function LiveryEditor3D() {
       opts?: { x?: number; y?: number; isMask?: boolean; hex?: string },
     ) => {
       if (!guardSectionWritable(activeSection)) return
+      finishInteractiveGestureRef.current()
+      const liveLayers = layersBySectionRef.current[activeSection] || EMPTY_LAYERS
       recordRecentShape(shapeId)
       const cap = effectiveLimitOf(activeSection)
-      if (countLayers(currentLayers) >= cap) {
+      if (countLayers(liveLayers) >= cap) {
         notify(
           ultraMode
             ? `当前面已达 ${cap} 层上限`
@@ -5133,11 +5718,12 @@ export function LiveryEditor3D() {
         color: hexToRgbArray(defaultHex),
         alpha: 255,
         is_mask: Boolean(opts?.isMask),
-        z: currentLayers.length,
+        z: liveLayers.length,
       }
       const anchor = selectedPath && selectedPath.length > 1 ? [selectedPath[0]] : selectedPath
-      const { next, insertedPath } = insertNodeAboveSelection(currentLayers, anchor, newNode)
+      const { next, insertedPath } = insertNodeAboveSelection(liveLayers, anchor, newNode)
       commitSectionLayers(next, true)
+      setActiveGroupPathSync(null)
       setSelectedPath(insertedPath)
       setSelectedPaths([insertedPath])
       setStudioMode('decal')
@@ -5147,13 +5733,13 @@ export function LiveryEditor3D() {
       activeSection,
       brushColor,
       commitSectionLayers,
-      currentLayers,
       effectiveLimitOf,
       guardSectionWritable,
       notify,
       recordRecentShape,
       selectedPath,
       semanticPalette,
+      setActiveGroupPathSync,
       ultraMode,
     ],
   )
@@ -5163,14 +5749,17 @@ export function LiveryEditor3D() {
     (word: number, opts?: { replaceSelected?: boolean }) => {
       if (!guardSectionWritable(activeSection)) return
       if (!Number.isInteger(word) || word <= 0 || word >= 4096) return
+      finishInteractiveGestureRef.current()
+      const liveLayers = layersBySectionRef.current[activeSection] || EMPTY_LAYERS
       void ensureNativeDecalsLoaded([word])
 
-      if (opts?.replaceSelected && selectedPath && selectedLayer && selectedLayer.type !== 'group') {
-        if (lockedPath(currentLayers, selectedPath)) {
+      const liveSelected = selectedPath ? lookup(liveLayers, selectedPath) : null
+      if (opts?.replaceSelected && selectedPath && liveSelected && liveSelected.type !== 'group') {
+        if (lockedPath(liveLayers, selectedPath)) {
           notify('该图层已锁定，请先解锁后再编辑')
           return
         }
-        const next = updateLayerAtPath(currentLayers, selectedPath, (node) => ({
+        const next = updateLayerAtPath(liveLayers, selectedPath, (node) => ({
           ...node,
           type: word,
           native_word: 0x8000,
@@ -5183,7 +5772,7 @@ export function LiveryEditor3D() {
       }
 
       const cap = effectiveLimitOf(activeSection)
-      if (countLayers(currentLayers) >= cap) {
+      if (countLayers(liveLayers) >= cap) {
         notify(
           ultraMode
             ? `当前面已达 ${cap} 层上限`
@@ -5204,11 +5793,12 @@ export function LiveryEditor3D() {
         color: [0, 0, 0],
         alpha: 255,
         is_mask: false,
-        z: currentLayers.length,
+        z: liveLayers.length,
       }
       const anchor = selectedPath && selectedPath.length > 1 ? [selectedPath[0]] : selectedPath
-      const { next, insertedPath } = insertNodeAboveSelection(currentLayers, anchor, newNode)
+      const { next, insertedPath } = insertNodeAboveSelection(liveLayers, anchor, newNode)
       commitSectionLayers(next, true)
+      setActiveGroupPathSync(null)
       setSelectedPath(insertedPath)
       setSelectedPaths([insertedPath])
       setStudioMode('decal')
@@ -5216,26 +5806,27 @@ export function LiveryEditor3D() {
     [
       activeSection,
       commitSectionLayers,
-      currentLayers,
       effectiveLimitOf,
       guardSectionWritable,
       notify,
-      selectedLayer,
       selectedPath,
+      setActiveGroupPathSync,
       ultraMode,
     ],
   )
 
   const applyBatchToSelectedPaths = useCallback(
-    (updater: (node: Layer, path: Path) => Layer, interactive = false, allowLocked = false) => {
-      if (!guardSectionWritable(activeSection, interactive)) return
+    (updater: (node: Layer, path: Path) => Layer, interactive = false, allowLocked = false): boolean => {
+      if (!guardSectionWritable(activeSection, interactive)) return false
       const curDocId = docRef.current?.id
-      if (!curDocId) return
+      if (!curDocId) return false
       const rawTargets = pruneTopPaths(
         selectedPathsRef.current.length ? selectedPathsRef.current : selectedPathRef.current ? [selectedPathRef.current] : [],
       )
-      if (!rawTargets.length) return
+      if (!rawTargets.length) return false
+      if (!interactive) finishInteractiveGestureRef.current()
       const baseLayers =
+        interactive &&
         pendingInteractiveRef.current?.docId === curDocId &&
         pendingInteractiveRef.current?.section === activeSection
           ? pendingInteractiveRef.current.layers
@@ -5243,7 +5834,7 @@ export function LiveryEditor3D() {
       const targets = allowLocked ? rawTargets : rawTargets.filter((p) => !lockedPath(baseLayers, p))
       if (!targets.length) {
         if (!interactive) notify('该图层已锁定，请先解锁后再编辑')
-        return
+        return false
       }
       let next = baseLayers
       for (const p of targets) {
@@ -5274,27 +5865,57 @@ export function LiveryEditor3D() {
       } else {
         commitSectionLayers(next, true)
       }
+      return true
     },
     [activeSection, commitSectionLayers, flushInteractiveFrame, guardSectionWritable, notify],
   )
   applyBatchToSelectedPathsRef.current = applyBatchToSelectedPaths
 
-  // FH6 Native Font 1-Click Text Group Generator (baseline-aligned to NATIVE_FONTS.metrics)
-  const textAnalysis = useMemo(() => {
-    const codes = NATIVE_FONTS.families[textFontFamily] || NATIVE_FONTS.families.Arial || {}
-    const missing: string[] = []
-    let validCount = 0
-    for (const ch of textInput) {
-      if (/\s/.test(ch)) continue
-      const word = codes[ch] ?? codes[ch.toUpperCase()] ?? codes[ch.toLowerCase()]
-      if (typeof word === 'number') {
-        validCount++
-      } else if (!missing.includes(ch)) {
-        missing.push(ch)
-      }
-    }
-    return { validCount, missing }
-  }, [textInput, textFontFamily])
+  // FH6 Native Font 1-Click Styled Text Group Generator (outline / drop shadow / italic skew / tracking)
+  const nativeTextStyleOptions = useMemo<NativeTextStyleOptions>(
+    () => ({
+      text: textInput,
+      fontFamily: textFontFamily,
+      color: textColor,
+      scale: textScale,
+      tracking: textTracking,
+      skew: textSkewDeg,
+      skewUnit: 'deg',
+      strokeEnabled: textStrokeEnabled,
+      strokeColor: textStrokeColor,
+      strokeWidth: textStrokeWidth,
+      strokeDirections: textStrokeDirections,
+      autoReduceStroke: !textStrokeDirsPinned,
+      shadowEnabled: textShadowEnabled,
+      shadowColor: textShadowColor,
+      shadowOffsetX: textShadowOffsetX,
+      shadowOffsetY: textShadowOffsetY,
+      shadowOpacity: textShadowOpacity,
+    }),
+    [
+      textInput,
+      textFontFamily,
+      textColor,
+      textScale,
+      textTracking,
+      textSkewDeg,
+      textStrokeEnabled,
+      textStrokeColor,
+      textStrokeWidth,
+      textStrokeDirections,
+      textStrokeDirsPinned,
+      textShadowEnabled,
+      textShadowColor,
+      textShadowOffsetX,
+      textShadowOffsetY,
+      textShadowOpacity,
+    ],
+  )
+
+  const textAnalysis = useMemo(
+    () => analyzeNativeTextStyle(nativeTextStyleOptions),
+    [nativeTextStyleOptions],
+  )
 
   const handleGenerateNativeText = () => {
     if (!guardSectionWritable(activeSection)) return
@@ -5303,88 +5924,36 @@ export function LiveryEditor3D() {
       notify('请先输入要生成的文字（字母或数字）')
       return
     }
-    const codes = NATIVE_FONTS.families[textFontFamily] || NATIVE_FONTS.families.Arial || {}
-    const hWord = codes['H'] ?? codes['A'] ?? Object.values(codes)[0]
-    const capHeight = (hWord != null ? NATIVE_FONTS.metrics[String(hWord)]?.[1] : undefined) ?? 130
-    const gap = capHeight * textTracking
-    let cursor = 0
-    let minX = Infinity
-    let maxX = -Infinity
-    let top = -Infinity
-    let bottom = Infinity
-    const rgb = hexToRgbArray(textColor)
-    const rawGlyphs: Array<{ word: number; ch: string; rawX: number }> = []
-
-    for (const ch of trimmed) {
-      if (/\s/.test(ch)) {
-        cursor += capHeight * 0.48
-        continue
-      }
-      const word = codes[ch] ?? codes[ch.toUpperCase()] ?? codes[ch.toLowerCase()]
-      if (typeof word !== 'number') continue
-      const metrics = NATIVE_FONTS.metrics[String(word)]
-      const w = metrics ? metrics[0] : 100
-      const h = metrics ? metrics[1] : 130
-      const ox = metrics ? metrics[2] : -w / 2
-      const oy = metrics ? metrics[3] : -h / 2
-      const rawX = cursor - ox
-      rawGlyphs.push({ word, ch, rawX })
-      minX = Math.min(minX, rawX + ox)
-      maxX = Math.max(maxX, rawX + ox + w)
-      top = Math.max(top, -oy)
-      bottom = Math.min(bottom, -oy - h)
-      cursor += w + gap
-    }
-
-    if (!rawGlyphs.length) {
-      notify('当前字体不支持所输入的字符，请使用英文字母或数字')
+    finishInteractiveGestureRef.current()
+    const liveLayers = layersBySectionRef.current[activeSection] || EMPTY_LAYERS
+    const built = buildStyledNativeTextGroup({
+      ...nativeTextStyleOptions,
+      z: liveLayers.length,
+    })
+    if (!built.ok) {
+      notify(built.error)
       return
     }
     const cap = effectiveLimitOf(activeSection)
-    if (countLayers(currentLayers) + rawGlyphs.length > cap) {
-      notify(`生成 ${rawGlyphs.length} 个字符后将超出当前面 ${cap} 层上限`)
+    if (countLayers(liveLayers) + built.layerCount > cap) {
+      notify(`生成该文字组需要 ${built.layerCount} 层，将超出当前面 ${cap} 层上限`)
       return
     }
 
-    const centerX = (minX + maxX) / 2
-    const centerY = -(top + bottom) / 2
-    const children: Layer[] = rawGlyphs.map((g, z) => ({
-      type: g.word,
-      name: g.ch,
-      x: Number((g.rawX - centerX).toFixed(2)),
-      y: Number(centerY.toFixed(2)),
-      sx: 1,
-      sy: 1,
-      rot: 0,
-      skew: 0,
-      color: [...rgb],
-      alpha: 255,
-      is_mask: false,
-      z,
-    }))
-    const textGroup: Layer = {
-      type: 'group',
-      name: `文字 · ${trimmed}`.slice(0, 80),
-      x: 0,
-      y: 0,
-      sx: Number(textScale.toFixed(3)),
-      sy: Number(textScale.toFixed(3)),
-      rot: 0,
-      skew: 0,
-      color: [...rgb],
-      alpha: 255,
-      is_mask: false,
-      z: currentLayers.length,
-      children,
-    }
     const anchor = selectedPath && selectedPath.length > 1 ? [selectedPath[0]] : selectedPath
-    const { next, insertedPath } = insertNodeAboveSelection(currentLayers, anchor, textGroup)
+    const { next, insertedPath } = insertNodeAboveSelection(liveLayers, anchor, built.group)
     commitSectionLayers(next, true)
+    setActiveGroupPathSync(null)
     setSelectedPath(insertedPath)
     setSelectedPaths([insertedPath])
     setStudioMode('decal')
     setDecalRightTab('props')
-    notify(`已生成原生文字组「${trimmed}」（${rawGlyphs.length} 字 · ${textFontFamily}）`)
+    const fxTags: string[] = []
+    if (textStrokeEnabled) fxTags.push(`${textAnalysis.effectiveStrokeDirections}向描边`)
+    if (textShadowEnabled) fxTags.push('投影')
+    if (Math.abs(textSkewDeg) >= 0.5) fxTags.push(`斜度${textSkewDeg > 0 ? '+' : ''}${textSkewDeg}°`)
+    const fxDesc = fxTags.length ? ` · ${fxTags.join('/')}` : ''
+    notify(`已生成原生文字组「${trimmed}」（共 ${built.layerCount} 层 · ${textFontFamily}${fxDesc}）`)
   }
 
   const updateSelectedLayer = useCallback(
@@ -5395,7 +5964,9 @@ export function LiveryEditor3D() {
       if (!curDocId || !targetPath) return
       const patchKeys = Object.keys(patch)
       const isLockToggleOnly = patchKeys.length === 1 && patchKeys[0] === 'locked'
+      if (!interactive) finishInteractiveGestureRef.current()
       const baseLayers =
+        interactive &&
         pendingInteractiveRef.current?.docId === curDocId &&
         pendingInteractiveRef.current?.section === activeSection
           ? pendingInteractiveRef.current.layers
@@ -5592,6 +6163,10 @@ export function LiveryEditor3D() {
   const handleMirror = async (modeOverride?: 'append' | 'replace') => {
     const target = MIRROR_PAIRS[activeSection]
     if (!doc || !target) return
+    if (kitApplyingRef.current) {
+      notify('正在切换外观改件，请稍候再执行镜像')
+      return
+    }
     if (!guardSectionWritable(activeSection)) return
     const topSel = pruneTopPaths(selectedPaths.length ? selectedPaths : selectedPath ? [selectedPath] : [])
     const effectiveMode: 'append' | 'replace' = modeOverride ?? (topSel.length ? 'append' : 'replace')
@@ -5740,9 +6315,133 @@ export function LiveryEditor3D() {
     )
   }
 
+  // Collect currently loaded sections for pre-writeback factory preflight inspection
+  const collectPreflightSections = useCallback((): Record<string, Layer[]> => {
+    const out: Record<string, Layer[]> = {}
+    for (const [sec, layers] of Object.entries(layersBySectionRef.current)) {
+      if (isSectionLoadedRef(sec as SectionId) && Array.isArray(layers)) out[sec] = layers
+    }
+    return out
+  }, [isSectionLoadedRef])
+
+  // Collect any non-empty or error-state sections that are still not loaded so preflight never skips them silently
+  const collectUnloadedPreflightSections = useCallback((): UnloadedSectionInfo[] => {
+    const curDoc = docRef.current
+    if (!curDoc?.sections) return []
+    const allSecs = Array.from(
+      new Set<SectionId>([
+        ...ORDERED_SECTIONS,
+        ...(Object.keys(curDoc.sections) as SectionId[]),
+      ]),
+    )
+    const unloaded: UnloadedSectionInfo[] = []
+    for (const sec of allSecs) {
+      if (isSectionLoadedRef(sec)) continue
+      const metaCount = Math.max(0, Math.round(Number(curDoc.sections?.[sec]?.layer_count ?? 0)))
+      const st = sectionStatusRef.current[sec]
+      if (metaCount > 0 || st?.status === 'error') {
+        unloaded.push({
+          section: sec,
+          layerCount: metaCount,
+          reason:
+            st?.status === 'error'
+              ? st.error || '读取该面图层失败'
+              : st?.status === 'loading'
+                ? '仍在加载中'
+                : '未能加载该面图层',
+        })
+      }
+    }
+    return unloaded
+  }, [isSectionLoadedRef])
+
+  const runCurrentPreflightReport = useCallback((): PreflightReport => {
+    return analyzeLiveryPreflight(collectPreflightSections(), {
+      maxMode: ultraMode,
+      unloadedSections: collectUnloadedPreflightSections(),
+    })
+  }, [collectPreflightSections, collectUnloadedPreflightSections, ultraMode])
+
+  // Commit multi-section preflight auto-fixes cleanly into editor state, per-section undo stacks, and 3D baker
+  const applyPreflightSectionUpdates = useCallback(
+    (nextSections: Record<string, Layer[]>, touchedKeys: string[]) => {
+      finishInteractiveGestureRef.current()
+      const patch: Partial<Record<SectionId, Layer[]>> = {}
+      const bakeJobs: Array<Promise<unknown>> = []
+      let touchedActive = false
+
+      for (const rawKey of touchedKeys) {
+        const sec = rawKey as SectionId
+        if (!isSectionLoadedRef(sec)) continue
+        const nextLayers = nextSections[rawKey]
+        if (!Array.isArray(nextLayers)) continue
+        const prevLayers = layersBySectionRef.current[sec] || []
+        const stack = undoRef.current[sec] || []
+        stack.push(structuredClone(prevLayers))
+        if (stack.length > 40) stack.shift()
+        undoRef.current[sec] = stack
+        redoRef.current[sec] = []
+        patch[sec] = nextLayers
+        markSectionDirty(sec)
+        if (sec === activeSectionRef.current) touchedActive = true
+        if (bakerRef.current) {
+          bakeJobs.push(bakerRef.current.bakeSection(sec, nextLayers))
+        }
+      }
+
+      if (Object.keys(patch).length > 0) {
+        layersBySectionRef.current = { ...layersBySectionRef.current, ...patch }
+        setLayersBySection((prev) => ({ ...prev, ...patch }))
+        setPaletteEpoch((v) => v + 1)
+        if (touchedActive) {
+          setSelectedPath(null)
+          setSelectedPaths([])
+          setActiveGroupPathSync(null)
+          syncHistoryCounts(activeSectionRef.current)
+        }
+        if (bakeJobs.length > 0) {
+          void Promise.all(bakeJobs)
+            .then(() => {
+              showroomRef.current?.refresh()
+              setBakeVersion((v) => v + 1)
+            })
+            .catch(() => {})
+        }
+      }
+      setPreflightReport(runCurrentPreflightReport())
+    },
+    [isSectionLoadedRef, markSectionDirty, runCurrentPreflightReport, setActiveGroupPathSync, syncHistoryCounts],
+  )
+
+  const handleCleanPreflightWaste = useCallback(() => {
+    const res = cleanPreflightWasteLayers(collectPreflightSections())
+    if (res.removedCount <= 0) {
+      setPreflightReport(runCurrentPreflightReport())
+      notify('未发现需要清理的隐藏/全透明/零尺寸废层')
+      return
+    }
+    applyPreflightSectionUpdates(res.sections, Object.keys(res.removedBySection))
+    notify(`已一键清理 ${res.removedCount.toLocaleString()} 个无效废层（支持 Ctrl+Z 撤销）`)
+  }, [applyPreflightSectionUpdates, collectPreflightSections, notify, runCurrentPreflightReport])
+
+  const handleFixPreflightMirroredText = useCallback(() => {
+    const res = fixMirroredTextLayers(collectPreflightSections())
+    if (res.fixedCount <= 0) {
+      setPreflightReport(runCurrentPreflightReport())
+      notify('未发现需要翻正的镜像倒字原生文字')
+      return
+    }
+    applyPreflightSectionUpdates(res.sections, Object.keys(res.fixedBySection))
+    notify(`已一键就地翻正 ${res.fixedCount} 组共 ${res.fixedGlyphCount} 个镜像倒字原生文字（支持 Ctrl+Z 撤销）`)
+  }, [applyPreflightSectionUpdates, collectPreflightSections, notify, runCurrentPreflightReport])
+
   // Open write-to-game modal and auto-capture 670x376 45° showroom cover + check FH6 running status!
-  const handleOpenWriteModal = async () => {
+  const proceedOpenWriteModal = async () => {
     if (!doc) return
+    if (kitApplyingRef.current) {
+      notify('正在切换外观改件，请稍候再写入游戏')
+      return
+    }
     const thumb = showroomRef.current?.captureThumb() || ''
     setWriteThumbPreview(thumb)
     setWriteBadgedPreview('')
@@ -5782,7 +6481,54 @@ export function LiveryEditor3D() {
     }
   }
 
+  // Run 1-second Factory Preflight before writeback; pass silently when clean, or show actionable report modal
+  const handleOpenWriteModal = async () => {
+    if (!doc) return
+    if (kitApplyingRef.current) {
+      notify('正在切换外观改件，请稍候再写入游戏')
+      return
+    }
+    if (busyRef.current || savingRef.current) return
+    finishInteractiveGestureRef.current()
+
+    const targetDocId = doc.id
+    const capturedLoadSeq = loadSeqRef.current
+    const allSecs = Array.from(
+      new Set<SectionId>([
+        ...ORDERED_SECTIONS,
+        ...(Object.keys(doc.sections || {}) as SectionId[]),
+      ]),
+    )
+    const missingSections = allSecs.filter((sec) => {
+      if (isSectionLoadedRef(sec)) return false
+      const metaCount = doc.sections?.[sec]?.layer_count ?? 0
+      const st = sectionStatusRef.current[sec]?.status
+      return metaCount > 0 || st === 'error'
+    })
+
+    if (missingSections.length > 0) {
+      setBusy(true)
+      try {
+        await Promise.all(missingSections.map((sec) => fetchSectionLayers(sec, true)))
+      } finally {
+        if (loadSeqRef.current === capturedLoadSeq) setBusy(false)
+      }
+      if (docRef.current?.id !== targetDocId || loadSeqRef.current !== capturedLoadSeq) return
+    }
+
+    const report = runCurrentPreflightReport()
+    if (report.issues.length === 0) {
+      await proceedOpenWriteModal()
+      return
+    }
+    setPreflightReport(report)
+  }
+
   const handleConfirmWriteToGame = async () => {
+    if (kitApplyingRef.current) {
+      notify('正在切换外观改件，请稍候再写入游戏')
+      return
+    }
     if (!writeAccount) {
       notify('未检测到可用的游戏存档账号')
       return
@@ -5869,30 +6615,38 @@ export function LiveryEditor3D() {
   }
 
   // Update a core paint zone slot (and keep matching decoded C_livery advanced_groups in sync)
-  const updateZoneSlot = (zone: CorePaintZone, patch: Partial<PaintSlot>) => {
-    applyPaintUpdate((prev) => {
-      const cur = prev[zone] || prev.body
-      const nextSlot: PaintSlot = { ...cur, ...patch }
-      return {
-        ...prev,
-        [zone]: nextSlot,
-        advanced_groups: syncZoneAdvancedGroups(prev.advanced_groups, zone, nextSlot),
-      }
-    })
+  const updateZoneSlot = (zone: CorePaintZone, patch: Partial<PaintSlot>, interactive = false) => {
+    applyPaintUpdate(
+      (prev) => {
+        const cur = prev[zone] || prev.body
+        const nextSlot: PaintSlot = { ...cur, ...patch }
+        return {
+          ...prev,
+          [zone]: nextSlot,
+          advanced_groups: syncZoneAdvancedGroups(prev.advanced_groups, zone, nextSlot),
+        }
+      },
+      true,
+      { interactive },
+    )
   }
 
   // Update a single decoded C_livery advanced_group hash directly (e.g., rim lip vs spokes)
-  const updateAdvancedGroupHash = (hash: string, patch: Partial<PaintSlot>) => {
-    applyPaintUpdate((prev) => {
-      const cur = prev.advanced_groups?.[hash] || { ...prev.body, mode: 'custom' as const }
-      return {
-        ...prev,
-        advanced_groups: {
-          ...(prev.advanced_groups || {}),
-          [hash]: { ...cur, ...patch, mode: 'custom' },
-        },
-      }
-    })
+  const updateAdvancedGroupHash = (hash: string, patch: Partial<PaintSlot>, interactive = false) => {
+    applyPaintUpdate(
+      (prev) => {
+        const cur = prev.advanced_groups?.[hash] || { ...prev.body, mode: 'custom' as const }
+        return {
+          ...prev,
+          advanced_groups: {
+            ...(prev.advanced_groups || {}),
+            [hash]: { ...cur, ...patch, mode: patch.mode ?? 'custom' },
+          },
+        }
+      },
+      true,
+      { interactive },
+    )
   }
 
   // Apply a swatch color to whichever Paint Studio zone/channel is currently active
@@ -5921,7 +6675,12 @@ export function LiveryEditor3D() {
   const handleResetActivePaintToStock = () => {
     const def = defaultPaintState()
     if (activeAdvHash) {
-      updateAdvancedGroupHash(activeAdvHash, { ...def.body, mode: 'stock' })
+      updateAdvancedGroupHash(activeAdvHash, {
+        mode: 'stock',
+        secondary_hex: null,
+        finish_code: 0,
+        manufacturer_color_index: -1,
+      })
       notify(`已将子组「${describePaintHash(activeAdvHash)}」还原原厂默认`)
       return
     }
@@ -5980,11 +6739,15 @@ export function LiveryEditor3D() {
   }
 
   const handleReplaceShapeFromBank = (id: number) => {
-    if (!selectedPath || !selectedLayer || selectedLayer.type === 'group') {
+    if (!guardSectionWritable(activeSection)) return
+    finishInteractiveGestureRef.current()
+    const liveLayers = layersBySectionRef.current[activeSection] || EMPTY_LAYERS
+    const liveSel = selectedPath ? lookup(liveLayers, selectedPath) : null
+    if (!selectedPath || !liveSel || liveSel.type === 'group') {
       notify('请先选中一个普通图层，再 Shift+点击 或右键替换形状')
       return
     }
-    if (lockedPath(currentLayers, selectedPath)) {
+    if (lockedPath(liveLayers, selectedPath)) {
       notify('该图层已锁定，请先解锁后再编辑')
       return
     }
@@ -5995,10 +6758,76 @@ export function LiveryEditor3D() {
     notify(`已替换为形状「${zh}」`)
   }
 
+  const handleShowroomError = useCallback(
+    (msg: string) => {
+      notify(`3D 展厅模型加载失败：${msg}`)
+    },
+    [notify],
+  )
+
   // Handle clicking on 3D car surface (select/position vs draw/mask stamp on 3D car curves!)
   const activeGizmoBox = useMemo<GizmoLayerBox | null>(
-    () => computeGizmoLayerBox(currentLayers, selectedPath),
-    [computeGizmoLayerBox, currentLayers, selectedPath],
+    () => computeGizmoLayerBox(currentLayers, selectedPath, selectedPaths),
+    [computeGizmoLayerBox, currentLayers, selectedPath, selectedPaths],
+  )
+
+  const handleGizmoMultiMoveStart = useCallback((): boolean => {
+    if (!guardSectionWritable(activeSection)) return false
+    const curDocId = docRef.current?.id
+    const liveLayers =
+      pendingInteractiveRef.current?.docId === curDocId &&
+      pendingInteractiveRef.current?.section === activeSection
+        ? pendingInteractiveRef.current.layers
+        : layersBySectionRef.current[activeSection] || EMPTY_LAYERS
+    const topTargets = pruneTopPaths(selectedPathsRef.current)
+    const unlockedTargets = topTargets.filter((p) => !lockedPath(liveLayers, p))
+    if (!unlockedTargets.length) {
+      notify('所选图层已锁定，请先解锁后再编辑')
+      return false
+    }
+    const origins = new Map<
+      string,
+      { x: number; y: number; parentInv?: [number, number, number, number] }
+    >()
+    for (const p of unlockedTargets) {
+      const n = lookup(liveLayers, p)
+      if (!n) continue
+      let parentInv: [number, number, number, number] | undefined
+      if (p.length > 1) {
+        const inv = parentMatrix(liveLayers, p).inverse()
+        if (Number.isFinite(inv.a)) {
+          parentInv = [inv.a, inv.b, inv.c, inv.d]
+        }
+      }
+      origins.set(pathKey(p), { x: n.x ?? 0, y: n.y ?? 0, parentInv })
+    }
+    if (!origins.size) return false
+    gizmoMultiDragOriginsRef.current = origins
+    return true
+  }, [activeSection, guardSectionWritable, notify])
+
+  const handleGizmoMultiMove = useCallback(
+    (dxEd: number, dyEd: number) => {
+      const origins = gizmoMultiDragOriginsRef.current
+      if (!origins || !origins.size) return
+      applyBatchToSelectedPaths((node, path) => {
+        const orig = origins.get(pathKey(path))
+        if (!orig) return node
+        let lx = dxEd
+        let ly = dyEd
+        if (orig.parentInv) {
+          const [ia, ib, ic, id] = orig.parentInv
+          lx = ia * dxEd + ic * dyEd
+          ly = ib * dxEd + id * dyEd
+        }
+        return {
+          ...node,
+          x: Number((orig.x + lx).toFixed(1)),
+          y: Number((orig.y + ly).toFixed(1)),
+        }
+      }, true)
+    },
+    [applyBatchToSelectedPaths],
   )
 
   const handleProjectSelectedAcrossSeams = useCallback(() => {
@@ -6154,6 +6983,7 @@ export function LiveryEditor3D() {
       if (hinted === activeSection) return
       if (!layout?.sections?.some((s) => s.id === hinted && s.available)) return
       finishInteractiveGestureRef.current()
+      setActiveGroupPathSync(null)
       skipNextCameraFocusRef.current = true
       setActiveSection(hinted)
       setSelectedPath(null)
@@ -6163,7 +6993,61 @@ export function LiveryEditor3D() {
         void fetchSectionLayers(hinted, false)
       }
     },
-    [viewMode, studioMode, activeSection, layout, fetchSectionLayers],
+    [viewMode, studioMode, activeSection, layout, fetchSectionLayers, setActiveGroupPathSync],
+  )
+
+  const tryDrillIntoGroupAt = useCallback(
+    (edX: number, edY: number): 'drilled' | 'hit-leaf' | 'blank' => {
+      const liveLayers = layersBySectionRef.current[activeSection] || EMPTY_LAYERS
+      const pickRes = findLayerAtPointInScope(
+        liveLayers,
+        edX,
+        edY,
+        activeGroupPathRef.current,
+        false,
+      )
+      if (!pickRes) return 'blank'
+      const targetNode = lookup(liveLayers, pickRes.path)
+      if (
+        targetNode &&
+        targetNode.type === 'group' &&
+        !targetNode.hidden &&
+        !lockedPath(liveLayers, pickRes.path) &&
+        Array.isArray(targetNode.children) &&
+        targetNode.children.length > 0
+      ) {
+        const groupWorldMat = parentMatrix(liveLayers, pickRes.path).multiply(localMatrix(targetNode))
+        const childHit = findDirectChildAtPoint(
+          targetNode.children,
+          groupWorldMat,
+          pickRes.path,
+          edX,
+          edY,
+          false,
+        )
+        if (childHit) {
+          finishInteractiveGestureRef.current()
+          setActiveGroupPathSync(pickRes.path)
+          selectedPathRef.current = childHit
+          selectedPathsRef.current = [childHit]
+          setSelectedPath(childHit)
+          setSelectedPaths([childHit])
+          triggerSelectionFlash(pathKey(childHit))
+          return 'drilled'
+        }
+      }
+      if (pickRes.exitedGroup) {
+        finishInteractiveGestureRef.current()
+        setActiveGroupPathSync(null)
+        selectedPathRef.current = pickRes.path
+        selectedPathsRef.current = [pickRes.path]
+        setSelectedPath(pickRes.path)
+        setSelectedPaths([pickRes.path])
+        triggerSelectionFlash(pathKey(pickRes.path))
+      }
+      return 'hit-leaf'
+    },
+    [activeSection, setActiveGroupPathSync, triggerSelectionFlash],
   )
 
   const handle3DSurfaceClick = useCallback(
@@ -6178,6 +7062,7 @@ export function LiveryEditor3D() {
           notify(`当前正在编辑「${SECTION_LABELS[activeSection]}」，双击「${SECTION_LABELS[hit.section]}」或从顶部切换后再添加图形`)
           return
         }
+        if (hit.shiftKey) return
         const otherSt = sectionStatusRef.current[hit.section]
         const otherLoaded = otherSt && otherSt.status !== 'unloaded'
         const otherLayers = layersBySectionRef.current[hit.section] || EMPTY_LAYERS
@@ -6191,8 +7076,11 @@ export function LiveryEditor3D() {
           })
           return
         }
-        if (selectedPathRef.current || selectedPathsRef.current.length) {
+        if (activeGroupPathRef.current || selectedPathRef.current || selectedPathsRef.current.length) {
           finishInteractiveGestureRef.current()
+          setActiveGroupPathSync(null)
+          selectedPathRef.current = null
+          selectedPathsRef.current = []
           setSelectedPath(null)
           setSelectedPaths([])
         }
@@ -6226,28 +7114,79 @@ export function LiveryEditor3D() {
         if (!hit.shiftKey) setTool('select')
         return
       }
-      // Select mode: click a decal to select it (Ctrl+click penetrates groups); click blank paint to deselect.
-      // Never teleport the previously selected layer on click!
+      // Select mode: click a decal to select it (Shift+click toggles multi-select; Ctrl+click penetrates groups);
+      // click blank paint to deselect & exit active group scope. Never teleport the previously selected layer!
       const liveLayers = layersBySectionRef.current[activeSection] || EMPTY_LAYERS
-      const picked = findLayerAtPoint(liveLayers, hit.x, hit.y, Boolean(hit.ctrlKey))
-      if (picked) {
+      const pickRes = findLayerAtPointInScope(
+        liveLayers,
+        hit.x,
+        hit.y,
+        activeGroupPathRef.current,
+        Boolean(hit.ctrlKey),
+      )
+      if (hit.shiftKey) {
+        if (!pickRes) return
         finishInteractiveGestureRef.current()
+        if (pickRes.exitedGroup) {
+          setActiveGroupPathSync(null)
+        }
+        const curList = selectedPathsRef.current.length
+          ? selectedPathsRef.current
+          : selectedPathRef.current
+            ? [selectedPathRef.current]
+            : []
+        const { next, primary, added } = toggleSelectionPaths(curList, pickRes.path)
+        selectedPathRef.current = primary
+        selectedPathsRef.current = next
+        setSelectedPath(primary)
+        setSelectedPaths(next)
+        if (added) {
+          triggerSelectionFlash(pathKey(pickRes.path))
+        }
+        return
+      }
+      if (pickRes) {
+        finishInteractiveGestureRef.current()
+        if (pickRes.exitedGroup) {
+          setActiveGroupPathSync(null)
+        }
         const prevKey = pathKey(selectedPathRef.current)
-        const k = pathKey(picked)
-        setSelectedPath(picked)
-        setSelectedPaths([picked])
+        const k = pathKey(pickRes.path)
+        selectedPathRef.current = pickRes.path
+        selectedPathsRef.current = [pickRes.path]
+        setSelectedPath(pickRes.path)
+        setSelectedPaths([pickRes.path])
         if (k && k === prevKey) {
           triggerSelectionFlash(k)
         }
         return
       }
-      if (!hit.ctrlKey && (selectedPathRef.current || selectedPathsRef.current.length)) {
+      if (
+        !hit.ctrlKey &&
+        (activeGroupPathRef.current || selectedPathRef.current || selectedPathsRef.current.length)
+      ) {
         finishInteractiveGestureRef.current()
+        setActiveGroupPathSync(null)
+        selectedPathRef.current = null
+        selectedPathsRef.current = []
         setSelectedPath(null)
         setSelectedPaths([])
       }
     },
-    [studioMode, activeSection, tool, activeShapeId, handleAddShape, crossSeamEnabled, crossSeamMode, applyCrossSeamFits, notify, triggerSelectionFlash],
+    [
+      studioMode,
+      activeSection,
+      tool,
+      activeShapeId,
+      handleAddShape,
+      crossSeamEnabled,
+      crossSeamMode,
+      applyCrossSeamFits,
+      notify,
+      selectSection,
+      setActiveGroupPathSync,
+      triggerSelectionFlash,
+    ],
   )
 
   const handle3DSurfaceDoubleClick = useCallback(
@@ -6258,19 +7197,29 @@ export function LiveryEditor3D() {
           keepCamera: true,
           pickPoint: { x: hit.x, y: hit.y, ctrlKey: Boolean(hit.ctrlKey) },
         })
+        return
       }
+      if (tool !== 'select') return
+      tryDrillIntoGroupAt(hit.x, hit.y)
     },
-    [studioMode, activeSection, selectSection],
+    [studioMode, activeSection, tool, selectSection, tryDrillIntoGroupAt],
   )
 
-  const handle3DSurfaceBlankClick = useCallback(() => {
-    if (studioMode !== 'decal' || tool !== 'select') return
-    if (selectedPathRef.current || selectedPathsRef.current.length) {
-      finishInteractiveGestureRef.current()
-      setSelectedPath(null)
-      setSelectedPaths([])
-    }
-  }, [studioMode, tool])
+  const handle3DSurfaceBlankClick = useCallback(
+    (opts?: { shiftKey?: boolean }) => {
+      if (studioMode !== 'decal' || tool !== 'select') return
+      if (opts?.shiftKey) return
+      if (activeGroupPathRef.current || selectedPathRef.current || selectedPathsRef.current.length) {
+        finishInteractiveGestureRef.current()
+        setActiveGroupPathSync(null)
+        selectedPathRef.current = null
+        selectedPathsRef.current = []
+        setSelectedPath(null)
+        setSelectedPaths([])
+      }
+    },
+    [studioMode, tool, setActiveGroupPathSync],
+  )
 
   const handleLocateSelection = useCallback(() => {
     const k = pathKey(selectedPathRef.current)
@@ -6299,15 +7248,47 @@ export function LiveryEditor3D() {
     setFlatView({ zoom: 1, panX: 0, panY: 0 })
   }, [activeSection, doc?.id])
 
-  // Clear transient 2D drag/guides/HUD state on section, document, or viewMode switch
+  // Clear transient 2D drag/marquee/guides/HUD state on section, document, or viewMode switch
   useEffect(() => {
     if (flatDragRef.current) {
       flatDragRef.current = null
       finishInteractiveGestureRef.current()
     }
+    flatMarqueeRef.current = null
+    if (flatMarqueeElRef.current) flatMarqueeElRef.current.style.display = 'none'
     flatGuidesRef.current = null
     if (flatHudElRef.current) flatHudElRef.current.style.display = 'none'
   }, [activeSection, doc?.id, viewMode])
+
+  const clientToFlatEditor = useCallback(
+    (clientX: number, clientY: number): { edX: number; edY: number } | null => {
+      const spec = activeSectionSpec
+      const canvas = flatCanvasRef.current
+      if (!spec || !canvas) return null
+      const rect = canvas.getBoundingClientRect()
+      if (rect.width < 1 || rect.height < 1 || canvas.width < 1 || canvas.height < 1) return null
+      const displayScale = Math.max(
+        1e-4,
+        Math.min(rect.width / Math.max(1, canvas.width), rect.height / Math.max(1, canvas.height)),
+      )
+      const offsetX = (rect.width - canvas.width * displayScale) / 2
+      const offsetY = (rect.height - canvas.height * displayScale) / 2
+      const cx = (clientX - rect.left - offsetX) / displayScale
+      const cy = (clientY - rect.top - offsetY) / displayScale
+      const fv = flatViewRef.current
+      const atlasLocalX = (cx - canvas.width / 2 - fv.panX) / Math.max(0.5, fv.zoom) + canvas.width / 2
+      const atlasLocalY = (cy - canvas.height / 2 - fv.panY) / Math.max(0.5, fv.zoom) + canvas.height / 2
+      const [l, t] = spec.atlas_bounds_inclusive_xyxy
+      const ax = atlasLocalX + l
+      const ay = atlasLocalY + t
+      const [m0, m1, m2, m3, m4, m5] = spec.atlas_to_editor
+      return {
+        edX: m0 * ax + m1 * ay + m2,
+        edY: m3 * ax + m4 * ay + m5,
+      }
+    },
+    [activeSectionSpec],
+  )
 
   // Non-passive wheel zoom (0.5x–6x) around cursor on 2D flat UV canvas
   useEffect(() => {
@@ -6388,34 +7369,88 @@ export function LiveryEditor3D() {
       ctx.restore()
     }
 
-    // Draw selected layer center reticle & G-key flash highlight from live refs
+    // Draw selected layer center reticle & G-key flash highlight (or multi-selection union dashed box) from live refs
     const liveLayers = layersBySectionRef.current[spec.id] || currentLayers
-    const livePath = selectedPathRef.current
-    const liveNode = livePath ? lookup(liveLayers, livePath) : null
-    if (liveNode) {
-      let rx = liveNode.x ?? 0
-      let ry = liveNode.y ?? 0
-      if (livePath && livePath.length > 1) {
-        const pt = parentMatrix(liveLayers, livePath).transformPoint({ x: rx, y: ry })
-        rx = pt.x
-        ry = pt.y
-      }
-      const [a, bm, tx, c, d, ty] = spec.editor_to_atlas
-      const px = a * rx + bm * ry + tx - l
-      const py = c * rx + d * ry + ty - t
-      const isFlashing = !!flashPathKey && flashPathKey === selectedKey
-      const invZ = 1 / Math.max(0.5, flatView.zoom)
+    const liveMulti = pruneTopPaths(selectedPathsRef.current)
+    const [a, bm, tx, c, d, ty] = spec.editor_to_atlas
+    const invZ = 1 / Math.max(0.5, flatView.zoom)
+    const toFlatCanvasPt = (ex: number, ey: number): [number, number] => [
+      a * ex + bm * ey + tx - l,
+      c * ex + d * ey + ty - t,
+    ]
+    if (liveMulti.length >= 2) {
+      let minX = Infinity
+      let minY = Infinity
+      let maxX = -Infinity
+      let maxY = -Infinity
       ctx.save()
-      ctx.strokeStyle = isFlashing ? '#ff3b30' : '#4cc9f0'
-      ctx.lineWidth = (isFlashing ? 4 : 2) * invZ
-      ctx.beginPath()
-      ctx.arc(px, py, (isFlashing ? 22 : 10) * invZ, 0, Math.PI * 2)
-      ctx.moveTo(px - 16 * invZ, py)
-      ctx.lineTo(px + 16 * invZ, py)
-      ctx.moveTo(px, py - 16 * invZ)
-      ctx.lineTo(px, py + 16 * invZ)
-      ctx.stroke()
+      ctx.strokeStyle = 'rgba(125, 211, 252, 0.92)'
+      ctx.fillStyle = 'rgba(56, 189, 248, 0.08)'
+      ctx.lineWidth = 1.6 * invZ
+      for (const p of liveMulti) {
+        const n = lookup(liveLayers, p)
+        if (!n || n.hidden) continue
+        const b = layerWorldBounds(liveLayers, p)
+        if (b) {
+          if (b[0] < minX) minX = b[0]
+          if (b[1] < minY) minY = b[1]
+          if (b[2] > maxX) maxX = b[2]
+          if (b[3] > maxY) maxY = b[3]
+        }
+        let rx = n.x ?? 0
+        let ry = n.y ?? 0
+        if (p.length > 1) {
+          const pt = parentMatrix(liveLayers, p).transformPoint({ x: rx, y: ry })
+          rx = pt.x
+          ry = pt.y
+        }
+        const [px, py] = toFlatCanvasPt(rx, ry)
+        ctx.beginPath()
+        ctx.arc(px, py, 5.5 * invZ, 0, Math.PI * 2)
+        ctx.stroke()
+      }
+      if (Number.isFinite(minX) && Number.isFinite(minY)) {
+        const p0 = toFlatCanvasPt(minX, minY)
+        const p1 = toFlatCanvasPt(maxX, minY)
+        const p2 = toFlatCanvasPt(maxX, maxY)
+        const p3 = toFlatCanvasPt(minX, maxY)
+        ctx.setLineDash([7 * invZ, 4 * invZ])
+        ctx.lineWidth = 2 * invZ
+        ctx.beginPath()
+        ctx.moveTo(p0[0], p0[1])
+        ctx.lineTo(p1[0], p1[1])
+        ctx.lineTo(p2[0], p2[1])
+        ctx.lineTo(p3[0], p3[1])
+        ctx.closePath()
+        ctx.fill()
+        ctx.stroke()
+      }
       ctx.restore()
+    } else {
+      const livePath = selectedPathRef.current
+      const liveNode = livePath ? lookup(liveLayers, livePath) : null
+      if (liveNode) {
+        let rx = liveNode.x ?? 0
+        let ry = liveNode.y ?? 0
+        if (livePath && livePath.length > 1) {
+          const pt = parentMatrix(liveLayers, livePath).transformPoint({ x: rx, y: ry })
+          rx = pt.x
+          ry = pt.y
+        }
+        const [px, py] = toFlatCanvasPt(rx, ry)
+        const isFlashing = !!flashPathKey && flashPathKey === selectedKey
+        ctx.save()
+        ctx.strokeStyle = isFlashing ? '#ff3b30' : '#4cc9f0'
+        ctx.lineWidth = (isFlashing ? 4 : 2) * invZ
+        ctx.beginPath()
+        ctx.arc(px, py, (isFlashing ? 22 : 10) * invZ, 0, Math.PI * 2)
+        ctx.moveTo(px - 16 * invZ, py)
+        ctx.lineTo(px + 16 * invZ, py)
+        ctx.moveTo(px, py - 16 * invZ)
+        ctx.lineTo(px, py + 16 * invZ)
+        ctx.stroke()
+        ctx.restore()
+      }
     }
 
     // Draw Smart Guides (centerline crimson / sibling layer cyan) during 2D drag via full 6-term affine editor_to_atlas
@@ -6451,7 +7486,7 @@ export function LiveryEditor3D() {
       ctx.restore()
     }
     ctx.restore()
-  }, [viewMode, activeSectionSpec, layout, currentLayers, selectedKey, flashPathKey, guideImg, showGuide, flatView])
+  }, [viewMode, activeSectionSpec, layout, currentLayers, selectedKey, selectedPathsKey, flashPathKey, guideImg, showGuide, flatView])
 
   drawFlatCanvasRef.current = drawFlatCanvasNow
 
@@ -6470,9 +7505,16 @@ export function LiveryEditor3D() {
     return paint[paintTab] || paint.body
   }, [paint, paintTab, activeAdvHash])
 
+  const allFinishPresets = useMemo(
+    () => getAllFinishPresets(),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [paintCatalogRev, doc?.id],
+  )
+
   const activeFinishPreset = useMemo(
     () => resolveFinishPreset(activePaintSlot.finish, activePaintSlot.finish_code),
-    [activePaintSlot.finish, activePaintSlot.finish_code],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activePaintSlot.finish, activePaintSlot.finish_code, paintCatalogRev],
   )
 
   const advancedGroupEntries = useMemo(
@@ -6689,6 +7731,7 @@ export function LiveryEditor3D() {
   const workspaceClass =
     'fl-ed3d-workspace' +
     (focusMode ? ' is-focus' : studioMode === 'decal' ? ' is-decal-mode' : ' is-paint-mode')
+  const show3DViewport = studioMode !== 'decal' || viewMode === '3d' || viewMode === 'split'
 
   return (
     <div className="fl-ed3d-root">
@@ -6739,7 +7782,7 @@ export function LiveryEditor3D() {
                 value={docName}
                 disabled={saving}
                 placeholder="未命名涂装"
-                title={docName || '未命名涂装'}
+                data-tooltip={docName || '未命名涂装'}
                 aria-label="涂装名称"
                 onChange={(e) => updateDocName(e.target.value)}
                 onBlur={(e) => {
@@ -6829,6 +7872,17 @@ export function LiveryEditor3D() {
                         </div>
                       </button>
                     )}
+                    <button
+                      type="button"
+                      className="fl-ed3d-veh-menu-item"
+                      disabled={busy || saving}
+                      onClick={() => void handleOpenTransplantModal()}
+                    >
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 2, textAlign: 'left' }}>
+                        <span>移植当前涂装到其他车型…</span>
+                        <small style={{ color: 'var(--text-3)', fontWeight: 400 }}>跨车迁入拉花与车漆，默认自动跳过超大立绘组</small>
+                      </div>
+                    </button>
                     {pageAvailable('01', settings) && (
                       <button
                         type="button"
@@ -6942,6 +7996,15 @@ export function LiveryEditor3D() {
             type="button"
             className="btn-secondary fl-ed3d-cta-btn"
             disabled={!doc || busy || saving}
+            data-tooltip="把当前涂装的拉花与车漆移植到其他车型（默认自动跳过超大立绘组）"
+            onClick={() => void handleOpenTransplantModal()}
+          >
+            移植到其他车
+          </button>
+          <button
+            type="button"
+            className="btn-secondary fl-ed3d-cta-btn"
+            disabled={!doc || busy || saving}
             data-tooltip="保存整车草稿 (Ctrl+S)"
             onClick={() => void handleSaveAll()}
           >
@@ -7042,7 +8105,7 @@ export function LiveryEditor3D() {
                   type="button"
                   className="btn-primary"
                   style={{ height: 30, minHeight: 30, padding: '0 12px', lineHeight: 1, fontSize: 12 }}
-                  disabled={busy || saving}
+                  disabled={busy || saving || kitApplying}
                   onClick={() => void fetchSectionLayers(activeSection, true)}
                 >
                   重试读取该面
@@ -7329,6 +8392,47 @@ export function LiveryEditor3D() {
                 ))}
           </nav>
 
+          {/* Subtle Top-Center Context Pills: Active Group Drill-in & Multi-Select Move Hint */}
+          {studioMode === 'decal' && (activeGroupLabel || multiSelectCount >= 2) && !busy && (
+            <div className="fl-ed3d-stage-hints">
+              {activeGroupLabel && (
+                <div className="fl-ed3d-stage-pill is-group" role="status">
+                  <span className="fl-ed3d-stage-pill-dot" aria-hidden="true" />
+                  <span className="fl-ed3d-stage-pill-text">组内编辑：{activeGroupLabel}</span>
+                  <span className="fl-ed3d-stage-pill-sub">· Esc 或点空白退出</span>
+                  <button
+                    type="button"
+                    className="fl-ed3d-stage-pill-exit"
+                    aria-label="退出组内编辑"
+                    data-tooltip="退出组内编辑，返回顶层（Esc）"
+                    onClick={() => {
+                      finishInteractiveGestureRef.current()
+                      const leaving = activeGroupPathRef.current
+                      setActiveGroupPathSync(null)
+                      const liveLayers = layersBySectionRef.current[activeSection] || EMPTY_LAYERS
+                      if (leaving && lookup(liveLayers, leaving)) {
+                        selectedPathRef.current = leaving
+                        selectedPathsRef.current = [leaving]
+                        setSelectedPath(leaving)
+                        setSelectedPaths([leaving])
+                      }
+                    }}
+                  >
+                    退出
+                  </button>
+                </div>
+              )}
+              {multiSelectCount >= 2 && (
+                <div className="fl-ed3d-stage-pill is-multi" role="status">
+                  <span className="fl-ed3d-stage-pill-dot" aria-hidden="true" />
+                  <span className="fl-ed3d-stage-pill-text">
+                    已多选 {multiSelectCount} 项 · 拖框平移 · Ctrl+G 成组解锁缩放旋转
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Free-Drag Landing Preview Box while repositioning hotbar */}
           {studioMode === 'decal' && hotbarLanding && (
             <div
@@ -7548,50 +8652,68 @@ export function LiveryEditor3D() {
           {/* 3D Showroom + Optional 2D UV Viewport */}
           <div
             className={viewMode === 'split' && studioMode === 'decal' ? 'fl-ed3d-split' : ''}
-            style={{ flex: 1, minHeight: 0, display: viewMode === 'split' && studioMode === 'decal' ? 'grid' : 'flex' }}
+            style={{
+              flex: 1,
+              minHeight: 0,
+              position: 'relative',
+              display: viewMode === 'split' && studioMode === 'decal' ? 'grid' : 'flex',
+            }}
           >
-            {(studioMode !== 'decal' || viewMode === '3d' || viewMode === 'split') && (
-              <div
-                style={{
-                  flex: 1,
-                  position: 'relative',
-                  minWidth: 0,
-                  minHeight: 0,
-                  cursor: studioMode === 'decal' && (tool === 'draw' || tool === 'mask') ? 'crosshair' : 'default',
-                }}
-              >
-                <ShowroomCanvas
-                  ref={showroomRef}
-                  layout={layout}
-                  paint={paint}
-                  baker={baker}
-                  activeSection={activeSection}
-                  active={active}
-                  theme={theme}
-                  preset={showroomPreset}
-                  highlightSection={studioMode === 'decal' && highlightSection}
-                  cursorCrosshair={studioMode === 'decal' && (tool === 'draw' || tool === 'mask')}
-                  gizmoBox={studioMode === 'decal' ? activeGizmoBox : null}
-                  flashSeq={selectionFlashSeq}
-                  kitHotspots={kitHotspots}
-                  kitLoading={kitApplying}
-                  onKitHotspotClick={handleKitHotspotClick}
-                  onKitHotspotCycle={handleKitHotspotCycle}
-                  onGizmoPatch={handleGizmoPatch}
-                  onGizmoCommit={finishInteractiveGesture}
-                  onGizmoAltClone={handleGizmoAltClone}
-                  onCameraSectionHint={viewMode === 'split' ? handleSplitCameraSectionHint : undefined}
-                  onSurfaceClick={handle3DSurfaceClick}
-                  onSurfaceBlankClick={handle3DSurfaceBlankClick}
-                  onSurfaceDoubleClick={handle3DSurfaceDoubleClick}
-                  onSurfaceContextMenu={handleSurfaceContextMenu}
-                />
-              </div>
-            )}
+            <div
+              aria-hidden={!show3DViewport || undefined}
+              style={
+                show3DViewport
+                  ? {
+                      flex: 1,
+                      position: 'relative',
+                      minWidth: 0,
+                      minHeight: 0,
+                      cursor: studioMode === 'decal' && (tool === 'draw' || tool === 'mask') ? 'crosshair' : 'default',
+                    }
+                  : {
+                      position: 'absolute',
+                      inset: 0,
+                      visibility: 'hidden',
+                      pointerEvents: 'none',
+                      zIndex: -1,
+                    }
+              }
+            >
+              <ShowroomCanvas
+                ref={showroomRef}
+                layout={layout}
+                paint={paint}
+                baker={baker}
+                activeSection={activeSection}
+                active={active && show3DViewport}
+                theme={theme}
+                preset={showroomPreset}
+                highlightSection={studioMode === 'decal' && highlightSection}
+                showUvHeatmap={showUvHeatmap}
+                cursorCrosshair={studioMode === 'decal' && (tool === 'draw' || tool === 'mask')}
+                gizmoBox={studioMode === 'decal' ? activeGizmoBox : null}
+                flashSeq={selectionFlashSeq}
+                kitHotspots={kitHotspots}
+                kitLoading={kitApplying}
+                onKitHotspotClick={handleKitHotspotClick}
+                onKitHotspotCycle={handleKitHotspotCycle}
+                onGizmoPatch={handleGizmoPatch}
+                onGizmoMultiMoveStart={handleGizmoMultiMoveStart}
+                onGizmoMultiMove={handleGizmoMultiMove}
+                onGizmoCommit={finishInteractiveGesture}
+                onGizmoAltClone={handleGizmoAltClone}
+                onCameraSectionHint={viewMode === 'split' ? handleSplitCameraSectionHint : undefined}
+                onSurfaceClick={handle3DSurfaceClick}
+                onSurfaceBlankClick={handle3DSurfaceBlankClick}
+                onSurfaceDoubleClick={handle3DSurfaceDoubleClick}
+                onSurfaceContextMenu={handleSurfaceContextMenu}
+                onError={handleShowroomError}
+              />
+            </div>
 
             {studioMode === 'decal' && (viewMode === '2d' || viewMode === 'split') && (
               <div className="fl-ed3d-2d-stage">
-                <div className="fl-ed3d-2d-frame">
+                <div ref={flatFrameRef} className="fl-ed3d-2d-frame">
                   <canvas
                     ref={flatCanvasRef}
                     className={
@@ -7604,7 +8726,16 @@ export function LiveryEditor3D() {
                             ? ' is-stamp-cursor'
                             : '')
                     }
-                    onDoubleClick={() => setFlatView({ zoom: 1, panX: 0, panY: 0 })}
+                    onDoubleClick={(e) => {
+                      if (studioMode === 'decal' && tool === 'select') {
+                        const pt = clientToFlatEditor(e.clientX, e.clientY)
+                        if (pt) {
+                          const outcome = tryDrillIntoGroupAt(pt.edX, pt.edY)
+                          if (outcome !== 'blank') return
+                        }
+                      }
+                      setFlatView({ zoom: 1, panX: 0, panY: 0 })
+                    }}
                     onPointerDown={(e) => {
                       // Middle-button or Space + Left-drag pans the 2D UV viewport
                       if (e.button === 1 || (e.button === 0 && flatSpaceHeldRef.current)) {
@@ -7620,27 +8751,9 @@ export function LiveryEditor3D() {
                         return
                       }
                       if (e.button !== 0 || !activeSectionSpec) return
-                      const spec = activeSectionSpec
-                      const canvas = flatCanvasRef.current
-                      if (!canvas) return
-                      const rect = canvas.getBoundingClientRect()
-                      const displayScale = Math.max(
-                        1e-4,
-                        Math.min(rect.width / Math.max(1, canvas.width), rect.height / Math.max(1, canvas.height)),
-                      )
-                      const offsetX = (rect.width - canvas.width * displayScale) / 2
-                      const offsetY = (rect.height - canvas.height * displayScale) / 2
-                      const cx = (e.clientX - rect.left - offsetX) / displayScale
-                      const cy = (e.clientY - rect.top - offsetY) / displayScale
-                      const fv = flatViewRef.current
-                      const atlasLocalX = (cx - canvas.width / 2 - fv.panX) / Math.max(0.5, fv.zoom) + canvas.width / 2
-                      const atlasLocalY = (cy - canvas.height / 2 - fv.panY) / Math.max(0.5, fv.zoom) + canvas.height / 2
-                      const [l, t] = spec.atlas_bounds_inclusive_xyxy
-                      const ax = atlasLocalX + l
-                      const ay = atlasLocalY + t
-                      const [m0, m1, m2, m3, m4, m5] = spec.atlas_to_editor
-                      const edX = m0 * ax + m1 * ay + m2
-                      const edY = m3 * ax + m4 * ay + m5
+                      const pt = clientToFlatEditor(e.clientX, e.clientY)
+                      if (!pt) return
+                      const { edX, edY } = pt
 
                       // Stamp mode on 2D canvas: place new shape at click and auto-return to select unless Shift held
                       if (tool === 'draw' || tool === 'mask') {
@@ -7654,11 +8767,16 @@ export function LiveryEditor3D() {
                         return
                       }
 
-                      // Select mode on 2D canvas: always hit-test pointer so blank clicks deselect instead of
-                      // dragging a far-away selected layer, and clicking another decal switches & drags it cleanly.
+                      // Select mode on 2D canvas: scope-aware hit-test; blank left-drag starts marquee box select
                       const liveLayers = layersBySectionRef.current[activeSection] || EMPTY_LAYERS
                       const deepPick = Boolean(e.ctrlKey || e.metaKey)
-                      const picked = findLayerAtPoint(liveLayers, edX, edY, deepPick)
+                      const pickRes = findLayerAtPointInScope(
+                        liveLayers,
+                        edX,
+                        edY,
+                        activeGroupPathRef.current,
+                        deepPick,
+                      )
                       let activePath = selectedPath
                       let activeNode = selectedLayer
                       let activeMulti = selectedPathsRef.current
@@ -7669,9 +8787,28 @@ export function LiveryEditor3D() {
                             sel.length <= candidate.length && sel.every((seg, idx) => candidate[idx] === seg),
                         )
 
-                      if (picked) {
+                      if (pickRes) {
+                        const picked = pickRes.path
                         const pickedNode = lookup(liveLayers, picked)
                         if (!pickedNode) return
+                        if (pickRes.exitedGroup) {
+                          setActiveGroupPathSync(null)
+                        }
+                        if (e.shiftKey) {
+                          finishInteractiveGestureRef.current()
+                          const curList = selectedPathsRef.current.length
+                            ? selectedPathsRef.current
+                            : selectedPathRef.current
+                              ? [selectedPathRef.current]
+                              : []
+                          const { next, primary, added } = toggleSelectionPaths(curList, picked)
+                          selectedPathRef.current = primary
+                          selectedPathsRef.current = next
+                          setSelectedPath(primary)
+                          setSelectedPaths(next)
+                          if (added) triggerSelectionFlash(pathKey(picked))
+                          return
+                        }
                         const keepMulti = !deepPick && activeMulti.length > 1 && pathInsideMulti(picked, activeMulti)
                         if (!keepMulti) {
                           const sameAsCurrent =
@@ -7693,14 +8830,16 @@ export function LiveryEditor3D() {
                           }
                         }
                       } else {
-                        // Clicked empty paint on 2D canvas -> deselect cleanly, never drag remote selection
-                        if (!deepPick && (selectedPathRef.current || selectedPathsRef.current.length)) {
-                          finishInteractiveGestureRef.current()
-                          selectedPathRef.current = null
-                          selectedPathsRef.current = []
-                          setSelectedPath(null)
-                          setSelectedPaths([])
+                        // Clicked empty paint on 2D canvas -> arm marquee box select (>4px selects, <4px clears)
+                        flatMarqueeRef.current = {
+                          startClientX: e.clientX,
+                          startClientY: e.clientY,
+                          curClientX: e.clientX,
+                          curClientY: e.clientY,
+                          shiftKey: e.shiftKey,
+                          active: false,
                         }
+                        e.currentTarget.setPointerCapture(e.pointerId)
                         return
                       }
                       const liveLayersCheck = layersBySectionRef.current[activeSection] || EMPTY_LAYERS
@@ -7764,7 +8903,29 @@ export function LiveryEditor3D() {
                       e.currentTarget.setPointerCapture(e.pointerId)
                     }}
                     onPointerMove={(e) => {
-                      if (!flatPanRef.current && !flatDragRef.current) return
+                      if (!flatPanRef.current && !flatDragRef.current && !flatMarqueeRef.current) return
+                      if (flatMarqueeRef.current) {
+                        const m = flatMarqueeRef.current
+                        m.curClientX = e.clientX
+                        m.curClientY = e.clientY
+                        if (!m.active && Math.hypot(m.curClientX - m.startClientX, m.curClientY - m.startClientY) >= 4) {
+                          m.active = true
+                        }
+                        if (m.active && flatMarqueeElRef.current && flatFrameRef.current) {
+                          const fr = flatFrameRef.current.getBoundingClientRect()
+                          const x0 = clampNum(Math.min(m.startClientX, m.curClientX) - fr.left, 0, fr.width)
+                          const y0 = clampNum(Math.min(m.startClientY, m.curClientY) - fr.top, 0, fr.height)
+                          const x1 = clampNum(Math.max(m.startClientX, m.curClientX) - fr.left, 0, fr.width)
+                          const y1 = clampNum(Math.max(m.startClientY, m.curClientY) - fr.top, 0, fr.height)
+                          const el = flatMarqueeElRef.current
+                          el.style.display = 'block'
+                          el.style.left = `${x0.toFixed(1)}px`
+                          el.style.top = `${y0.toFixed(1)}px`
+                          el.style.width = `${Math.max(1, x1 - x0).toFixed(1)}px`
+                          el.style.height = `${Math.max(1, y1 - y0).toFixed(1)}px`
+                        }
+                        return
+                      }
                       if (flatPanRef.current) {
                         pendingFlatPanRef.current = { clientX: e.clientX, clientY: e.clientY }
                         if (!flatPanRafRef.current) {
@@ -7950,7 +9111,7 @@ export function LiveryEditor3D() {
                       }
                       updateSelectedLayer({ x: rx, y: ry }, true, true)
                     }}
-                    onPointerUp={() => {
+                    onPointerUp={(e) => {
                       if (flatPanRafRef.current) {
                         cancelAnimationFrame(flatPanRafRef.current)
                         flatPanRafRef.current = 0
@@ -7959,6 +9120,79 @@ export function LiveryEditor3D() {
                       if (flatPanRef.current) {
                         flatPanRef.current = null
                         setFlatPanning(false)
+                      }
+                      if (flatMarqueeRef.current) {
+                        const m = flatMarqueeRef.current
+                        flatMarqueeRef.current = null
+                        if (flatMarqueeElRef.current) flatMarqueeElRef.current.style.display = 'none'
+                        if (!m.active) {
+                          if (
+                            !m.shiftKey &&
+                            !e.ctrlKey &&
+                            !e.metaKey &&
+                            (activeGroupPathRef.current || selectedPathRef.current || selectedPathsRef.current.length)
+                          ) {
+                            finishInteractiveGestureRef.current()
+                            setActiveGroupPathSync(null)
+                            selectedPathRef.current = null
+                            selectedPathsRef.current = []
+                            setSelectedPath(null)
+                            setSelectedPaths([])
+                          }
+                        } else {
+                          const p0 = clientToFlatEditor(m.startClientX, m.startClientY)
+                          const p1 = clientToFlatEditor(m.curClientX, m.startClientY)
+                          const p2 = clientToFlatEditor(m.curClientX, m.curClientY)
+                          const p3 = clientToFlatEditor(m.startClientX, m.curClientY)
+                          if (p0 && p1 && p2 && p3) {
+                            const selMinX = Math.min(p0.edX, p1.edX, p2.edX, p3.edX)
+                            const selMaxX = Math.max(p0.edX, p1.edX, p2.edX, p3.edX)
+                            const selMinY = Math.min(p0.edY, p1.edY, p2.edY, p3.edY)
+                            const selMaxY = Math.max(p0.edY, p1.edY, p2.edY, p3.edY)
+                            const liveLayers = layersBySectionRef.current[activeSection] || EMPTY_LAYERS
+                            const curGroup = activeGroupPathRef.current
+                            const scopeGroup = curGroup ? lookup(liveLayers, curGroup) : null
+                            const validScope =
+                              curGroup &&
+                              scopeGroup &&
+                              scopeGroup.type === 'group' &&
+                              !scopeGroup.hidden &&
+                              !lockedPath(liveLayers, curGroup) &&
+                              Array.isArray(scopeGroup.children)
+                            const scopeNodes = validScope ? scopeGroup.children : liveLayers
+                            const scopePrefix: Path = validScope ? curGroup : []
+                            const scopeParentMat = validScope
+                              ? parentMatrix(liveLayers, curGroup).multiply(localMatrix(scopeGroup))
+                              : new DOMMatrix()
+                            const hitPaths: Path[] = []
+                            for (let i = 0; i < scopeNodes.length; i++) {
+                              const node = scopeNodes[i]
+                              if (!node || node.hidden || node.locked) continue
+                              if (node.type !== 'group' && !node.is_mask && (node.alpha ?? 255) <= 0) continue
+                              const b = computeLayerWorldBounds(node, scopeParentMat)
+                              if (!b) continue
+                              if (b[2] >= selMinX && b[0] <= selMaxX && b[3] >= selMinY && b[1] <= selMaxY) {
+                                hitPaths.push([...scopePrefix, i])
+                              }
+                            }
+                            finishInteractiveGestureRef.current()
+                            const existing = selectedPathsRef.current.length
+                              ? selectedPathsRef.current
+                              : selectedPathRef.current
+                                ? [selectedPathRef.current]
+                                : []
+                            const nextPaths = m.shiftKey
+                              ? pruneTopPaths([...existing, ...hitPaths])
+                              : pruneTopPaths(hitPaths)
+                            const nextPrimary = nextPaths.length ? nextPaths[nextPaths.length - 1] : null
+                            selectedPathRef.current = nextPrimary
+                            selectedPathsRef.current = nextPaths
+                            setSelectedPath(nextPrimary)
+                            setSelectedPaths(nextPaths)
+                            drawFlatCanvasRef.current()
+                          }
+                        }
+                        return
                       }
                       if (flatDragRef.current) {
                         flatDragRef.current = null
@@ -7978,6 +9212,10 @@ export function LiveryEditor3D() {
                         flatPanRef.current = null
                         setFlatPanning(false)
                       }
+                      if (flatMarqueeRef.current) {
+                        flatMarqueeRef.current = null
+                        if (flatMarqueeElRef.current) flatMarqueeElRef.current.style.display = 'none'
+                      }
                       if (flatDragRef.current) {
                         flatDragRef.current = null
                         flatGuidesRef.current = null
@@ -7986,6 +9224,12 @@ export function LiveryEditor3D() {
                         drawFlatCanvasRef.current()
                       }
                     }}
+                  />
+                  <div
+                    ref={flatMarqueeElRef}
+                    className="fl-flat-marquee"
+                    style={{ display: 'none' }}
+                    aria-hidden="true"
                   />
                   <div
                     ref={flatHudElRef}
@@ -8220,32 +9464,43 @@ export function LiveryEditor3D() {
               )}
 
               {(studioMode !== 'decal' || viewMode !== '2d') && (
-                <button
-                  type="button"
-                  aria-label="切换影棚布光"
-                  aria-pressed={envMenuOpen || isOutdoorPreset(showroomPreset)}
-                  data-tooltip={`光影环境：${activePresetMeta.label}（点击展开 6 种影棚与实景预设）`}
-                  onClick={() => {
-                    setHelpOpen(false)
-                    setEnvMenuOpen((v) => !v)
-                  }}
-                >
-                  <ToolGlyph
-                    path={
-                      showroomPreset === 'daylight'
-                        ? 'M12 4v2M12 18v2M4 12h2M18 12h2M6.3 6.3l1.4 1.4M16.3 16.3l1.4 1.4M6.3 17.7l1.4-1.4M16.3 7.7l1.4-1.4M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z'
-                        : showroomPreset === 'sunset'
-                          ? 'M3 16h18M7 16a5 5 0 0 1 10 0M12 6v3M6.2 9.2l2 2M17.8 9.2l-2 2M5 19h14'
-                          : showroomPreset === 'neon'
-                            ? 'M12 3a6 6 0 0 0 9 7.5A8 8 0 1 1 12 3ZM17 4v3M15.5 5.5h3'
-                            : showroomPreset === 'area'
-                              ? 'M4 5h16v4H4zM6 12l-1.5 5M18 12l1.5 5M12 12v6'
-                              : showroomPreset === 'frame'
-                                ? 'M3 9l9-4 9 4-9 4-9-4ZM7 18h10'
-                                : 'M4 17c3.2-4 12.8-4 16 0M6 8h12'
-                    }
-                  />
-                </button>
+                <>
+                  <button
+                    type="button"
+                    aria-label="UV 畸变热区与接缝参考线"
+                    aria-pressed={showUvHeatmap}
+                    data-tooltip="UV 畸变热区与接缝参考线（绿=安全 · 琥珀=中拉伸 · 红=高畸变 · 亮线=UV接缝）"
+                    onClick={() => setShowUvHeatmap((v) => !v)}
+                  >
+                    <ToolGlyph path="M3 7.5C6 4.5 9 10.5 12 7.5s6 3 9 0M3 12.5c3-3 6 3 9 0s6 3 9 0M3 17.5c3-3 6 3 9 0s6 3 9 0" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="切换影棚布光"
+                    aria-pressed={envMenuOpen || isOutdoorPreset(showroomPreset)}
+                    data-tooltip={`光影环境：${activePresetMeta.label}（点击展开 6 种影棚与实景预设）`}
+                    onClick={() => {
+                      setHelpOpen(false)
+                      setEnvMenuOpen((v) => !v)
+                    }}
+                  >
+                    <ToolGlyph
+                      path={
+                        showroomPreset === 'daylight'
+                          ? 'M12 4v2M12 18v2M4 12h2M18 12h2M6.3 6.3l1.4 1.4M16.3 16.3l1.4 1.4M6.3 17.7l1.4-1.4M16.3 7.7l1.4-1.4M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z'
+                          : showroomPreset === 'sunset'
+                            ? 'M3 16h18M7 16a5 5 0 0 1 10 0M12 6v3M6.2 9.2l2 2M17.8 9.2l-2 2M5 19h14'
+                            : showroomPreset === 'neon'
+                              ? 'M12 3a6 6 0 0 0 9 7.5A8 8 0 1 1 12 3ZM17 4v3M15.5 5.5h3'
+                              : showroomPreset === 'area'
+                                ? 'M4 5h16v4H4zM6 12l-1.5 5M18 12l1.5 5M12 12v6'
+                                : showroomPreset === 'frame'
+                                  ? 'M3 9l9-4 9 4-9 4-9-4ZM7 18h10'
+                                  : 'M4 17c3.2-4 12.8-4 16 0M6 8h12'
+                      }
+                    />
+                  </button>
+                </>
               )}
 
               <button
@@ -8280,6 +9535,60 @@ export function LiveryEditor3D() {
               </button>
             </div>
           </div>
+
+          {/* Collapsible Quick Asset Stamp Tray (anchored cleanly on right edge of viewport) */}
+          {studioMode === 'decal' && quickTrayOpen && doc && (
+            <div className="fl-ed3d-quick-tray-dock">
+              <QuickAssetTray
+                open={quickTrayOpen}
+                onClose={() => setQuickTrayOpen(false)}
+                projectId={project?.id ?? null}
+                carOrdinal={doc.vehicle.ordinal}
+                account={doc.source_account ?? null}
+                activeSectionLabel={SECTION_LABELS[activeSection]}
+                busy={busy || saving}
+                onStampFavoriteSticker={handleStampFavoriteSticker}
+                onStampProjectAsset={handleStampProjectAsset}
+                onOpenInsertModal={() => {
+                  setQuickTrayOpen(false)
+                  setInsertOpen(true)
+                }}
+              />
+            </div>
+          )}
+
+          {/* Compact UV Heatmap Legend Pill when enabled */}
+          {showUvHeatmap && show3DViewport && doc && (
+            <div className="fl-ed3d-uv-legend" role="status" aria-label="UV 畸变热区图例">
+              <span className="fl-ed3d-uv-legend-item">
+                <i className="fl-ed3d-uv-dot is-safe" aria-hidden="true" />
+                <span>绿=安全</span>
+              </span>
+              <span className="fl-ed3d-uv-legend-sep" aria-hidden="true">·</span>
+              <span className="fl-ed3d-uv-legend-item">
+                <i className="fl-ed3d-uv-dot is-mid" aria-hidden="true" />
+                <span>琥珀=中拉伸</span>
+              </span>
+              <span className="fl-ed3d-uv-legend-sep" aria-hidden="true">·</span>
+              <span className="fl-ed3d-uv-legend-item">
+                <i className="fl-ed3d-uv-dot is-high" aria-hidden="true" />
+                <span>红=高畸变</span>
+              </span>
+              <span className="fl-ed3d-uv-legend-sep" aria-hidden="true">·</span>
+              <span className="fl-ed3d-uv-legend-item">
+                <i className="fl-ed3d-uv-line" aria-hidden="true" />
+                <span>亮线=UV接缝</span>
+              </span>
+              <button
+                type="button"
+                className="fl-ed3d-uv-legend-close"
+                aria-label="关闭 UV 畸变热区"
+                onClick={() => setShowUvHeatmap(false)}
+              >
+                <Icon name="close" size={11} />
+              </button>
+            </div>
+          )}
 
           {/* 3D Showroom Lighting & Outdoor Environment Picker Popover */}
           {envMenuOpen && (studioMode !== 'decal' || viewMode !== '2d') && (
@@ -8374,18 +9683,32 @@ export function LiveryEditor3D() {
                   </span>
                 </>
               ) : (
-                <Seg<'props' | 'shapes' | 'icons' | 'text'>
-                  label="右栏面板切换"
-                  className="fl-ed3d-seg fl-ed3d-seg-full"
-                  value={decalRightTab}
-                  onChange={setDecalRightTab}
-                  options={[
-                    { value: 'props', label: '属性' },
-                    { value: 'shapes', label: '形状' },
-                    { value: 'icons', label: '图标' },
-                    { value: 'text', label: '文字' },
-                  ]}
-                />
+                <div className="fl-ed3d-pane-head-row">
+                  <Seg<'props' | 'shapes' | 'icons' | 'text'>
+                    label="右栏面板切换"
+                    className="fl-ed3d-seg fl-ed3d-seg-full"
+                    value={decalRightTab}
+                    onChange={setDecalRightTab}
+                    options={[
+                      { value: 'props', label: '属性' },
+                      { value: 'shapes', label: '形状' },
+                      { value: 'icons', label: '图标' },
+                      { value: 'text', label: '文字' },
+                    ]}
+                  />
+                  <button
+                    type="button"
+                    className={`fl-ed3d-tray-toggle${quickTrayOpen ? ' is-open' : ''}`}
+                    disabled={!doc || busy || saving}
+                    aria-pressed={quickTrayOpen}
+                    aria-label="展开或收起常用收藏与本车素材托盘"
+                    data-tooltip={quickTrayOpen ? '收起常用素材盖章托盘' : '展开「★ 常用收藏 / 本车素材」快捷盖章托盘'}
+                    onClick={() => setQuickTrayOpen((v) => !v)}
+                  >
+                    <span className="fl-ed3d-tray-star" aria-hidden="true">★</span>
+                    <span>托盘</span>
+                  </button>
+                </div>
               )}
             </div>
 
@@ -8538,6 +9861,34 @@ export function LiveryEditor3D() {
                 </>
               ) : studioMode === 'paint' ? (
                 <>
+                  {/* Paint Independent Undo/Redo + A/B/C Quick-Compare Snapshots + Learned/Remote Finish Dictionary */}
+                  <PaintExtrasBar
+                    canUndo={canUndoPaint}
+                    canRedo={canRedoPaint}
+                    undoCount={paintUndoCount}
+                    redoCount={paintRedoCount}
+                    onUndo={undoPaint}
+                    onRedo={redoPaint}
+                    snapshots={paintSnapshots}
+                    activeSlot={activePaintSlotId}
+                    onSaveSlot={(slot) => {
+                      savePaintSlot(slot)
+                      notify(`已将当前整车漆面存入方案 ${slot}`)
+                    }}
+                    onApplySlot={(slot) => {
+                      if (applyPaintSlot(slot)) notify(`已切换至车漆方案 ${slot}`)
+                    }}
+                    onClearSlot={(slot) => {
+                      clearPaintSlot(slot)
+                      notify(`已清空车漆方案 ${slot}`)
+                    }}
+                    onCatalogUpdated={() => setPaintCatalogRev((r) => r + 1)}
+                    onNotify={notify}
+                    initialDictionaryMeta={paintCatalogMeta}
+                    catalogRevision={paintCatalogRev}
+                    disabled={!doc || busy || saving}
+                  />
+
                   {/* Card 1: Classic OEM Paint Swatches + 1-Click Reset to Stock */}
                   <div className="fl-ed3d-card">
                     <div className="fl-ed3d-card-head">
@@ -8699,9 +10050,14 @@ export function LiveryEditor3D() {
                         title="车窗贴膜色调"
                         hex={paint.window_tint.hex}
                         active={active}
-                        onChange={(hex) => {
-                          applyPaintUpdate((p) => ({ ...p, window_tint: { ...p.window_tint, hex } }))
+                        onChange={(hex, interactive) => {
+                          applyPaintUpdate(
+                            (p) => ({ ...p, window_tint: { ...p.window_tint, hex } }),
+                            true,
+                            { interactive },
+                          )
                         }}
+                        onCommit={endPaintGesture}
                       />
                       <div className="fl-ed3d-slider-row">
                         <div className="fl-ed3d-field-row">
@@ -8716,12 +10072,17 @@ export function LiveryEditor3D() {
                           aria-label="车窗贴膜遮光度"
                           onInput={(e) => {
                             const v = Number(e.currentTarget.value)
-                            applyPaintUpdate((p) => ({ ...p, window_tint: { ...p.window_tint, opacity: v } }))
+                            applyPaintUpdate(
+                              (p) => ({ ...p, window_tint: { ...p.window_tint, opacity: v } }),
+                              true,
+                              { interactive: true },
+                            )
                           }}
                           onChange={(e) => {
                             const v = Number(e.currentTarget.value)
                             applyPaintUpdate((p) => ({ ...p, window_tint: { ...p.window_tint, opacity: v } }))
                           }}
+                          onScrubEnd={endPaintGesture}
                         />
                       </div>
                     </div>
@@ -8740,10 +10101,14 @@ export function LiveryEditor3D() {
                           aria-label="贴纸表面光泽"
                           onInput={(e) => {
                             const g = Number(e.currentTarget.value)
-                            applyPaintUpdate((p) => ({
-                              ...p,
-                              vinyl_finish: { ...p.vinyl_finish, gloss: g, roughness: vinylGlossToRoughness(g) },
-                            }))
+                            applyPaintUpdate(
+                              (p) => ({
+                                ...p,
+                                vinyl_finish: { ...p.vinyl_finish, gloss: g, roughness: vinylGlossToRoughness(g) },
+                              }),
+                              true,
+                              { interactive: true },
+                            )
                           }}
                           onChange={(e) => {
                             const g = Number(e.currentTarget.value)
@@ -8752,6 +10117,7 @@ export function LiveryEditor3D() {
                               vinyl_finish: { ...p.vinyl_finish, gloss: g, roughness: vinylGlossToRoughness(g) },
                             }))
                           }}
+                          onScrubEnd={endPaintGesture}
                         />
                         <div className="fl-ed3d-field-row" style={{ fontSize: 10.5, color: 'var(--text-3)' }}>
                           <span>-1.0 哑光</span>
@@ -8776,6 +10142,9 @@ export function LiveryEditor3D() {
                           >
                             <Choice value="inherit_body">跟随车身主漆</Choice>
                             <Choice value="stock">保持原厂默认</Choice>
+                            {activePaintSlot.mode === 'manufacturer' && (
+                              <Choice value="manufacturer">原厂厂商色</Choice>
+                            )}
                             <Choice value="custom">独立自定义漆面</Choice>
                           </SelectMenu>
                         </div>
@@ -8802,15 +10171,19 @@ export function LiveryEditor3D() {
                           </div>
 
                           <div className="fl-ed3d-orb-grid">
-                            {BUILTIN_FINISH_PRESETS.filter((p) => p.category === finishCat).map((preset) => (
+                            {allFinishPresets.filter((p) => p.category === finishCat).map((preset) => (
                               <button
                                 key={preset.id}
                                 type="button"
                                 className={`fl-ed3d-orb-item${activeFinishPreset.id === preset.id ? ' active' : ''}`}
                                 data-tooltip={
-                                  preset.finishCode == null
-                                    ? `${preset.label}（3D 预览效果）`
-                                    : preset.label
+                                  preset.source === 'learned'
+                                    ? `${preset.label}（本地收录 #${preset.finishCode ?? '?'}）`
+                                    : preset.source === 'remote'
+                                      ? `${preset.label}（云端字典 #${preset.finishCode ?? '?'}）`
+                                      : preset.finishCode == null
+                                        ? `${preset.label}（3D 预览效果）`
+                                        : preset.label
                                 }
                                 onClick={() => {
                                   const curSat = hexToHsb(activePaintSlot.hex || '#E5E5E5').s
@@ -8825,7 +10198,7 @@ export function LiveryEditor3D() {
                                   const nextPatch: Partial<PaintSlot> = {
                                     mode: 'custom',
                                     finish: preset.id,
-                                    finish_code: preset.finishCode ?? activePaintSlot.finish_code ?? null,
+                                    finish_code: preset.finishCode ?? null,
                                     metallic: preset.metallic,
                                     roughness: preset.roughness,
                                     clearcoat: preset.clearcoat,
@@ -8856,11 +10229,12 @@ export function LiveryEditor3D() {
                                 title={activeFinishPreset.twoTone ? '基础主色' : '漆面调色'}
                                 hex={activePaintSlot.hex}
                                 active={active}
-                                onChange={(hex) =>
+                                onChange={(hex, interactive) =>
                                   activeAdvHash
-                                    ? updateAdvancedGroupHash(activeAdvHash, { hex })
-                                    : updateZoneSlot(activeCoreZone, { mode: 'custom', hex })
+                                    ? updateAdvancedGroupHash(activeAdvHash, { hex }, Boolean(interactive))
+                                    : updateZoneSlot(activeCoreZone, { mode: 'custom', hex }, Boolean(interactive))
                                 }
+                                onCommit={endPaintGesture}
                               />
                             </div>
                           )}
@@ -8871,11 +10245,12 @@ export function LiveryEditor3D() {
                                 title="高光翻色"
                                 hex={activePaintSlot.secondary_hex || activeFinishPreset.defaultSecondaryHex || '#6EE7F9'}
                                 active={active}
-                                onChange={(secondary_hex) =>
+                                onChange={(secondary_hex, interactive) =>
                                   activeAdvHash
-                                    ? updateAdvancedGroupHash(activeAdvHash, { secondary_hex })
-                                    : updateZoneSlot(activeCoreZone, { mode: 'custom', secondary_hex })
+                                    ? updateAdvancedGroupHash(activeAdvHash, { secondary_hex }, Boolean(interactive))
+                                    : updateZoneSlot(activeCoreZone, { mode: 'custom', secondary_hex }, Boolean(interactive))
                                 }
+                                onCommit={endPaintGesture}
                               />
                             </div>
                           )}
@@ -8980,12 +10355,12 @@ export function LiveryEditor3D() {
                 </section>
               ) : decalRightTab === 'text' ? (
                 <>
-                  {/* FH6 Native Font 1-Click Text Group Generator */}
+                  {/* FH6 Native Font 1-Click Styled Text Group Generator */}
                   <div className="fl-ed3d-card">
                     <div className="fl-ed3d-card-head">
                       <span className="fl-ed3d-section-label">FH6 原生文字组</span>
                       <span className="fl-ed3d-mono" style={{ color: 'var(--text-3)' }}>
-                        {textAnalysis.validCount} 字
+                        {textAnalysis.glyphCount} 字 · 预计 {textAnalysis.totalLayers} 层
                       </span>
                     </div>
                     <div className="fl-ed3d-field">
@@ -8997,7 +10372,7 @@ export function LiveryEditor3D() {
                         aria-label="原生文字内容"
                         onChange={(e) => setTextInput(e.target.value)}
                         onKeyDown={(e) => {
-                          if (e.key === 'Enter' && doc && !busy && textAnalysis.validCount > 0) {
+                          if (e.key === 'Enter' && doc && !busy && textAnalysis.glyphCount > 0) {
                             e.preventDefault()
                             handleGenerateNativeText()
                           }
@@ -9019,16 +10394,16 @@ export function LiveryEditor3D() {
                         ))}
                       </SelectMenu>
                     </div>
-                    {textAnalysis.missing.length > 0 && (
+                    {textAnalysis.missingChars.length > 0 && (
                       <div className="fl-ed3d-text-warn" role="status">
-                        当前字体不含字符：{textAnalysis.missing.join(' ')}（生成时将自动跳过）
+                        当前字体不含字符：{textAnalysis.missingChars.join(' ')}（生成时将自动跳过）
                       </div>
                     )}
                   </div>
 
                   <div className="fl-ed3d-card">
                     <div className="fl-ed3d-card-head">
-                      <span className="fl-ed3d-section-label">字距 · 缩放 · 配色</span>
+                      <span className="fl-ed3d-section-label">字距 · 斜度 · 缩放 · 配色</span>
                       <div className="fl-ed3d-hex-chip">
                         <button
                           type="button"
@@ -9143,13 +10518,31 @@ export function LiveryEditor3D() {
                         <span className="fl-ed3d-mono">{textTracking >= 0 ? '+' : ''}{textTracking.toFixed(2)}</span>
                       </div>
                       <Range
-                        min={-0.2}
-                        max={0.8}
+                        min={NATIVE_TEXT_LIMITS.tracking.min}
+                        max={NATIVE_TEXT_LIMITS.tracking.max}
                         step={0.02}
                         value={textTracking}
                         aria-label="文字字距"
                         onInput={(e) => setTextTracking(Number(e.currentTarget.value))}
                         onChange={(e) => setTextTracking(Number(e.currentTarget.value))}
+                      />
+                    </div>
+
+                    <div className="fl-ed3d-slider-row">
+                      <div className="fl-ed3d-field-row">
+                        <span>斜度 Italic</span>
+                        <span className="fl-ed3d-mono">
+                          {textSkewDeg > 0 ? `+${textSkewDeg}°` : `${textSkewDeg}°`}
+                        </span>
+                      </div>
+                      <Range
+                        min={NATIVE_TEXT_LIMITS.skewDeg.min}
+                        max={NATIVE_TEXT_LIMITS.skewDeg.max}
+                        step={1}
+                        value={textSkewDeg}
+                        aria-label="文字斜度"
+                        onInput={(e) => setTextSkewDeg(Number(e.currentTarget.value))}
+                        onChange={(e) => setTextSkewDeg(Number(e.currentTarget.value))}
                       />
                     </div>
 
@@ -9168,18 +10561,231 @@ export function LiveryEditor3D() {
                         onChange={(e) => setTextScale(Number(e.currentTarget.value))}
                       />
                     </div>
+                  </div>
 
-                    <button
-                      type="button"
-                      className="btn-primary fl-ed3d-full-cta"
-                      disabled={!doc || busy || saving || !activeSectionReady || textAnalysis.validCount === 0}
-                      onClick={handleGenerateNativeText}
-                    >
-                      生成原生文字图层组
-                    </button>
-                    <p className="fl-ed3d-note">
-                      自动按原生字形基线居中排布并打成图层组，直接插入到当前选中层上方；写回游戏后可在游戏内继续编辑。
-                    </p>
+                  {/* Pure-Native Multi-Direction Outline & Drop Shadow Effects */}
+                  <div className="fl-ed3d-card">
+                    <div className="fl-ed3d-card-head">
+                      <span className="fl-ed3d-section-label">纯原生描边与投影</span>
+                      <span className="fl-ed3d-mono" style={{ color: 'var(--text-3)' }}>
+                        预计消耗 {textAnalysis.totalLayers} 层
+                      </span>
+                    </div>
+
+                    {/* Outline Controls */}
+                    <div className="fl-ed3d-fx-block">
+                      <div className="fl-ed3d-inline-row">
+                        <span className="fl-ed3d-fx-title">原生描边</span>
+                        <Switch
+                          label="开启原生文字描边"
+                          checked={textStrokeEnabled}
+                          onChange={setTextStrokeEnabled}
+                        />
+                      </div>
+                      {textStrokeEnabled && (
+                        <div className="fl-ed3d-fx-body">
+                          <div className="fl-ed3d-inline-row">
+                            <span style={{ fontSize: 11.5, color: 'var(--text-2)' }}>描边色</span>
+                            <div className="fl-ed3d-hex-chip">
+                              <input
+                                type="color"
+                                className="fl-ed3d-native-color"
+                                value={/^#[0-9A-Fa-f]{6}$/.test(textStrokeColor) ? textStrokeColor : '#111317'}
+                                aria-label="选择描边颜色"
+                                onChange={(e) => setTextStrokeColor(e.target.value.toUpperCase())}
+                              />
+                              <input
+                                className="fl-ed3d-hex-input"
+                                value={textStrokeColor}
+                                aria-label="描边十六进制色值"
+                                onChange={(e) => setTextStrokeColor(e.target.value.trim().toUpperCase())}
+                                onBlur={() => {
+                                  if (!/^#[0-9A-F]{6}$/.test(textStrokeColor)) {
+                                    setTextStrokeColor(DEFAULT_NATIVE_TEXT_STYLE_OPTIONS.strokeColor)
+                                  }
+                                }}
+                              />
+                            </div>
+                          </div>
+                          <div className="fl-ed3d-slider-row">
+                            <div className="fl-ed3d-field-row">
+                              <span>描边粗细</span>
+                              <span className="fl-ed3d-mono">{textStrokeWidth}%</span>
+                            </div>
+                            <Range
+                              min={NATIVE_TEXT_LIMITS.strokeWidth.min}
+                              max={NATIVE_TEXT_LIMITS.strokeWidth.max}
+                              step={1}
+                              value={textStrokeWidth}
+                              aria-label="描边粗细"
+                              onInput={(e) => setTextStrokeWidth(Number(e.currentTarget.value))}
+                              onChange={(e) => setTextStrokeWidth(Number(e.currentTarget.value))}
+                            />
+                          </div>
+                          <div className="fl-ed3d-inline-row">
+                            <span style={{ fontSize: 11.5, color: 'var(--text-2)' }}>描边精度</span>
+                            <Seg<'4' | '8'>
+                              label="描边偏移方向数"
+                              className="fl-ed3d-seg fl-ed3d-seg-xs"
+                              value={String(textAnalysis.effectiveStrokeDirections || textStrokeDirections) as '4' | '8'}
+                              onChange={(v) => {
+                                setTextStrokeDirsPinned(true)
+                                setTextStrokeDirections(v === '4' ? 4 : 8)
+                              }}
+                              options={[
+                                { value: '4', label: '4 向省层' },
+                                { value: '8', label: '8 向圆润' },
+                              ]}
+                            />
+                          </div>
+                          {textAnalysis.autoReducedStroke ? (
+                            <div className="fl-ed3d-text-hint" role="status">
+                              字符较多（≥ {NATIVE_TEXT_LIMITS.autoReduceStrokeThreshold} 字），已自动切换 4 向省层（省下 {textAnalysis.glyphCount * 4} 层）；如需极平滑圆角可手动点「8 向圆润」。
+                            </div>
+                          ) : (
+                            textAnalysis.glyphCount >= NATIVE_TEXT_LIMITS.autoReduceStrokeThreshold &&
+                            textAnalysis.effectiveStrokeDirections === 8 && (
+                              <div className="fl-ed3d-text-hint" role="status">
+                                字数较多，当前 8 向描边需 {textAnalysis.strokeLayers} 层；可点上方「4 向省层」减半消耗。
+                              </div>
+                            )
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Drop Shadow Controls */}
+                    <div className="fl-ed3d-fx-block fl-ed3d-sub-sep">
+                      <div className="fl-ed3d-inline-row">
+                        <span className="fl-ed3d-fx-title">原生投影</span>
+                        <Switch
+                          label="开启原生文字投影"
+                          checked={textShadowEnabled}
+                          onChange={setTextShadowEnabled}
+                        />
+                      </div>
+                      {textShadowEnabled && (
+                        <div className="fl-ed3d-fx-body">
+                          <div className="fl-ed3d-inline-row">
+                            <span style={{ fontSize: 11.5, color: 'var(--text-2)' }}>投影色</span>
+                            <div className="fl-ed3d-hex-chip">
+                              <input
+                                type="color"
+                                className="fl-ed3d-native-color"
+                                value={/^#[0-9A-Fa-f]{6}$/.test(textShadowColor) ? textShadowColor : '#000000'}
+                                aria-label="选择投影颜色"
+                                onChange={(e) => setTextShadowColor(e.target.value.toUpperCase())}
+                              />
+                              <input
+                                className="fl-ed3d-hex-input"
+                                value={textShadowColor}
+                                aria-label="投影十六进制色值"
+                                onChange={(e) => setTextShadowColor(e.target.value.trim().toUpperCase())}
+                                onBlur={() => {
+                                  if (!/^#[0-9A-F]{6}$/.test(textShadowColor)) {
+                                    setTextShadowColor(DEFAULT_NATIVE_TEXT_STYLE_OPTIONS.shadowColor)
+                                  }
+                                }}
+                              />
+                            </div>
+                          </div>
+                          <div className="fl-ed3d-slider-row">
+                            <div className="fl-ed3d-field-row">
+                              <span>水平偏移 X</span>
+                              <span className="fl-ed3d-mono">
+                                {textShadowOffsetX > 0 ? `+${textShadowOffsetX}%` : `${textShadowOffsetX}%`}
+                              </span>
+                            </div>
+                            <Range
+                              min={NATIVE_TEXT_LIMITS.shadowOffset.min}
+                              max={NATIVE_TEXT_LIMITS.shadowOffset.max}
+                              step={1}
+                              value={textShadowOffsetX}
+                              aria-label="投影水平偏移"
+                              onInput={(e) => setTextShadowOffsetX(Number(e.currentTarget.value))}
+                              onChange={(e) => setTextShadowOffsetX(Number(e.currentTarget.value))}
+                            />
+                          </div>
+                          <div className="fl-ed3d-slider-row">
+                            <div className="fl-ed3d-field-row">
+                              <span>垂直偏移 Y</span>
+                              <span className="fl-ed3d-mono">
+                                {textShadowOffsetY > 0 ? `+${textShadowOffsetY}%` : `${textShadowOffsetY}%`}
+                              </span>
+                            </div>
+                            <Range
+                              min={NATIVE_TEXT_LIMITS.shadowOffset.min}
+                              max={NATIVE_TEXT_LIMITS.shadowOffset.max}
+                              step={1}
+                              value={textShadowOffsetY}
+                              aria-label="投影垂直偏移"
+                              onInput={(e) => setTextShadowOffsetY(Number(e.currentTarget.value))}
+                              onChange={(e) => setTextShadowOffsetY(Number(e.currentTarget.value))}
+                            />
+                          </div>
+                          <div className="fl-ed3d-slider-row">
+                            <div className="fl-ed3d-field-row">
+                              <span>投影不透明度</span>
+                              <span className="fl-ed3d-mono">{Math.round(textShadowOpacity * 100)}%</span>
+                            </div>
+                            <Range
+                              min={NATIVE_TEXT_LIMITS.shadowOpacity.min}
+                              max={NATIVE_TEXT_LIMITS.shadowOpacity.max}
+                              step={0.05}
+                              value={textShadowOpacity}
+                              aria-label="投影不透明度"
+                              onInput={(e) => setTextShadowOpacity(Number(e.currentTarget.value))}
+                              onChange={(e) => setTextShadowOpacity(Number(e.currentTarget.value))}
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Real-time Layer Budget Summary & Generate CTA */}
+                    {(() => {
+                      const remaining = Math.max(0, effectiveLimitOf(activeSection) - sectionCountOf(activeSection))
+                      const overBudget = textAnalysis.totalLayers > remaining
+                      return (
+                        <div className="fl-ed3d-sub-sep" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                          <div className={`fl-ed3d-text-budget${overBudget ? ' is-over' : ''}`}>
+                            <span>
+                              预计消耗 <strong>{textAnalysis.totalLayers}</strong> 层
+                              {(textAnalysis.strokeLayers > 0 || textAnalysis.shadowLayers > 0) && (
+                                <small>
+                                  （主体 {textAnalysis.baseLayers}
+                                  {textAnalysis.strokeLayers > 0 ? ` + 描边 ${textAnalysis.strokeLayers}` : ''}
+                                  {textAnalysis.shadowLayers > 0 ? ` + 投影 ${textAnalysis.shadowLayers}` : ''}）
+                                </small>
+                              )}
+                            </span>
+                            <span className="fl-ed3d-mono">
+                              余量 {remaining}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            className="btn-primary fl-ed3d-full-cta"
+                            disabled={
+                              !doc ||
+                              busy ||
+                              saving ||
+                              !activeSectionReady ||
+                              textAnalysis.glyphCount === 0 ||
+                              overBudget
+                            }
+                            onClick={handleGenerateNativeText}
+                          >
+                            {overBudget
+                              ? `超出当前面余量（需 ${textAnalysis.totalLayers} 层）`
+                              : `生成原生文字组（${textAnalysis.totalLayers} 层）`}
+                          </button>
+                          <p className="fl-ed3d-note">
+                            全部由 FH6 原生矢量字形构成，按「投影 → 描边 → 主体」分组插入选中层上方；写回游戏后可继续编辑。
+                          </p>
+                        </div>
+                      )
+                    })()}
                   </div>
                 </>
               ) : selectedPaths.length > 1 ? (
@@ -9855,16 +11461,13 @@ export function LiveryEditor3D() {
                                 className="fl-ed3d-role-swatch"
                                 data-tooltip={`${r.label} ${r.hex} · ${r.hint}`}
                                 onClick={() => {
+                                  const rgb = hexToRgbArray(r.hex)
                                   if (selectedLayer.type === 'group') {
-                                    if (!selectedPath) return
-                                    const rgb = hexToRgbArray(r.hex)
-                                    const next = updateLayerAtPath(currentLayers, selectedPath, (n) =>
-                                      tintGroupUniform(n, rgb),
-                                    )
-                                    commitSectionLayers(next, true)
-                                    notify(`已将本组统一着色为 ${r.hex}`)
+                                    if (applyBatchToSelectedPaths((n) => tintGroupUniform(n, rgb), false)) {
+                                      notify(`已将本组统一着色为 ${r.hex}`)
+                                    }
                                   } else {
-                                    updateSelectedLayer({ color: hexToRgbArray(r.hex) }, false)
+                                    updateSelectedLayer({ color: rgb }, false)
                                   }
                                 }}
                               >
@@ -9878,16 +11481,13 @@ export function LiveryEditor3D() {
                         {showFullPalette &&
                           renderPaletteCard({
                             onPickHex: (hex) => {
+                              const rgb = hexToRgbArray(hex)
                               if (selectedLayer.type === 'group') {
-                                if (!selectedPath) return
-                                const rgb = hexToRgbArray(hex)
-                                const next = updateLayerAtPath(currentLayers, selectedPath, (n) =>
-                                  tintGroupUniform(n, rgb),
-                                )
-                                commitSectionLayers(next, true)
-                                notify(`已将本组统一着色为 ${hex}`)
+                                if (applyBatchToSelectedPaths((n) => tintGroupUniform(n, rgb), false)) {
+                                  notify(`已将本组统一着色为 ${hex}`)
+                                }
                               } else {
-                                updateSelectedLayer({ color: hexToRgbArray(hex) }, false)
+                                updateSelectedLayer({ color: rgb }, false)
                               }
                             },
                             showRecolorAction: false,
@@ -9972,10 +11572,14 @@ export function LiveryEditor3D() {
                       aria-label="贴纸材质光泽"
                       onInput={(e) => {
                         const g = Number(e.currentTarget.value)
-                        applyPaintUpdate((p) => ({
-                          ...p,
-                          vinyl_finish: { ...p.vinyl_finish, gloss: g, roughness: vinylGlossToRoughness(g) },
-                        }))
+                        applyPaintUpdate(
+                          (p) => ({
+                            ...p,
+                            vinyl_finish: { ...p.vinyl_finish, gloss: g, roughness: vinylGlossToRoughness(g) },
+                          }),
+                          true,
+                          { interactive: true },
+                        )
                       }}
                       onChange={(e) => {
                         const g = Number(e.currentTarget.value)
@@ -9984,6 +11588,7 @@ export function LiveryEditor3D() {
                           vinyl_finish: { ...p.vinyl_finish, gloss: g, roughness: vinylGlossToRoughness(g) },
                         }))
                       }}
+                      onScrubEnd={endPaintGesture}
                     />
                   </div>
                 </>
@@ -10231,11 +11836,13 @@ export function LiveryEditor3D() {
                     onClick={() => {
                       close()
                       if (!guardSectionWritable(activeSection)) return
-                      if (lockedPath(currentLayers, layerCtxMenu.path)) {
+                      finishInteractiveGestureRef.current()
+                      const liveLayers = layersBySectionRef.current[activeSection] || EMPTY_LAYERS
+                      if (lockedPath(liveLayers, layerCtxMenu.path)) {
                         notify('该图层已锁定，请先解锁后再编辑')
                         return
                       }
-                      const next = updateLayerAtPath(currentLayers, layerCtxMenu.path, (n) => ({
+                      const next = updateLayerAtPath(liveLayers, layerCtxMenu.path, (n) => ({
                         ...n,
                         sx: -(n.sx ?? 1),
                       }))
@@ -10251,11 +11858,13 @@ export function LiveryEditor3D() {
                     onClick={() => {
                       close()
                       if (!guardSectionWritable(activeSection)) return
-                      if (lockedPath(currentLayers, layerCtxMenu.path)) {
+                      finishInteractiveGestureRef.current()
+                      const liveLayers = layersBySectionRef.current[activeSection] || EMPTY_LAYERS
+                      if (lockedPath(liveLayers, layerCtxMenu.path)) {
                         notify('该图层已锁定，请先解锁后再编辑')
                         return
                       }
-                      const next = updateLayerAtPath(currentLayers, layerCtxMenu.path, (n) => ({
+                      const next = updateLayerAtPath(liveLayers, layerCtxMenu.path, (n) => ({
                         ...n,
                         sy: -(n.sy ?? 1),
                       }))
@@ -10588,6 +12197,141 @@ export function LiveryEditor3D() {
         onClose={() => setInsertOpen(false)}
         onInsert={handleInsertAsset}
       />
+
+      {/* Cross-Vehicle Livery Transplant Modal */}
+      <TransplantLiveryModal
+        open={active && transplantOpen && Boolean(doc)}
+        source={
+          doc
+            ? {
+                kind: 'document',
+                documentId: doc.id,
+                name: docName.trim() || doc.name,
+                carId: doc.vehicle.ordinal,
+                carName: resolveCarLabel(doc.vehicle),
+              }
+            : null
+        }
+        onClose={() => setTransplantOpen(false)}
+        onSuccess={(res: LiveryTransplantResult) => {
+          setTransplantOpen(false)
+          dispatchLiveryLibraryRefresh()
+          void (async () => {
+            try {
+              const listRes = await listLiveryDocuments()
+              setDocList(listRes.documents || [])
+            } catch {}
+            await loadDocumentById(res.document_id, { forceReload: true, discardLocal: true })
+          })()
+        }}
+      />
+
+      {/* 1-Second Pre-Writeback Factory Preflight Report Modal */}
+      {active && preflightReport &&
+        createPortal(
+          <div className="fl-hard-alert-backdrop" onClick={() => setPreflightReport(null)}>
+            <div
+              ref={preflightModalRef}
+              className="fl-hard-alert-card fl-ed3d-preflight-card"
+              style={{ width: 'min(520px, 92vw)' }}
+              role="dialog"
+              aria-modal="true"
+              aria-label="写回前出厂体检"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="fl-ed3d-preflight-head">
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                  <strong style={{ fontSize: 15 }}>写回前出厂体检</strong>
+                  <span style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
+                    {preflightReport.unloadedSections.length > 0
+                      ? `已统计全车 ${preflightReport.totalLayers.toLocaleString()} 层（已检可见 ${preflightReport.visibleLayers.toLocaleString()} 层 · ${preflightReport.unloadedSections.length} 面未读取）`
+                      : `已扫描全车 ${preflightReport.totalLayers.toLocaleString()} 层（可见 ${preflightReport.visibleLayers.toLocaleString()} 层）`}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="fl-ed3d-row-act"
+                  aria-label="关闭体检弹窗"
+                  onClick={() => setPreflightReport(null)}
+                >
+                  <Icon name="close" size={14} />
+                </button>
+              </div>
+
+              {preflightReport.issues.length === 0 ? (
+                <div className="fl-ed3d-preflight-clean" role="status">
+                  <Icon name="check" size={16} />
+                  <div>
+                    <strong>全部项目体检通过</strong>
+                    <span>无隐藏/全透明/零尺寸废层，无镜像倒字原生文字，可以安心写回游戏。</span>
+                  </div>
+                </div>
+              ) : (
+                <div className="fl-ed3d-preflight-list">
+                  {preflightReport.issues.map((issue) => (
+                    <div
+                      key={issue.kind}
+                      className={`fl-ed3d-preflight-item is-${issue.severity}`}
+                    >
+                      <span className="fl-ed3d-preflight-dot" aria-hidden="true" />
+                      <div className="fl-ed3d-preflight-copy">
+                        <strong>{issue.title}</strong>
+                        <span>{issue.detail}</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {(preflightReport.wasteLayers > 0 || preflightReport.mirroredTextCount > 0) && (
+                <div className="fl-ed3d-preflight-fixes">
+                  {preflightReport.wasteLayers > 0 && (
+                    <button
+                      type="button"
+                      className="btn-secondary fl-ed3d-preflight-fix-btn"
+                      disabled={busy || saving}
+                      onClick={handleCleanPreflightWaste}
+                    >
+                      一键清理废层（-{preflightReport.wasteLayers.toLocaleString()} 层）
+                    </button>
+                  )}
+                  {preflightReport.mirroredTextCount > 0 && (
+                    <button
+                      type="button"
+                      className="btn-secondary fl-ed3d-preflight-fix-btn"
+                      disabled={busy || saving}
+                      onClick={handleFixPreflightMirroredText}
+                    >
+                      一键翻正倒字（{preflightReport.mirroredTextCount} 字）
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <div className="fl-ed3d-preflight-foot">
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => setPreflightReport(null)}
+                >
+                  返回微调
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={busy || saving}
+                  onClick={() => {
+                    setPreflightReport(null)
+                    void proceedOpenWriteModal()
+                  }}
+                >
+                  继续写回游戏
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
 
       {/* In-Place New Vehicle Livery Draft Modal */}
       {active && newCarModalOpen &&

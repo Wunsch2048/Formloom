@@ -29,8 +29,8 @@ namespace Formloom.Portable
             {
                 bool models = args.Length == 3 && args[2] == "ai-models";
                 if (args.Length != 2 && !models) throw new ArgumentException("缺少组件目录或数据目录。");
-                var root = Path.GetFullPath(args[0]);
-                var data = Path.GetFullPath(args[1]);
+                var root = Path.GetFullPath(Installer.StripVerbatimPrefix(args[0]));
+                var data = Path.GetFullPath(Installer.StripVerbatimPrefix(args[1]));
                 WithLock("Install", root, () => {
                     if (models) InstallModels(root, data);
                     else Repair(root, data);

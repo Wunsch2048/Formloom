@@ -423,8 +423,8 @@ namespace Formloom.Portable
             {
                 if (waitForWindow && launched != null)
                 {
-                    var deadline = Environment.TickCount + 2600;
-                    while (Environment.TickCount < deadline)
+                    var sw = Stopwatch.StartNew();
+                    while (sw.ElapsedMilliseconds < 2600)
                     {
                         try
                         {

@@ -1,11 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { api, bytes, inHost, saveFile } from './api'
 import { Info } from './controls'
-import { LatticeLoader } from './motion/MicroPrimitives'
+import { DarkSilkBackdrop } from './DarkSilkBackdrop'
+import { LightSilkCardBackdrop } from './HomeSilkCorner'
+import { LatticeLoader, RollingNumber } from './motion/MicroPrimitives'
 import { RoboText } from './RoboMaxBadge'
 import { ResourceImage } from './sceneAssets'
 import { pageAvailable, useApp } from './store'
-import { Icon } from './ui'
+import { Icon, Seg } from './ui'
 import { dispatchLivery3DTransfer, LIVERY_LIBRARY_REFRESH_EVENT } from './livery3d/liveryApi'
 import './telemetry.css'
 
@@ -285,17 +287,20 @@ const TELEMETRY_STALE_MS = 30_000
 /** React Bits CountUp-inspired smooth easeOutExpo rolling number */
 function useCountUp(target: number, duration = 680): number {
   const [val, setVal] = useState(target)
-  const prevRef = useRef(0)
+  const prevRef = useRef(target)
+  const currentRef = useRef(target)
 
   useEffect(() => {
     const startVal = prevRef.current
     if (startVal === target) {
+      currentRef.current = target
       setVal(target)
       return
     }
     const reduced = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
     if (reduced) {
       prevRef.current = target
+      currentRef.current = target
       setVal(target)
       return
     }
@@ -305,32 +310,82 @@ function useCountUp(target: number, duration = 680): number {
       const t = Math.min(1, (now - start) / duration)
       const eased = t >= 1 ? 1 : 1 - Math.pow(2, -10 * t)
       const next = Math.round(startVal + (target - startVal) * eased)
+      currentRef.current = next
       setVal(next)
       if (t < 1) {
         raf = requestAnimationFrame(step)
       } else {
         prevRef.current = target
+        currentRef.current = target
       }
     }
     raf = requestAnimationFrame(step)
-    return () => cancelAnimationFrame(raf)
+    return () => {
+      cancelAnimationFrame(raf)
+      prevRef.current = currentRef.current
+    }
   }, [target, duration])
 
   return val
 }
 
+/** Track live resolved dark theme & reduced-motion preference for hero dark silk backdrop */
+function useDarkSilkEnv(): { isDark: boolean; reducedMotion: boolean } {
+  const [env, setEnv] = useState(() => ({
+    isDark: typeof document !== 'undefined' && document.documentElement.dataset.theme === 'dark',
+    reducedMotion:
+      typeof window !== 'undefined' &&
+      Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches),
+  }))
+
+  useEffect(() => {
+    const sync = () => {
+      const nextDark = document.documentElement.dataset.theme === 'dark'
+      const nextReduced = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
+      setEnv((prev) =>
+        prev.isDark === nextDark && prev.reducedMotion === nextReduced
+          ? prev
+          : { isDark: nextDark, reducedMotion: nextReduced },
+      )
+    }
+    sync()
+    const obs = new MutationObserver(sync)
+    obs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })
+    const mq = window.matchMedia?.('(prefers-reduced-motion: reduce)')
+    mq?.addEventListener('change', sync)
+    return () => {
+      obs.disconnect()
+      mq?.removeEventListener('change', sync)
+    }
+  }, [])
+
+  return env
+}
+
 /** React Bits SpotlightCard-inspired zero-rerender pointer-tracking glow card */
-function SpotlightCard({ className, children }: { className: string; children: ReactNode }) {
-  const ref = useRef<HTMLElement>(null)
+function SpotlightCard({
+  className,
+  children,
+  cardRef,
+  backdrop,
+}: {
+  className: string
+  children: ReactNode
+  cardRef?: RefObject<HTMLElement | null>
+  backdrop?: ReactNode
+}) {
+  const localRef = useRef<HTMLElement>(null)
+  const targetRef = cardRef ?? localRef
   const onPointerMove = useCallback((e: React.PointerEvent<HTMLElement>) => {
-    const el = ref.current
+    const el = targetRef.current
     if (!el) return
     const rect = el.getBoundingClientRect()
     el.style.setProperty('--mx', `${e.clientX - rect.left}px`)
     el.style.setProperty('--my', `${e.clientY - rect.top}px`)
-  }, [])
+  }, [targetRef])
   return (
-    <article ref={ref} className={`fl-tel-card ${className}`} onPointerMove={onPointerMove}>
+    <article ref={targetRef} className={`fl-tel-card ${className}`} onPointerMove={onPointerMove}>
+      {backdrop}
       {children}
     </article>
   )
@@ -669,6 +724,10 @@ function writeTelemetrySnapshot(data: TelemetryStats, savedAt: number): void {
 export function GarageTelemetry() {
   const { page, go, notify, settings } = useApp()
   const active = page === 'telemetry'
+  const { isDark, reducedMotion } = useDarkSilkEnv()
+  const heroCardRef = useRef<HTMLElement | null>(null)
+  const showHeroSilk = active && isDark
+  const showHeroLightSilk = active && !isDark && settings.ambientGlow !== 'off'
   const canLiveries = pageAvailable('liveries', settings)
   const canLibrary = pageAvailable('library', settings)
   const canLivery3D = pageAvailable('livery3d', settings)
@@ -680,8 +739,11 @@ export function GarageTelemetry() {
   const [lastLoadedAt, setLastLoadedAt] = useState<number | null>(() => initialSnap?.savedAt ?? null)
   const [exporting, setExporting] = useState(false)
   const [hoverZone, setHoverZone] = useState<CarZoneKey | null>(null)
+  const [pinnedZone, setPinnedZone] = useState<CarZoneKey | null>(null)
   const [actTab, setActTab] = useState<ActivityTab>('daily')
   const [flippedIds, setFlippedIds] = useState<Record<string, boolean>>({})
+  const flippedIdsRef = useRef<Record<string, boolean>>({})
+  flippedIdsRef.current = flippedIds
   const [flipAnims, setFlipAnims] = useState<Record<string, 'to-back' | 'to-front'>>({})
   const flipTimersRef = useRef<Record<string, number>>({})
   const reqSeqRef = useRef(0)
@@ -716,7 +778,7 @@ export function GarageTelemetry() {
           delete next[id]
           return next
         })
-      }, 540)
+      }, 580)
     }
   }, [])
 
@@ -736,11 +798,11 @@ export function GarageTelemetry() {
 
   const togglePlaqueFlip = useCallback((id: string) => {
     window.dispatchEvent(new CustomEvent('formloom:clear-tooltip'))
-    setFlippedIds((prev) => {
-      const nextFlipped = !prev[id]
-      scheduleFlipAnim([id], nextFlipped ? 'to-back' : 'to-front')
-      return { ...prev, [id]: nextFlipped }
-    })
+    const nextFlipped = !flippedIdsRef.current[id]
+    const nextMap = { ...flippedIdsRef.current, [id]: nextFlipped }
+    flippedIdsRef.current = nextMap
+    scheduleFlipAnim([id], nextFlipped ? 'to-back' : 'to-front')
+    setFlippedIds(nextMap)
   }, [scheduleFlipAnim])
 
   const animatedLayers = useCountUp(stats?.summary?.total_layers ?? 0, 720)
@@ -783,7 +845,7 @@ export function GarageTelemetry() {
     const isDirty = dirtyRef.current
     const isExpired = last === null || Date.now() - last >= TELEMETRY_STALE_MS
     if (isDirty || isExpired) {
-      void fetchStats(isDirty && last !== null)
+      void fetchStats(isDirty)
     }
   }, [active, fetchStats])
 
@@ -867,10 +929,81 @@ export function GarageTelemetry() {
     return { ranked, cells: cells.slice(0, 100), total, hasAny: total > 0 }
   }, [stats])
 
+  const activeZoneSet = useMemo(
+    () => new Set(waffleData.ranked.filter((r) => r.layers > 0).map((r) => r.key)),
+    [waffleData.ranked],
+  )
+
+  useEffect(() => {
+    if (pinnedZone && !activeZoneSet.has(pinnedZone)) setPinnedZone(null)
+  }, [pinnedZone, activeZoneSet])
+
+  const effectivePinnedZone = pinnedZone && activeZoneSet.has(pinnedZone) ? pinnedZone : null
+  const effectiveHoverZone = hoverZone && activeZoneSet.has(hoverZone) ? hoverZone : null
+  const focusedZone = effectiveHoverZone ?? effectivePinnedZone
+
+  const togglePinZone = useCallback(
+    (key: CarZoneKey) => {
+      if (!activeZoneSet.has(key)) return
+      setPinnedZone((prev) => (prev === key ? null : key))
+    },
+    [activeZoneSet],
+  )
+
   const activeZoneItem = useMemo(() => {
-    if (hoverZone) return waffleData.ranked.find((r) => r.key === hoverZone) || waffleData.ranked[0]
+    if (!waffleData.hasAny) return null
+    if (focusedZone) return waffleData.ranked.find((r) => r.key === focusedZone) || waffleData.ranked[0]
     return waffleData.ranked[0]
-  }, [hoverZone, waffleData.ranked])
+  }, [focusedZone, waffleData.hasAny, waffleData.ranked])
+
+  // 60-tick radial gauge ring (telemetry tachometer style, strictly integer-allocated per active zone)
+  const zoneRingTicks = useMemo(() => {
+    const items = waffleData.ranked.filter((r) => r.layers > 0 && r.pct > 0)
+    if (!items.length) return []
+    const TOTAL_TICKS = 60
+    const totalPct = items.reduce((s, r) => s + r.pct, 0) || 100
+    const counts = items.map((r) => Math.max(1, Math.round((r.pct / totalPct) * TOTAL_TICKS)))
+    let sum = counts.reduce((a, b) => a + b, 0)
+    // Balance rounding delta on the largest zone so total is always exact 60 ticks
+    while (sum > TOTAL_TICKS) {
+      let maxIdx = 0
+      for (let i = 1; i < counts.length; i++) if (counts[i] > counts[maxIdx]) maxIdx = i
+      if (counts[maxIdx] <= 1) break
+      counts[maxIdx]--
+      sum--
+    }
+    while (sum < TOTAL_TICKS) {
+      counts[0]++
+      sum++
+    }
+    const ticks: {
+      idx: number
+      segIdx: number
+      angle: number
+      key: CarZoneKey
+      color: string
+      label: string
+    }[] = []
+    let cursor = 0
+    items.forEach((item, i) => {
+      for (let k = 0; k < counts[i]; k++) {
+        ticks.push({
+          idx: cursor,
+          segIdx: k,
+          angle: (cursor / TOTAL_TICKS) * 360,
+          key: item.key,
+          color: item.color,
+          label: item.label,
+        })
+        cursor++
+      }
+    })
+    return ticks
+  }, [waffleData.ranked])
+  const activeZoneCount = useMemo(
+    () => waffleData.ranked.filter((r) => r.layers > 0 && r.pct > 0).length,
+    [waffleData.ranked],
+  )
 
   // Build 52-week columns & aligned month axis labels (matching Screenshot 4: 1月..12月)
   const calendarData = useMemo(() => {
@@ -950,7 +1083,7 @@ export function GarageTelemetry() {
         a.href = url
         a.download = filename
         a.click()
-        URL.revokeObjectURL(url)
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000)
         notify(okMsg)
       }
     } catch (e) {
@@ -999,14 +1132,17 @@ export function GarageTelemetry() {
 
   const toggleAllFlipped = useCallback(() => {
     if (!safeAchievements.length) return
-    const ids = safeAchievements.map((a) => a.id)
     if (allFlipped) {
-      scheduleFlipAnim(ids, 'to-front')
+      const toFront = safeAchievements.filter((a) => flippedIdsRef.current[a.id]).map((a) => a.id)
+      flippedIdsRef.current = {}
+      if (toFront.length) scheduleFlipAnim(toFront, 'to-front')
       setFlippedIds({})
     } else {
-      scheduleFlipAnim(ids, 'to-back')
+      const toBack = safeAchievements.filter((a) => !flippedIdsRef.current[a.id]).map((a) => a.id)
+      if (toBack.length) scheduleFlipAnim(toBack, 'to-back')
       const next: Record<string, boolean> = {}
       for (const a of safeAchievements) next[a.id] = true
+      flippedIdsRef.current = next
       setFlippedIds(next)
     }
   }, [safeAchievements, allFlipped, scheduleFlipAnim])
@@ -1092,8 +1228,33 @@ export function GarageTelemetry() {
               </div>
             )}
             <div className="fl-tel-bento">
-            {/* Row 1 Left: Hero Milestone & Creator Title (CountUp + Spotlight) */}
-            <SpotlightCard className="fl-tel-hero">
+            {/* Row 1 Left: Hero Milestone & Creator Title (CountUp + Spotlight + Dark 3D Silk) */}
+            <SpotlightCard
+              cardRef={heroCardRef}
+              className={`fl-tel-hero${showHeroSilk ? ' has-dark-silk' : showHeroLightSilk ? ' has-light-silk' : ''}`}
+              backdrop={
+                showHeroSilk ? (
+                  <DarkSilkBackdrop
+                    variant="card"
+                    reducedMotion={reducedMotion}
+                    paused={!active}
+                    centerDim={0.34}
+                    revealMs={420}
+                    openingPulse={false}
+                    premiumTint={
+                      stats.summary.ultra_count > 0 || (stats.creator_title.level ?? 1) >= 8
+                    }
+                    pointerScopeRef={heroCardRef}
+                    className="fl-tel-hero-silk"
+                  />
+                ) : showHeroLightSilk ? (
+                  <LightSilkCardBackdrop
+                    paused={!active || reducedMotion}
+                    className="fl-tel-hero-silk"
+                  />
+                ) : null
+              }
+            >
               <div className="fl-tel-hero-top">
                 <span
                   className="fl-tel-rank-badge"
@@ -1214,12 +1375,14 @@ export function GarageTelemetry() {
               </div>
             </SpotlightCard>
 
-            {/* Row 1 Right: React Bits Stats-23 10x10 Waffle Dot Matrix */}
+            {/* Row 1 Right: 60-Tick Radial Telemetry Gauge + Ranked Zone Breakdown */}
             <SpotlightCard className="fl-tel-waffle-card">
               <div className="fl-tel-card-head">
                 <div>
-                  <strong>车身分区占比矩阵</strong>
-                  <span className="section-meta">{stats.sections.style_tag} · 每点 ≈ 1% 层数</span>
+                  <strong>车身分区占比</strong>
+                  <span className="section-meta">
+                    {stats.sections.style_tag} · {activeZoneCount} 个活跃分区
+                  </span>
                 </div>
                 {activeZoneItem && (
                   <div className="fl-tel-zone-readout">
@@ -1233,44 +1396,121 @@ export function GarageTelemetry() {
 
               <div className="fl-tel-waffle-body">
                 <div
-                  className={`fl-tel-waffle-grid${hoverZone ? ' has-focus' : ''}`}
-                  aria-label="车身各分区百点占比华夫矩阵"
+                  className={`fl-tel-ring-wrap${focusedZone ? ' has-focus' : ''}${pinnedZone ? ' is-pinned' : ''}`}
+                  aria-label="车身各分区图层占比刻度环"
                   onMouseLeave={() => setHoverZone(null)}
                 >
-                  {waffleData.cells.map((zone, idx) => {
-                    const meta = zone ? ZONE_META[zone] : null
-                    const isHit = hoverZone !== null && zone === hoverZone
-                    return (
-                      <span
-                        key={idx}
-                        className={`fl-tel-waffle-dot${zone ? ' is-filled' : ''}${isHit ? ' is-hit' : ''}`}
-                        style={
-                          meta
-                            ? ({
-                                '--wdot': meta.color,
-                              } as React.CSSProperties)
-                            : undefined
-                        }
-                        onMouseEnter={() => zone && setHoverZone(zone)}
-                      />
-                    )
-                  })}
+                  <svg
+                    className="fl-tel-ring-svg"
+                    viewBox="0 0 160 160"
+                    aria-hidden="true"
+                    onClick={(e) => {
+                      if (e.target === e.currentTarget && pinnedZone) setPinnedZone(null)
+                    }}
+                  >
+                    {zoneRingTicks.length > 0 ? (
+                      zoneRingTicks.map((tick) => {
+                        const isHit = focusedZone === tick.key
+                        const isPinnedTick = pinnedZone === tick.key
+                        return (
+                          <g
+                            key={tick.idx}
+                            transform={`rotate(${tick.angle.toFixed(1)} 80 80)`}
+                            className={`fl-tel-ring-tick-g${isHit ? ' is-hit' : ''}${isPinnedTick ? ' is-pin' : ''}`}
+                            style={
+                              {
+                                '--wdot': tick.color,
+                                '--tick-boot-delay': `${tick.idx * 8}ms`,
+                                '--tick-wave-delay': `${Math.min(tick.segIdx * 9, 126)}ms`,
+                              } as React.CSSProperties
+                            }
+                            onMouseEnter={() => setHoverZone(tick.key)}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              togglePinZone(tick.key)
+                            }}
+                          >
+                            {/* Generous invisible hit wedge for effortless pointer scrubbing */}
+                            <rect x="75" y="4" width="10" height="28" fill="transparent" />
+                            <rect
+                              className="fl-tel-ring-tick"
+                              x="78.3"
+                              y="11"
+                              width="3.4"
+                              height="15"
+                              rx="1.7"
+                              fill={tick.color}
+                            />
+                          </g>
+                        )
+                      })
+                    ) : (
+                      Array.from({ length: 60 }, (_, idx) => (
+                        <rect
+                          key={idx}
+                          className="fl-tel-ring-tick is-empty"
+                          x="78.3"
+                          y="11"
+                          width="3.4"
+                          height="15"
+                          rx="1.7"
+                          transform={`rotate(${(idx * 6).toFixed(1)} 80 80)`}
+                        />
+                      ))
+                    )}
+                  </svg>
+                  <div className="fl-tel-ring-center">
+                    {activeZoneItem ? (
+                      <>
+                        <span
+                          key={activeZoneItem.key}
+                          className="fl-tel-ring-label"
+                          style={{ color: activeZoneItem.color }}
+                        >
+                          {activeZoneItem.label}
+                        </span>
+                        <strong
+                          className={`fl-tel-ring-pct dot-num${Math.round(activeZoneItem.pct) >= 100 ? ' is-triple' : ''}`}
+                        >
+                          <RollingNumber value={Math.round(activeZoneItem.pct)} className="fl-tel-ring-pct-roll" />
+                          <span>%</span>
+                        </strong>
+                      </>
+                    ) : (
+                      <span className="fl-tel-ring-sub">暂无数据</span>
+                    )}
+                  </div>
                 </div>
 
                 <div className="fl-tel-waffle-legend" onMouseLeave={() => setHoverZone(null)}>
                   {waffleData.ranked.map((item) => {
-                    const activeRow = hoverZone === item.key
+                    const hasLayers = item.layers > 0
+                    const activeRow = hasLayers && focusedZone === item.key
+                    const isPinnedRow = hasLayers && effectivePinnedZone === item.key
+                    const barPct = hasLayers ? Math.max(3, Math.min(100, item.pct)) : 0
                     return (
                       <button
                         key={item.key}
                         type="button"
-                        className={`fl-tel-waffle-row${activeRow ? ' is-focus' : ''}`}
-                        onMouseEnter={() => setHoverZone(item.key)}
+                        disabled={!hasLayers}
+                        aria-pressed={isPinnedRow}
+                        className={`fl-tel-waffle-row${activeRow ? ' is-focus' : ''}${isPinnedRow ? ' is-pinned' : ''}${!hasLayers ? ' is-zero' : ''}`}
+                        style={
+                          {
+                            '--zone-color': item.color,
+                            '--zone-pct': `${barPct.toFixed(1)}%`,
+                          } as React.CSSProperties
+                        }
+                        onMouseEnter={() => hasLayers && setHoverZone(item.key)}
+                        onFocus={() => hasLayers && setHoverZone(item.key)}
+                        onBlur={() => setHoverZone(null)}
+                        onClick={() => hasLayers && togglePinZone(item.key)}
                       >
                         <i className="fl-tel-waffle-swatch" style={{ background: item.color }} />
                         <span className="fl-tel-waffle-name">{item.label}</span>
                         <span className="fl-tel-waffle-layers dot-num">{formatNum(item.layers)}</span>
                         <strong className="fl-tel-waffle-pct dot-num">{Math.round(item.pct)}%</strong>
+                        <span className="fl-tel-waffle-bar" aria-hidden="true" />
                       </button>
                     )
                   })}
@@ -1525,26 +1765,17 @@ export function GarageTelemetry() {
                     {stats.activity.chronotype} · 活跃 {stats.activity.active_days} 天 · 最长连击 {stats.activity.longest_streak} 天
                   </span>
                 </div>
-                <div className="fl-tel-act-tabs" role="tablist" aria-label="活动图表模式">
-                  {(
-                    [
-                      ['daily', '每天'],
-                      ['weekly', '每周'],
-                      ['hourly', '24h时段'],
-                    ] as [ActivityTab, string][]
-                  ).map(([id, label]) => (
-                    <button
-                      key={id}
-                      type="button"
-                      role="tab"
-                      aria-selected={actTab === id}
-                      className={`fl-tel-act-tab${actTab === id ? ' active' : ''}`}
-                      onClick={() => setActTab(id)}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
+                <Seg<ActivityTab>
+                  value={actTab}
+                  onChange={setActTab}
+                  className="fl-tel-act-seg"
+                  label="活动图表模式"
+                  options={[
+                    { value: 'daily', label: '每天' },
+                    { value: 'weekly', label: '每周' },
+                    { value: 'hourly', label: '24h时段' },
+                  ]}
+                />
               </div>
 
               <div className="fl-tel-act-stage">
@@ -1737,7 +1968,37 @@ export function GarageTelemetry() {
                       aria-pressed={flipped}
                       data-tooltip={!flipped && !flipAnim ? (ach.desc || undefined) : undefined}
                       aria-label={`${ach.title}，${ach.desc || ''}，当前${ach.tier_label || '未点亮'}，${ach.progress}，点击翻面查看下一阶进度`}
-                      onClick={() => togglePlaqueFlip(ach.id)}
+                      onPointerMove={(e) => {
+                        if (flipAnim || reducedMotion || e.pointerType === 'touch') return
+                        const el = e.currentTarget
+                        const rect = el.getBoundingClientRect()
+                        if (rect.width <= 0 || rect.height <= 0) return
+                        const nx = Math.max(-1, Math.min(1, ((e.clientX - rect.left) / rect.width) * 2 - 1))
+                        const ny = Math.max(-1, Math.min(1, ((e.clientY - rect.top) / rect.height) * 2 - 1))
+                        el.style.setProperty('--plaque-rx', `${(-ny * 5.2).toFixed(2)}deg`)
+                        el.style.setProperty('--plaque-ry', `${(nx * 6.0).toFixed(2)}deg`)
+                        el.style.setProperty('--plaque-gx', `${((nx + 1) * 50).toFixed(1)}%`)
+                        el.style.setProperty('--plaque-gy', `${((ny + 1) * 50).toFixed(1)}%`)
+                        if (!el.classList.contains('is-tilting')) el.classList.add('is-tilting')
+                      }}
+                      onPointerLeave={(e) => {
+                        const el = e.currentTarget
+                        el.classList.remove('is-tilting')
+                        el.style.removeProperty('--plaque-rx')
+                        el.style.removeProperty('--plaque-ry')
+                      }}
+                      onPointerCancel={(e) => {
+                        const el = e.currentTarget
+                        el.classList.remove('is-tilting')
+                        el.style.removeProperty('--plaque-rx')
+                        el.style.removeProperty('--plaque-ry')
+                      }}
+                      onClick={(e) => {
+                        e.currentTarget.classList.remove('is-tilting')
+                        e.currentTarget.style.removeProperty('--plaque-rx')
+                        e.currentTarget.style.removeProperty('--plaque-ry')
+                        togglePlaqueFlip(ach.id)
+                      }}
                     >
                       <span className="fl-tel-plaque-inner" onAnimationEnd={() => clearFlipAnim(ach.id)}>
                         {/* Front: Sculpted Metallic Racing Nameplate */}
@@ -1763,7 +2024,12 @@ export function GarageTelemetry() {
                               ))}
                             </span>
                           </span>
-                          <span className="fl-tel-flip-cue" aria-hidden="true">↻</span>
+                          <span className="fl-tel-flip-cue" aria-hidden="true">
+                            <svg width="11" height="11" viewBox="0 0 16 16" fill="none">
+                              <path d="M12.5 6.8A4.8 4.8 0 1 0 11 11.4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+                              <path d="M12.8 3.6v3.3H9.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+                            </svg>
+                          </span>
                         </span>
 
                         {/* Back: Next-Tier Progress & Complete 4-Tier Route */}

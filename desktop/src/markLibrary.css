@@ -1,5 +1,13 @@
-.fl-lib-sticky > .fl-folder-shelf {
+.fl-folder-shelf-wrap {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+.fl-lib-sticky .fl-folder-shelf {
   /* One compact animated folder row, with room for horizontal scrollbar when needed. */
+  flex: 1 1 auto;
+  min-width: 0;
   box-sizing: border-box;
   block-size: 118px;
   padding-bottom: 4px;
@@ -8,6 +16,57 @@
   overflow: auto hidden;
   overscroll-behavior-inline: contain;
   scrollbar-width: auto;
+}
+.fl-folder-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-subtle);
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background-color 130ms ease, border-color 130ms ease, color 130ms ease, transform 140ms ease;
+}
+.fl-folder-toggle-btn:hover {
+  color: var(--text-1);
+  border-color: var(--text-3);
+  background: var(--surface-hover, var(--surface-solid));
+}
+.fl-folder-toggle-btn:active {
+  transform: scale(0.96);
+}
+.fl-folder-toggle-caret {
+  font-size: 10px;
+  opacity: 0.78;
+}
+.fl-folder-edge-toggle {
+  margin-top: 2px;
+}
+.fl-folder-collapsed-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 8px 4px 10px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--surface-subtle) 86%, var(--surface-solid));
+  border: 1px solid var(--border);
+}
+.fl-folder-collapsed-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
 }
 .fl-folder-empty-hint {
   align-self: center;
@@ -31,14 +90,14 @@
   font-size: 13px;
   color: var(--text-1);
 }
-.fl-lib-sticky > .fl-folder-shelf::-webkit-scrollbar {
+.fl-lib-sticky .fl-folder-shelf::-webkit-scrollbar {
   height: 8px;
 }
-.fl-lib-sticky > .fl-folder-shelf::-webkit-scrollbar-thumb {
+.fl-lib-sticky .fl-folder-shelf::-webkit-scrollbar-thumb {
   background: var(--border-strong);
   border-radius: var(--r-pill);
 }
-.fl-lib-sticky > .fl-folder-shelf:focus-visible {
+.fl-lib-sticky .fl-folder-shelf:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
@@ -46,28 +105,857 @@
   flex-shrink: 0;
   margin-top: 22px;
 }
+.fl-lib-sticky {
+  overflow: visible;
+}
 .fl-lib-sticky > .fl-lib-bar {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  column-gap: 8px;
+  row-gap: 6px;
+  flex-wrap: wrap;
+  overflow: visible;
 }
 .fl-lib-bar > .fl-lib-query-tools {
+  display: flex;
+  align-items: center;
+  column-gap: 7px;
+  row-gap: 6px;
+  flex: 1 1 0;
+  min-width: min(100%, 480px);
   flex-wrap: wrap;
+  overflow: visible;
 }
-.fl-lib-query-tools > strong {
+.fl-lib-bar-right {
+  flex: none;
+  flex-shrink: 0;
+  margin-left: auto;
+  gap: 6px;
+  flex-wrap: nowrap;
+}
+.fl-lib-query-tools > strong,
+.fl-lib-picker-title {
+  flex: none;
+  white-space: nowrap;
+}
+.fl-lib-nav-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   flex: none;
 }
-.fl-lib-query-fields {
-  display: grid;
-  align-items: center;
-  grid-template-columns: minmax(0, min(260px, 65%)) minmax(0, 144px);
-  gap: 8px;
-  min-width: 0;
-  flex: 1;
+.fl-lib-scope-seg {
+  flex: none;
+  height: 30px;
+  padding: 2px;
+  gap: 1px;
 }
-.fl-lib-bar .fl-lib-query-fields .text-input,
-.fl-lib-bar .fl-lib-query-fields .fl-select {
-  min-width: 0;
+.fl-lib-scope-seg .spring-thumb,
+.fl-lib-scope-seg .spring-hover-pill {
+  top: 2px;
+  bottom: 2px;
+}
+.fl-lib-scope-seg .seg-item {
+  height: 26px;
+  padding: 0 9px;
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+}
+.fl-lib-draft-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--nothing-red, #e8352e) 42%, var(--border-strong));
+  background: color-mix(in srgb, var(--nothing-red, #e8352e) 10%, var(--surface-subtle));
+  color: var(--nothing-red-ink, var(--nothing-red, #e8352e));
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, transform 140ms ease;
+}
+.fl-lib-draft-pill:hover {
+  background: color-mix(in srgb, var(--nothing-red, #e8352e) 18%, var(--surface-solid));
+  border-color: color-mix(in srgb, var(--nothing-red, #e8352e) 62%, transparent);
+}
+.fl-lib-draft-pill:active {
+  transform: scale(0.96);
+}
+.fl-lib-draft-count {
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.92;
+}
+.fl-lib-search-wrap {
+  position: relative;
+  flex: 1 1 104px;
+  min-width: 96px;
+  max-width: 244px;
+  display: flex;
+  align-items: center;
+}
+.fl-lib-search-icon {
+  position: absolute;
+  left: 10px;
+  color: var(--text-3);
+  pointer-events: none;
+}
+.fl-lib-search-wrap .fl-lib-search-input {
   width: 100%;
+  min-width: 0;
+  max-width: none;
+  height: 30px;
+  min-height: 30px;
+  padding-left: 30px;
+  padding-right: 26px;
+  font-size: 12px;
+}
+.fl-lib-search-clear {
+  position: absolute;
+  right: 5px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 0;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 14px;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.fl-lib-search-clear:hover {
+  background: var(--surface-hover, rgba(255, 255, 255, 0.08));
+  color: var(--text-1);
+}
+.fl-lib-account-wrap {
+  display: inline-flex;
+  flex: 0 1 138px;
+  min-width: 96px;
+}
+.fl-lib-account-select {
+  width: 100%;
+  min-width: 0;
+}
+.fl-lib-filter-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-subtle);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+.fl-lib-filter-trigger:hover,
+.fl-lib-filter-trigger.is-open {
+  color: var(--text-1);
+  border-color: var(--text-3);
+}
+.fl-lib-filter-trigger.active {
+  background: color-mix(in srgb, var(--accent) 16%, var(--surface-solid));
+  border-color: color-mix(in srgb, var(--accent) 52%, transparent);
+  color: var(--text-1);
+  font-weight: 600;
+}
+.fl-lib-view-trigger.has-indicator {
+  color: var(--text-1);
+  border-color: color-mix(in srgb, var(--accent) 44%, var(--border-strong));
+}
+.fl-lib-view-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+.fl-lib-caret {
+  font-size: 10px;
+  opacity: 0.72;
+  transition: transform 160ms ease;
+}
+.fl-lib-filter-trigger.is-open .fl-lib-caret {
+  transform: rotate(180deg);
+}
+
+/* Custom Drag-to-Pin Toolbar Zone (0px when idle) */
+@keyframes flMkPinJiggle {
+  0%, 100% { transform: rotate(-1.3deg); }
+  50% { transform: rotate(1.3deg); }
+}
+.fl-lib-pin-zone {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  column-gap: 6px;
+  row-gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  padding-left: 8px;
+  border-left: 1px solid var(--border);
+  overflow: visible;
+  transition: opacity 140ms ease;
+}
+.fl-lib-pin-zone.is-editing {
+  gap: 8px;
+}
+.fl-lib-pinned-pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-subtle);
+  color: var(--text-2);
+  flex-shrink: 0;
+  overflow: visible;
+  cursor: grab;
+  animation: fl-fade-in 140ms ease both;
+  transition: background-color 130ms ease, border-color 130ms ease, color 130ms ease, opacity 130ms ease, transform 120ms ease, box-shadow 140ms ease;
+}
+.fl-lib-pinned-pill:hover {
+  color: var(--text-1);
+  border-color: var(--text-3);
+}
+.fl-lib-pinned-pill.is-pressing {
+  transform: scale(0.95);
+}
+.fl-lib-pinned-pill.active {
+  background: color-mix(in srgb, var(--accent) 16%, var(--surface-solid));
+  border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+  color: var(--text-1);
+}
+.fl-lib-pinned-pill.is-amber.active {
+  background: color-mix(in srgb, #e69f00 18%, var(--surface-solid));
+  border-color: color-mix(in srgb, #e69f00 54%, transparent);
+  color: #f4b630;
+}
+:root[data-theme='light'] .fl-lib-pinned-pill.is-amber.active {
+  color: #b45309;
+}
+.fl-lib-pinned-pill.is-warn.active {
+  background: color-mix(in srgb, #ef4444 16%, var(--surface-solid));
+  border-color: color-mix(in srgb, #ef4444 50%, transparent);
+  color: #f87171;
+}
+:root[data-theme='light'] .fl-lib-pinned-pill.is-warn.active {
+  color: #dc2626;
+}
+.fl-lib-pin-zone.is-editing .fl-lib-pinned-pill:not(.is-dragging) {
+  animation: flMkPinJiggle 280ms ease-in-out infinite;
+  transform-origin: center center;
+}
+.fl-lib-pin-zone.is-editing .fl-lib-pinned-pill:nth-of-type(1):not(.is-dragging) {
+  animation-delay: 0ms;
+}
+.fl-lib-pin-zone.is-editing .fl-lib-pinned-pill:nth-of-type(2):not(.is-dragging) {
+  animation-delay: -90ms;
+}
+.fl-lib-pin-zone.is-editing .fl-lib-pinned-pill:nth-of-type(3):not(.is-dragging) {
+  animation-delay: -170ms;
+}
+.fl-lib-pinned-pill.is-dragging {
+  animation: none !important;
+  opacity: 0.76;
+  transform: translateY(-2px) scale(1.04);
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.24);
+  cursor: grabbing;
+}
+.fl-lib-pinned-pill.is-drop-before::before,
+.fl-lib-pinned-pill.is-drop-after::after {
+  content: '';
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+.fl-lib-pinned-pill.is-drop-before::before {
+  left: -5px;
+}
+.fl-lib-pinned-pill.is-drop-after::after {
+  right: -5px;
+}
+.fl-lib-pinned-main {
+  display: inline-flex;
+  align-items: center;
+  height: 100%;
+  padding: 0 9px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: inherit;
+}
+.fl-lib-pinned-pill.active .fl-lib-pinned-main {
+  font-weight: 600;
+}
+.fl-lib-pinned-badge-x {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  z-index: 4;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1.5px solid var(--surface-solid);
+  background: var(--text-1);
+  color: var(--surface-solid);
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
+  transition: background-color 120ms ease, color 120ms ease, transform 120ms ease;
+}
+.fl-lib-pinned-badge-x:hover {
+  background: var(--nothing-red, #e8352e);
+  color: #ffffff;
+  transform: scale(1.1);
+}
+.fl-lib-pinned-badge-x:active {
+  transform: scale(0.92);
+}
+.fl-lib-pinned-remove {
+  width: 0;
+  height: 18px;
+  padding: 0;
+  margin-right: 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: currentColor;
+  opacity: 0;
+  font-size: 13px;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: width 140ms ease, opacity 140ms ease, margin-right 140ms ease, background-color 120ms ease;
+}
+.fl-lib-pinned-pill:hover .fl-lib-pinned-remove,
+.fl-lib-pinned-pill:focus-within .fl-lib-pinned-remove {
+  width: 18px;
+  margin-right: 4px;
+  opacity: 0.78;
+}
+.fl-lib-pinned-remove:hover {
+  opacity: 1 !important;
+  background: color-mix(in srgb, currentColor 14%, transparent);
+}
+.fl-lib-pin-dropzone {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1.5px dashed color-mix(in srgb, var(--accent) 56%, var(--border-strong));
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+  animation: fl-fade-in 140ms ease both;
+  transition: background-color 130ms ease, border-color 130ms ease, color 130ms ease, transform 140ms ease;
+}
+.fl-lib-pin-dropzone.is-interactive {
+  cursor: pointer;
+}
+.fl-lib-pin-dropzone.is-interactive:hover,
+.fl-lib-pin-dropzone.is-over {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 18%, var(--surface-solid));
+  color: var(--text-1);
+  transform: scale(1.02);
+}
+.fl-lib-pin-dropzone.is-full-idle {
+  border-color: var(--border-strong);
+  background: var(--surface-subtle);
+  color: var(--text-3);
+}
+.fl-lib-pin-dropzone.is-full-idle.is-interactive:hover {
+  border-color: color-mix(in srgb, #f59e0b 58%, var(--border-strong));
+  background: color-mix(in srgb, #f59e0b 10%, var(--surface-subtle));
+  color: var(--text-2);
+  transform: none;
+}
+.fl-lib-pin-dropzone.is-full {
+  border-color: color-mix(in srgb, #ef4444 58%, var(--border-strong));
+  background: color-mix(in srgb, #ef4444 10%, transparent);
+  color: #f87171;
+}
+:root[data-theme='light'] .fl-lib-pin-dropzone.is-full {
+  color: #dc2626;
+}
+.fl-lib-pin-done-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  background: var(--accent);
+  color: var(--accent-inv, #ffffff);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  animation: fl-fade-in 140ms ease both;
+  transition: filter 130ms ease, transform 130ms ease;
+}
+.fl-lib-pin-done-btn:hover {
+  filter: brightness(1.08);
+}
+.fl-lib-pin-done-btn:active {
+  transform: scale(0.95);
+}
+
+/* Right High-Frequency Action Group */
+.fl-lib-bar-btn {
+  height: 30px;
+  min-height: 30px;
+  padding: 0 11px;
+  font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.fl-lib-icon-btn {
+  width: 30px;
+  height: 30px;
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0;
+  border-radius: 999px;
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+.fl-lib-icon-btn.is-spinning svg,
+.fl-lib-icon-btn.is-spinning .fl-icon {
+  animation: fl-lib-spin 0.9s linear infinite;
+}
+@keyframes fl-lib-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+.fl-lib-hot-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-subtle);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 140ms ease;
+}
+.fl-lib-hot-toggle:hover {
+  color: var(--text-1);
+  border-color: var(--text-3);
+}
+.fl-lib-hot-toggle:active {
+  transform: scale(0.96);
+}
+.fl-lib-hot-toggle.is-on {
+  color: var(--text-1);
+  border-color: color-mix(in srgb, var(--ok, #22c55e) 42%, var(--border-strong));
+  background: color-mix(in srgb, var(--ok, #22c55e) 10%, var(--surface-subtle));
+}
+
+/* Active Filters Strip (0px footprint when idle) */
+.fl-lib-active-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 10px;
+  margin-top: 8px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--surface-subtle) 88%, var(--surface-solid));
+  border: 1px solid var(--border);
+  animation: fl-fade-in 140ms ease both;
+}
+.fl-lib-active-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.fl-lib-active-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 4px 0 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-1);
+  background: var(--surface-solid);
+  border: 1px solid var(--border-strong);
+}
+.fl-lib-active-pill.is-amber {
+  border-color: color-mix(in srgb, #e69f00 50%, var(--border));
+  color: #f4b630;
+}
+:root[data-theme='light'] .fl-lib-active-pill.is-amber {
+  color: #b45309;
+}
+.fl-lib-active-pill.is-warn {
+  border-color: color-mix(in srgb, #ef4444 48%, var(--border));
+  color: #f87171;
+}
+:root[data-theme='light'] .fl-lib-active-pill.is-warn {
+  color: #dc2626;
+}
+.fl-lib-active-pill button {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: currentColor;
+  opacity: 0.72;
+  font-size: 13px;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.fl-lib-active-pill button:hover {
+  opacity: 1;
+  background: var(--surface-subtle);
+}
+.fl-lib-active-clear {
+  flex-shrink: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 3px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: color 120ms ease, background-color 120ms ease;
+}
+.fl-lib-active-clear:hover {
+  color: var(--text-1);
+  background: var(--surface-solid);
+}
+
+/* Filter & View Popovers + Pinnable Chips */
+.fl-lib-popover {
+  position: fixed;
+  z-index: 190;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: calc(100vh - 84px);
+  overflow-y: auto;
+  padding: 14px;
+  border-radius: 13px;
+  background: var(--surface-elevated, var(--surface-solid));
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.36);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  animation: fl-motion-pop var(--dur-fast, 140ms) var(--ease-out-expo, ease-out) both;
+  transition: opacity 150ms ease, border-color 150ms ease;
+}
+.fl-lib-popover.is-editing-pins {
+  border-color: color-mix(in srgb, var(--accent) 52%, var(--border-strong));
+}
+.fl-lib-popover.is-drag-faded {
+  opacity: 0.85;
+}
+.fl-lib-pop-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.fl-lib-pop-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-3);
+}
+.fl-lib-pop-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.fl-lib-pop-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-subtle);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 130ms ease, border-color 130ms ease, color 130ms ease;
+}
+.fl-lib-pop-chip:hover {
+  color: var(--text-1);
+  border-color: var(--text-3);
+}
+.fl-lib-pop-chip.active {
+  background: color-mix(in srgb, var(--accent) 16%, var(--surface-solid));
+  border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+  color: var(--text-1);
+  font-weight: 600;
+}
+.fl-lib-pinnable-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-subtle);
+  color: var(--text-2);
+  font-weight: 500;
+  cursor: grab;
+  transition: background-color 130ms ease, border-color 130ms ease, color 130ms ease, opacity 130ms ease;
+}
+.fl-lib-pinnable-chip:hover {
+  color: var(--text-1);
+  border-color: var(--text-3);
+}
+.fl-lib-pinnable-chip.active {
+  background: color-mix(in srgb, var(--accent) 16%, var(--surface-solid));
+  border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+  color: var(--text-1);
+  font-weight: 600;
+}
+.fl-lib-pinnable-chip.is-amber.active {
+  background: color-mix(in srgb, #e69f00 18%, var(--surface-solid));
+  border-color: color-mix(in srgb, #e69f00 54%, transparent);
+  color: #f4b630;
+}
+:root[data-theme='light'] .fl-lib-pinnable-chip.is-amber.active {
+  color: #b45309;
+}
+.fl-lib-pinnable-chip.is-warn.active {
+  background: color-mix(in srgb, #ef4444 16%, var(--surface-solid));
+  border-color: color-mix(in srgb, #ef4444 50%, transparent);
+  color: #f87171;
+}
+:root[data-theme='light'] .fl-lib-pinnable-chip.is-warn.active {
+  color: #dc2626;
+}
+.fl-lib-pinnable-chip.is-edit-mode {
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--accent) 44%, var(--border-strong));
+  color: var(--text-1);
+}
+.fl-lib-pinnable-chip.is-edit-mode.is-pinned {
+  border-style: solid;
+  background: color-mix(in srgb, var(--accent) 15%, var(--surface-solid));
+  border-color: color-mix(in srgb, var(--accent) 54%, transparent);
+  font-weight: 600;
+}
+.fl-lib-pinnable-chip.is-edit-muted {
+  opacity: 0.56;
+}
+.fl-lib-pinnable-chip.is-dragging {
+  opacity: 0.48;
+  cursor: grabbing;
+}
+.fl-lib-pinnable-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 100%;
+  padding: 0 5px 0 10px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  font-weight: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.fl-lib-pin-state-badge {
+  width: 20px;
+  height: 20px;
+  margin-right: 4px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-solid);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 130ms ease, border-color 130ms ease, color 130ms ease, opacity 130ms ease, transform 130ms ease;
+}
+.fl-lib-pinnable-chip:hover .fl-lib-pin-state-badge:not(.is-pinned):not(.is-muted) {
+  border-color: var(--accent);
+  color: var(--text-1);
+}
+.fl-lib-pin-state-badge.is-pinned {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-inv, #ffffff);
+}
+.fl-lib-pin-state-badge.is-muted {
+  opacity: 0.45;
+  color: var(--text-3);
+}
+.fl-lib-pin-state-badge:active {
+  transform: scale(0.9);
+}
+.fl-lib-pin-toggle {
+  width: 22px;
+  height: 22px;
+  margin-right: 3px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-3);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  opacity: 0.28;
+  transition: opacity 130ms ease, color 130ms ease, background-color 130ms ease, transform 140ms ease;
+}
+.fl-lib-pinnable-chip:hover .fl-lib-pin-toggle,
+.fl-lib-pinnable-chip:focus-within .fl-lib-pin-toggle {
+  opacity: 0.88;
+}
+.fl-lib-pin-toggle:hover {
+  opacity: 1 !important;
+  color: var(--text-1);
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+.fl-lib-pin-toggle:active {
+  transform: scale(0.9);
+}
+.fl-lib-pin-toggle.is-pinned {
+  opacity: 1;
+  color: var(--accent);
+}
+.fl-lib-pop-cnt {
+  font-size: 10.5px;
+  opacity: 0.72;
+  font-variant-numeric: tabular-nums;
+}
+.fl-lib-pop-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.fl-lib-pop-summary {
+  font-size: 11.5px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+.fl-lib-pop-summary strong {
+  color: var(--text-1);
+}
+.fl-lib-pop-custom-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 9px;
+  border-top: 1px dashed var(--border);
+}
+.fl-lib-pop-hint-inline {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+}
+.fl-lib-pop-edit-btn {
+  flex-shrink: 0;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-subtle);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 130ms ease, border-color 130ms ease, color 130ms ease, transform 130ms ease;
+}
+.fl-lib-pop-edit-btn:hover {
+  color: var(--text-1);
+  border-color: var(--text-3);
+  background: var(--surface-hover, var(--surface-solid));
+}
+.fl-lib-pop-edit-btn.is-active {
+  background: color-mix(in srgb, var(--nothing-red) 11%, var(--surface-subtle));
+  border-color: color-mix(in srgb, var(--nothing-red) 44%, var(--border-strong));
+  color: var(--nothing-red-ink, var(--text-1));
+}
+.fl-lib-pop-edit-btn:active {
+  transform: scale(0.95);
+}
+.fl-lib-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-3);
+  opacity: 0.55;
+  flex-shrink: 0;
+}
+.fl-lib-status-dot.is-on {
+  background: var(--ok, #22c55e);
+  opacity: 1;
+  box-shadow: 0 0 6px color-mix(in srgb, var(--ok, #22c55e) 55%, transparent);
 }
 
 /* ── Single & Multi-select Floating Action Dock ── */
@@ -283,16 +1171,110 @@
   .fl-lib-lightbox-backdrop,
   .fl-lib-lightbox,
   .fl-vinyl-menu,
-  .fl-lib-action-dock {
+  .fl-lib-action-dock,
+  .fl-lib-pinned-pill,
+  .fl-lib-pin-zone.is-editing .fl-lib-pinned-pill,
+  .fl-lib-pin-dropzone,
+  .fl-lib-pin-done-btn,
+  .fl-lib-icon-btn.is-spinning svg,
+  .fl-lib-icon-btn.is-spinning .fl-icon {
     animation: none !important;
   }
 }
 
-/* Vinyl Card Layer Count Pill & Dock Metadata Pills */
+/* Vinyl Card Layer Count Pill, Star Favorite & Dock Metadata Pills */
+.fl-vinyl-grid > .art-slot {
+  padding: 0;
+  color: var(--text-1);
+  text-align: left;
+  cursor: pointer;
+  user-select: none;
+}
+.fl-vinyl-grid > .art-slot:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 .fl-lib-thumb-wrap {
   position: relative;
   display: block;
   width: 100%;
+}
+.fl-lib-card-badges-tl {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  pointer-events: none;
+}
+.fl-lib-card-trash-pill {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 1.45;
+  color: #ffd7d9;
+  background: rgba(127, 29, 29, 0.78);
+  border: 1px solid rgba(239, 68, 68, 0.5);
+  backdrop-filter: blur(6px);
+}
+.fl-lib-star-btn {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 2;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(15, 17, 21, 0.72);
+  color: rgba(243, 244, 246, 0.85);
+  font-size: 13px;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  cursor: pointer;
+  opacity: 0;
+  transform: scale(0.94);
+  transition: opacity 140ms ease, transform 160ms var(--ease-out-expo, ease-out), color 140ms ease, border-color 140ms ease, background-color 140ms ease;
+}
+.fl-vinyl-grid > .art-slot:hover .fl-lib-star-btn,
+.fl-vinyl-grid > .art-slot:focus-within .fl-lib-star-btn,
+.fl-lib-star-btn.is-active {
+  opacity: 1;
+  transform: scale(1);
+}
+.fl-lib-star-btn:hover {
+  background: rgba(15, 17, 21, 0.9);
+  border-color: rgba(251, 191, 36, 0.55);
+  color: #fbbf24;
+  transform: scale(1.06);
+}
+.fl-lib-star-btn:active {
+  transform: scale(0.92);
+}
+.fl-lib-star-btn.is-active {
+  color: #fbbf24;
+  border-color: rgba(251, 191, 36, 0.52);
+  background: rgba(24, 20, 12, 0.82);
+}
+:root[data-theme='light'] .fl-lib-star-btn {
+  background: rgba(255, 255, 255, 0.88);
+  border-color: rgba(17, 19, 23, 0.14);
+  color: #6b7280;
+}
+:root[data-theme='light'] .fl-lib-star-btn:hover {
+  background: #ffffff;
+  color: #d97706;
+  border-color: rgba(217, 119, 6, 0.45);
+}
+:root[data-theme='light'] .fl-lib-star-btn.is-active {
+  background: #fffbeb;
+  color: #d97706;
+  border-color: rgba(217, 119, 6, 0.52);
 }
 .fl-lib-layer-pill {
   position: absolute;
@@ -369,4 +1351,24 @@
 .fl-lib-rename-modal .fl-ed-snap-quota.is-warn {
   border-color: color-mix(in srgb, var(--nothing-red) 55%, transparent);
   color: var(--nothing-red);
+}
+
+/* Tactile Jelly Radio Micro-Bounce for Active Pinned & Filter Pills */
+@keyframes fl-mk-jelly-pop {
+  0% { transform: scale(1, 1); }
+  36% { transform: scale(1.065, 0.945); }
+  70% { transform: scale(0.985, 1.015); }
+  100% { transform: scale(1, 1); }
+}
+
+.fl-lib-pin-zone:not(.is-editing) .fl-lib-pinned-pill.active:not(.is-editing),
+.fl-lib-pop-chip.active {
+  animation: fl-mk-jelly-pop 300ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fl-lib-pin-zone:not(.is-editing) .fl-lib-pinned-pill.active:not(.is-editing),
+  .fl-lib-pop-chip.active {
+    animation: none !important;
+  }
 }

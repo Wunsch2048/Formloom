@@ -1,4 +1,5 @@
-import { useEffect, useRef } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { DarkSilkBackdrop } from './DarkSilkBackdrop'
 
 interface BootBackdropProps {
   tone: 'dark' | 'light'
@@ -239,11 +240,17 @@ export function BootBackdrop({
   revealMs = 1650,
   className = '',
 }: BootBackdropProps) {
+  const [darkFallbackWebgl1, setDarkFallbackWebgl1] = useState(false)
+  const useDarkSilk = tone === 'dark' && !darkFallbackWebgl1
+  const handleDarkSilkUnavailable = useCallback(() => setDarkFallbackWebgl1(true), [])
+
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const optsRef = useRef({ reducedMotion, paused, centerDim, revealMs })
   optsRef.current = { reducedMotion, paused, centerDim, revealMs }
+  const syncScheduleRef = useRef<(() => void) | null>(null)
 
   useEffect(() => {
+    if (useDarkSilk) return
     const canvas = canvasRef.current
     if (!canvas) return
     const gl = canvas.getContext('webgl', {
@@ -327,11 +334,18 @@ export function BootBackdrop({
       window.addEventListener('pointermove', onMove, { passive: true })
     }
 
+    const stopLoop = () => {
+      if (raf) {
+        cancelAnimationFrame(raf)
+        raf = 0
+      }
+    }
+
     const draw = (now: number, singleFrame = false) => {
+      if (!singleFrame) raf = 0
       if (gl.isContextLost()) return
       const opts = optsRef.current
       if (opts.paused && !singleFrame) {
-        raf = requestAnimationFrame(draw)
         return
       }
       const nowSec = now * 0.001
@@ -363,17 +377,37 @@ export function BootBackdrop({
       }
 
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
-      if (!singleFrame && !opts.reducedMotion) {
+      if (!singleFrame && !opts.reducedMotion && !opts.paused) {
         raf = requestAnimationFrame(draw)
       }
     }
+
+    const syncSchedule = () => {
+      if (gl.isContextLost()) return
+      const opts = optsRef.current
+      if (opts.paused) {
+        stopLoop()
+        return
+      }
+      if (opts.reducedMotion) {
+        stopLoop()
+        trail.length = 0
+        draw(performance.now(), true)
+        return
+      }
+      if (!raf) {
+        raf = requestAnimationFrame(draw)
+      }
+    }
+    syncScheduleRef.current = syncSchedule
     drawReady = true
 
-    // Draw the very first frame synchronously (draw itself schedules the next rAF when !reducedMotion)
-    draw(startMs)
+    // Draw the very first frame synchronously; schedule rAF only when active & not reduced-motion.
+    draw(startMs, optsRef.current.paused || optsRef.current.reducedMotion)
 
     return () => {
-      cancelAnimationFrame(raf)
+      syncScheduleRef.current = null
+      stopLoop()
       dprMedia?.removeEventListener('change', onDprChange)
       dprMedia = null
       ro.disconnect()
@@ -386,11 +420,31 @@ export function BootBackdrop({
         gl.getExtension('WEBGL_lose_context')?.loseContext()
       }
     }
-  }, [tone])
+  }, [tone, useDarkSilk])
+
+  useEffect(() => {
+    if (!useDarkSilk) syncScheduleRef.current?.()
+  }, [useDarkSilk, reducedMotion, paused, centerDim, revealMs])
+
+  if (useDarkSilk) {
+    return (
+      <DarkSilkBackdrop
+        key="dark-silk"
+        variant="stage"
+        reducedMotion={reducedMotion}
+        paused={paused}
+        centerDim={centerDim}
+        revealMs={revealMs}
+        openingPulse
+        className={'fl-boot-backdrop is-dark' + (className ? ' ' + className : '')}
+        onUnavailable={handleDarkSilkUnavailable}
+      />
+    )
+  }
 
   return (
     <canvas
-      key={tone}
+      key={tone + (darkFallbackWebgl1 ? '-fb1' : '')}
       ref={canvasRef}
       aria-hidden="true"
       className={'fl-boot-backdrop ' + (tone === 'light' ? 'is-light' : 'is-dark') + (className ? ' ' + className : '')}

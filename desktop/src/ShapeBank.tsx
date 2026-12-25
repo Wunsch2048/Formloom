@@ -42,9 +42,12 @@ export function ShapePreview({id,vector,visible,version='',raster=false}:{
   id:number;vector?:TilePath;visible:boolean;version?:string;raster?:boolean
 }) {
   const path=raster?undefined:vector
-  const [preview,setPreview]=useState('')
-  const [failed,setFailed]=useState(false)
+  const key=`${id}:${version}:${raster?1:0}`
+  const [previewState,setPreviewState]=useState<{key:string;url:string}>({key:'',url:''})
+  const [failedKey,setFailedKey]=useState('')
   useEffect(()=>{
+    setPreviewState({key:'',url:''})
+    setFailedKey('')
     if(path||!visible)return
     let live=true,url=''
     pendingTiles.push(async()=>{
@@ -54,12 +57,14 @@ export function ShapePreview({id,vector,visible,version='',raster=false}:{
         shapeTableWarm = true
         if(!live)return
         url=blobUrl(data)
-        setPreview(url)
-      }catch{if(live)setFailed(true)}
+        setPreviewState({key,url})
+      }catch{if(live)setFailedKey(key)}
     })
     workTiles()
     return ()=>{live=false;if(url)URL.revokeObjectURL(url)}
-  },[id,path,visible,version])
+  },[id,path,visible,version,key])
+  const preview=previewState.key===key?previewState.url:''
+  const failed=failedKey===key
   return path?<svg viewBox={path.box} aria-hidden="true" shapeRendering="geometricPrecision">
     <path d={path.d} transform={path.yDown?undefined:'scale(1,-1)'} fill="currentColor" fillRule={path.evenOdd?'evenodd':undefined}/>
   </svg>:preview?<img alt="" src={preview} draggable={false} width={34} height={34}/>:

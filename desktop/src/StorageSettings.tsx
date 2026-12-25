@@ -3,7 +3,8 @@ import { api, chooseDataLocation, dataLocation, migrateDataLocation, openDataFol
 import type { DataLocation } from './api'
 import { Info } from './controls'
 import { Switch } from './ui'
-import { useApp } from './store'
+import { activeJob, jobState, useApp } from './store'
+import type { Data } from './types'
 
 type Usage = {
   data_path: string
@@ -42,7 +43,7 @@ function lines(error: unknown) {
 }
 
 export function StorageSettings({ active }: { active: boolean }) {
-  const { upgradeDataTarget, dismissUpgradeDataTarget } = useApp()
+  const { upgradeDataTarget, dismissUpgradeDataTarget, jobs, getExitWork, capabilityReady, editorWorkspace } = useApp()
   const confirmation = useRef<HTMLDivElement>(null)
   const [usage, setUsage] = useState<Usage | null>(null)
   const [location, setLocation] = useState<DataLocation | null>(null)
@@ -109,6 +110,45 @@ export function StorageSettings({ active }: { active: boolean }) {
     setMoving(true)
     setMigrationError('')
     try {
+      const win = window as Data
+      const collectClientRisks = () => {
+        const risks: string[] = []
+        const running = jobs.filter((j) => activeJob(jobState(j.row)))
+        if (running.length > 0) risks.push(`当前有 ${running.length} 个生成任务正在运行`)
+        if (win.__FORMLOOM_PATCH_RUNNING__) risks.push('局部补画任务正在运行')
+        if (win.__FORMLOOM_ARTWORK_DIRTY__) risks.push('抠图配色尚有未应用的修改')
+        if (win.__FORMLOOM_PATCH_DIRTY__) risks.push('局部精修尚有未提交的选区')
+        if (win.__FORMLOOM_EDITOR_DIRTY__ || editorWorkspace?.dirty) risks.push('贴图编辑器尚有未保存的图层修改')
+        if (win.__FORMLOOM_LIVERY3D_DIRTY__) risks.push('涂装编辑器尚有未保存的漆面或图层修改')
+        if (win.__FORMLOOM_EDITOR_RECOVERY_PENDING__) risks.push('贴图编辑器尚有待恢复的贴图')
+        return risks
+      }
+      const risks = collectClientRisks()
+      if (capabilityReady) {
+        const [work, liveJobs] = await Promise.all([
+          getExitWork(),
+          api<Data[]>('/jobs').catch(() => null),
+        ])
+        if (work.projects || work.controls) {
+          risks.push('有工程修改尚未保存')
+        }
+        if (work.documents && !win.__FORMLOOM_EDITOR_DIRTY__ && !editorWorkspace?.dirty) {
+          risks.push('贴图编辑器有尚未保存为草稿的内容')
+        }
+        if (Array.isArray(liveJobs)) {
+          const runningRemote = liveJobs.filter((row) => activeJob(jobState(row))).length
+          if (runningRemote > 0 && !risks.some((r) => r.includes('生成任务正在运行'))) {
+            risks.push(`后台尚有 ${runningRemote} 个任务正在运行`)
+          }
+        }
+        for (const extra of collectClientRisks()) {
+          if (!risks.includes(extra)) risks.push(extra)
+        }
+      }
+      if (risks.length > 0) {
+        setMigrationError('迁移数据目录会重启本机服务，请先保存未完成的修改或等待任务完成后再迁移：' + risks.join('；') + '。')
+        return
+      }
       const result = await migrateDataLocation(target)
       setTarget(null)
       setRestarting(result.restart_required)

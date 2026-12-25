@@ -518,6 +518,8 @@ function useAppState() {
   const [caps, setCaps] = useState<Data | null>(null),
     [models, setModels] = useState<Data | null>(null),
     [bootError, setBootError] = useState('')
+  const capsRef = useRef<Data | null>(null)
+  capsRef.current = caps
   const [toast, setToast] = useState<{ id: number; text: string }>({
     id: 0,
     text: '',
@@ -685,10 +687,14 @@ function useAppState() {
     if (proj.current?.id !== ready.id)
       throw new Error('工程已切换，请重新保存')
     setProject(fresh)
-    localStorage.setItem(
-      'formloom.workspace.' + fresh.id,
-      JSON.stringify({ side, revision: fresh.revision, saved: Date.now() }),
-    )
+    try {
+      localStorage.setItem(
+        'formloom.workspace.' + fresh.id,
+        JSON.stringify({ side, revision: fresh.revision, saved: Date.now() }),
+      )
+    } catch {
+      /* Browser storage may be full; the workspace itself is already saved on the backend. */
+    }
     return fresh
   }, [prepareProjectSave, saveEditor, setProject, side])
   const chain = useRef<Promise<unknown>>(Promise.resolve())
@@ -1022,8 +1028,10 @@ function useAppState() {
     const ticket = ++bootSequence.current
     setBootAttempt(ticket)
     setCapabilityReady(false)
-    setCaps(null)
-    setModels(null)
+    if (!(restart && capsRef.current)) {
+      setCaps(null)
+      setModels(null)
+    }
     try {
       setBootError('')
       setConnectionLost(false)
@@ -1200,8 +1208,8 @@ function useAppState() {
   const markRequests = useRef(new Set<string>())
   const retryMark = useCallback(async (id: string) => {
     if (markRequests.current.has(id)) return
-    const before = jobsRef.current.find(j => j.kind === 'mark' && j.id === id)
-    if (!before) return
+    const isTarget = (j: JobRef) => j.kind === 'mark' && j.id === id
+    if (!jobsRef.current.some(isTarget)) return
     markRequests.current.add(id)
     let timeout: number | undefined
     try {
@@ -1211,22 +1219,31 @@ function useAppState() {
           timeout = window.setTimeout(() => reject(Error('查询超时')), 12000)
         }),
       ])
-      if (!jobState(data)) throw Error('未返回任务状态')
-      if (!jobsRef.current.includes(before)) return
-      if (settings.notifications && !(visibleMark.current === id && document.hasFocus()) &&
-          ['complete', 'completed', 'succeeded', 'finished', 'done'].includes(jobState(data)))
+      const nextState = jobState(data)
+      if (!nextState) throw Error('未返回任务状态')
+      const current = jobsRef.current.find(isTarget)
+      if (!current) return
+      const alreadyDone = ['complete', 'completed', 'succeeded', 'finished', 'done'].includes(jobState(current.row))
+      if (settings.notifications && !alreadyDone && !(visibleMark.current === id && document.hasFocus()) &&
+          ['complete', 'completed', 'succeeded', 'finished', 'done'].includes(nextState))
         notify('图标已生成')
-      setJobs(rows => rows.map(j => j !== before ? j : { ...j, row: {
-        ...j.row, ...data, status: jobState(data), pollFailures: 0, pollHttp: null, pollIssue: null,
+      setJobs(rows => rows.map(j => !isTarget(j) ? j : { ...j, row: {
+        ...j.row, ...data, status: nextState, pollFailures: 0, pollHttp: null, pollIssue: null,
       } }))
     } catch (error) {
       const http = error instanceof ApiError ? error.status : null
-      const failures = (before.row.pollFailures ?? 0) + 1
-      const issue = http === 404 ? '已移除或失效' : failures >= 3 || before.row.pollIssue ? '状态失联' : null
-      setJobs(rows => rows.map(j => j !== before ? j : { ...j, row: {
-        ...j.row, pollFailures: failures, pollHttp: http, pollIssue: issue,
-        ...(issue ? { status: http === 404 ? 'interrupted' : 'unreachable' } : {}),
-      } }))
+      setJobs(rows => rows.map(j => {
+        if (!isTarget(j)) return j
+        const failures = (j.row.pollFailures ?? 0) + 1
+        const issue = http === 404 ? '已移除或失效' : failures >= 3 || j.row.pollIssue ? '状态失联' : null
+        return {
+          ...j,
+          row: {
+            ...j.row, pollFailures: failures, pollHttp: http, pollIssue: issue,
+            ...(issue ? { status: http === 404 ? 'interrupted' : 'unreachable' } : {}),
+          },
+        }
+      }))
     } finally {
       clearTimeout(timeout)
       markRequests.current.delete(id)

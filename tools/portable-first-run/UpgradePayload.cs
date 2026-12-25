@@ -17,52 +17,19 @@ namespace Formloom.Portable
 {
     internal sealed class PayloadWindow : Form, IBackdropHost
     {
-        // Native PBM_SETPOS animates towards the previous phase's value even when
-        // the next phase starts. Paint the same snapshot used for the byte label.
-        internal sealed class TransferBar : Control
-        {
-            int percent;
-            readonly bool dark;
-            internal int Percent
-            {
-                get { return percent; }
-                set { if (percent != value) { percent = value; Invalidate(); } }
-            }
-            internal TransferBar(bool dark)
-            {
-                this.dark = dark;
-                SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
-                    ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-                AccessibleRole = AccessibleRole.ProgressBar;
-                AccessibleName = "当前阶段进度";
-            }
-            protected override void OnPaintBackground(PaintEventArgs e) { UiDraw.PaintPage(this, e); }
-            protected override void OnPaint(PaintEventArgs e)
-            {
-                var g = e.Graphics;
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                var trackRect = new RectangleF(0.5f, 1f, Width - 1f, Height - 2f);
-                Color track = dark ? Color.FromArgb(36, 39, 46) : Color.FromArgb(226, 229, 236);
-                Color accent = Color.FromArgb(215, 25, 33);
-                using (var tp = UiDraw.Pill(trackRect))
-                using (var tb = new SolidBrush(track))
-                    g.FillPath(tb, tp);
-                float filled = (float)Math.Round(trackRect.Width * Math.Max(0, Math.Min(100, percent)) / 100d);
-                if (filled >= 4f)
-                {
-                    var fillRect = new RectangleF(trackRect.X, trackRect.Y, filled, trackRect.Height);
-                    using (var fp = UiDraw.Pill(fillRect))
-                    using (var fb = new SolidBrush(accent))
-                        g.FillPath(fb, fp);
-                }
-            }
-        }
         const string Channel = "https://raw.githubusercontent.com/Wunsch2048/Formloom/main/manifest.json";
         const long MaxPackage = 100L * 1024 * 1024;
         readonly CancellationTokenSource stop = new CancellationTokenSource();
+        readonly List<IDisposable> ownedResources = new List<IDisposable>();
         readonly bool dark;
         Bitmap backdrop;
         bool finished;
+
+        T Track<T>(T resource) where T : IDisposable
+        {
+            if (resource != null) ownedResources.Add(resource);
+            return resource;
+        }
 
         protected override CreateParams CreateParams
         {
@@ -79,41 +46,48 @@ namespace Formloom.Portable
         {
             string version = requested.Key;
             dark = UiDraw.IsDark();
-            Color paper = dark ? Color.FromArgb(10, 10, 12) : Color.FromArgb(247, 248, 250);
-            Color ink = dark ? Color.FromArgb(243, 244, 246) : Color.FromArgb(17, 19, 23);
-            Color muted = dark ? Color.FromArgb(156, 163, 175) : Color.FromArgb(85, 93, 107);
-            Color shellFill = dark ? Color.FromArgb(16, 17, 21) : Color.White;
-            Color stroke = dark ? Color.FromArgb(38, 42, 50) : Color.FromArgb(218, 222, 230);
+            Color accent = UiDraw.AccentColor(dark);
+            Color paper = dark ? Color.FromArgb(10, 10, 13) : Color.FromArgb(244, 245, 247);
+            Color ink = dark ? Color.FromArgb(244, 245, 248) : Color.FromArgb(17, 19, 24);
+            Color muted = dark ? Color.FromArgb(154, 162, 176) : Color.FromArgb(88, 96, 110);
+            Color shellFill = dark ? Color.FromArgb(16, 17, 22) : Color.White;
+            Color stroke = dark ? Color.FromArgb(38, 255, 255, 255) : Color.FromArgb(28, 17, 19, 24);
 
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
                 ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
 
             Text = "织形 · 准备升级数据";
             StartPosition = FormStartPosition.CenterScreen;
+            AutoScaleDimensions = new SizeF(96F, 96F);
             AutoScaleMode = AutoScaleMode.Dpi;
-            Font = new Font("Microsoft YaHei UI", 9.5F);
+            Font = Track(new Font("Microsoft YaHei UI", 9.5F));
             BackColor = paper;
             ForeColor = ink;
-            ClientSize = UiDraw.UnifiedClientSize();
+            ClientSize = UiDraw.CompactDialogSize(640, 316);
             FormBorderStyle = FormBorderStyle.None;
             MaximizeBox = false;
-            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch (ArgumentException) { }
+            try
+            {
+                Icon appIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+                if (appIcon != null) Icon = Track(appIcon);
+            }
+            catch (ArgumentException) { }
 
             var stage = new PageLayout { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 3, Margin = Padding.Empty };
-            stage.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
-            stage.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 580));
-            stage.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
-            stage.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
-            stage.RowStyles.Add(new RowStyle(SizeType.Absolute, 276));
-            stage.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+            stage.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 22));
+            stage.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            stage.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 22));
+            stage.RowStyles.Add(new RowStyle(SizeType.Absolute, 8));
+            stage.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            stage.RowStyles.Add(new RowStyle(SizeType.Absolute, 22));
             Controls.Add(stage);
-            Controls.Add(UiDraw.CreateTitleBar(this, dark));
+            Controls.Add(UiDraw.CreateTitleBar(this, dark, false, "FORMLOOM · UPGRADE"));
             stage.BringToFront();
 
-            var card = new RoundedCard(shellFill, stroke, 20f)
+            var card = new RoundedCard(shellFill, stroke, 16f)
             {
                 Dock = DockStyle.Fill,
-                Padding = new Padding(32, 26, 32, 24),
+                Padding = new Padding(26, 22, 26, 20),
                 Margin = Padding.Empty
             };
             stage.Controls.Add(card, 1, 1);
@@ -127,65 +101,108 @@ namespace Formloom.Portable
                 Margin = Padding.Empty
             };
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
-            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 14));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 54));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
             card.Controls.Add(layout);
 
-            var brand = new PageLabel
+            var headRow = new TableLayoutPanel
             {
                 Dock = DockStyle.Fill,
-                Text = "●  织形  FORMLOOM  //  UPGRADE",
-                Font = new Font("Segoe UI Variable Small", 8.5F, FontStyle.Bold),
-                ForeColor = muted,
-                TextAlign = ContentAlignment.MiddleLeft
+                BackColor = shellFill,
+                ColumnCount = 2,
+                RowCount = 1,
+                Margin = Padding.Empty
             };
+            headRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            headRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 68));
+            headRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+
             var heading = new PageLabel
             {
                 Dock = DockStyle.Fill,
                 Text = "正在准备 v" + version + " 升级数据",
-                Font = new Font("Microsoft YaHei UI", 15.5F, FontStyle.Bold),
+                Font = Track(new Font("Microsoft YaHei UI", 14.5F, FontStyle.Bold)),
                 ForeColor = ink,
                 TextAlign = ContentAlignment.MiddleLeft
             };
+            var pctLabel = new PageLabel
+            {
+                Dock = DockStyle.Fill,
+                Text = "",
+                Font = Track(new Font("Segoe UI Variable Small", 10F, FontStyle.Bold)),
+                ForeColor = accent,
+                TextAlign = ContentAlignment.MiddleRight
+            };
+            headRow.Controls.Add(heading, 0, 0);
+            headRow.Controls.Add(pctLabel, 1, 0);
+
             var note = new PageLabel
             {
                 Dock = DockStyle.Fill,
                 Text = "正在读取官方 v" + version + " 升级清单…",
-                Font = new Font("Microsoft YaHei UI", 9.5F),
+                Font = Track(new Font("Microsoft YaHei UI", 9.0F)),
                 ForeColor = muted,
                 TextAlign = ContentAlignment.MiddleLeft
             };
-            var bar = new TransferBar(dark) { Dock = DockStyle.Fill, Visible = false, Margin = new Padding(0, 2, 0, 2) };
+            var bar = new SmoothProgressBar(dark, accent)
+            {
+                Dock = DockStyle.Fill,
+                Active = true,
+                Indeterminate = true,
+                Margin = new Padding(0, 2, 0, 2)
+            };
+            var telemetry = new PageLabel
+            {
+                Dock = DockStyle.Fill,
+                Text = "校验发布清单与 SHA-256 签名…",
+                Font = Track(new Font("Microsoft YaHei UI", 8.5F)),
+                ForeColor = muted,
+                TextAlign = ContentAlignment.MiddleLeft
+            };
             var actions = new PageActions
             {
                 Dock = DockStyle.Fill,
                 FlowDirection = FlowDirection.RightToLeft,
                 WrapContents = false,
-                Padding = new Padding(0, 14, 0, 0),
+                Padding = new Padding(0, 8, 0, 0),
                 Margin = Padding.Empty
             };
             var cancel = new PillButton(dark, "取消")
             {
-                Font = new Font("Microsoft YaHei UI", 9.5F),
-                Size = new Size(96, 38),
+                Font = Track(new Font("Microsoft YaHei UI", 9.2F)),
+                Size = new Size(92, 38),
                 Margin = Padding.Empty
             };
             actions.Controls.Add(cancel);
 
-            layout.Controls.Add(brand, 0, 0);
-            layout.Controls.Add(heading, 0, 1);
-            layout.Controls.Add(note, 0, 2);
-            layout.Controls.Add(bar, 0, 3);
+            layout.Controls.Add(headRow, 0, 0);
+            layout.Controls.Add(note, 0, 1);
+            layout.Controls.Add(bar, 0, 2);
+            layout.Controls.Add(telemetry, 0, 3);
             layout.Controls.Add(actions, 0, 4);
 
             HandleCreated += delegate { UiDraw.ApplyFramelessStyle(Handle, dark); };
-            cancel.Click += (sender, args) => { cancel.Enabled = false; stop.Cancel(); };
+            cancel.Click += (sender, args) =>
+            {
+                if (!finished)
+                {
+                    cancel.Enabled = false;
+                    note.Text = "正在取消…";
+                    try { stop.Cancel(); } catch (ObjectDisposedException) { }
+                }
+            };
             FormClosing += (sender, args) =>
             {
-                if (!finished) { args.Cancel = true; stop.Cancel(); }
+                if (!finished)
+                {
+                    args.Cancel = true;
+                    cancel.Enabled = false;
+                    note.Text = "正在取消…";
+                    try { stop.Cancel(); } catch (ObjectDisposedException) { }
+                }
             };
             Shown += async (sender, args) =>
             {
@@ -193,25 +210,33 @@ namespace Formloom.Portable
                 {
                     IProgress<InstallProgress> watch = new Progress<InstallProgress>(p => {
                         if (finished || stop.IsCancellationRequested || IsDisposed) return;
+                        note.Text = p.Message ?? "";
                         if (p.Total <= 0)
                         {
-                            bar.Visible = false;
-                            note.Text = p.Display;
+                            bar.Indeterminate = true;
+                            pctLabel.Text = "";
+                            telemetry.Text = "正在连接并验证官方升级源…";
                         }
                         else
                         {
-                            int percent = (int)(100L * p.Completed / p.Total);
-                            bar.Percent = percent;
-                            bar.Visible = true;
-                            note.Text = p.Display + "   " + percent + "%";
+                            double frac = Math.Max(0d, Math.Min(1d, (double)p.Completed / p.Total));
+                            bar.Indeterminate = false;
+                            bar.Progress = frac;
+                            pctLabel.Text = (int)(frac * 100d) + "%";
+                            telemetry.Text = p.DetailText;
                         }
                     });
                     await Task.Run(() => Prepare(starter, requested, local, stop.Token, watch.Report));
+                    bar.Active = false;
+                    bar.Indeterminate = false;
+                    bar.Progress = 1d;
+                    pctLabel.Text = "100%";
                     finished = true;
                     DialogResult = DialogResult.OK;
                 }
                 catch (Exception error)
                 {
+                    bar.Active = false;
                     finished = true;
                     if (!stop.IsCancellationRequested)
                         MessageBox.Show(this, Installer.FailureMessage(error), Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
@@ -219,6 +244,16 @@ namespace Formloom.Portable
                 }
                 finally { stop.Dispose(); }
             };
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (keyData == Keys.Escape)
+            {
+                Close();
+                return true;
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
         }
 
         protected override void OnPaintBackground(PaintEventArgs e)
@@ -233,7 +268,12 @@ namespace Formloom.Portable
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing && backdrop != null) { backdrop.Dispose(); backdrop = null; }
+            if (disposing)
+            {
+                if (backdrop != null) { backdrop.Dispose(); backdrop = null; }
+                foreach (var res in ownedResources) res.Dispose();
+                ownedResources.Clear();
+            }
             base.Dispose(disposing);
         }
 
@@ -311,7 +351,8 @@ namespace Formloom.Portable
                 bool allowedHost = String.Equals(endpoint.Host, host, StringComparison.OrdinalIgnoreCase) ||
                     (String.Equals(host, "github.com", StringComparison.OrdinalIgnoreCase) &&
                      (String.Equals(endpoint.Host, "release-assets.githubusercontent.com", StringComparison.OrdinalIgnoreCase) ||
-                      String.Equals(endpoint.Host, "objects.githubusercontent.com", StringComparison.OrdinalIgnoreCase)));
+                      String.Equals(endpoint.Host, "objects.githubusercontent.com", StringComparison.OrdinalIgnoreCase) ||
+                      String.Equals(endpoint.Host, "github-releases.githubusercontent.com", StringComparison.OrdinalIgnoreCase)));
                 if (!String.Equals(endpoint.Scheme, "https", StringComparison.OrdinalIgnoreCase) ||
                     !endpoint.IsDefaultPort || endpoint.UserInfo.Length != 0 || !allowedHost)
                     throw new IOException("升级数据下载跳转到非官方来源。");

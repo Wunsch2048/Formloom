@@ -66,6 +66,8 @@ export function PortraitPatch({
   baseJob,
   split,
   section,
+  deliveredVersion,
+  deliveredLayers,
   onVersion,
   onChanged,
 }: {
@@ -78,8 +80,10 @@ export function PortraitPatch({
   baseJob: string
   split?: string
   section?: string
+  deliveredVersion?: string | null
+  deliveredLayers?: number
   onVersion: (version: string | null, layers?: number) => void
-  onChanged: () => Promise<unknown>
+  onChanged: (version?: string | null) => Promise<unknown>
 }) {
   const { mutateProject, setProject, notify } = useApp()
   const [limits, setLimits] = useState<Limits>()
@@ -134,6 +138,10 @@ export function PortraitPatch({
   type HdTile = { url: string; x0: number; y0: number; x1: number; y1: number; key: string }
   const [hdMain, setHdMain] = useState<HdTile | null>(null)
   const [hdBefore, setHdBefore] = useState<HdTile | null>(null)
+  const hdMainUrlRef = useRef('')
+  const hdBeforeUrlRef = useRef('')
+  hdMainUrlRef.current = hdMain?.url || ''
+  hdBeforeUrlRef.current = hdBefore?.url || ''
   const hdCacheRef = useRef(new Map<string, string>())
   const hdInFlightRef = useRef(false)
   const hdPendingRef = useRef<{
@@ -172,6 +180,9 @@ export function PortraitPatch({
   const completedRef = useRef<string | undefined>(undefined)
   const callbacks = useRef({ onVersion, onChanged })
   callbacks.current = { onVersion, onChanged }
+  const deliveryStateRef = useRef({ deliveredVersion, deliveredLayers })
+  deliveryStateRef.current = { deliveredVersion, deliveredLayers }
+  const autoSyncedDeliveryRef = useRef('')
 
   const running = activeJob(job)
   const safeAspect = Number.isFinite(aspect) && aspect > 0.1 ? aspect : 1.45
@@ -291,6 +302,21 @@ export function PortraitPatch({
           setJob((current) =>
             current?.id === next.active ? current : { id: next.active!, status: 'queued' },
           )
+        } else if (split && section) {
+          const { deliveredVersion: knownVer, deliveredLayers: knownLayers } = deliveryStateRef.current
+          const versionMismatch = knownVer !== undefined && (next.version ?? null) !== knownVer
+          const layerMismatch =
+            knownVer !== undefined &&
+            typeof next.layers === 'number' &&
+            typeof knownLayers === 'number' &&
+            next.layers !== knownLayers
+          if (versionMismatch || layerMismatch) {
+            const syncKey = `${path}|${baseJob}|${split}|${section}|${next.version ?? ''}|${next.layers ?? ''}`
+            if (autoSyncedDeliveryRef.current !== syncKey) {
+              autoSyncedDeliveryRef.current = syncKey
+              void callbacks.current.onChanged(next.version).catch(() => {})
+            }
+          }
         }
       })
       .catch(() => {
@@ -454,10 +480,20 @@ export function PortraitPatch({
     const keyOf = (k: 'result' | 'before' | 'reference') =>
       `${path}|${baseJob}|${activeVersion}|${split || ''}|${section || ''}|${k}|${boxSig}`
 
-    // Fast path: all needed tiles already cached
-    const cachedMain = hdCacheRef.current.get(keyOf(kinds[0]))
-    const cachedBefore = kinds[1] ? hdCacheRef.current.get(keyOf(kinds[1])) : undefined
+    // Fast path: all needed tiles already cached (refresh LRU recency on hit)
+    const touchCache = (cacheKey: string) => {
+      const cache = hdCacheRef.current
+      const hit = cache.get(cacheKey)
+      if (!hit) return undefined
+      cache.delete(cacheKey)
+      cache.set(cacheKey, hit)
+      return hit
+    }
+    const cachedMain = touchCache(keyOf(kinds[0]))
+    const cachedBefore = kinds[1] ? touchCache(keyOf(kinds[1])) : undefined
     if (cachedMain && (!kinds[1] || cachedBefore)) {
+      hdMainUrlRef.current = cachedMain
+      hdBeforeUrlRef.current = cachedBefore || ''
       setHdMain({ url: cachedMain, x0, y0, x1, y1, key: keyOf(kinds[0]) })
       setHdBefore(cachedBefore ? { url: cachedBefore, x0, y0, x1, y1, key: keyOf(kinds[1]) } : null)
       return
@@ -472,7 +508,7 @@ export function PortraitPatch({
       try {
         const fetchOne = async (kind: 'result' | 'before' | 'reference') => {
           const k = `${job.path}|${job.baseJob}|${job.activeVersion}|${job.split || ''}|${job.section || ''}|${kind}|${job.boxSig}`
-          const hit = hdCacheRef.current.get(k)
+          const hit = touchCache(k)
           if (hit) return { key: k, url: hit }
           const sessionAtStart = hdSessionRef.current
           const params = new URLSearchParams({
@@ -508,19 +544,26 @@ export function PortraitPatch({
             return { key: k, url: '' }
           }
           const cache = hdCacheRef.current
+          const prevUrl = cache.get(k)
+          if (prevUrl && prevUrl !== url && prevUrl !== hdMainUrlRef.current && prevUrl !== hdBeforeUrlRef.current) {
+            URL.revokeObjectURL(prevUrl)
+          }
           cache.delete(k)
           cache.set(k, url)
-          while (cache.size > 12) {
-            const oldest = cache.keys().next().value
-            if (oldest === undefined) break
-            const evicted = cache.get(oldest)
-            cache.delete(oldest)
-            if (evicted) URL.revokeObjectURL(evicted)
+          if (cache.size > 12) {
+            for (const [oldestKey, evicted] of cache) {
+              if (cache.size <= 12) break
+              if (oldestKey === k || evicted === hdMainUrlRef.current || evicted === hdBeforeUrlRef.current) continue
+              cache.delete(oldestKey)
+              URL.revokeObjectURL(evicted)
+            }
           }
           return { key: k, url }
         }
         const results = await Promise.all(job.kinds.map(fetchOne))
         if (hdLatestTokenRef.current === job.token && results[0]?.url) {
+          hdMainUrlRef.current = results[0].url
+          hdBeforeUrlRef.current = results[1]?.url || ''
           setHdMain({ url: results[0].url, x0: job.x0, y0: job.y0, x1: job.x1, y1: job.y1, key: results[0].key })
           setHdBefore(
             results[1]?.url
@@ -929,7 +972,7 @@ export function PortraitPatch({
             setViewMode('compare')
             setWipePct(50)
             await callbacks.current
-              .onChanged()
+              .onChanged(freshLimits?.version)
               .then(() => notify('局部补画完成，已切至补画前后对比'))
               .catch(() => notify('补画已保存，导出预览待刷新'))
           } else if (row.status === 'failed') {
@@ -1225,7 +1268,7 @@ export function PortraitPatch({
       callbacks.current.onVersion(fresh.version, fresh.layers)
       if (!fresh.version && viewMode === 'compare') setViewMode('result')
     }
-    await callbacks.current.onChanged()
+    await callbacks.current.onChanged(fresh ? fresh.version : null)
     notify('已撤销上次局部补画')
   }
 

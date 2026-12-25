@@ -467,6 +467,8 @@ export function Garage() {
   }, [term])
   const [carsLoading, setCarsLoading] = useState(true)
   const [scopeAnim, setScopeAnim] = useState<'left' | 'right' | ''>('')
+  const scopeRef = useRef(scope)
+  scopeRef.current = scope
   const prevScopeRef = useRef(scope)
   useEffect(() => {
     const order = ['all', 'owned', 'fav', 'recent']
@@ -625,7 +627,7 @@ export function Garage() {
     }
   }, [project, ready, lastProject])
   useEffect(() => {
-    if (!ready || access !== 'udp') return
+    if (!ready || page !== '01' || access !== 'udp') return
     let live = true,
       timer: ReturnType<typeof setTimeout>
     async function poll() {
@@ -642,7 +644,7 @@ export function Garage() {
       live = false
       clearTimeout(timer)
     }
-  }, [ready, access])
+  }, [ready, page, access])
   const teleVehicle = tele.ordinal
     ? (tele.vehicle || cars.find((c) => c.ordinal === tele.ordinal) || { ordinal: tele.ordinal })
     : null
@@ -666,7 +668,7 @@ export function Garage() {
     }
   }, [liveryPick])
   useEffect(() => {
-    if (liveryPick || access !== 'udp' || !autoFollowTele || !tele.port || !tele.ordinal) return
+    if (page !== '01' || liveryPick || access !== 'udp' || !autoFollowTele || !tele.port || !tele.ordinal) return
     const ord = Number(tele.ordinal)
     if (!ord || lastTeleOrdinal.current === ord) return
     lastTeleOrdinal.current = ord
@@ -684,7 +686,7 @@ export function Garage() {
     } else {
       notify(`检测到 FH6 驾驶车型：${carName(detected)}（当前工程已有涂装，点「使用当前车型」确认切换）`)
     }
-  }, [liveryPick, access, autoFollowTele, tele.port, tele.ordinal])
+  }, [page, liveryPick, access, autoFollowTele, tele.port, tele.ordinal])
   const selected = chosen || project?.vehicle
   const showLocationGuide = needsLocation && !indexMedia && !settings.mediaPath && !guideDismissed
   async function selectProject(next: 'stay' | '3d', car?: Data) {
@@ -746,8 +748,9 @@ export function Garage() {
     }
   }
   async function favorite(car: Data) {
+    const reqScope = scope
     const nextFav = !car.favorite
-    const removeFromFavTab = scope === 'fav' && !nextFav && !car.game_favorite
+    const removeFromFavTab = reqScope === 'fav' && !nextFav && !car.game_favorite
     setCars((prev) =>
       removeFromFavTab
         ? prev.filter((item) => item.ordinal !== car.ordinal)
@@ -765,14 +768,20 @@ export function Garage() {
       })
       if (!nextFav && car.game_favorite) notify('已取消织形收藏，游戏收藏仍保留')
     } catch (e) {
-      setCars((prev) =>
-        removeFromFavTab
-          ? [...prev, car]
-          : prev.map((item) =>
-              item.ordinal === car.ordinal ? { ...item, favorite: !!car.favorite } : item,
-            ),
+      const stillSameScope = scopeRef.current === reqScope
+      setCars((prev) => {
+        if (removeFromFavTab) {
+          if (!stillSameScope) return prev
+          return prev.some((item) => item.ordinal === car.ordinal) ? prev : [...prev, car]
+        }
+        return prev.map((item) =>
+          item.ordinal === car.ordinal ? { ...item, favorite: !!car.favorite } : item,
+        )
+      })
+      if (removeFromFavTab && stillSameScope) setTotal((t) => t + 1)
+      setChosen((prev: Data | null) =>
+        prev && prev.ordinal === car.ordinal ? { ...prev, favorite: !!car.favorite } : prev,
       )
-      if (removeFromFavTab) setTotal((t) => t + 1)
       notify(String(e))
     }
   }

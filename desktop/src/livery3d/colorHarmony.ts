@@ -17,7 +17,8 @@ import {
   type CorePaintZone,
   type LiveryPaintState,
   type PaintSlot,
-  describePaintHash,
+  ZONE_HASH_TO_ZONE,
+  fnv1a64Hex,
   hexToHsb,
   resolveFinishPreset,
   syncZoneAdvancedGroups,
@@ -939,6 +940,10 @@ export function applySmartPaintRecipe(
   return { ...next, advanced_groups: adv }
 }
 
+const WINDOW_TINT_HASH = fnv1a64Hex('WindowTint')
+const RIMS_LIP_HASH = fnv1a64Hex('RimsLip')
+const TRIM_ACCENT_HASHES = new Set<string>([fnv1a64Hex('Trim1'), fnv1a64Hex('Trim2')])
+
 /** One-click batch action for cars with many advanced_groups (aero carbonization or accent trim). */
 export function applyAdvancedGroupsQuickStyle(
   current: LiveryPaintState,
@@ -947,53 +952,59 @@ export function applyAdvancedGroupsQuickStyle(
 ): { next: LiveryPaintState; touched: number } {
   if (!current.advanced_groups) return { next: current, touched: 0 }
   const updated: Record<string, PaintSlot> = { ...current.advanced_groups }
+  const nextTop: Partial<Pick<LiveryPaintState, 'hood' | 'wing' | 'mirror'>> = {}
   const carbon = makePaintSlot('carbon_polished', '#181B20')
   const accent = makePaintSlot('gloss', accentHex)
   let touched = 0
-  for (const [hash, slot] of Object.entries(current.advanced_groups)) {
-    const desc = describePaintHash(hash)
-    const isCoreBody = desc.includes('主车身') || desc.includes('轮毂') || desc.includes('卡钳')
-    if (isCoreBody) continue
+
+  const applyToHash = (hash: string, zone: CorePaintZone | undefined, style: PaintSlot) => {
+    updated[hash] = { ...style }
+    if (zone === 'hood' || zone === 'wing' || zone === 'mirror') {
+      nextTop[zone] = { ...style }
+    }
+    touched++
+  }
+
+  for (const [hash] of Object.entries(current.advanced_groups)) {
+    const key = hash.toLowerCase()
+    const zone = ZONE_HASH_TO_ZONE[key]
+    if (zone === 'body' || zone === 'brakes' || key === WINDOW_TINT_HASH) continue
+
     if (kind === 'aero_carbon') {
-      if (
-        desc.includes('尾翼') ||
-        desc.includes('扰流') ||
-        desc.includes('前唇') ||
-        desc.includes('后扩散') ||
-        desc.includes('侧裙') ||
-        desc.includes('引擎盖') ||
-        desc.includes('导流') ||
-        desc.includes('进气') ||
-        desc.includes('部件组')
-      ) {
-        updated[hash] = { ...carbon }
-        touched++
+      if (zone === 'rims') continue
+      // Match hood/wing + non-core exterior hashes (exclude mirror and trim accents on primary pass)
+      const isAero =
+        zone === 'hood' ||
+        zone === 'wing' ||
+        (!zone && !TRIM_ACCENT_HASHES.has(key))
+      if (isAero) {
+        applyToHash(hash, zone, carbon)
       }
     } else {
-      if (
-        desc.includes('后视镜') ||
-        desc.includes('饰条') ||
-        desc.includes('拉花') ||
-        desc.includes('点缀') ||
-        desc.includes('卡钳') ||
-        desc.includes('轮唇')
-      ) {
-        updated[hash] = { ...accent }
-        touched++
+      // Match mirror / Trim1 / Trim2 / RimsLip explicitly; exclude all other Rims* hashes
+      if (zone === 'rims' && key !== RIMS_LIP_HASH) continue
+      const isTrim =
+        zone === 'mirror' ||
+        TRIM_ACCENT_HASHES.has(key) ||
+        key === RIMS_LIP_HASH
+      if (isTrim) {
+        applyToHash(hash, zone, accent)
       }
     }
   }
+
   if (touched === 0) {
-    // Fallback: style non-body secondary groups cleanly
+    // Fallback: only style safe non-core secondary groups; strictly exclude Body*, WindowTint, Brakes, Rims*
     for (const [hash] of Object.entries(current.advanced_groups)) {
-      const desc = describePaintHash(hash)
-      if (desc.includes('主车身') || desc.includes('轮毂')) continue
-      updated[hash] = kind === 'aero_carbon' ? { ...carbon } : { ...accent }
-      touched++
+      const key = hash.toLowerCase()
+      const zone = ZONE_HASH_TO_ZONE[key]
+      if (zone === 'body' || zone === 'brakes' || zone === 'rims' || key === WINDOW_TINT_HASH) continue
+      applyToHash(hash, zone, kind === 'aero_carbon' ? carbon : accent)
       if (kind === 'trim_accent' && touched >= 3) break
     }
   }
-  return { next: { ...current, advanced_groups: updated }, touched }
+
+  return { next: { ...current, ...nextTop, advanced_groups: updated }, touched }
 }
 
 /** Diagnose whether body paint is perceptually too close to dominant decals (risk of melting). */

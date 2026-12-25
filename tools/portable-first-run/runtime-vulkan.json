@@ -2,11 +2,11 @@
   "id": "runtime-base",
   "archive_type": "zip",
   "target_path": ".",
-  "asset_name": "formloom-runtime-vulkan-h2.zip",
-  "size_bytes": 250397300,
-  "unpacked_bytes": 622870197,
-  "file_count": 7760,
-  "sha256": "907da691f6a6a21f83037b1f1cdd55414bd6d67f136a33e60ff4026f52c1d94a",
-  "release_tag": "assets-runtime-vulkan-h2",
-  "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/assets-runtime-vulkan-h2/formloom-runtime-vulkan-h2.zip"
+  "asset_name": "formloom-runtime-vulkan-h2-v2.zip",
+  "size_bytes": 226229792,
+  "unpacked_bytes": 622854731,
+  "file_count": 7755,
+  "sha256": "c74d8cea81ff7370ab09bac54de009ac4113c78f7efafa8d75b10345e4475ba4",
+  "release_tag": "assets-runtime-vulkan-h2-v2",
+  "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/assets-runtime-vulkan-h2-v2/formloom-runtime-vulkan-h2-v2.zip"
 }

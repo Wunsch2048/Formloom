@@ -51,7 +51,7 @@ export const ATRIUM_MAX_ORBIT = 6.1
 export const STUDIO_MAX_PAN = 1.15
 
 export interface StudioRig {
-  envTarget: T.WebGLRenderTarget
+  readonly envTarget: T.WebGLRenderTarget
   lights: T.Group
   shadowPlane: T.Mesh
   backdropColor: T.Color
@@ -60,6 +60,7 @@ export interface StudioRig {
   fitToVehicle: (bounds: T.Box3) => void
   updateCamera: (camera: T.Camera) => void
   bakeShadow: () => void
+  onContextRestored: () => void
   dispose: () => void
 }
 
@@ -2268,6 +2269,29 @@ export function createStudioRig(
     refreshEnvAndPalette()
   }
 
+  const studioTextures: T.CanvasTexture[] = [
+    shadowTex,
+    microCementTex,
+    monolithTex,
+    areaHaloTex,
+    frameHaloTex,
+    concreteTex,
+    coveFloorRoughTex,
+    coveSoftboxTex,
+  ]
+
+  const onContextRestored = () => {
+    refreshEnvAndPalette()
+    for (const tex of studioTextures) {
+      tex.needsUpdate = true
+    }
+    if (topShadowLight.shadow.map) {
+      topShadowLight.shadow.map.dispose()
+      topShadowLight.shadow.map = null
+    }
+    bakeShadow()
+  }
+
   const dispose = () => {
     stage.environment = null
     stage.remove(lights)
@@ -2334,7 +2358,9 @@ export function createStudioRig(
   }
 
   return {
-    envTarget,
+    get envTarget() {
+      return envTarget
+    },
     lights,
     shadowPlane,
     backdropColor,
@@ -2343,6 +2369,7 @@ export function createStudioRig(
     fitToVehicle,
     updateCamera,
     bakeShadow,
+    onContextRestored,
     dispose,
   }
 }

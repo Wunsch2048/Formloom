@@ -205,14 +205,16 @@ fn run_helper(app: &AppHandle, root: &Path, data: &Path, models: bool) -> Result
     let helper = work.path().join("Formloom.RuntimeRepair.exe");
     fs::write(&helper, include_bytes!(concat!(env!("OUT_DIR"), "/Formloom.RuntimeRepair.exe")))
         .map_err(|_| "无法写入组件安装程序，请检查安全软件是否拦截或磁盘空间是否充足。".to_string())?;
+    let root = crate::process::strip_windows_verbatim(root);
+    let data = crate::process::strip_windows_verbatim(data);
     let delays = [100u64, 160, 240, 350];
     let mut child = None;
     for attempt in 0..=delays.len() {
         let mut command = Command::new(&helper);
-        command.args([root, data]);
+        command.args([&root, &data]);
         if models { command.arg("ai-models"); }
         match command
-            .current_dir(root)
+            .current_dir(&root)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

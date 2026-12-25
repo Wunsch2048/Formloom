@@ -5,6 +5,7 @@ import { fetchAiModelsStatus } from './aiModels'
 import { defaultPageForSettings, pageAvailable, resolveWorkspaceMode, useApp } from './store'
 import { installedEngine, portraitDevice } from './computeCapabilities'
 import { Icon, RailGlyph } from './ui'
+import { useModalFocus } from './useModalFocus'
 import type { Data, Page, ThemeMode, WorkspaceMode } from './types'
 
 const isTauriEnv = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
@@ -61,6 +62,8 @@ export function Onboarding({
   onFinish,
 }: OnboardingProps) {
   const { caps, settings, setSettings, notify, go } = useApp()
+  const dialogRef = useRef<HTMLDivElement>(null)
+  useModalFocus(dialogRef, active, () => {})
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1)
   const [handoffDone, setHandoffDone] = useState(false)
   const [modeChoice, setModeChoice] = useState<WorkspaceMode>(() => resolveWorkspaceMode(settings))
@@ -226,6 +229,7 @@ export function Onboarding({
 
   return (
     <div
+      ref={dialogRef}
       className={'fl-onboarding ' + (tone === 'light' ? 'is-light' : 'is-dark')}
       role="dialog"
       aria-modal="true"

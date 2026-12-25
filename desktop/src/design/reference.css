@@ -327,7 +327,7 @@ input[type="range"]::-webkit-slider-thumb{ -webkit-appearance: none; appearance:
 .floor-grid{ position: absolute; inset: 0; background-image: linear-gradient(rgba(255,255,255,0.05) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,0.05) 1px, transparent 1px); background-size: 36px 36px; pointer-events: none; }
 .car-3d-rig{ position: relative; width: min(88%, 780px); aspect-ratio: 16 / 8.4; display: grid; place-items: center; transform-style: preserve-3d; transition: transform 80ms linear; }
 .car-3d-svg{ width: 100%; height: auto; filter: drop-shadow(0 28px 24px rgba(0,0,0,0.45)); }
-.defect-pin{ position: absolute; width: 26px; height: 26px; border-radius: 50%; background: var(--nothing-red); color: #fff; font-family: var(--font-num); font-size: 12px; font-weight: 700; line-height: 1; display: grid; place-items: center; border: 2px solid #fff; box-shadow: 0 6px 16px rgba(0,0,0,0.45); z-index: 4; }
+.defect-pin{ position: absolute; width: 26px; height: 26px; border-radius: 50%; background: var(--nothing-red); color: var(--nothing-red-fg, #FFFFFF); font-family: var(--font-num); font-size: 12px; font-weight: 700; line-height: 1; display: grid; place-items: center; border: 2px solid #fff; box-shadow: 0 6px 16px rgba(0,0,0,0.45); z-index: 4; }
 .defect-pin.active{ transform: scale(1.22); background: #fff; color: #111; border-color: var(--nothing-red); }
 .orbit-hud{ position: absolute; bottom: 12px; left: 12px; right: 12px; display: flex; justify-content: space-between; align-items: center; gap: 8px; pointer-events: none; }
 .orbit-hud > *{ pointer-events: auto; }
@@ -594,7 +594,7 @@ button svg, .fl-icon svg{ display: block; shape-rendering: geometricPrecision; }
 .q-item{ display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border-radius: var(--r-md); background: var(--surface-subtle); border: 1px solid var(--border); }
 .q-item.running{ border-color: var(--nothing-red); background: var(--surface-solid); }
 
-.toast{ position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%) translateY(14px); padding: 9px 16px; border-radius: var(--r-pill); background: var(--accent); color: var(--accent-inv); font-size: 12px; font-weight: 500; opacity: 0; pointer-events: none; z-index: 150; box-shadow: var(--shadow-float); transition: opacity 220ms ease, transform 280ms var(--spring); }
+.toast{ position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%) translateY(14px); padding: 9px 16px; border-radius: var(--r-pill); background: var(--accent); color: var(--accent-inv); font-size: 12px; font-weight: 500; opacity: 0; pointer-events: none; z-index: 10300; box-shadow: var(--shadow-float); transition: opacity 220ms ease, transform 280ms var(--spring); }
 .toast.show{ opacity: 1; transform: translateX(-50%) translateY(0); }
 
 @media (max-width: 1240px){

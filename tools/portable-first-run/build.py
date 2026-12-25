@@ -234,7 +234,8 @@ def main():
         if not args.vulkan_runtime and not args.archives:
             parser.error("Verify the H2 ZIP with --vulkan-runtime or --archives")
         if not args.vulkan_runtime:
-            args.vulkan_runtime = args.archives / "formloom-runtime-vulkan-h2.zip"
+            vk_meta = json.loads((HERE / "runtime-vulkan.json").read_bytes())
+            args.vulkan_runtime = args.archives / vk_meta["asset_name"]
     if identity["version"] != args.version:
         parser.error("Staged software identity differs from the build version")
     if dest.is_relative_to(app) or app.is_relative_to(dest):

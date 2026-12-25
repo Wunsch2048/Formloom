@@ -3,9 +3,11 @@ import type { Data } from './types'
 function matchDefaultDevice(gpu?: Data | null): Data | undefined {
   const devices: Data[] = Array.isArray(gpu?.devices) ? gpu.devices : []
   if (gpu?.default_device != null) {
-    return devices.find((device) => device.index === gpu.default_device)
+    const matched = devices.find((device) => device.index === gpu.default_device)
+    if (matched) return matched
   }
-  return devices.length === 1 ? devices[0] : undefined
+  if (devices.length === 1) return devices[0]
+  return devices.find((device) => device?.available !== false && Boolean(device?.name)) ?? devices[0]
 }
 
 export function installedEngine(caps?: Data | null) {
@@ -109,9 +111,10 @@ export function markRoutes(caps?: Data | null) {
       (mark?.gpu_platform?.backend === 'vulkan' || installed.profile === 'vulkan'))
   const gpu = vk ? 'vulkan' : 'cuda'
   const label = vk ? 'Vulkan' : 'CUDA'
-  const gpuAvailable = mod04
-    ? Boolean(mod04.available)
-    : routes.includes(gpu) && mark?.gpu_platform?.available !== false
+  const gpuAvailable =
+    imageWorkerAvailable &&
+    routes.includes(gpu) &&
+    (mod04 ? Boolean(mod04.available) : mark?.gpu_platform?.available !== false)
   const options = [
     { value: 'auto', label: '自动' },
     { value: 'cpu', label: 'CPU' },

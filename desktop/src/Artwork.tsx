@@ -963,14 +963,22 @@ export function Artwork() {
   const [guidedChoices, setGuidedChoices] = useState<{parent:string; scope:string; items:GuidedCandidate[]} | null>(null)
   const [workingChoice, setWorkingChoice] = useState<WorkingCopyChoice | null>(null)
   const [strokeRange, setStrokeRange] = useState<StrokeMode | null>(() => {
-    const saved = localStorage.getItem(brushRangeKey)
-    return saved === 'pixel' || saved === 'structured' ? saved : null
+    try {
+      const saved = localStorage.getItem(brushRangeKey)
+      return saved === 'pixel' || saved === 'structured' ? saved : null
+    } catch {
+      return null
+    }
   })
   const strokeMode = strokeRange ?? (tool === 'remove' ? 'structured' : 'pixel')
   function selectStrokeMode(value: string) {
     if (value !== 'pixel' && value !== 'structured') return
     setStrokeRange(value)
-    localStorage.setItem(brushRangeKey, value)
+    try {
+      localStorage.setItem(brushRangeKey, value)
+    } catch {
+      // ignore storage quota / security errors
+    }
   }
   const matteState = modelState(app.models, 'isnet')
   const pointState = modelState(app.models, 'sam2.1-tiny')
@@ -1178,6 +1186,7 @@ export function Artwork() {
   async function resetArt() {
     if (!project || !face.asset_id) return
     if (protectDraft()) return
+    clearFaceEffects(project.id + '/' + side)
     const scope = operationScope.current
     const targetFace = faceScope.current
     const r = await api('/assets/' + face.asset_id + '/prepare', {})
@@ -1208,6 +1217,7 @@ export function Artwork() {
   async function clearSlot(targetSide: string) {
     if (!project) return
     if (targetSide === side && protectDraft()) return
+    clearFaceEffects(project.id + '/' + targetSide)
     const target = project.faces[targetSide] || {}
     await mutateProject('/projects/' + project.id + '/faces/' + targetSide, {
       asset_id: null,

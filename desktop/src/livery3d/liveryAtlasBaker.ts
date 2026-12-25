@@ -1183,6 +1183,7 @@ interface SectionRenderCache {
   pendingDirtyRects: PixelRect[] | null
   uploadScratchPool: Array<{ canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D }>
   epoch: number
+  bakedEpoch: number
 }
 
 export interface DetailUniformState {
@@ -1221,6 +1222,7 @@ export class LiveryAtlasBaker {
   private dirtyPaintCanvasSections = new Set<SectionId>()
   private dirtySubUploads = new Map<0 | 1, Set<SectionId>>()
   private pendingMipmapRestores = new Set<0 | 1>()
+  private qualityGen = 0
   private disposed = false
 
   public setMaxAnisotropy(maxAniso: number): void {
@@ -1263,10 +1265,43 @@ export class LiveryAtlasBaker {
     return false
   }
 
+  private releaseUploadScratchPool(cache: SectionRenderCache): void {
+    if (cache.uploadScratchPool.length === 0) return
+    for (const slot of cache.uploadScratchPool) {
+      slot.canvas.width = 0
+      slot.canvas.height = 0
+    }
+    cache.uploadScratchPool = []
+  }
+
+  private releaseScratchCanvases(cache: SectionRenderCache, keepUploadScratch = false): void {
+    if (cache.belowCanvas) {
+      cache.belowCanvas.width = 0
+      cache.belowCanvas.height = 0
+      cache.belowCanvas = null
+    }
+    if (cache.aboveCanvas) {
+      cache.aboveCanvas.width = 0
+      cache.aboveCanvas.height = 0
+      cache.aboveCanvas = null
+    }
+    if (!keepUploadScratch) {
+      this.releaseUploadScratchPool(cache)
+    }
+  }
+
   private wantsDetailFor(sectionId: SectionId): boolean {
     if (this.quality !== 'sharp' || this.activeDetailSection !== sectionId) return false
     const spec = this.sectionSpecs.get(sectionId)
-    return Boolean(spec && (spec.mask_url || !this.sectionOverlapsAny(sectionId)))
+    if (!spec) return false
+    const overlaps = this.sectionOverlapsAny(sectionId)
+    if (!overlaps) return true
+    if (!spec.mask_url) return false
+    const cache = this.sections.get(sectionId)
+    if (cache && cache.maskUrl === spec.mask_url && !cache.maskPromise && !cache.maskImage) {
+      return false
+    }
+    return true
   }
 
   private unbindDetailTexture(): void {
@@ -1319,16 +1354,24 @@ export class LiveryAtlasBaker {
     if (this.quality !== 'sharp') return false
 
     // Release previous detail section's 4K backing canvas by downsampling its own strictly mask-clipped pixels
+    let prevNeedsRebake: SectionId | null = null
     if (prevSec) {
       const prevSpec = this.sectionSpecs.get(prevSec)
       const prevCache = this.sections.get(prevSec)
       if (prevSpec && prevCache && prevCache.isDetailMode) {
+        const hasCompleteDetailFrame = prevCache.bakedEpoch === prevCache.epoch
         prevCache.epoch += 1
         this.unbindDetailTexture()
         const dw = prevCache.dw
         const dh = prevCache.dh
         let tmp: HTMLCanvasElement | null = null
-        if (prevCache.canvas.width > 0 && prevCache.canvas.height > 0 && dw > 0 && dh > 0) {
+        if (
+          hasCompleteDetailFrame &&
+          prevCache.canvas.width > 0 &&
+          prevCache.canvas.height > 0 &&
+          dw > 0 &&
+          dh > 0
+        ) {
           tmp = document.createElement('canvas')
           tmp.width = dw
           tmp.height = dh
@@ -1352,19 +1395,32 @@ export class LiveryAtlasBaker {
         prevCache.dragKey = null
         prevCache.lastMovingRects = null
         prevCache.pendingDirtyRects = null
-        if (prevCache.belowCanvas) { prevCache.belowCanvas.width = 0; prevCache.belowCanvas.height = 0; prevCache.belowCanvas = null }
-        if (prevCache.aboveCanvas) { prevCache.aboveCanvas.width = 0; prevCache.aboveCanvas.height = 0; prevCache.aboveCanvas = null }
+        this.releaseScratchCanvases(prevCache)
         prevCache.ctx.setTransform(1, 0, 0, 1, 0, 0)
         prevCache.ctx.clearRect(0, 0, dw, dh)
-        if (tmp) {
+        if (hasCompleteDetailFrame && tmp) {
           prevCache.ctx.drawImage(tmp, 0, 0)
           tmp.width = 0
           tmp.height = 0
+          prevCache.bakedEpoch = prevCache.epoch
+          this.flushSectionToTargetCanvas(prevSpec.plane, prevSec)
+          if (prevSpec.plane === 0) this.paintTexture.needsUpdate = true
+          else this.glassTexture.needsUpdate = true
+        } else {
+          if (tmp) {
+            tmp.width = 0
+            tmp.height = 0
+          }
+          prevCache.bakedEpoch = 0
+          this.dirtyPaintCanvasSections.delete(prevSec)
+          this.dirtySubUploads.get(prevSpec.plane)?.delete(prevSec)
+          prevNeedsRebake = prevSec
         }
-        this.flushSectionToTargetCanvas(prevSpec.plane, prevSec)
-        if (prevSpec.plane === 0) this.paintTexture.needsUpdate = true
-        else this.glassTexture.needsUpdate = true
       }
+    }
+
+    if (prevNeedsRebake) {
+      void this.bakeSection(prevNeedsRebake)
     }
 
     if (nextSec && this.wantsDetailFor(nextSec)) {
@@ -1427,7 +1483,15 @@ export class LiveryAtlasBaker {
   public consumeDetailMipmapRestore(): boolean {
     if (!this.pendingDetailMipmapRestore) return false
     this.pendingDetailMipmapRestore = false
-    return Boolean(this.detailBoundSection)
+    const secId = this.detailBoundSection
+    if (secId) {
+      const spec = this.sectionSpecs.get(secId)
+      const cache = this.sections.get(secId)
+      if (cache && (!spec || !this.interactivePlanes.has(spec.plane))) {
+        this.releaseUploadScratchPool(cache)
+      }
+    }
+    return Boolean(secId)
   }
 
   public consumeDirtySubUploads(plane: 0 | 1): Array<{ dx: number; dy: number; canvas: HTMLCanvasElement }> {
@@ -1447,7 +1511,28 @@ export class LiveryAtlasBaker {
     if (this.pendingMipmapRestores.size === 0) return []
     const list = Array.from(this.pendingMipmapRestores)
     this.pendingMipmapRestores.clear()
+    for (const plane of list) {
+      if (this.interactivePlanes.has(plane)) continue
+      for (const [secId, spec] of this.sectionSpecs) {
+        if (spec.plane !== plane) continue
+        const cache = this.sections.get(secId)
+        if (cache) this.releaseUploadScratchPool(cache)
+      }
+    }
     return list
+  }
+
+  public flushDirtyPlaneCanvas(plane: 0 | 1): void {
+    const toFlush: SectionId[] = []
+    for (const secId of this.dirtyPaintCanvasSections) {
+      const spec = this.sectionSpecs.get(secId)
+      if (spec && spec.plane === plane) toFlush.push(secId)
+    }
+    for (const secId of toFlush) {
+      if (this.dirtyPaintCanvasSections.has(secId)) {
+        this.flushSectionToTargetCanvas(plane, secId)
+      }
+    }
   }
 
   constructor(layout: LiveryLayoutSpec, quality: QualityTier = 'balanced') {
@@ -1585,7 +1670,17 @@ export class LiveryAtlasBaker {
 
   public async setQuality(tier: QualityTier): Promise<void> {
     if (this.disposed || this.quality === tier) return
+    this.qualityGen += 1
     this.quality = tier
+    for (const cache of this.sections.values()) {
+      cache.epoch += 1
+      cache.bakedEpoch = 0
+      cache.dragKey = null
+      cache.isDetailMode = false
+      cache.lastMovingRects = null
+      cache.pendingDirtyRects = null
+      this.releaseScratchCanvases(cache)
+    }
     this.dirtySubUploads.clear()
     this.dirtyPaintCanvasSections.clear()
     this.interactivePlanes.clear()
@@ -1606,14 +1701,6 @@ export class LiveryAtlasBaker {
     this.glassCanvas.height = gh
     this.paintTexture.needsUpdate = true
     this.glassTexture.needsUpdate = true
-    for (const cache of this.sections.values()) {
-      cache.dragKey = null
-      cache.isDetailMode = false
-      cache.lastMovingRects = null
-      cache.pendingDirtyRects = null
-      if (cache.belowCanvas) { cache.belowCanvas.width = 0; cache.belowCanvas.height = 0; cache.belowCanvas = null }
-      if (cache.aboveCanvas) { cache.aboveCanvas.width = 0; cache.aboveCanvas.height = 0; cache.aboveCanvas = null }
-    }
     await this.bakeAll()
   }
 
@@ -1675,6 +1762,7 @@ export class LiveryAtlasBaker {
         pendingDirtyRects: null,
         uploadScratchPool: [],
         epoch: 0,
+        bakedEpoch: 0,
       }
       this.sections.set(spec.id, entry)
     } else if (
@@ -1698,9 +1786,9 @@ export class LiveryAtlasBaker {
       entry.cw = cw
       entry.ch = ch
       entry.isDetailMode = isDetailMode
+      entry.bakedEpoch = 0
       entry.dragKey = null
-      if (entry.belowCanvas) { entry.belowCanvas.width = 0; entry.belowCanvas.height = 0; entry.belowCanvas = null }
-      if (entry.aboveCanvas) { entry.aboveCanvas.width = 0; entry.aboveCanvas.height = 0; entry.aboveCanvas = null }
+      this.releaseScratchCanvases(entry)
       entry.aboveHasMask = false
       entry.lastMovingRects = null
       entry.pendingDirtyRects = null
@@ -1735,6 +1823,20 @@ export class LiveryAtlasBaker {
         targetEntry.maskPromise = loadTask
       }
       if (entry.maskPromise) await entry.maskPromise
+    }
+
+    if (!this.disposed && entry.isDetailMode && !entry.maskImage && this.sectionOverlapsAny(spec.id)) {
+      if (this.detailBoundSection === spec.id) this.unbindDetailTexture()
+      entry.isDetailMode = false
+      if (entry.canvas.width !== entry.dw) entry.canvas.width = entry.dw
+      if (entry.canvas.height !== entry.dh) entry.canvas.height = entry.dh
+      entry.cw = entry.dw
+      entry.ch = entry.dh
+      entry.bakedEpoch = 0
+      entry.dragKey = null
+      entry.lastMovingRects = null
+      entry.pendingDirtyRects = null
+      this.releaseScratchCanvases(entry)
     }
 
     return entry
@@ -1888,23 +1990,21 @@ export class LiveryAtlasBaker {
           if (dirtySectionId === this.activeDetailSection && this.wantsDetailFor(dirtySectionId)) {
             this.bindDetailTexture(dirtySectionId, dirtyCache)
           }
-          if (this.interactivePlanes.has(plane)) {
-            this.dirtyPaintCanvasSections.add(dirtySectionId)
-            mergePending(dirtyCache, dirtyRects)
-            if (this.detailBoundSection === dirtySectionId) {
+          if (this.detailBoundSection === dirtySectionId) {
+            if (this.interactivePlanes.has(plane)) {
+              this.dirtyPaintCanvasSections.add(dirtySectionId)
+              mergePending(dirtyCache, dirtyRects)
               this.detailDirtyUpload = true
-            }
-          } else {
-            this.flushSectionToTargetCanvas(plane, dirtySectionId)
-            dirtyCache.pendingDirtyRects = null
-            if (this.detailBoundSection === dirtySectionId) {
+            } else {
+              this.flushSectionToTargetCanvas(plane, dirtySectionId)
+              dirtyCache.pendingDirtyRects = null
               this.detailDirtyUpload = false
               this.detailTexture.needsUpdate = true
+              if (plane === 0) this.paintTexture.needsUpdate = true
+              else this.glassTexture.needsUpdate = true
             }
-            if (plane === 0) this.paintTexture.needsUpdate = true
-            else this.glassTexture.needsUpdate = true
+            return
           }
-          return
         }
 
         let overlaps = false
@@ -1923,7 +2023,7 @@ export class LiveryAtlasBaker {
             break
           }
         }
-        if (!overlaps) {
+        if (!dirtyCache.isDetailMode && !overlaps) {
           if (this.interactivePlanes.has(plane)) {
             // Skip 23MB full-section paintCanvas blit during interactive drag; sync once on release!
             this.dirtyPaintCanvasSections.add(dirtySectionId)
@@ -1972,10 +2072,11 @@ export class LiveryAtlasBaker {
     if (layers) this.layersBySection.set(sectionId, layers)
     const activeLayers = this.layersBySection.get(sectionId) || []
 
+    const myQualityGen = this.qualityGen
     const cache = await this.ensureSectionCache(spec)
-    if (this.disposed) return
+    if (this.disposed || this.qualityGen !== myQualityGen) return
     const myEpoch = ++cache.epoch
-    const isStale = () => this.disposed || cache.epoch !== myEpoch
+    const isStale = () => this.disposed || this.qualityGen !== myQualityGen || cache.epoch !== myEpoch
 
     const ids = collectShapeIds(activeLayers)
     const nativeIds = collectNativeDecalIds(activeLayers)
@@ -2022,6 +2123,7 @@ export class LiveryAtlasBaker {
       this.clipToMask(cache)
     }
 
+    cache.bakedEpoch = myEpoch
     this.setPlaneInteractive(spec.plane, false)
     this.compositePlane(spec.plane, sectionId)
   }
@@ -2093,6 +2195,7 @@ export class LiveryAtlasBaker {
       cache.ctx.clearRect(0, 0, cache.cw, cache.ch)
       for (const it of items) drawItemSync(cache.ctx, it)
       this.clipToMask(cache)
+      cache.bakedEpoch = cache.epoch
       this.compositePlane(spec.plane, sectionId)
       return
     }
@@ -2186,16 +2289,22 @@ export class LiveryAtlasBaker {
     cache.ctx.restore()
 
     this.clipToMask(cache, isFull ? null : activeRects)
+    cache.bakedEpoch = cache.epoch
     this.compositePlane(spec.plane, sectionId, isFull ? null : activeRects)
   }
 
   public endInteractiveDrag(sectionId: SectionId): void {
     const cache = this.sections.get(sectionId)
+    const spec = this.sectionSpecs.get(sectionId)
     if (cache) {
       cache.dragKey = null
       cache.lastMovingRects = null
+      const hasPendingUpload = spec
+        ? (cache.isDetailMode && this.detailBoundSection === sectionId && this.detailDirtyUpload) ||
+          Boolean(this.dirtySubUploads.get(spec.plane)?.has(sectionId))
+        : false
+      this.releaseScratchCanvases(cache, hasPendingUpload)
     }
-    const spec = this.sectionSpecs.get(sectionId)
     if (spec) {
       if (this.dirtyPaintCanvasSections.has(sectionId)) {
         this.flushSectionToTargetCanvas(spec.plane, sectionId)
@@ -2212,6 +2321,7 @@ export class LiveryAtlasBaker {
 
   public async bakeAll(): Promise<void> {
     if (this.disposed) return
+    const gen = this.qualityGen
     const allIds = new Set<number>()
     const allNativeIds = new Set<number>()
     for (const layers of this.layersBySection.values()) {
@@ -2222,7 +2332,7 @@ export class LiveryAtlasBaker {
       allIds.size ? ensureShapesLoaded(allIds) : Promise.resolve(false),
       allNativeIds.size ? ensureNativeDecalsLoaded(allNativeIds) : Promise.resolve(false),
     ])
-    if (this.disposed) return
+    if (this.disposed || this.qualityGen !== gen) return
 
     // Bake active detail section FIRST so the visible face snaps to crisp 4K detail immediately!
     const ordered = [...this.sectionSpecs.values()].sort((a, b) => {
@@ -2232,7 +2342,7 @@ export class LiveryAtlasBaker {
     })
     for (const spec of ordered) {
       await this.bakeSection(spec.id)
-      if (this.disposed) return
+      if (this.disposed || this.qualityGen !== gen) return
     }
   }
 
@@ -2267,21 +2377,7 @@ export class LiveryAtlasBaker {
       cache.canvas.height = 0
       cache.pendingDirtyRects = null
       cache.lastMovingRects = null
-      for (const slot of cache.uploadScratchPool) {
-        slot.canvas.width = 0
-        slot.canvas.height = 0
-      }
-      cache.uploadScratchPool = []
-      if (cache.belowCanvas) {
-        cache.belowCanvas.width = 0
-        cache.belowCanvas.height = 0
-        cache.belowCanvas = null
-      }
-      if (cache.aboveCanvas) {
-        cache.aboveCanvas.width = 0
-        cache.aboveCanvas.height = 0
-        cache.aboveCanvas = null
-      }
+      this.releaseScratchCanvases(cache)
     }
     this.sections.clear()
     this.layersBySection.clear()

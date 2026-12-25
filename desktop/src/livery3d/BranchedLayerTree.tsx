@@ -1508,7 +1508,7 @@ export const BranchedLayerTree = memo(function BranchedLayerTree({
                           setEditingKey(row.key)
                           setEditingDraft(displayName)
                         }}
-                        title={`${displayName} · 双击重命名 · 右键更多操作`}
+                        data-tooltip={`${displayName} · 双击重命名 · 右键更多操作`}
                       >
                         {displayName}
                       </span>

@@ -17,9 +17,18 @@ const DB_NAME = 'formloom-editor-snapshots'
 const STORE_NAME = 'snapshots'
 const MAX_PER_DOC = 20
 
+let dbPromise: Promise<IDBDatabase> | null = null
+
 function openDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, 1)
+  if (dbPromise) return dbPromise
+  const pending = new Promise<IDBDatabase>((resolve, reject) => {
+    let req: IDBOpenDBRequest
+    try {
+      req = indexedDB.open(DB_NAME, 1)
+    } catch (err) {
+      reject(err)
+      return
+    }
     req.onupgradeneeded = () => {
       const db = req.result
       if (!db.objectStoreNames.contains(STORE_NAME)) {
@@ -27,9 +36,25 @@ function openDb(): Promise<IDBDatabase> {
         store.createIndex('byDoc', 'docId', { unique: false })
       }
     }
-    req.onsuccess = () => resolve(req.result)
+    req.onsuccess = () => {
+      const db = req.result
+      db.onclose = () => {
+        if (dbPromise === pending) dbPromise = null
+      }
+      db.onversionchange = () => {
+        if (dbPromise === pending) dbPromise = null
+        db.close()
+      }
+      resolve(db)
+    }
     req.onerror = () => reject(req.error)
+    req.onblocked = () => reject(new Error('IndexedDB open blocked'))
   })
+  dbPromise = pending
+  void pending.catch(() => {
+    if (dbPromise === pending) dbPromise = null
+  })
+  return pending
 }
 
 export function fingerprintLayers(layers: Layer[]): string {

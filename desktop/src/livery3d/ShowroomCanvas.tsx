@@ -83,6 +83,8 @@ export interface GizmoLayerBox {
   rot: number
   halfW: number
   halfH: number
+  multiMoveOnly?: boolean
+  multiCount?: number
 }
 
 export interface GizmoPatch {
@@ -128,16 +130,19 @@ interface ShowroomCanvasProps {
   cursorCrosshair?: boolean
   gizmoBox?: GizmoLayerBox | null
   flashSeq?: number
+  showUvHeatmap?: boolean
   kitHotspots?: KitHotspotItem[]
   kitLoading?: boolean
   onKitHotspotClick?: (id: string) => void
   onKitHotspotCycle?: (id: string, dir: 1 | -1) => void
   onGizmoPatch?: (patch: GizmoPatch) => void
+  onGizmoMultiMoveStart?: () => boolean
+  onGizmoMultiMove?: (dx: number, dy: number) => void
   onGizmoCommit?: () => void
   onGizmoAltClone?: () => boolean
   onCameraSectionHint?: (section: SectionId) => void
   onSurfaceClick?: (hit: SurfacePickHit) => void
-  onSurfaceBlankClick?: () => void
+  onSurfaceBlankClick?: (opts?: { shiftKey?: boolean }) => void
   onSurfaceDoubleClick?: (hit: SurfacePickHit) => void
   onSurfaceContextMenu?: (hit: SurfacePickHit, clientX: number, clientY: number) => void
   onModelLoaded?: (stats: { meshes: number; zones: string[]; hasWheels: boolean }) => void
@@ -237,7 +242,7 @@ function buildUvGrid(decalMeshes: T.Mesh[], carCenter: T.Vector3): UvGridPair {
 
 function disposeModelObject(root: T.Object3D) {
   root.traverse((o) => {
-    if (o instanceof T.Mesh) {
+    if (o instanceof T.Mesh || o instanceof T.LineSegments || o instanceof T.Line) {
       o.geometry.dispose()
       const mats = Array.isArray(o.material) ? o.material : [o.material]
       for (const m of mats) {
@@ -248,6 +253,379 @@ function disposeModelObject(root: T.Object3D) {
       }
     }
   })
+}
+
+function heatRatioToLinearRgba(ratio: number): [number, number, number, number] {
+  // Smooth 3-tier mapping: <1.28 translucent teal-green safe -> 1.28..1.85 warm amber -> >1.85 crimson red
+  if (ratio <= 1.28) {
+    const t = Math.max(0, Math.min(1, (ratio - 1.0) / 0.28))
+    return [0.02 + t * 0.04, 0.62 - t * 0.06, 0.34 - t * 0.14, 0.11 + t * 0.14]
+  }
+  if (ratio <= 1.85) {
+    const t = (ratio - 1.28) / (1.85 - 1.28)
+    // Teal-green -> Warm Amber (#F59E0B in linear)
+    return [
+      0.06 + t * (0.92 - 0.06),
+      0.56 + t * (0.36 - 0.56),
+      0.20 + t * (0.01 - 0.20),
+      0.26 + t * 0.30,
+    ]
+  }
+  const t = Math.max(0, Math.min(1, (ratio - 1.85) / 1.15))
+  // Warm Amber -> Crimson (#EF233C in linear)
+  return [
+    0.92 + t * (0.86 - 0.92),
+    0.36 + t * (0.025 - 0.36),
+    0.01 + t * (0.045 - 0.01),
+    0.58 + t * 0.24,
+  ]
+}
+
+interface UvOverlayBuildResult {
+  group: T.Group
+  seamMaterial: T.LineBasicMaterial | null
+}
+
+function buildUvHeatmapOverlay(
+  entries: ShowroomMaterialEntry[],
+  carCenter: T.Vector3,
+  theme: StudioTheme,
+): UvOverlayBuildResult | null {
+  type TriSample = {
+    meshIdx: number
+    plane: 0 | 1
+    i0: number
+    i1: number
+    i2: number
+    p0: [number, number, number]
+    p1: [number, number, number]
+    p2: [number, number, number]
+    nx: number
+    ny: number
+    nz: number
+    area3D: number
+    stretch: number
+  }
+
+  type EdgeRec = {
+    uA: number
+    vA: number
+    uB: number
+    vB: number
+    plane: 0 | 1
+    pA: [number, number, number]
+    pB: [number, number, number]
+    nx: number
+    ny: number
+    nz: number
+    count: number
+    isSeam: boolean
+  }
+
+  const targetMeshes: T.Mesh[] = []
+  const seenMesh = new Set<T.Mesh>()
+  for (const entry of entries) {
+    const mesh = entry.mesh
+    if (seenMesh.has(mesh)) continue
+    if (entry.decalPlane !== null || entry.role === 'carpaint' || Boolean(mesh.userData?.isCarPaint)) {
+      const posAttr = mesh.geometry.getAttribute('position')
+      const uvAttr = mesh.geometry.getAttribute('flDecalUv') || mesh.geometry.getAttribute('uv')
+      if (posAttr && uvAttr) {
+        seenMesh.add(mesh)
+        targetMeshes.push(mesh)
+      }
+    }
+  }
+  if (!targetMeshes.length) return null
+
+  const tris: TriSample[] = []
+  const stretchesByPlane: [number[], number[]] = [[], []]
+  const vertCounts: number[] = []
+  const edgeMap = new Map<string, EdgeRec>()
+
+  const v0 = new T.Vector3()
+  const v1 = new T.Vector3()
+  const v2 = new T.Vector3()
+  const e1 = new T.Vector3()
+  const e2 = new T.Vector3()
+  const nVec = new T.Vector3()
+  const cVec = new T.Vector3()
+
+  const quantKey = (p: [number, number, number]) =>
+    `${Math.round(p[0] * 2000)},${Math.round(p[1] * 2000)},${Math.round(p[2] * 2000)}`
+
+  const addEdge = (
+    k1: string,
+    k2: string,
+    p1: [number, number, number],
+    p2: [number, number, number],
+    u1: number,
+    v1c: number,
+    u2: number,
+    v2c: number,
+    nx: number,
+    ny: number,
+    nz: number,
+    plane: 0 | 1,
+  ) => {
+    if (k1 === k2) return
+    const forward = k1 < k2
+    const edgeKey = forward ? `${k1}|${k2}` : `${k2}|${k1}`
+    const uA = forward ? u1 : u2
+    const vA = forward ? v1c : v2c
+    const uB = forward ? u2 : u1
+    const vB = forward ? v2c : v1c
+    const existing = edgeMap.get(edgeKey)
+    if (!existing) {
+      edgeMap.set(edgeKey, {
+        uA,
+        vA,
+        uB,
+        vB,
+        plane,
+        pA: forward ? p1 : p2,
+        pB: forward ? p2 : p1,
+        nx,
+        ny,
+        nz,
+        count: 1,
+        isSeam: false,
+      })
+    } else {
+      existing.count += 1
+      existing.nx += nx
+      existing.ny += ny
+      existing.nz += nz
+      if (!existing.isSeam) {
+        const uvDiffA = Math.abs(existing.uA - uA) + Math.abs(existing.vA - vA)
+        const uvDiffB = Math.abs(existing.uB - uB) + Math.abs(existing.vB - vB)
+        if (existing.plane !== plane || uvDiffA > 0.015 || uvDiffB > 0.015) {
+          existing.isSeam = true
+        }
+      }
+    }
+  }
+
+  for (let mIdx = 0; mIdx < targetMeshes.length; mIdx++) {
+    const mesh = targetMeshes[mIdx]
+    const posAttr = mesh.geometry.getAttribute('position')
+    const flAttr = mesh.geometry.getAttribute('flDecalUv')
+    const uvAttr = flAttr || mesh.geometry.getAttribute('uv')
+    const isFlDecal = Boolean(flAttr)
+    vertCounts.push(posAttr.count)
+    const idxAttr = mesh.geometry.index
+    const triCount = idxAttr ? Math.floor(idxAttr.count / 3) : Math.floor(posAttr.count / 3)
+
+    for (let t = 0; t < triCount; t++) {
+      const i0 = idxAttr ? idxAttr.getX(t * 3) : t * 3
+      const i1 = idxAttr ? idxAttr.getX(t * 3 + 1) : t * 3 + 1
+      const i2 = idxAttr ? idxAttr.getX(t * 3 + 2) : t * 3 + 2
+      let plane: 0 | 1 = 0
+      if (isFlDecal) {
+        const z0 = flAttr!.getZ(i0)
+        const z1 = flAttr!.getZ(i1)
+        const z2 = flAttr!.getZ(i2)
+        if (z0 < 0.5 || z1 < 0.5 || z2 < 0.5) continue
+        plane = z0 > 1.5 ? 1 : 0
+      }
+
+      v0.fromBufferAttribute(posAttr, i0).applyMatrix4(mesh.matrixWorld)
+      v1.fromBufferAttribute(posAttr, i1).applyMatrix4(mesh.matrixWorld)
+      v2.fromBufferAttribute(posAttr, i2).applyMatrix4(mesh.matrixWorld)
+      e1.subVectors(v1, v0)
+      e2.subVectors(v2, v0)
+      nVec.crossVectors(e1, e2)
+      const crossLen = nVec.length()
+      const area3D = crossLen * 0.5
+      if (!Number.isFinite(area3D) || area3D < 1e-10) continue
+
+      nVec.divideScalar(crossLen)
+      cVec.copy(v0).add(v1).add(v2).multiplyScalar(1 / 3).sub(carCenter)
+      if (nVec.dot(cVec) < 0) nVec.negate()
+
+      const u0 = uvAttr.getX(i0)
+      const v0Uv = uvAttr.getY(i0)
+      const u1 = uvAttr.getX(i1)
+      const v1Uv = uvAttr.getY(i1)
+      const u2 = uvAttr.getX(i2)
+      const v2Uv = uvAttr.getY(i2)
+      const areaUV = 0.5 * Math.abs((u1 - u0) * (v2Uv - v0Uv) - (u2 - u0) * (v1Uv - v0Uv))
+      const stretch = Math.sqrt(area3D / Math.max(areaUV, 1e-8))
+      if (!Number.isFinite(stretch)) continue
+
+      const p0: [number, number, number] = [v0.x, v0.y, v0.z]
+      const p1: [number, number, number] = [v1.x, v1.y, v1.z]
+      const p2: [number, number, number] = [v2.x, v2.y, v2.z]
+      tris.push({
+        meshIdx: mIdx,
+        plane,
+        i0,
+        i1,
+        i2,
+        p0,
+        p1,
+        p2,
+        nx: nVec.x,
+        ny: nVec.y,
+        nz: nVec.z,
+        area3D,
+        stretch,
+      })
+      stretchesByPlane[plane].push(stretch)
+
+      const k0 = quantKey(p0)
+      const k1 = quantKey(p1)
+      const k2 = quantKey(p2)
+      addEdge(k0, k1, p0, p1, u0, v0Uv, u1, v1Uv, nVec.x, nVec.y, nVec.z, plane)
+      addEdge(k1, k2, p1, p2, u1, v1Uv, u2, v2Uv, nVec.x, nVec.y, nVec.z, plane)
+      addEdge(k2, k0, p2, p0, u2, v2Uv, u0, v0Uv, nVec.x, nVec.y, nVec.z, plane)
+    }
+  }
+
+  if (!tris.length) return null
+
+  const medians: [number, number] = [1, 1]
+  for (const plane of [0, 1] as const) {
+    const arr = stretchesByPlane[plane]
+    if (!arr.length) continue
+    arr.sort((a, b) => a - b)
+    const mid = arr[Math.floor(arr.length * 0.5)]
+    medians[plane] = Number.isFinite(mid) && mid > 1e-6 ? mid : 1
+  }
+
+  // Smooth vertex ratios & outward normals per mesh so heatmap blends cleanly across curved panels
+  const ratioSums = vertCounts.map((n) => new Float32Array(n))
+  const weightSums = vertCounts.map((n) => new Float32Array(n))
+  const normSums = vertCounts.map((n) => new Float32Array(n * 3))
+
+  for (let i = 0; i < tris.length; i++) {
+    const tr = tris[i]
+    const med = medians[tr.plane]
+    const ratio = Math.max(tr.stretch / med, med / Math.max(tr.stretch, 1e-8))
+    const w = tr.area3D
+    const rArr = ratioSums[tr.meshIdx]
+    const wArr = weightSums[tr.meshIdx]
+    const nArr = normSums[tr.meshIdx]
+    const verts = [tr.i0, tr.i1, tr.i2]
+    for (let k = 0; k < 3; k++) {
+      const vi = verts[k]
+      rArr[vi] += ratio * w
+      wArr[vi] += w
+      nArr[vi * 3] += tr.nx * w
+      nArr[vi * 3 + 1] += tr.ny * w
+      nArr[vi * 3 + 2] += tr.nz * w
+    }
+  }
+
+  // 1. UV Distortion Heatmap Mesh (smooth RGBA per-vertex color overlay)
+  const heatPos = new Float32Array(tris.length * 9)
+  const heatCol = new Float32Array(tris.length * 12)
+  const heatLift = 0.0007
+  let pOff = 0
+  let cOff = 0
+
+  for (let i = 0; i < tris.length; i++) {
+    const tr = tris[i]
+    const med = medians[tr.plane]
+    const fallbackRatio = Math.max(tr.stretch / med, med / Math.max(tr.stretch, 1e-8))
+    const rArr = ratioSums[tr.meshIdx]
+    const wArr = weightSums[tr.meshIdx]
+    const nArr = normSums[tr.meshIdx]
+    const vIdx = [tr.i0, tr.i1, tr.i2]
+    const pts = [tr.p0, tr.p1, tr.p2]
+
+    for (let k = 0; k < 3; k++) {
+      const vi = vIdx[k]
+      const pt = pts[k]
+      const wSum = wArr[vi]
+      const vRatio = wSum > 1e-12 ? rArr[vi] / wSum : fallbackRatio
+      let nx = nArr[vi * 3]
+      let ny = nArr[vi * 3 + 1]
+      let nz = nArr[vi * 3 + 2]
+      const nLen = Math.hypot(nx, ny, nz)
+      if (nLen > 1e-8) {
+        nx /= nLen
+        ny /= nLen
+        nz /= nLen
+      } else {
+        nx = tr.nx
+        ny = tr.ny
+        nz = tr.nz
+      }
+      heatPos[pOff++] = pt[0] + nx * heatLift
+      heatPos[pOff++] = pt[1] + ny * heatLift
+      heatPos[pOff++] = pt[2] + nz * heatLift
+
+      const [r, g, b, a] = heatRatioToLinearRgba(vRatio)
+      heatCol[cOff++] = r
+      heatCol[cOff++] = g
+      heatCol[cOff++] = b
+      heatCol[cOff++] = a
+    }
+  }
+
+  const heatGeo = new T.BufferGeometry()
+  heatGeo.setAttribute('position', new T.BufferAttribute(heatPos, 3))
+  heatGeo.setAttribute('color', new T.BufferAttribute(heatCol, 4))
+  const heatMat = new T.MeshBasicMaterial({
+    vertexColors: true,
+    transparent: true,
+    opacity: 0.94,
+    depthWrite: false,
+    side: T.DoubleSide,
+    polygonOffset: true,
+    polygonOffsetFactor: -1.5,
+    polygonOffsetUnits: -1.5,
+  })
+  const heatMesh = new T.Mesh(heatGeo, heatMat)
+  heatMesh.name = 'fl_uv_heatmap_mesh'
+  heatMesh.renderOrder = 10
+  heatMesh.frustumCulled = false
+
+  // 2. UV Seam & Boundary Guide Lines (LineSegments)
+  let seamEdgeCount = 0
+  for (const edge of edgeMap.values()) {
+    if (edge.isSeam || edge.count === 1) seamEdgeCount += 1
+  }
+  const group = new T.Group()
+  group.name = 'fl_uv_heatmap_overlay'
+  group.add(heatMesh)
+
+  let seamMat: T.LineBasicMaterial | null = null
+  if (seamEdgeCount > 0) {
+    const seamPos = new Float32Array(seamEdgeCount * 6)
+    const seamLift = 0.0022
+    let sOff = 0
+    for (const edge of edgeMap.values()) {
+      if (!edge.isSeam && edge.count !== 1) continue
+      const nLen = Math.hypot(edge.nx, edge.ny, edge.nz) || 1
+      const ox = (edge.nx / nLen) * seamLift
+      const oy = (edge.ny / nLen) * seamLift
+      const oz = (edge.nz / nLen) * seamLift
+      seamPos[sOff++] = edge.pA[0] + ox
+      seamPos[sOff++] = edge.pA[1] + oy
+      seamPos[sOff++] = edge.pA[2] + oz
+      seamPos[sOff++] = edge.pB[0] + ox
+      seamPos[sOff++] = edge.pB[1] + oy
+      seamPos[sOff++] = edge.pB[2] + oz
+    }
+
+    const seamGeo = new T.BufferGeometry()
+    seamGeo.setAttribute('position', new T.BufferAttribute(seamPos, 3))
+    seamMat = new T.LineBasicMaterial({
+      color: new T.Color(theme === 'light' ? '#0284C7' : '#7CF4FF'),
+      transparent: true,
+      opacity: theme === 'light' ? 0.85 : 0.78,
+      depthWrite: false,
+    })
+    const seamLines = new T.LineSegments(seamGeo, seamMat)
+    seamLines.name = 'fl_uv_seam_lines'
+    seamLines.renderOrder = 11
+    seamLines.frustumCulled = false
+    group.add(seamLines)
+  }
+
+  return { group, seamMaterial: seamMat }
 }
 
 function solve3x3(m: number[][], rhs: [number, number, number]): [number, number, number] | null {
@@ -380,11 +758,14 @@ export const ShowroomCanvas = memo(
       cursorCrosshair = false,
       gizmoBox = null,
       flashSeq = 0,
+      showUvHeatmap = false,
       kitHotspots = [],
       kitLoading: _kitLoading = false,
       onKitHotspotClick,
       onKitHotspotCycle,
       onGizmoPatch,
+      onGizmoMultiMoveStart,
+      onGizmoMultiMove,
       onGizmoCommit,
       onGizmoAltClone,
       onCameraSectionHint,
@@ -434,6 +815,8 @@ export const ShowroomCanvas = memo(
     })
     const spaceHeldRef = useRef(false)
     const activeGizmoCleanupRef = useRef<(() => void) | null>(null)
+    const lastSurfaceTapRef = useRef<{ time: number; x: number; y: number } | null>(null)
+    const lastDblClickAtRef = useRef(0)
     const loadSeqRef = useRef(0)
     const [loading, setLoading] = useState(false)
     const [errText, setErrText] = useState('')
@@ -447,9 +830,12 @@ export const ShowroomCanvas = memo(
       theme,
       preset,
       highlightSection,
+      showUvHeatmap,
       gizmoBox,
       kitHotspots,
       onGizmoPatch,
+      onGizmoMultiMoveStart,
+      onGizmoMultiMove,
       onGizmoCommit,
       onGizmoAltClone,
       onCameraSectionHint,
@@ -469,9 +855,12 @@ export const ShowroomCanvas = memo(
       theme,
       preset,
       highlightSection,
+      showUvHeatmap,
       gizmoBox,
       kitHotspots,
       onGizmoPatch,
+      onGizmoMultiMoveStart,
+      onGizmoMultiMove,
       onGizmoCommit,
       onGizmoAltClone,
       onCameraSectionHint,
@@ -492,6 +881,9 @@ export const ShowroomCanvas = memo(
       rig: StudioRig
       shared: SharedDecalUniforms
       modelRoot: T.Object3D | null
+      uvOverlayGroup: T.Group | null
+      uvSeamMaterial: T.LineBasicMaterial | null
+      uvOverlayBuiltForRoot: T.Object3D | null
       entries: ShowroomMaterialEntry[]
       bounds: T.Box3
       center: T.Vector3
@@ -511,6 +903,7 @@ export const ShowroomCanvas = memo(
       targetStallFrames: number
       dirty: boolean
       gizmoDirty: boolean
+      setLoopActive: (on: boolean) => void
       pickSurfaceAt: (clientX: number, clientY: number) => SurfacePickHit | null
       focus: (preset: ShowroomCameraPreset, instant?: boolean) => void
       focusSelection: (instant?: boolean) => boolean
@@ -532,10 +925,30 @@ export const ShowroomCanvas = memo(
         captureThumb: () => {
           const eng = engineRef.current
           if (!eng || !eng.modelRoot) return null
+          const curBaker = stateRef.current.baker
+          if (curBaker) {
+            curBaker.flushDirtyPlaneCanvas(0)
+            curBaker.flushDirtyPlaneCanvas(1)
+            const dState = curBaker.getDetailUniformState()
+            eng.shared.uDetailDecalMap.value = curBaker.detailTexture
+            eng.shared.uDetailMaskMap.value = curBaker.detailMaskTexture
+            eng.shared.uDetailPlane.value = dState.plane
+            eng.shared.uDetailUvBounds.value.set(...dState.uvBounds)
+            if (curBaker.consumeDirtySubUploads(0).length > 0) curBaker.paintTexture.needsUpdate = true
+            if (curBaker.consumeDirtySubUploads(1).length > 0) curBaker.glassTexture.needsUpdate = true
+            if (curBaker.consumeDirtyDetailUploads().length > 0) curBaker.detailTexture.needsUpdate = true
+            curBaker.consumeMipmapRestores()
+            curBaker.consumeDetailMipmapRestore()
+          }
+          applyShowroomPaint(eng.entries, eng.shared, stateRef.current.paint)
           const bg = stateRef.current.theme === 'dark' ? '#090B0F' : '#E6EAF1'
+          const prevOverlayVis = eng.uvOverlayGroup ? eng.uvOverlayGroup.visible : false
+          if (eng.uvOverlayGroup) eng.uvOverlayGroup.visible = false
           // The thumbnail uses a separate lens and resizes the canvas. Restore the live view next frame.
           eng.dirty = true
-          return captureShowroomThumb(eng.renderer, eng.stage, eng.bounds, bg, eng.rig, eng.camera)
+          const captured = captureShowroomThumb(eng.renderer, eng.stage, eng.bounds, bg, eng.rig, eng.camera)
+          if (eng.uvOverlayGroup) eng.uvOverlayGroup.visible = prevOverlayVis
+          return captured
         },
         setLiveGizmoBox: (box) => {
           stateRef.current.gizmoBox = box
@@ -562,8 +975,46 @@ export const ShowroomCanvas = memo(
       if (!eng) return
       eng.rig.setTheme(theme)
       eng.rig.updateCamera(eng.camera)
+      if (eng.uvSeamMaterial) {
+        eng.uvSeamMaterial.color.set(theme === 'light' ? '#0284C7' : '#7CF4FF')
+        eng.uvSeamMaterial.opacity = theme === 'light' ? 0.85 : 0.78
+      }
       eng.dirty = true
     }, [theme])
+
+    // Lazily build and toggle UV distortion heatmap + UV seam lines (cached per loaded model, zero rebuild on toggle)
+    useEffect(() => {
+      const eng = engineRef.current
+      if (!eng) return
+      if (!showUvHeatmap) {
+        if (eng.uvOverlayGroup) {
+          eng.uvOverlayGroup.visible = false
+          eng.dirty = true
+        }
+        return
+      }
+      if (!eng.modelRoot) return
+      if (eng.uvOverlayGroup && eng.uvOverlayBuiltForRoot === eng.modelRoot) {
+        eng.uvOverlayGroup.visible = true
+        eng.dirty = true
+        return
+      }
+      if (eng.uvOverlayGroup) {
+        eng.stage.remove(eng.uvOverlayGroup)
+        disposeModelObject(eng.uvOverlayGroup)
+        eng.uvOverlayGroup = null
+        eng.uvSeamMaterial = null
+        eng.uvOverlayBuiltForRoot = null
+      }
+      const built = buildUvHeatmapOverlay(eng.entries, eng.center, stateRef.current.theme)
+      if (built) {
+        eng.uvOverlayGroup = built.group
+        eng.uvSeamMaterial = built.seamMaterial
+        eng.uvOverlayBuiltForRoot = eng.modelRoot
+        eng.stage.add(built.group)
+        eng.dirty = true
+      }
+    }, [showUvHeatmap, engineReadySeq, layout?.model_url, layout?.model_sha256, loading])
 
     // Hot-switch architectural gallery <-> infinity cove without reloading car or decals
     useEffect(() => {
@@ -597,10 +1048,21 @@ export const ShowroomCanvas = memo(
       eng.dirty = true
     }, [baker])
 
-    // Refresh 3D gizmo & kit hotspot overlays whenever selected box, active section, or kit hotspots change
+    // Pause/resume rAF loop when active toggles (e.g. 2D-only view or switching pages)
+    useEffect(() => {
+      const eng = engineRef.current
+      if (!eng) return
+      eng.setLoopActive(active)
+      if (active) {
+        eng.dirty = true
+        eng.gizmoDirty = true
+      }
+    }, [active, engineReadySeq])
+
+    // Refresh 3D gizmo & kit hotspot overlays whenever selected box, active section, kit hotspots, or load state change
     useEffect(() => {
       if (engineRef.current) engineRef.current.gizmoDirty = true
-    }, [gizmoBox, activeSection, kitHotspots])
+    }, [gizmoBox, activeSection, kitHotspots, loading, errText])
 
     // Selection flash pulse on 3D on-car gizmo (mirrors 2D Editor selection locate flash).
     // Wait two rAFs so updateGizmoOverlay() unhides <g> and projects the new layer vertices first;
@@ -784,6 +1246,9 @@ export const ShowroomCanvas = memo(
         rig,
         shared,
         modelRoot: null,
+        uvOverlayGroup: null,
+        uvSeamMaterial: null,
+        uvOverlayBuiltForRoot: null,
         entries: [],
         bounds: defaultBounds,
         center: defaultCenter,
@@ -803,6 +1268,7 @@ export const ShowroomCanvas = memo(
         targetStallFrames: 0,
         dirty: true,
         gizmoDirty: true,
+        setLoopActive: () => {},
         pickSurfaceAt: () => null,
         focus: () => {},
         focusSelection: () => false,
@@ -869,7 +1335,7 @@ export const ShowroomCanvas = memo(
         }
       }
 
-      const findSurfaceFrame = (plane: 0 | 1, u: number, v: number) => {
+      const findSurfaceFrame = (plane: 0 | 1, u: number, v: number, allowWideFallback = false) => {
         const grid = eng.uvGridByPlane[plane]
         const cx = Math.max(0, Math.min(UV_GRID_N - 1, Math.floor(u * UV_GRID_N)))
         const cy = Math.max(0, Math.min(UV_GRID_N - 1, Math.floor(v * UV_GRID_N)))
@@ -925,6 +1391,39 @@ export const ShowroomCanvas = memo(
           const pos = bestNearest.p0.clone().addScaledVector(bestNearest.dpdu, du).addScaledVector(bestNearest.dpdv, dv)
           return { pos, normal: bestNearest.normal, dpdu: bestNearest.dpdu, dpdv: bestNearest.dpdv }
         }
+        // Wide ring fallback for multi-selection union centers that straddle wheel arches or window cutouts
+        if (allowWideFallback) {
+          for (let ring = 2; ring <= 8; ring++) {
+            for (let dy = -ring; dy <= ring; dy++) {
+              const ny = cy + dy
+              if (ny < 0 || ny >= UV_GRID_N) continue
+              const rowOff = ny * UV_GRID_N
+              for (let dx = -ring; dx <= ring; dx++) {
+                if (Math.abs(dx) !== ring && Math.abs(dy) !== ring) continue
+                const nx = cx + dx
+                if (nx < 0 || nx >= UV_GRID_N) continue
+                const cell = grid[rowOff + nx]
+                if (!cell) continue
+                for (let i = 0; i < cell.length; i++) {
+                  const tr = cell[i]
+                  const cu = (tr.u0 + tr.u1 + tr.u2) / 3
+                  const cv = (tr.v0 + tr.v1 + tr.v2) / 3
+                  const dSq = (cu - u) * (cu - u) + (cv - v) * (cv - v)
+                  if (dSq < bestDistSq) {
+                    bestDistSq = dSq
+                    bestNearest = tr
+                  }
+                }
+              }
+            }
+            if (bestNearest && bestDistSq < 0.04) {
+              const du = u - bestNearest.u0
+              const dv = v - bestNearest.v0
+              const pos = bestNearest.p0.clone().addScaledVector(bestNearest.dpdu, du).addScaledVector(bestNearest.dpdv, dv)
+              return { pos, normal: bestNearest.normal, dpdu: bestNearest.dpdu, dpdv: bestNearest.dpdv }
+            }
+          }
+        }
         return null
       }
 
@@ -950,7 +1449,7 @@ export const ShowroomCanvas = memo(
         const ay = m3 * box.x + m4 * box.y + m5
         const u = ax / Math.max(1, aw)
         const v = ay / Math.max(1, ah)
-        const frame = findSurfaceFrame(spec.plane, u, v)
+        const frame = findSurfaceFrame(spec.plane, u, v, Boolean(box.multiMoveOnly))
         if (!frame) {
           els.group.style.display = 'none'
           gizmoStateRef.current.visible = false
@@ -997,17 +1496,25 @@ export const ShowroomCanvas = memo(
           return
         }
 
+        const isMulti = Boolean(box.multiMoveOnly)
         els.group.style.display = ''
+        els.poly.classList.toggle('is-multi', isMulti)
         els.poly.setAttribute(
           'points',
           `${c0[0].toFixed(1)},${c0[1].toFixed(1)} ${c1[0].toFixed(1)},${c1[1].toFixed(1)} ${c2[0].toFixed(1)},${c2[1].toFixed(1)} ${c3[0].toFixed(1)},${c3[1].toFixed(1)}`,
         )
+        const handleDisplay = isMulti ? 'none' : ''
+        els.rotStem.style.display = handleDisplay
+        els.rotHandle.style.display = handleDisplay
         const corners = [c0, c1, c2, c3]
         for (let i = 0; i < 4; i++) {
           const el = els.corners[i]
           if (el) {
-            el.setAttribute('cx', corners[i][0].toFixed(1))
-            el.setAttribute('cy', corners[i][1].toFixed(1))
+            el.style.display = handleDisplay
+            if (!isMulti) {
+              el.setAttribute('cx', corners[i][0].toFixed(1))
+              el.setAttribute('cy', corners[i][1].toFixed(1))
+            }
           }
         }
         const edges: Array<[number, number]> = [
@@ -1019,24 +1526,29 @@ export const ShowroomCanvas = memo(
         for (let i = 0; i < 4; i++) {
           const el = els.edges[i]
           if (el) {
-            el.setAttribute('x', (edges[i][0] - 4.5).toFixed(1))
-            el.setAttribute('y', (edges[i][1] - 4.5).toFixed(1))
+            el.style.display = handleDisplay
+            if (!isMulti) {
+              el.setAttribute('x', (edges[i][0] - 4.5).toFixed(1))
+              el.setAttribute('y', (edges[i][1] - 4.5).toFixed(1))
+            }
           }
         }
-        const topMid = edges[2]
-        let upX = topMid[0] - cScreen[0]
-        let upY = topMid[1] - cScreen[1]
-        const upLen = Math.hypot(upX, upY) || 1
-        upX /= upLen
-        upY /= upLen
-        const rotX = topMid[0] + upX * 26
-        const rotY = topMid[1] + upY * 26
-        els.rotStem.setAttribute('x1', topMid[0].toFixed(1))
-        els.rotStem.setAttribute('y1', topMid[1].toFixed(1))
-        els.rotStem.setAttribute('x2', rotX.toFixed(1))
-        els.rotStem.setAttribute('y2', rotY.toFixed(1))
-        els.rotHandle.setAttribute('cx', rotX.toFixed(1))
-        els.rotHandle.setAttribute('cy', rotY.toFixed(1))
+        if (!isMulti) {
+          const topMid = edges[2]
+          let upX = topMid[0] - cScreen[0]
+          let upY = topMid[1] - cScreen[1]
+          const upLen = Math.hypot(upX, upY) || 1
+          upX /= upLen
+          upY /= upLen
+          const rotX = topMid[0] + upX * 26
+          const rotY = topMid[1] + upY * 26
+          els.rotStem.setAttribute('x1', topMid[0].toFixed(1))
+          els.rotStem.setAttribute('y1', topMid[1].toFixed(1))
+          els.rotStem.setAttribute('x2', rotX.toFixed(1))
+          els.rotStem.setAttribute('y2', rotY.toFixed(1))
+          els.rotHandle.setAttribute('cx', rotX.toFixed(1))
+          els.rotHandle.setAttribute('cy', rotY.toFixed(1))
+        }
 
         // Save unit screen vectors for smooth fallback drag & axis projection
         const exP = project(origin.clone().addScaledVector(dPdEx, 10))
@@ -1315,7 +1827,7 @@ export const ShowroomCanvas = memo(
         const [m0, m1, m2, m3, m4, m5] = spec.editor_to_atlas
         const u = (m0 * box.x + m1 * box.y + m2) / Math.max(1, aw)
         const v = (m3 * box.x + m4 * box.y + m5) / Math.max(1, ah)
-        const frame = findSurfaceFrame(spec.plane, u, v)
+        const frame = findSurfaceFrame(spec.plane, u, v, Boolean(box.multiMoveOnly))
         if (!frame) return false
 
         // Clamp goalTarget into the exact tick pan envelope so controls clamping never opposes camera lerp
@@ -1397,6 +1909,11 @@ export const ShowroomCanvas = memo(
         if (Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y) > 5) return
         const hit = pickSurfaceAt(e.clientX, e.clientY)
         if (hit) {
+          if (!e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+            lastSurfaceTapRef.current = { time: performance.now(), x: e.clientX, y: e.clientY }
+          } else {
+            lastSurfaceTapRef.current = null
+          }
           stateRef.current.onSurfaceClick?.({
             ...hit,
             ctrlKey: e.ctrlKey || e.metaKey,
@@ -1405,13 +1922,20 @@ export const ShowroomCanvas = memo(
             clientY: e.clientY,
           })
         } else {
-          stateRef.current.onSurfaceBlankClick?.()
+          lastSurfaceTapRef.current = null
+          stateRef.current.onSurfaceBlankClick?.({ shiftKey: e.shiftKey })
         }
       }
-      const onDoubleClick = (e: MouseEvent) => {
+      const onHostDoubleClick = (e: MouseEvent) => {
         if (e.button !== 0 || !stateRef.current.onSurfaceDoubleClick) return
+        const target = e.target as Element | null
+        if (target?.closest('button,.fl-livery3d-kit-hotspots,.fl-livery3d-stage-overlay')) return
+        const now = performance.now()
+        if (now - lastDblClickAtRef.current < 140) return
         const hit = pickSurfaceAt(e.clientX, e.clientY)
         if (hit) {
+          lastDblClickAtRef.current = now
+          lastSurfaceTapRef.current = null
           stateRef.current.onSurfaceDoubleClick({
             ...hit,
             ctrlKey: e.ctrlKey || e.metaKey,
@@ -1435,8 +1959,16 @@ export const ShowroomCanvas = memo(
         e.preventDefault()
       }
       const onContextRestored = () => {
+        eng.rig.onContextRestored()
+        for (const entry of eng.entries) {
+          if (entry.role === 'badge_textured' && entry.material.map) {
+            entry.material.map.needsUpdate = true
+          }
+        }
         const curBakerNow = stateRef.current.baker
         if (curBakerNow) {
+          curBakerNow.flushDirtyPlaneCanvas(0)
+          curBakerNow.flushDirtyPlaneCanvas(1)
           curBakerNow.paintTexture.needsUpdate = true
           curBakerNow.glassTexture.needsUpdate = true
           curBakerNow.detailTexture.needsUpdate = true
@@ -1450,7 +1982,7 @@ export const ShowroomCanvas = memo(
 
       canvas.addEventListener('pointerdown', onPointerDown)
       canvas.addEventListener('pointerup', onPointerUp)
-      canvas.addEventListener('dblclick', onDoubleClick)
+      host.addEventListener('dblclick', onHostDoubleClick)
       canvas.addEventListener('contextmenu', onContextMenu)
       canvas.addEventListener('webglcontextlost', onContextLost, false)
       canvas.addEventListener('webglcontextrestored', onContextRestored, false)
@@ -1535,12 +2067,12 @@ export const ShowroomCanvas = memo(
 
       let lastTickAt = performance.now()
       const tick = () => {
-        if (!alive) return
+        rafId = 0
+        if (!alive || !stateRef.current.active) return
         rafId = requestAnimationFrame(tick)
         const now = performance.now()
         const dt = Math.min(0.08, Math.max(0.004, (now - lastTickAt) / 1000))
         lastTickAt = now
-        if (!stateRef.current.active) return
 
         if (eng.targetCamPos && eng.targetLookAt) {
           // Frame-rate-independent spherical orbit around controls.target so Front <-> Back /
@@ -1678,6 +2210,7 @@ export const ShowroomCanvas = memo(
             const uploadPatchList = (
               tex: T.CanvasTexture,
               patches: Array<{ dx: number; dy: number; canvas: HTMLCanvasElement }>,
+              plane?: 0 | 1,
             ) => {
               if (!patches.length) return
               hadSubUpload = true
@@ -1703,13 +2236,16 @@ export const ShowroomCanvas = memo(
                 gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, prevColorspace)
                 gl.bindTexture(gl.TEXTURE_2D, prevTex)
               } else {
+                if (plane !== undefined) {
+                  curBakerTick.flushDirtyPlaneCanvas(plane)
+                }
                 tex.needsUpdate = true
               }
             }
             for (const plane of [0, 1] as const) {
               const patches = curBakerTick.consumeDirtySubUploads(plane)
               if (patches.length) {
-                uploadPatchList(plane === 0 ? curBakerTick.paintTexture : curBakerTick.glassTexture, patches)
+                uploadPatchList(plane === 0 ? curBakerTick.paintTexture : curBakerTick.glassTexture, patches, plane)
               }
             }
             const detailPatches = curBakerTick.consumeDirtyDetailUploads()
@@ -1752,7 +2288,22 @@ export const ShowroomCanvas = memo(
           updateKitHotspots()
         }
       }
-      rafId = requestAnimationFrame(tick)
+      const setLoopActive = (on: boolean) => {
+        if (!alive) return
+        if (on) {
+          if (!rafId) {
+            lastTickAt = performance.now()
+            rafId = requestAnimationFrame(tick)
+          }
+        } else if (rafId) {
+          cancelAnimationFrame(rafId)
+          rafId = 0
+        }
+      }
+      eng.setLoopActive = setLoopActive
+      if (stateRef.current.active) {
+        rafId = requestAnimationFrame(tick)
+      }
 
       return () => {
         alive = false
@@ -1768,7 +2319,7 @@ export const ShowroomCanvas = memo(
         activeGizmoCleanupRef.current?.()
         canvas.removeEventListener('pointerdown', onPointerDown)
         canvas.removeEventListener('pointerup', onPointerUp)
-        canvas.removeEventListener('dblclick', onDoubleClick)
+        host.removeEventListener('dblclick', onHostDoubleClick)
         canvas.removeEventListener('contextmenu', onContextMenu)
         canvas.removeEventListener('webglcontextlost', onContextLost, false)
         canvas.removeEventListener('webglcontextrestored', onContextRestored, false)
@@ -1776,6 +2327,13 @@ export const ShowroomCanvas = memo(
         observer.disconnect()
         controls.dispose()
         rig.dispose()
+        if (eng.uvOverlayGroup) {
+          stage.remove(eng.uvOverlayGroup)
+          disposeModelObject(eng.uvOverlayGroup)
+          eng.uvOverlayGroup = null
+          eng.uvSeamMaterial = null
+          eng.uvOverlayBuiltForRoot = null
+        }
         if (eng.modelRoot) {
           stage.remove(eng.modelRoot)
           disposeModelObject(eng.modelRoot)
@@ -1802,6 +2360,13 @@ export const ShowroomCanvas = memo(
 
       if (!modelUrl) {
         eng.ambientCancelToken.cancelled = true
+        if (eng.uvOverlayGroup) {
+          eng.stage.remove(eng.uvOverlayGroup)
+          disposeModelObject(eng.uvOverlayGroup)
+          eng.uvOverlayGroup = null
+          eng.uvSeamMaterial = null
+          eng.uvOverlayBuiltForRoot = null
+        }
         if (eng.modelRoot) {
           eng.stage.remove(eng.modelRoot)
           disposeModelObject(eng.modelRoot)
@@ -1916,6 +2481,13 @@ export const ShowroomCanvas = memo(
 
           // Atomic synchronous swap: zero empty frames, zero WebGL context tear-down
           eng.ambientCancelToken.cancelled = true
+          if (eng.uvOverlayGroup) {
+            eng.stage.remove(eng.uvOverlayGroup)
+            disposeModelObject(eng.uvOverlayGroup)
+            eng.uvOverlayGroup = null
+            eng.uvSeamMaterial = null
+            eng.uvOverlayBuiltForRoot = null
+          }
           if (eng.modelRoot) {
             eng.stage.remove(eng.modelRoot)
             disposeModelObject(eng.modelRoot)
@@ -1935,6 +2507,16 @@ export const ShowroomCanvas = memo(
           eng.loadedModelUrl = modelUrl
           eng.loadedModelSha = modelSha
           eng.controls.minDistance = nextRadius * 0.62
+
+          if (stateRef.current.showUvHeatmap) {
+            const builtUv = buildUvHeatmapOverlay(nextEntries, nextCenter, stateRef.current.theme)
+            if (builtUv) {
+              eng.uvOverlayGroup = builtUv.group
+              eng.uvSeamMaterial = builtUv.seamMaterial
+              eng.uvOverlayBuiltForRoot = nextRoot
+              eng.stage.add(builtUv.group)
+            }
+          }
 
           eng.rig.fitToVehicle(nextBounds)
           eng.rig.bakeShadow()
@@ -1993,14 +2575,17 @@ export const ShowroomCanvas = memo(
       const box = stateRef.current.gizmoBox
       const eng = engineRef.current
       if (!box || !eng || !hostRef.current) return
+      if (box.multiMoveOnly && mode !== 'move') return
       e.preventDefault()
       e.stopPropagation()
 
       activeGizmoCleanupRef.current?.()
       const prevControlsEnabled = eng.controls.enabled
       eng.controls.enabled = false
-      const wantAltClone = mode === 'move' && e.altKey && Boolean(stateRef.current.onGizmoAltClone)
+      const isMulti = Boolean(box.multiMoveOnly)
+      const wantAltClone = !isMulti && mode === 'move' && e.altKey && Boolean(stateRef.current.onGizmoAltClone)
       let altCloned = false
+      let multiStarted = false
       if (gizmoElsRef.current.poly) gizmoElsRef.current.poly.classList.add('is-dragging')
 
       const rect = hostRef.current.getBoundingClientRect()
@@ -2037,10 +2622,17 @@ export const ShowroomCanvas = memo(
       const onMove = (ev: PointerEvent) => {
         const dxPx = ev.clientX - startClientX
         const dyPx = ev.clientY - startClientY
+        if (!movedAny && mode === 'move' && Math.hypot(dxPx, dyPx) <= 3) return
         if (wantAltClone && !altCloned) {
-          if (Math.hypot(dxPx, dyPx) <= 3) return
           altCloned = true
           if (stateRef.current.onGizmoAltClone?.() === false) {
+            cleanup(false)
+            return
+          }
+        }
+        if (isMulti && !multiStarted) {
+          multiStarted = true
+          if (stateRef.current.onGizmoMultiMoveStart?.() === false) {
             cleanup(false)
             return
           }
@@ -2060,6 +2652,20 @@ export const ShowroomCanvas = memo(
                 dEx = 0
                 axisLock = 'Y'
               }
+            }
+            if (isMulti) {
+              const rdx = Number(dEx.toFixed(1))
+              const rdy = Number(dEy.toFixed(1))
+              stateRef.current.onGizmoMultiMove?.(rdx, rdy)
+              const countTag = box.multiCount ? `（${box.multiCount} 项）` : ''
+              const snapTag = axisLock ? ` · 锁${axisLock}` : ''
+              showHud(
+                ev.clientX,
+                ev.clientY,
+                `ΔX ${rdx >= 0 ? '+' : ''}${rdx.toFixed(1)} · ΔY ${rdy >= 0 ? '+' : ''}${rdy.toFixed(1)}${snapTag}${countTag}`,
+                Boolean(axisLock),
+              )
+              return
             }
             let nx = origX + dEx
             let ny = origY + dEy
@@ -2123,21 +2729,74 @@ export const ShowroomCanvas = memo(
         }
         window.removeEventListener('pointermove', onMove)
         window.removeEventListener('pointerup', onUp)
-        window.removeEventListener('pointercancel', onUp)
+        window.removeEventListener('pointercancel', onCancel)
         window.removeEventListener('blur', onBlur)
         eng.controls.enabled = prevControlsEnabled
         if (gizmoElsRef.current.poly) gizmoElsRef.current.poly.classList.remove('is-dragging')
         hideHud()
         if (commit && movedAny) stateRef.current.onGizmoCommit?.()
       }
-      const onUp = () => cleanup(true)
+      const onUp = (upEv: PointerEvent) => {
+        const wasTap = !movedAny && mode === 'move'
+        cleanup(true)
+        if (!wasTap) {
+          lastSurfaceTapRef.current = null
+          return
+        }
+        const now = performance.now()
+        const noMod = !upEv.shiftKey && !upEv.ctrlKey && !upEv.metaKey && !upEv.altKey
+        const prevTap = lastSurfaceTapRef.current
+        if (
+          noMod &&
+          prevTap &&
+          now - prevTap.time < 380 &&
+          Math.hypot(upEv.clientX - prevTap.x, upEv.clientY - prevTap.y) <= 8
+        ) {
+          lastSurfaceTapRef.current = null
+          if (now - lastDblClickAtRef.current >= 140 && stateRef.current.onSurfaceDoubleClick) {
+            const hit = eng.pickSurfaceAt(upEv.clientX, upEv.clientY)
+            if (hit) {
+              lastDblClickAtRef.current = now
+              stateRef.current.onSurfaceDoubleClick({
+                ...hit,
+                ctrlKey: false,
+                shiftKey: false,
+                clientX: upEv.clientX,
+                clientY: upEv.clientY,
+              })
+              return
+            }
+          }
+        }
+        if (noMod) {
+          lastSurfaceTapRef.current = { time: now, x: upEv.clientX, y: upEv.clientY }
+        } else {
+          lastSurfaceTapRef.current = null
+        }
+        // Forward stationary clicks inside multi-select box or Shift/Ctrl-clicks to surface selection handler
+        if (isMulti || upEv.shiftKey || upEv.ctrlKey || upEv.metaKey) {
+          const hit = eng.pickSurfaceAt(upEv.clientX, upEv.clientY)
+          if (hit) {
+            stateRef.current.onSurfaceClick?.({
+              ...hit,
+              ctrlKey: upEv.ctrlKey || upEv.metaKey,
+              shiftKey: upEv.shiftKey,
+              clientX: upEv.clientX,
+              clientY: upEv.clientY,
+            })
+          } else {
+            stateRef.current.onSurfaceBlankClick?.({ shiftKey: upEv.shiftKey })
+          }
+        }
+      }
+      const onCancel = () => cleanup(movedAny)
       const onBlur = () => cleanup(movedAny)
       const forceCleanup = () => cleanup(movedAny)
       activeGizmoCleanupRef.current = forceCleanup
 
       window.addEventListener('pointermove', onMove)
       window.addEventListener('pointerup', onUp)
-      window.addEventListener('pointercancel', onUp)
+      window.addEventListener('pointercancel', onCancel)
       window.addEventListener('blur', onBlur)
     }
 

@@ -16,8 +16,9 @@ export function exportDiagnosticBundle(page: string) {
   return invoke<boolean>('export_diagnostic_bundle', { snapshot: diagnosticSnapshot(page) })
 }
 export function backendDisconnected(error: unknown) {
-  return !(error instanceof ApiError) &&
-    (error instanceof Error ? error.message : error) === '无法读取本机服务响应'
+  if (error instanceof ApiError) return false
+  const message = error instanceof Error ? error.message : error
+  return message === '无法读取本机服务响应' || message === '服务响应传输中断'
 }
 export async function ready(restart = false) {
   if (!inHost) throw new Error('请从织形桌面启动器连接本机服务')
@@ -110,11 +111,25 @@ export async function pickVinylImportSource(): Promise<{ path?: string; data_bas
     const input = document.createElement('input')
     input.type = 'file'
     input.accept = '.json,.zip,.vinyl'
+    let settled = false
+    const onCancel = () => finish(null)
+    const finish = (value: { path?: string; data_base64?: string; filename: string } | null) => {
+      if (settled) return
+      settled = true
+      input.onchange = null
+      input.removeEventListener('cancel', onCancel)
+      resolve(value)
+    }
+    input.addEventListener('cancel', onCancel, { once: true })
     input.onchange = async () => {
-      const f = input.files?.[0]
-      if (!f) { resolve(null); return }
-      const buf = new Uint8Array(await f.arrayBuffer())
-      resolve({ data_base64: encode64(buf), filename: f.name })
+      try {
+        const f = input.files?.[0]
+        if (!f) { finish(null); return }
+        const buf = new Uint8Array(await f.arrayBuffer())
+        finish({ data_base64: encode64(buf), filename: f.name })
+      } catch {
+        finish(null)
+      }
     }
     input.click()
   })
@@ -221,15 +236,39 @@ export async function subscribeJob(
   let streamId = '',
     finished = false
   const early: Data[] = []
+  let unlisten: (() => void) | undefined
+  const cleanup = (closeRemote: boolean) => {
+    if (finished) return
+    finished = true
+    early.length = 0
+    unlisten?.()
+    unlisten = undefined
+    if (closeRemote && streamId) {
+      const id = streamId
+      streamId = ''
+      void invoke('job_stream_close', { streamId: id }).catch(() => {})
+    }
+  }
   const deliver = (v: Data) => {
     if (v.streamId !== streamId || finished) return
     if (v.state === 'message') {
-      const row = typeof v.data === 'string' ? JSON.parse(v.data) : v.data
+      let row: Data | null = null
+      if (typeof v.data === 'string') {
+        try {
+          row = JSON.parse(v.data)
+        } catch {
+          return
+        }
+      } else {
+        row = v.data
+      }
       if (row) fn(row)
+    } else if (v.state === 'closed' || v.state === 'error') {
+      cleanup(false)
     }
   }
-  const unlisten = await listen<Data>('formloom-job-stream', (e) => {
-    if (e.payload.jobId !== jobId) return
+  unlisten = await listen<Data>('formloom-job-stream', (e) => {
+    if (finished || e.payload.jobId !== jobId) return
     if (!streamId) early.push(e.payload)
     else deliver(e.payload)
   })
@@ -239,15 +278,11 @@ export async function subscribeJob(
       after,
     })
     streamId = result.streamId
-    early.forEach(deliver)
+    const buffered = early.splice(0, early.length)
+    buffered.forEach(deliver)
   } catch (err) {
-    unlisten()
+    cleanup(false)
     throw err
   }
-  return () => {
-    if (finished) return
-    finished = true
-    unlisten()
-    void invoke('job_stream_close', { streamId }).catch(() => {})
-  }
+  return () => cleanup(true)
 }

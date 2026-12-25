@@ -6,7 +6,15 @@ import { api, bytes } from '../api'
 import type { Layer, Path } from '../editorModel'
 import type { Data } from '../types'
 import type { LiveryLayoutSpec, SectionId } from './liveryAtlasBaker'
-import type { LiveryPaintState } from './paintCatalog'
+import {
+  mergeDynamicFinishPresets,
+  type LearnedPaintFinishEntry,
+  type LiveryPaintState,
+  type PaintCategory,
+  type PaintFinishDictionaryMeta,
+  type PaintPatternKind,
+  type RemotePaintFinishEntry,
+} from './paintCatalog'
 
 export type LiveryTriage = 'none' | 'keep' | 'trash_candidate'
 export type LiveryView = 'own_original' | 'all' | 'in_game' | 'archived' | 'readonly_external'
@@ -563,8 +571,110 @@ export function fetchLiveryVaultHealth(): Promise<LiveryVaultHealth> {
   return api('/livery-library/health')
 }
 
-export function fetchPaintCatalog(): Promise<{ items?: Data[]; observed_codes?: number[]; source?: string }> {
-  return api('/livery-library/paint-catalog')
+export interface PaintCatalogResponse {
+  items?: Data[]
+  observed_codes?: number[]
+  source?: string
+  remote_finishes?: RemotePaintFinishEntry[]
+  learned_finishes?: LearnedPaintFinishEntry[]
+  dictionary_meta?: PaintFinishDictionaryMeta
+}
+
+export interface SaveLearnedPaintFinishPayload {
+  code: number
+  id?: string
+  label: string
+  category?: PaintCategory
+  materialName?: string
+  twoTone?: boolean
+  tintable?: boolean
+  pattern?: PaintPatternKind
+  metallic?: number
+  roughness?: number
+  clearcoat?: number
+  clearcoatRoughness?: number
+  flopPower?: number
+  flakeIntensity?: number
+  flakeScale?: number
+  defaultHex?: string
+  defaultSecondaryHex?: string | null
+  sampleHex?: string
+  sampleSecondaryHex?: string | null
+}
+
+export interface SaveLearnedPaintFinishResponse {
+  item: LearnedPaintFinishEntry
+  learned_finishes: LearnedPaintFinishEntry[]
+}
+
+export interface DeleteLearnedPaintFinishResponse {
+  deleted: boolean
+  code: number
+  learned_finishes: LearnedPaintFinishEntry[]
+}
+
+export interface RefreshPaintFinishDictionaryResponse {
+  remote_finishes: RemotePaintFinishEntry[]
+  learned_finishes: LearnedPaintFinishEntry[]
+  dictionary_meta: PaintFinishDictionaryMeta
+}
+
+let cachedRemoteFinishes: RemotePaintFinishEntry[] = []
+let cachedLearnedFinishes: LearnedPaintFinishEntry[] = []
+
+function syncPaintFinishCatalogCache(
+  remoteFinishes?: RemotePaintFinishEntry[] | null,
+  learnedFinishes?: LearnedPaintFinishEntry[] | null,
+): void {
+  if (Array.isArray(remoteFinishes)) cachedRemoteFinishes = remoteFinishes
+  if (Array.isArray(learnedFinishes)) cachedLearnedFinishes = learnedFinishes
+  mergeDynamicFinishPresets(cachedRemoteFinishes, cachedLearnedFinishes)
+}
+
+export async function fetchPaintCatalog(): Promise<PaintCatalogResponse> {
+  const res = await api<PaintCatalogResponse>('/livery-library/paint-catalog')
+  if (Array.isArray(res?.remote_finishes) || Array.isArray(res?.learned_finishes)) {
+    syncPaintFinishCatalogCache(res.remote_finishes, res.learned_finishes)
+  }
+  return res
+}
+
+export async function saveLearnedPaintFinish(
+  payload: SaveLearnedPaintFinishPayload,
+): Promise<SaveLearnedPaintFinishResponse> {
+  const res = await api<SaveLearnedPaintFinishResponse>(
+    '/livery-library/paint-finishes/learned',
+    payload,
+    'POST',
+  )
+  if (Array.isArray(res?.learned_finishes)) {
+    syncPaintFinishCatalogCache(undefined, res.learned_finishes)
+  }
+  return res
+}
+
+export async function deleteLearnedPaintFinish(
+  code: number,
+): Promise<DeleteLearnedPaintFinishResponse> {
+  const res = await api<DeleteLearnedPaintFinishResponse>(
+    `/livery-library/paint-finishes/learned/${encodeURIComponent(String(code))}`,
+    undefined,
+    'DELETE',
+  )
+  if (Array.isArray(res?.learned_finishes)) {
+    syncPaintFinishCatalogCache(undefined, res.learned_finishes)
+  }
+  return res
+}
+
+export async function refreshPaintFinishDictionary(): Promise<RefreshPaintFinishDictionaryResponse> {
+  const res = await api<RefreshPaintFinishDictionaryResponse>(
+    '/livery-library/paint-finishes/refresh',
+    {},
+    'POST',
+  )
+  syncPaintFinishCatalogCache(res?.remote_finishes ?? [], res?.learned_finishes ?? [])
+  return res
 }
 
 export async function browseLiveries(
@@ -870,4 +980,98 @@ export function importLiveryPack(
 
 export function fetchThumbBlobUrl(url: string): Promise<string> {
   return bytes(url).then((raw) => URL.createObjectURL(new Blob([raw], { type: 'image/webp' })))
+}
+
+// ── Cross-Vehicle Livery Transplant (跨车型移植拉花 / 涂装) ──────────────
+
+export type LiveryTransplantMode = 'decals_only' | 'full'
+
+export interface LiveryTransplantSourceInput {
+  source_document_id?: string
+  source_account?: string
+  source_slot?: string
+  source_stamp?: string
+  source_archived?: boolean
+}
+
+export interface LiveryTransplantTopItem {
+  index: number
+  name: string
+  is_group: boolean
+  leaf_count: number
+  hidden?: boolean
+  is_portrait_like: boolean
+  default_selected_decal_mode: boolean
+}
+
+export interface LiveryTransplantSectionPreview {
+  section: SectionId
+  label: string
+  total_layers: number
+  decal_layers: number
+  portrait_layers: number
+  portrait_group_count: number
+  top_items: LiveryTransplantTopItem[]
+}
+
+export interface LiveryTransplantPaintSummary {
+  body_hex?: string
+  body_finish?: string
+  body_finish_code?: number | null
+  vinyl_gloss?: number
+  has_window_tint?: boolean
+  custom_zones?: string[]
+}
+
+export interface LiveryTransplantPreview {
+  source_kind: 'document' | 'library'
+  source_name: string
+  source_car_id: number
+  source_car_name: string
+  has_custom_paint: boolean
+  paint_summary?: LiveryTransplantPaintSummary
+  portrait_threshold: number
+  total_layers: number
+  decal_mode_layers: number
+  portrait_layers: number
+  section_counts: Record<string, number>
+  sections: LiveryTransplantSectionPreview[]
+}
+
+export interface LiveryTransplantRequest extends LiveryTransplantSourceInput {
+  target_car_id: number
+  target_name?: string
+  mode: LiveryTransplantMode
+  include_paint?: boolean
+  skip_portrait_groups?: boolean
+  portrait_threshold?: number
+  selected_sections?: SectionId[]
+  selected_top_indices?: Record<string, number[]>
+  auto_fit_aspect?: boolean
+  allow_ultra_layers?: boolean
+}
+
+export interface LiveryTransplantResult {
+  document_id: string
+  name: string
+  target_car_id: number
+  target_car_name: string
+  copied_layers: number
+  skipped_layers: number
+  copied_sections: SectionId[]
+  included_paint: boolean
+  skipped_unavailable_sections?: SectionId[]
+  section_scales?: Record<string, number>
+}
+
+export function previewLiveryTransplant(
+  body: LiveryTransplantSourceInput & { portrait_threshold?: number },
+): Promise<LiveryTransplantPreview> {
+  return api<LiveryTransplantPreview>('/livery-library/transplant-preview', body, 'POST')
+}
+
+export function executeLiveryTransplant(
+  body: LiveryTransplantRequest,
+): Promise<LiveryTransplantResult> {
+  return api<LiveryTransplantResult>('/livery-library/transplant', body, 'POST')
 }

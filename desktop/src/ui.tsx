@@ -1,4 +1,4 @@
-import { Fragment, useLayoutEffect, useRef, type ReactNode } from 'react'
+import { Fragment, useEffect, useLayoutEffect, useRef, type ReactNode } from 'react'
 import icons from './design/toolbar-icons.json'
 import type { Page } from './types'
 export function Icon({ name, size = 16 }: { name: string; size?: number }) {
@@ -72,12 +72,33 @@ export function Seg<T extends string>({
     thumb = useRef<HTMLSpanElement>(null),
     hoverPill = useRef<HTMLSpanElement>(null),
     until = useRef(0),
-    last = useRef(''),
-    placed = useRef(false)
+    last = useRef<T | null>(null),
+    lastX = useRef<number | null>(null),
+    placed = useRef(false),
+    suppressClick = useRef(false),
+    valueRef = useRef(value),
+    snapBackRaf = useRef<number | null>(null),
+    dragRef = useRef<{
+      pointerId: number
+      startX: number
+      active: boolean
+      thumbX: number
+      thumbW: number
+      targetValue: T | null
+    } | null>(null)
+  valueRef.current = value
+  useEffect(() => {
+    return () => {
+      if (snapBackRaf.current !== null) {
+        cancelAnimationFrame(snapBackRaf.current)
+        snapBackRaf.current = null
+      }
+    }
+  }, [])
   const moveHover = (btn: HTMLButtonElement | null) => {
     const pill = hoverPill.current
     if (!pill) return
-    if (!btn || btn.disabled) {
+    if (dragRef.current?.active || !btn || btn.disabled) {
       pill.style.opacity = '0'
       return
     }
@@ -93,6 +114,7 @@ export function Seg<T extends string>({
       stretchTimer: ReturnType<typeof setTimeout>,
       alive = true
     const measure = (animate: boolean) => {
+      if (dragRef.current?.active) return
       const btn = node.querySelector<HTMLButtonElement>('button.active')
       slide.hidden = !btn
       if (!btn || !node.offsetWidth) {
@@ -101,15 +123,23 @@ export function Seg<T extends string>({
       }
       const x = btn.offsetLeft,
         w = btn.offsetWidth
+      const prevX = lastX.current
       const shouldAnimate = animate && placed.current
       if (!shouldAnimate) slide.style.transition = 'none'
       slide.style.width = w + 'px'
-      if (shouldAnimate) {
-        slide.style.transform = 'translateX(' + x + 'px) scaleX(1.09) scaleY(0.92)'
+      const allowStretch =
+        shouldAnimate && !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+      if (allowStretch) {
+        const dist = prevX !== null ? Math.abs(x - prevX) : 60
+        const sx = +(1 + Math.min(0.15, Math.max(0.045, dist / 240))).toFixed(3)
+        const sy = +(1 - (sx - 1) * 0.72).toFixed(3)
+        slide.style.transform = `translateX(${x}px) scaleX(${sx}) scaleY(${sy})`
         clearTimeout(stretchTimer)
         stretchTimer = setTimeout(() => {
-          if (alive && slide) slide.style.transform = 'translateX(' + x + 'px)'
-        }, 120)
+          if (alive && slide && !dragRef.current?.active) {
+            slide.style.transform = 'translateX(' + x + 'px)'
+          }
+        }, 125)
       } else {
         slide.style.transform = 'translateX(' + x + 'px)'
       }
@@ -117,6 +147,7 @@ export function Seg<T extends string>({
         void slide.offsetWidth
         slide.style.transition = ''
       }
+      lastX.current = x
       placed.current = true
     }
     const resize = () => {
@@ -125,7 +156,7 @@ export function Seg<T extends string>({
       if (wait > 0) timer = setTimeout(() => measure(false), wait + 8)
       else measure(false)
     }
-    const changed = last.current !== '' && last.current !== value
+    const changed = last.current !== null && last.current !== value
     last.current = value
     if (changed && placed.current) until.current = performance.now() + 320
     measure(changed)
@@ -142,6 +173,147 @@ export function Seg<T extends string>({
       clearTimeout(stretchTimer)
     }
   }, [value, options.length])
+
+  const snapBackThumb = (targetBtn?: HTMLButtonElement | null) => {
+    const node = group.current
+    const slide = thumb.current
+    if (!node || !slide) return
+    node.classList.remove('is-rubber-dragging')
+    const btn = targetBtn ?? node.querySelector<HTMLButtonElement>('button.active')
+    if (!btn) return
+    slide.style.transition = ''
+    slide.style.width = btn.offsetWidth + 'px'
+    slide.style.transform = `translateX(${btn.offsetLeft}px)`
+    lastX.current = btn.offsetLeft
+  }
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || options.length < 2) return
+    const node = group.current
+    const slide = thumb.current
+    if (!node || !slide) return
+    const activeBtn = node.querySelector<HTMLButtonElement>('button.active')
+    if (!activeBtn) return
+    dragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      active: false,
+      thumbX: activeBtn.offsetLeft,
+      thumbW: activeBtn.offsetWidth,
+      targetValue: value,
+    }
+  }
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current
+    if (!drag || drag.pointerId !== e.pointerId) return
+    const node = group.current
+    const slide = thumb.current
+    if (!node || !slide) return
+    if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) {
+      dragRef.current = null
+      try {
+        if (node.hasPointerCapture(e.pointerId)) node.releasePointerCapture(e.pointerId)
+      } catch {
+        // ignore
+      }
+      snapBackThumb()
+      return
+    }
+    const dx = e.clientX - drag.startX
+    if (!drag.active) {
+      if (Math.abs(dx) < 6) return
+      drag.active = true
+      node.classList.add('is-rubber-dragging')
+      moveHover(null)
+      try {
+        node.setPointerCapture(e.pointerId)
+      } catch {
+        // ignore if pointer capture unavailable
+      }
+    }
+    const buttons = Array.from(node.querySelectorAll<HTMLButtonElement>('button.seg-item'))
+    if (buttons.length === 0) return
+    const first = buttons[0]
+    const lastBtn = buttons[buttons.length - 1]
+    const minX = first.offsetLeft
+    const maxRight = lastBtn.offsetLeft + lastBtn.offsetWidth
+
+    // Find closest enabled button to pointer x inside the seg bar
+    const rect = node.getBoundingClientRect()
+    const localX = e.clientX - rect.left + node.scrollLeft
+    let chosenIdx = -1
+    let bestDist = Infinity
+    buttons.forEach((btn, idx) => {
+      if (btn.disabled || !options[idx] || options[idx].disabled) return
+      const center = btn.offsetLeft + btn.offsetWidth * 0.5
+      const d = Math.abs(localX - center)
+      if (d < bestDist) {
+        bestDist = d
+        chosenIdx = idx
+      }
+    })
+    const targetBtn = chosenIdx >= 0 ? buttons[chosenIdx] : buttons[0]
+    const targetW = targetBtn.offsetWidth
+    const maxX = Math.max(minX, maxRight - targetW)
+
+    let rawX = drag.thumbX + dx
+    let overStretch = 0
+    if (rawX < minX) {
+      const over = minX - rawX
+      rawX = minX - over * 0.22
+      overStretch = Math.min(0.11, over * 0.0024)
+    } else if (rawX > maxX) {
+      const over = rawX - maxX
+      rawX = maxX + over * 0.22
+      overStretch = Math.min(0.11, over * 0.0024)
+    }
+
+    const sx = +(1 + overStretch + Math.min(0.05, Math.abs(dx) * 0.0004)).toFixed(3)
+    const sy = +(1 - (sx - 1) * 0.65).toFixed(3)
+    slide.style.transition = 'width 130ms cubic-bezier(0.22, 1, 0.36, 1)'
+    slide.style.width = targetW + 'px'
+    slide.style.transform = `translateX(${rawX.toFixed(1)}px) scaleX(${sx}) scaleY(${sy})`
+    if (chosenIdx >= 0 && options[chosenIdx]) {
+      drag.targetValue = options[chosenIdx].value
+    }
+  }
+
+  const finishDrag = (e: React.PointerEvent<HTMLDivElement>, cancelled = false) => {
+    const drag = dragRef.current
+    if (!drag || drag.pointerId !== e.pointerId) return
+    dragRef.current = null
+    const node = group.current
+    if (node && drag.active) {
+      try {
+        if (node.hasPointerCapture(e.pointerId)) node.releasePointerCapture(e.pointerId)
+      } catch {
+        // ignore
+      }
+    }
+    if (!drag.active) return
+    suppressClick.current = true
+    window.setTimeout(() => {
+      suppressClick.current = false
+    }, 60)
+    if (!cancelled && drag.targetValue !== null && drag.targetValue !== value) {
+      node?.classList.remove('is-rubber-dragging')
+      const slide = thumb.current
+      if (slide) slide.style.transition = ''
+      const prevValue = value
+      onChange(drag.targetValue)
+      if (snapBackRaf.current !== null) cancelAnimationFrame(snapBackRaf.current)
+      snapBackRaf.current = requestAnimationFrame(() => {
+        snapBackRaf.current = null
+        if (valueRef.current === prevValue && !dragRef.current?.active) {
+          snapBackThumb()
+        }
+      })
+    } else {
+      snapBackThumb()
+    }
+  }
+
   return (
     <div
       ref={group}
@@ -149,7 +321,17 @@ export function Seg<T extends string>({
       className={'spring-seg ' + className}
       role="group"
       aria-label={label}
-      onPointerLeave={() => moveHover(null)}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={(e) => finishDrag(e, false)}
+      onPointerCancel={(e) => finishDrag(e, true)}
+      onLostPointerCapture={(e) => finishDrag(e, true)}
+      onPointerLeave={() => {
+        moveHover(null)
+        if (dragRef.current && !dragRef.current.active) {
+          dragRef.current = null
+        }
+      }}
       onBlur={(e) => {
         if (!e.currentTarget.contains(e.relatedTarget as Node | null)) moveHover(null)
       }}
@@ -167,7 +349,10 @@ export function Seg<T extends string>({
             disabled={o.disabled}
             onPointerEnter={(e) => moveHover(e.currentTarget)}
             onFocus={(e) => moveHover(e.currentTarget)}
-            onClick={() => onChange(o.value)}
+            onClick={() => {
+              if (suppressClick.current) return
+              onChange(o.value)
+            }}
           >
             {o.label}
           </button>

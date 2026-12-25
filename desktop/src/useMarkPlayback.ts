@@ -144,6 +144,8 @@ export function useMarkPlayback({
 
   const liveSeq = typeof progress?.live_seq === 'number' && progress.live_seq > 0 ? progress.live_seq : null
   const liveStep = typeof progress?.live_step === 'number' ? progress.live_step : null
+  const liveStepRef = useRef<number | null>(liveStep)
+  liveStepRef.current = liveStep
 
   useEffect(() => {
     if (!jobId || !running || liveSeq == null) {
@@ -152,18 +154,18 @@ export function useMarkPlayback({
     }
     const reqKey = `${jobId}#${liveSeq}`
     if (liveReqKeyRef.current === reqKey) return
-    liveReqKeyRef.current = reqKey
 
     let cancelled = false
     const reqJob = jobId
     const reqSeq = liveSeq
-    const reqStep = liveStep
+    const reqStep = liveStepRef.current
 
     void bytes(`/module-c/jobs/${encodeURIComponent(reqJob)}/live-preview.png?seq=${reqSeq}`)
       .then((data) => {
         if (cancelled || activeJobRef.current !== reqJob) return
         if (!data || data.length === 0) return // 204 No Content
         const nextUrl = blobUrl(data, 'image/png')
+        liveReqKeyRef.current = reqKey
         setLivePreview((prev) => {
           if (prev && prev.jobId === reqJob && prev.seq > reqSeq) {
             URL.revokeObjectURL(nextUrl)
@@ -183,7 +185,7 @@ export function useMarkPlayback({
     return () => {
       cancelled = true
     }
-  }, [jobId, running, liveSeq, liveStep, clearLivePreview])
+  }, [jobId, running, liveSeq, clearLivePreview])
 
   // ── 2. Completed native layer buildup replay ───────────────────────────────
   const [manifest, setManifest] = useState<MarkReplayManifest | null>(null)

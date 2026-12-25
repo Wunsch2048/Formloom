@@ -163,11 +163,16 @@ export function setLocalMatrix(node: Layer, pose: DOMMatrix): boolean {
   if (!Number.isFinite(sy) || Math.abs(sy) < 1e-8) return false
   const cosine = pose.a / sx, sine = pose.b / sx
   const skew = (cosine * pose.c + sine * pose.d) / sy
-  if (node.type === 'group' && Math.abs(skew) >= 1e-7) {
+  if (node.type === 'group' && Math.abs(skew) >= 1e-7 && Array.isArray(node.children) && node.children.length > 0) {
     const local = localMatrix(node)
     const pass = local.inverse().multiply(pose)
-    if (!Number.isFinite(pass.a)) return false
-    return node.children.every((child: Layer) => setLocalMatrix(child, pass.multiply(localMatrix(child))))
+    if (![pass.a, pass.b, pass.c, pass.d, pass.e, pass.f].every(Number.isFinite)) return false
+    const nextChildren: Layer[] = structuredClone(node.children)
+    if (!nextChildren.every((child: Layer) => setLocalMatrix(child, pass.multiply(localMatrix(child))))) {
+      return false
+    }
+    node.children = nextChildren
+    return true
   }
   Object.assign(node, { x: pose.e, y: pose.f, sx, sy, rot: Math.atan2(sine, cosine) * 180 / Math.PI })
   if (node.type !== 'group') node.skew = skew

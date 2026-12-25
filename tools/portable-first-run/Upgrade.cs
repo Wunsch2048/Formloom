@@ -32,8 +32,9 @@ namespace Formloom.Portable
                     Program.SelectedInstallMode = Program.ParseInstallMode(args[args.Length - 1]);
                     if (Program.SelectedInstallMode != null) args = args.Take(args.Length - 1).ToArray();
                 }
+                string sourceArg = args.Length >= 2 ? Installer.StripVerbatimPrefix(args[1]) : null;
                 bool downloaded = (args.Length == 2 || args.Length == 7) &&
-                    BuildIdentity.ValidVersion(args[0]) && Path.IsPathRooted(args[1]);
+                    BuildIdentity.ValidVersion(args[0]) && Path.IsPathRooted(sourceArg);
                 if (args.Length != 0 && !downloaded) throw new ArgumentException("升级版本参数无效。");
                 ReleaseModule core = downloaded ? null : EmbeddedCore();
                 var target = downloaded ? new PayloadWindow.UpgradeData { version = args[0] } : null;
@@ -61,7 +62,7 @@ namespace Formloom.Portable
                 using (var gate = new Mutex(true, @"Local\Formloom.Upgrade." + Version, out first))
                 {
                     if (!first) throw new IOException("织形升级向导已经打开。");
-                    string old = downloaded ? Installed(args[1]) : ChooseSource(sharedData, launcher);
+                    string old = downloaded ? Installed(sourceArg) : ChooseSource(sharedData, launcher);
                     if (old == null) return 0;
                     RequireStandardSource(old);
                     var installed = BuildIdentity.ReadApp(old);
@@ -167,6 +168,7 @@ namespace Formloom.Portable
 
         static string Installed(string path)
         {
+            path = Installer.StripVerbatimPrefix(path);
             if (String.IsNullOrWhiteSpace(path) || !Path.IsPathRooted(path)) return null;
             string root = Path.GetFullPath(path);
             foreach (string candidate in new [] { root, Path.Combine(root, "app"), Path.Combine(root, "Formloom-Components", "app") })
@@ -184,7 +186,7 @@ namespace Formloom.Portable
                 var info = new FileInfo(receipt);
                 if (info.Exists && info.Length <= 4096 && !Installer.IsReparseLink(receipt))
                 {
-                    string outside = File.ReadAllText(receipt).Trim();
+                    string outside = Installer.StripVerbatimPrefix(File.ReadAllText(receipt).Trim());
                     if (Path.IsPathRooted(outside) && Program.LooksLikeProduct(outside))
                     {
                         CheckPath(outside);
@@ -376,7 +378,20 @@ namespace Formloom.Portable
                     }
                     catch
                     {
-                        if (!product.HasExited) product.CloseMainWindow();
+                        try
+                        {
+                            if (!product.HasExited)
+                            {
+                                product.CloseMainWindow();
+                                if (!product.WaitForExit(3000) && !product.HasExited)
+                                {
+                                    product.Kill();
+                                    product.WaitForExit(3000);
+                                }
+                            }
+                        }
+                        catch (InvalidOperationException) { }
+                        catch (System.ComponentModel.Win32Exception) { }
                         throw;
                     }
                 }
@@ -402,7 +417,14 @@ namespace Formloom.Portable
     {
         readonly bool dark;
         readonly ListBox list;
+        readonly List<IDisposable> ownedResources = new List<IDisposable>();
         Bitmap backdrop;
+
+        T Track<T>(T resource) where T : IDisposable
+        {
+            if (resource != null) ownedResources.Add(resource);
+            return resource;
+        }
 
         internal string SelectedPath { get { return list.SelectedItem as string; } }
 
@@ -420,43 +442,52 @@ namespace Formloom.Portable
         internal SourcePickerWindow(string title, string[] items)
         {
             dark = UiDraw.IsDark();
-            Color paper = dark ? Color.FromArgb(10, 10, 12) : Color.FromArgb(247, 248, 250);
-            Color ink = dark ? Color.FromArgb(243, 244, 246) : Color.FromArgb(17, 19, 23);
-            Color muted = dark ? Color.FromArgb(156, 163, 175) : Color.FromArgb(85, 93, 107);
-            Color shellFill = dark ? Color.FromArgb(16, 17, 21) : Color.White;
-            Color cardFill = dark ? Color.FromArgb(22, 24, 28) : Color.FromArgb(246, 247, 249);
-            Color stroke = dark ? Color.FromArgb(38, 42, 50) : Color.FromArgb(218, 222, 230);
-            Color selFill = dark ? Color.FromArgb(46, 50, 60) : Color.FromArgb(228, 232, 240);
+            Color accent = UiDraw.AccentColor(dark);
+            Color paper = dark ? Color.FromArgb(10, 10, 13) : Color.FromArgb(244, 245, 247);
+            Color ink = dark ? Color.FromArgb(244, 245, 248) : Color.FromArgb(17, 19, 24);
+            Color muted = dark ? Color.FromArgb(154, 162, 176) : Color.FromArgb(88, 96, 110);
+            Color shellFill = dark ? Color.FromArgb(16, 17, 22) : Color.White;
+            Color cardFill = dark ? Color.FromArgb(21, 22, 28) : Color.FromArgb(248, 249, 251);
+            Color stroke = dark ? Color.FromArgb(36, 255, 255, 255) : Color.FromArgb(28, 17, 19, 24);
+            Color selFill = dark
+                ? Color.FromArgb(255, Math.Min(255, 24 + accent.R / 9), Math.Min(255, 25 + accent.G / 9), Math.Min(255, 30 + accent.B / 9))
+                : Color.FromArgb(255, Math.Max(238, 255 - (255 - accent.R) / 14), Math.Max(238, 255 - (255 - accent.G) / 14), Math.Max(238, 255 - (255 - accent.B) / 14));
 
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
                 ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
 
             Text = title;
             StartPosition = FormStartPosition.CenterScreen;
+            AutoScaleDimensions = new SizeF(96F, 96F);
             AutoScaleMode = AutoScaleMode.Dpi;
-            Font = new Font("Microsoft YaHei UI", 9.5F);
+            Font = Track(new Font("Microsoft YaHei UI", 9.5F));
             BackColor = paper;
             ForeColor = ink;
-            ClientSize = UiDraw.UnifiedClientSize();
+            ClientSize = UiDraw.CompactDialogSize(680, 440);
             FormBorderStyle = FormBorderStyle.None;
             MaximizeBox = false;
-            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch (ArgumentException) { }
+            try
+            {
+                Icon appIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+                if (appIcon != null) Icon = Track(appIcon);
+            }
+            catch (ArgumentException) { }
 
             var stage = new PageLayout { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 3, Margin = Padding.Empty };
-            stage.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
-            stage.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 660));
-            stage.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
-            stage.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
-            stage.RowStyles.Add(new RowStyle(SizeType.Absolute, 396));
-            stage.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+            stage.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 22));
+            stage.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            stage.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 22));
+            stage.RowStyles.Add(new RowStyle(SizeType.Absolute, 8));
+            stage.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            stage.RowStyles.Add(new RowStyle(SizeType.Absolute, 22));
             Controls.Add(stage);
-            Controls.Add(UiDraw.CreateTitleBar(this, dark));
+            Controls.Add(UiDraw.CreateTitleBar(this, dark, false, "FORMLOOM · UPGRADE"));
             stage.BringToFront();
 
-            var shell = new RoundedCard(shellFill, stroke, 20f)
+            var shell = new RoundedCard(shellFill, stroke, 16f)
             {
                 Dock = DockStyle.Fill,
-                Padding = new Padding(32, 26, 32, 24),
+                Padding = new Padding(26, 20, 26, 18),
                 Margin = Padding.Empty
             };
             stage.Controls.Add(shell, 1, 1);
@@ -466,30 +497,21 @@ namespace Formloom.Portable
                 Dock = DockStyle.Fill,
                 BackColor = shellFill,
                 ColumnCount = 1,
-                RowCount = 5,
+                RowCount = 4,
                 Margin = Padding.Empty
             };
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 58));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 54));
             shell.Controls.Add(layout);
 
-            var brand = new PageLabel
-            {
-                Dock = DockStyle.Fill,
-                Text = "●  织形  FORMLOOM  //  UPGRADE",
-                Font = new Font("Segoe UI Variable Small", 8.5F, FontStyle.Bold),
-                ForeColor = muted,
-                TextAlign = ContentAlignment.MiddleLeft
-            };
             var heading = new PageLabel
             {
                 Dock = DockStyle.Fill,
                 Text = "选择要升级的旧版织形",
-                Font = new Font("Microsoft YaHei UI", 16F, FontStyle.Bold),
+                Font = Track(new Font("Microsoft YaHei UI", 14.5F, FontStyle.Bold)),
                 ForeColor = ink,
                 TextAlign = ContentAlignment.MiddleLeft
             };
@@ -497,7 +519,7 @@ namespace Formloom.Portable
             {
                 Dock = DockStyle.Fill,
                 Text = "检测到本机存在多个织形安装目录，请选择本次需要升级的旧版：",
-                Font = new Font("Microsoft YaHei UI", 9F),
+                Font = Track(new Font("Microsoft YaHei UI", 8.8F)),
                 ForeColor = muted,
                 TextAlign = ContentAlignment.MiddleLeft
             };
@@ -515,9 +537,9 @@ namespace Formloom.Portable
                 BackColor = cardFill,
                 ForeColor = ink,
                 DrawMode = DrawMode.OwnerDrawFixed,
-                ItemHeight = 34,
+                ItemHeight = 40,
                 IntegralHeight = false,
-                Font = new Font("Microsoft YaHei UI", 9.5F)
+                Font = Track(new Font("Microsoft YaHei UI", 9.2F))
             };
             list.Items.AddRange(items);
             if (list.Items.Count > 0) list.SelectedIndex = 0;
@@ -525,11 +547,31 @@ namespace Formloom.Portable
             {
                 if (e.Index < 0) return;
                 bool selected = (e.State & DrawItemState.Selected) != 0;
-                using (var br = new SolidBrush(selected ? selFill : cardFill))
-                    e.Graphics.FillRectangle(br, e.Bounds);
-                var textBounds = new Rectangle(e.Bounds.X + 10, e.Bounds.Y, e.Bounds.Width - 20, e.Bounds.Height);
+                e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                using (var bg = new SolidBrush(cardFill))
+                    e.Graphics.FillRectangle(bg, e.Bounds);
+                var itemRect = new RectangleF(e.Bounds.X + 2f, e.Bounds.Y + 3f, e.Bounds.Width - 4f, e.Bounds.Height - 6f);
+                if (selected)
+                {
+                    using (var path = UiDraw.RoundRect(itemRect, 9f))
+                    using (var br = new SolidBrush(selFill))
+                    using (var pen = new Pen(accent, 1.3f))
+                    {
+                        e.Graphics.FillPath(br, path);
+                        e.Graphics.DrawPath(pen, path);
+                    }
+                    using (var dot = new SolidBrush(accent))
+                        e.Graphics.FillEllipse(dot, itemRect.X + 12f, itemRect.Y + (itemRect.Height - 7f) / 2f, 7f, 7f);
+                }
+                else
+                {
+                    Color ring = dark ? Color.FromArgb(72, 255, 255, 255) : Color.FromArgb(72, 17, 19, 24);
+                    using (var pen = new Pen(ring, 1.2f))
+                        e.Graphics.DrawEllipse(pen, itemRect.X + 12f, itemRect.Y + (itemRect.Height - 7f) / 2f, 7f, 7f);
+                }
+                var textBounds = new Rectangle(e.Bounds.X + 30, e.Bounds.Y, e.Bounds.Width - 40, e.Bounds.Height);
                 TextRenderer.DrawText(e.Graphics, list.Items[e.Index].ToString(), list.Font, textBounds, ink,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.PathEllipsis);
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.PathEllipsis | TextFormatFlags.NoPrefix);
             };
             listCard.Controls.Add(list);
 
@@ -538,36 +580,50 @@ namespace Formloom.Portable
                 Dock = DockStyle.Fill,
                 FlowDirection = FlowDirection.RightToLeft,
                 WrapContents = false,
-                Padding = new Padding(0, 16, 0, 0),
+                Padding = new Padding(0, 14, 0, 0),
                 Margin = Padding.Empty
             };
-            var next = new PillButton(dark, "使用所选旧版")
+            var next = new PillButton(dark, "使用所选旧版", true)
             {
-                Font = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Bold),
-                Size = new Size(148, 40),
+                Font = Track(new Font("Microsoft YaHei UI", 9.4F, FontStyle.Bold)),
+                Size = new Size(148, 38),
                 Margin = new Padding(10, 0, 0, 0),
                 Enabled = list.SelectedIndex >= 0
             };
             var cancel = new PillButton(dark, "取消")
             {
-                Font = new Font("Microsoft YaHei UI", 9.5F),
-                Size = new Size(88, 40),
+                Font = Track(new Font("Microsoft YaHei UI", 9.2F)),
+                Size = new Size(88, 38),
                 Margin = Padding.Empty
             };
             actions.Controls.Add(next);
             actions.Controls.Add(cancel);
 
-            layout.Controls.Add(brand, 0, 0);
-            layout.Controls.Add(heading, 0, 1);
-            layout.Controls.Add(hint, 0, 2);
-            layout.Controls.Add(listCard, 0, 3);
-            layout.Controls.Add(actions, 0, 4);
+            layout.Controls.Add(heading, 0, 0);
+            layout.Controls.Add(hint, 0, 1);
+            layout.Controls.Add(listCard, 0, 2);
+            layout.Controls.Add(actions, 0, 3);
 
             list.SelectedIndexChanged += (sender, args) => next.Enabled = list.SelectedIndex >= 0;
             list.DoubleClick += (sender, args) => { if (list.SelectedIndex >= 0) DialogResult = DialogResult.OK; };
             next.Click += (sender, args) => { if (list.SelectedIndex >= 0) DialogResult = DialogResult.OK; };
             cancel.Click += (sender, args) => { DialogResult = DialogResult.Cancel; };
             HandleCreated += delegate { UiDraw.ApplyFramelessStyle(Handle, dark); };
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (keyData == Keys.Escape)
+            {
+                DialogResult = DialogResult.Cancel;
+                return true;
+            }
+            if (keyData == Keys.Enter && list.SelectedIndex >= 0)
+            {
+                DialogResult = DialogResult.OK;
+                return true;
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
         }
 
         protected override void OnPaintBackground(PaintEventArgs e)
@@ -582,7 +638,12 @@ namespace Formloom.Portable
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing && backdrop != null) { backdrop.Dispose(); backdrop = null; }
+            if (disposing)
+            {
+                if (backdrop != null) { backdrop.Dispose(); backdrop = null; }
+                foreach (var res in ownedResources) res.Dispose();
+                ownedResources.Clear();
+            }
             base.Dispose(disposing);
         }
     }

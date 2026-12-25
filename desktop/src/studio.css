@@ -149,7 +149,7 @@
 .studio-no-photo,
 .studio-empty {
   font-size: 12px;
-  color: var(--muted);
+  color: var(--text-3);
   text-align: center;
 }
 .studio-empty {
@@ -785,7 +785,7 @@
   position: fixed;
   inset: 10px;
   z-index: 101;
-  background: var(--bg);
+  background: var(--bg-base);
   display: flex;
 }
 .studio-immersive .inspector,
@@ -971,7 +971,7 @@
   min-width: 0;
 }
 .studio-replay-reset {
-  border: 1px solid var(--line);
+  border: 1px solid var(--border-strong);
   background: transparent;
   color: var(--text-2);
   font-size: 11px;

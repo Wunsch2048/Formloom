@@ -41,6 +41,7 @@ namespace Formloom.Portable
         public string Message { get; internal set; }
         public long Bytes { get; internal set; }
         public long TotalBytes { get; internal set; }
+        public double BytesPerSecond { get; internal set; }
         internal long Completed, Total;
         internal bool CountFiles;
 
@@ -51,27 +52,100 @@ namespace Formloom.Portable
             return (value / (1024d * 1024d)).ToString("0.#") + " MiB";
         }
 
+        internal static string FormatSpeed(double bps)
+        {
+            if (bps < 1024d) return "";
+            if (bps < 1024d * 1024d) return (bps / 1024d).ToString("0.#") + " KiB/s";
+            return (bps / (1024d * 1024d)).ToString("0.0") + " MiB/s";
+        }
+
+        internal static string FormatEta(long remainingBytes, double bps)
+        {
+            if (remainingBytes <= 0 || bps < 4096d) return "";
+            double sec = remainingBytes / bps;
+            if (sec > 7200d) return "";
+            int totalSec = Math.Max(1, (int)Math.Round(sec));
+            if (totalSec < 60) return "剩余约 " + totalSec + " 秒";
+            int mins = totalSec / 60;
+            int remSec = totalSec % 60;
+            return remSec > 0 ? ("剩余约 " + mins + " 分 " + remSec + " 秒") : ("剩余约 " + mins + " 分钟");
+        }
+
+        internal string DetailText
+        {
+            get
+            {
+                if (Total <= 0) return "";
+                string main = CountFiles ? (Completed + " / " + Total + " 个文件") : (Size(Completed) + " / " + Size(Total));
+                if (!CountFiles && BytesPerSecond >= 4096d && Completed < Total)
+                {
+                    string sp = FormatSpeed(BytesPerSecond);
+                    string eta = FormatEta(Total - Completed, BytesPerSecond);
+                    if (sp.Length > 0 && eta.Length > 0) return main + "  ·  " + sp + "  ·  " + eta;
+                    if (sp.Length > 0) return main + "  ·  " + sp;
+                }
+                return main;
+            }
+        }
+
         internal string Display
         {
             get
             {
-                if (Total <= 0) return Message;
-                return Message + "   " + (CountFiles ? Completed + " / " + Total + " 个文件"
-                    : Size(Completed) + " / " + Size(Total));
+                string detail = DetailText;
+                return detail.Length == 0 ? Message : (Message + "   " + detail);
             }
         }
 
-        // Keep a busy copy loop from flooding the Windows message queue.
+        // Keep a busy copy loop from flooding the Windows message queue while tracking smooth EMA throughput.
         internal static Action<long> Stage(Action<InstallProgress> report, string message, long total, bool files = false)
         {
             if (report == null) return delegate { };
             var timer = System.Diagnostics.Stopwatch.StartNew();
+            var rateClock = System.Diagnostics.Stopwatch.StartNew();
             long last = -1;
+            long rateAnchor = 0;
+            double emaBps = 0d;
+            bool anchored = false;
             Action<long> update = done => {
-                if (last == done || (last >= 0 && done < total && timer.ElapsedMilliseconds < 160)) return;
+                if (last == done || (last >= 0 && done < total && timer.ElapsedMilliseconds < 140)) return;
+                double dt = rateClock.Elapsed.TotalSeconds;
+                if (!files)
+                {
+                    if (done < rateAnchor || dt > 5.0)
+                    {
+                        rateAnchor = done;
+                        emaBps = 0d;
+                        rateClock.Restart();
+                        anchored = done > 0;
+                    }
+                    else if (!anchored && done > 0)
+                    {
+                        // Anchor on the first non-zero jump (e.g. Range resume) so pre-existing bytes never spike EMA.
+                        rateAnchor = done;
+                        rateClock.Restart();
+                        anchored = true;
+                    }
+                    else if (done > rateAnchor && dt >= 0.18)
+                    {
+                        double inst = (done - rateAnchor) / dt;
+                        emaBps = emaBps <= 0d ? inst : (emaBps * 0.68 + inst * 0.32);
+                        rateAnchor = done;
+                        rateClock.Restart();
+                    }
+                }
                 last = done;
                 timer.Restart();
-                report(new InstallProgress { Message = message, Completed = done, Total = total, CountFiles = files });
+                report(new InstallProgress
+                {
+                    Message = message,
+                    Completed = done,
+                    Total = total,
+                    Bytes = files ? 0 : done,
+                    TotalBytes = files ? 0 : total,
+                    BytesPerSecond = files ? 0d : emaBps,
+                    CountFiles = files
+                });
             };
             update(0);
             return update;
@@ -192,6 +266,7 @@ namespace Formloom.Portable
     public sealed class Installer
     {
         const string ScratchPrefix = ".formloom-setup-";
+        const string PartialDirName = ".formloom-partial";
         internal const string ModelWeights = "service/unified/service/subject_models/weights/";
         static readonly string[] ModuleOrder = { "runtime-base", "ai-models", "app-core", "prereq-webview2" };
         static readonly Dictionary<string, string> Names = new Dictionary<string, string> {
@@ -200,6 +275,7 @@ namespace Formloom.Portable
         };
         static readonly Regex Digest = new Regex("^[0-9a-fA-F]{64}$");
         static readonly Regex Device = new Regex(@"^(CON|NUL|PRN|AUX|COM[1-9]|LPT[1-9])(\.|$)", RegexOptions.IgnoreCase);
+        static readonly Regex VulkanRuntimeAsset = new Regex(@"\Aformloom-runtime-vulkan-h2(?:-v[1-9][0-9]*)?\.zip\z");
         readonly string starter, inventoryPath, baseStarter;
         readonly Installer vulkan;
         readonly bool isVulkan;
@@ -319,7 +395,7 @@ namespace Formloom.Portable
                     !seen.Any(n => n.StartsWith("service/unified/portrait-vulkan/")) ||
                     !seen.Any(n => n.StartsWith("service/unified/mark-vulkan/")) ||
                     seen.Any(n => n.StartsWith("service/deps/cuda/", StringComparison.OrdinalIgnoreCase)) ||
-                    manifest.modules["runtime-base"].asset_name != "formloom-runtime-vulkan-h2.zip")
+                    !VulkanRuntimeAsset.IsMatch(manifest.modules["runtime-base"].asset_name))
                     throw new InvalidDataException("通用引擎缺少运行组件或混入其他引擎。");
             }
             else if (manifest.engine != null && manifest.engine != "cuda")
@@ -362,6 +438,16 @@ namespace Formloom.Portable
             if (path.StartsWith("service/deps/", StringComparison.Ordinal)
                 || path.StartsWith("service/unified/service/dependencies/", StringComparison.Ordinal)) return "runtime-base";
             return "app-core";
+        }
+
+        internal static string StripVerbatimPrefix(string path)
+        {
+            if (String.IsNullOrEmpty(path)) return path;
+            if (path.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+                return @"\\" + path.Substring(8);
+            if (path.StartsWith(@"\\?\", StringComparison.Ordinal))
+                return path.Substring(4);
+            return path;
         }
 
         internal static bool SafeRelative(string value)
@@ -606,10 +692,13 @@ namespace Formloom.Portable
             catch (PathTooLongException) { legacyLimits = true; }
             if (!legacyLimits) return;
             int scratch = root.Length + 1 + ScratchPrefix.Length + 32;
+            int partialDirLen = root.Length + 1 + PartialDirName.Length;
+            if (partialDirLen >= 248) throw LocationTooLong(root);
             foreach (string id in RequiredModules(needWebView, mode))
             {
                 int stage = scratch + 1 + id.Length;
-                if (stage >= 248 || scratch + 1 + "download-".Length + id.Length >= 260)
+                if (stage >= 248 || scratch + 1 + "download-".Length + id.Length >= 260
+                    || partialDirLen + 1 + id.Length + 1 + 16 + ".part".Length >= 260)
                     throw LocationTooLong(root);
                 foreach (var entry in files[id])
                 {
@@ -736,9 +825,7 @@ namespace Formloom.Portable
             Action<InstallProgress> progress, bool verifyAll = false)
         {
             if (String.IsNullOrWhiteSpace(appFolder)) throw new ArgumentException("请先选择组件目录。");
-            string raw = appFolder.Trim();
-            if (raw.StartsWith(@"\\?\", StringComparison.Ordinal) && raw.Length > 5 && raw[5] == ':')
-                raw = raw.Substring(4);
+            string raw = StripVerbatimPrefix(appFolder.Trim());
             if (raw.Length < 3 || raw[1] != ':' || !Char.IsLetter(raw[0]) || (raw[2] != '\\' && raw[2] != '/')
                 || raw.IndexOfAny(new[] { '\r', '\n', '\0' }) >= 0)
                 throw new IOException("组件目录需要本机磁盘上的绝对路径，不支持网络共享路径（UNC）。");
@@ -1108,42 +1195,149 @@ namespace Formloom.Portable
             var uri = DownloadUri(m);
             bool pinModelRedirects = m.id == "ai-models" && !uri.IsLoopback;
             ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            const int maxAttempts = 3;
+            const int maxRangeResets = 2;
+            int rangeResets = 0;
+            Exception lastTransient = null;
             using (var handler = new HttpClientHandler { UseProxy = !uri.IsLoopback, UseDefaultCredentials = false,
                 AllowAutoRedirect = !pinModelRedirects })
             using (var client = new HttpClient(handler))
             {
                 client.Timeout = TimeSpan.FromMinutes(30);
-                client.DefaultRequestHeaders.UserAgent.ParseAdd("Formloom-Portable/1.2");
-                using (var response = DownloadResponse(client, uri, token, pinModelRedirects))
+                client.DefaultRequestHeaders.UserAgent.ParseAdd("Formloom-Portable/2.2");
+                for (int attempt = 1; attempt <= maxAttempts; attempt++)
                 {
-                    response.EnsureSuccessStatusCode();
-                    var finalUri = response.RequestMessage.RequestUri;
-                    if (!uri.IsLoopback && finalUri.Scheme != "https")
-                        throw new InvalidDataException("组件下载未使用安全连接。");
-                    if (response.Content.Headers.ContentLength.HasValue && response.Content.Headers.ContentLength.Value != m.size_bytes)
-                        throw new InvalidDataException("服务器返回的组件长度与便携版清单不符。");
-                    using (var stream = response.Content.ReadAsStreamAsync().GetAwaiter().GetResult())
-                    using (var active = CancellationTokenSource.CreateLinkedTokenSource(token))
-                    using (var stop = active.Token.Register(stream.Dispose))
-                    using (var outFile = new FileStream(output, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    token.ThrowIfCancellationRequested();
+                    string outputDir = Path.GetDirectoryName(output);
+                    if (!String.IsNullOrEmpty(outputDir)) CheckAncestors(outputDir);
+                    NoLink(output);
+                    long offset = 0;
+                    if (File.Exists(output))
                     {
-                        active.CancelAfter(TimeSpan.FromSeconds(90));
-                        try
+                        var existing = new FileInfo(output);
+                        if (existing.Length > 0 && existing.Length < m.size_bytes) offset = existing.Length;
+                        else File.Delete(output);
+                    }
+                    try
+                    {
+                        using (var response = DownloadResponse(client, uri, token, pinModelRedirects, offset))
                         {
-                            CopyLimited(stream, outFile, m.size_bytes, n => {
-                                active.CancelAfter(TimeSpan.FromSeconds(90));
-                                advanced(n);
-                            }, active.Token, name);
+                            if (offset > 0 && response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable)
+                            {
+                                NoLink(output);
+                                if (File.Exists(output)) File.Delete(output);
+                                offset = 0;
+                                if (rangeResets < maxRangeResets)
+                                {
+                                    rangeResets++;
+                                    attempt--;
+                                    continue;
+                                }
+                                throw new InvalidDataException("服务器拒绝断点续传请求，请重试。");
+                            }
+                            bool resumed = offset > 0 && response.StatusCode == HttpStatusCode.PartialContent;
+                            if (!resumed)
+                            {
+                                if (!response.IsSuccessStatusCode)
+                                {
+                                    int code = (int)response.StatusCode;
+                                    bool transientStatus = code == 408 || code == 429 || (code >= 500 && code <= 599);
+                                    if (!transientStatus)
+                                        throw new InvalidDataException("组件下载失败（服务器返回 HTTP " + code + "），请确认网络连接或更新到最新安装包。");
+                                    throw new HttpRequestException("HTTP " + code);
+                                }
+                                offset = 0;
+                            }
+                            var finalUri = response.RequestMessage.RequestUri;
+                            if (!uri.IsLoopback && finalUri.Scheme != "https")
+                                throw new InvalidDataException("组件下载未使用安全连接。");
+                            if (resumed)
+                            {
+                                var range = response.Content.Headers.ContentRange;
+                                if (range == null || !range.From.HasValue || !range.To.HasValue || !range.Length.HasValue
+                                    || range.From.Value != offset
+                                    || range.To.Value != m.size_bytes - 1
+                                    || range.Length.Value != m.size_bytes)
+                                {
+                                    // Server returned unexpected partial range; restart cleanly from 0.
+                                    NoLink(output);
+                                    if (File.Exists(output)) File.Delete(output);
+                                    offset = 0;
+                                    if (rangeResets < maxRangeResets)
+                                    {
+                                        rangeResets++;
+                                        attempt--;
+                                        continue;
+                                    }
+                                    throw new InvalidDataException("服务器返回的断点续传范围异常，请重试。");
+                                }
+                            }
+                            else if (response.Content.Headers.ContentLength.HasValue && response.Content.Headers.ContentLength.Value != m.size_bytes)
+                            {
+                                throw new InvalidDataException("服务器返回的组件长度与便携版清单不符。");
+                            }
+                            long expectedChunk = m.size_bytes - offset;
+                            bool lengthMismatch = false;
+                            using (var stream = response.Content.ReadAsStreamAsync().GetAwaiter().GetResult())
+                            using (var active = CancellationTokenSource.CreateLinkedTokenSource(token))
+                            using (var stop = active.Token.Register(stream.Dispose))
+                            {
+                                NoLink(output);
+                                using (var outFile = new FileStream(output, resumed ? FileMode.Append : FileMode.Create, FileAccess.Write, FileShare.None))
+                                {
+                                    if (resumed && outFile.Length != offset)
+                                    {
+                                        lengthMismatch = true;
+                                    }
+                                    else
+                                    {
+                                        active.CancelAfter(TimeSpan.FromSeconds(90));
+                                        try
+                                        {
+                                            CopyLimited(stream, outFile, expectedChunk, n => {
+                                                active.CancelAfter(TimeSpan.FromSeconds(90));
+                                                if (advanced != null) advanced(offset + n);
+                                            }, active.Token, name);
+                                            return;
+                                        }
+                                        catch (Exception)
+                                        {
+                                            token.ThrowIfCancellationRequested();
+                                            if (active.IsCancellationRequested) throw new TimeoutException("组件下载长时间没有响应，请检查网络后重试。");
+                                            throw;
+                                        }
+                                    }
+                                }
+                            }
+                            if (lengthMismatch)
+                            {
+                                NoLink(output);
+                                if (File.Exists(output)) File.Delete(output);
+                                offset = 0;
+                                if (rangeResets < maxRangeResets)
+                                {
+                                    rangeResets++;
+                                    attempt--;
+                                    continue;
+                                }
+                                throw new InvalidDataException("本地缓存分片长度发生变化，请重试。");
+                            }
                         }
-                        catch (Exception)
-                        {
-                            token.ThrowIfCancellationRequested();
-                            if (active.IsCancellationRequested) throw new TimeoutException("组件下载长时间没有响应，请检查网络后重试。");
-                            throw;
-                        }
+                    }
+                    catch (InvalidDataException) { throw; }
+                    catch (Exception ex)
+                    {
+                        if (token.IsCancellationRequested) throw;
+                        bool transient = ex is HttpRequestException || ex is WebException || ex is IOException
+                            || ex is TimeoutException || ex is DownloadProblem;
+                        if (!transient || attempt >= maxAttempts) throw;
+                        lastTransient = ex;
+                        token.WaitHandle.WaitOne(attempt * 1500);
                     }
                 }
             }
+            if (lastTransient != null) throw lastTransient;
+            throw new DownloadProblem(name, new InvalidDataException("组件下载未完成，请重试。"));
         }
 
         internal static bool OfficialModelDownload(Uri uri)
@@ -1152,10 +1346,11 @@ namespace Formloom.Portable
                 String.IsNullOrEmpty(uri.UserInfo) &&
                 (uri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase) ||
                  uri.Host.Equals("release-assets.githubusercontent.com", StringComparison.OrdinalIgnoreCase) ||
-                 uri.Host.Equals("objects.githubusercontent.com", StringComparison.OrdinalIgnoreCase));
+                 uri.Host.Equals("objects.githubusercontent.com", StringComparison.OrdinalIgnoreCase) ||
+                 uri.Host.Equals("github-releases.githubusercontent.com", StringComparison.OrdinalIgnoreCase));
         }
 
-        static HttpResponseMessage DownloadResponse(HttpClient client, Uri uri, CancellationToken token, bool pinModelRedirects)
+        static HttpResponseMessage DownloadResponse(HttpClient client, Uri uri, CancellationToken token, bool pinModelRedirects, long rangeOffset = 0)
         {
             for (int hop = 0; hop < 6; hop++)
             {
@@ -1167,7 +1362,12 @@ namespace Formloom.Portable
                     hopCts.CancelAfter(TimeSpan.FromSeconds(90));
                     try
                     {
-                        response = client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, hopCts.Token).GetAwaiter().GetResult();
+                        using (var req = new HttpRequestMessage(HttpMethod.Get, uri))
+                        {
+                            if (rangeOffset > 0)
+                                req.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(rangeOffset, null);
+                            response = client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, hopCts.Token).GetAwaiter().GetResult();
+                        }
                     }
                     catch (OperationCanceledException)
                     {
@@ -1258,6 +1458,42 @@ namespace Formloom.Portable
             if (!Directory.EnumerateFileSystemEntries(dir).Any()) Directory.Delete(dir, false);
         }
 
+        static string PartialFileName(ReleaseModule module)
+        {
+            return module.id + "-" + module.sha256.Substring(0, 16).ToLowerInvariant() + ".part";
+        }
+
+        static string PartialArchivePath(string root, ReleaseModule module)
+        {
+            return Path.Combine(root, PartialDirName, PartialFileName(module));
+        }
+
+        void ReclaimPartials(string root)
+        {
+            string partialDir = Path.Combine(root, PartialDirName);
+            if (!Directory.Exists(partialDir) || IsReparseLink(partialDir)) return;
+            var activeNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string id in ModuleOrder)
+                activeNames.Add(PartialFileName(manifest.modules[id]));
+            try
+            {
+                foreach (var entry in new DirectoryInfo(partialDir).EnumerateFiles("*.part"))
+                {
+                    if ((entry.Attributes & FileAttributes.ReparsePoint) != 0 && IsReparseLink(entry.FullName)) continue;
+                    if (!activeNames.Contains(entry.Name))
+                    {
+                        try { ClearReadOnly(entry.FullName); entry.Delete(); }
+                        catch (IOException) { }
+                        catch (UnauthorizedAccessException) { }
+                    }
+                }
+                if (!Directory.EnumerateFileSystemEntries(partialDir).Any())
+                    Directory.Delete(partialDir, false);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
         void Reclaim(string root)
         {
             const string prefix = ScratchPrefix;
@@ -1282,6 +1518,7 @@ namespace Formloom.Portable
                 catch (IOException) { /* An antivirus or another process may still hold a temporary file. */ }
                 catch (UnauthorizedAccessException) { }
             }
+            ReclaimPartials(root);
         }
 
         public void Apply(InstallPlan plan, Action<InstallProgress> progress, CancellationToken token)
@@ -1338,12 +1575,6 @@ namespace Formloom.Portable
             File.WriteAllText(Path.Combine(scratch, "owner"), "Formloom.Setup/1 " + catalogHash);
             try
             {
-                if (!known)
-                {
-                    string pin = Path.Combine(scratch, "inventory");
-                    File.Copy(inventoryPath, pin);
-                    Publish(pin, catalog);
-                }
                 foreach (ModuleItem item in plan.Missing)
                 {
                     token.ThrowIfCancellationRequested();
@@ -1351,7 +1582,17 @@ namespace Formloom.Portable
                     string local = ArchivePath(module);
                     bool bundled = item.UseBundled;
                     bool reused = item.ReuseInstalled;
-                    long need = checked(files[item.Id].Sum(e => e.bytes) + (bundled || reused ? 0 : module.size_bytes));
+                    long partialOnDisk = 0;
+                    if (!bundled && !reused)
+                    {
+                        string partialPath = PartialArchivePath(root, module);
+                        if (File.Exists(partialPath) && !IsReparseLink(partialPath))
+                        {
+                            long existingLen = new FileInfo(partialPath).Length;
+                            if (existingLen > 0 && existingLen <= module.size_bytes) partialOnDisk = existingLen;
+                        }
+                    }
+                    long need = checked(files[item.Id].Sum(e => e.bytes) + (bundled || reused ? 0 : (module.size_bytes - partialOnDisk)));
                     string rootPath = Path.GetPathRoot(root);
                     if (!String.IsNullOrEmpty(rootPath) && rootPath.Length >= 2 && rootPath[1] == ':' && Char.IsLetter(rootPath[0]))
                     {
@@ -1362,10 +1603,24 @@ namespace Formloom.Portable
                     }
                     if (!bundled && !reused)
                     {
-                        local = Path.Combine(scratch, "download-" + item.Id);
+                        string partialDir = Path.Combine(root, PartialDirName);
+                        CheckAncestors(partialDir);
+                        NoLink(partialDir);
+                        Directory.CreateDirectory(partialDir);
+                        local = PartialArchivePath(root, module);
+                        NoLink(local);
                         long previous = downloaded;
-                        var status = InstallProgress.Stage(progress, "正在下载" + item.Name, module.size_bytes);
-                        Download(module, local, n => { downloaded = previous + n; status(n); }, token);
+                        bool alreadyComplete = File.Exists(local) && new FileInfo(local).Length == module.size_bytes
+                            && ValidArchive(module, local, token);
+                        if (alreadyComplete)
+                        {
+                            downloaded = previous + module.size_bytes;
+                        }
+                        else
+                        {
+                            var status = InstallProgress.Stage(progress, "正在下载" + item.Name, module.size_bytes);
+                            Download(module, local, n => { downloaded = previous + n; status(n); }, token);
+                        }
                     }
                     string stage = Path.Combine(scratch, item.Id);
                     Directory.CreateDirectory(stage);
@@ -1378,9 +1633,16 @@ namespace Formloom.Portable
                     {
                         var verified = InstallProgress.Stage(progress, "正在校验组件包 · " + item.Name, module.size_bytes);
                         if (!ValidArchive(module, local, token, verified))
+                        {
+                            if (!bundled && File.Exists(local))
+                            {
+                                NoLink(local);
+                                File.Delete(local);
+                            }
                             throw new InvalidDataException(item.Id == "app-core" ?
                                 "自带织形程序包缺失或损坏。请重新获取并解压完整 Windows 安装包。" :
                                 item.Name + "校验失败，请重试。");
+                        }
                         Stage(module, local, stage, token, InstallProgress.Stage(progress,
                             "正在解包并校验" + item.Name, files[item.Id].Sum(e => e.bytes)));
                     }
@@ -1396,7 +1658,17 @@ namespace Formloom.Portable
                         written(++installed);
                     }
                     ClearStage(scratch, item.Id);
-                    if (!bundled && !reused) File.Delete(local);
+                    if (!bundled && !reused)
+                    {
+                        NoLink(local);
+                        if (File.Exists(local)) File.Delete(local);
+                    }
+                }
+                if (!known)
+                {
+                    string pin = Path.Combine(scratch, "inventory");
+                    File.Copy(inventoryPath, pin);
+                    Publish(pin, catalog);
                 }
                 InstallProgress.Stage(progress, "组件已就绪", 0);
             }

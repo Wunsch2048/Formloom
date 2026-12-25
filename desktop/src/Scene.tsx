@@ -84,6 +84,9 @@ export function useScene(project?: string, face: Side = 'right', vehicleOrdinal?
           key,
           data: { scene: null, catalog: null, error: String(e) },
         })
+    }).finally(() => {
+      settled = true
+      window.clearInterval(polling)
     })
     return () => {
       live = false

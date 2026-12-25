@@ -12,7 +12,8 @@ import {
   pickFile,
   readPickedFile,
 } from './api'
-import { useApp } from './store'
+import { pageAvailable, useApp } from './store'
+import { dispatchLivery3DTransfer } from './livery3d'
 import { Icon, Seg } from './ui'
 import type { Data, DeliveryItem } from './types'
 import { PhotoExtract } from './PhotoExtract'
@@ -226,6 +227,22 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
     (!input && !text ? relevant[0] : undefined)
   const row = selected?.row,
     deliver = row?.package_status === 'exported' && !!selected
+  const canLivery3D = pageAvailable('livery3d', settings)
+  function sendMarkToLivery3D() {
+    if (!deliver || !selected) return
+    if (!pageAvailable('livery3d', settings)) {
+      notify('当前工作区模式未开启「涂装编辑器」，请在「设置」中开启后再使用')
+      return
+    }
+    const label = String(row?.uiLabel || row?.label || '车标 ' + selected.id.slice(0, 6)).trim()
+    window.dispatchEvent(new CustomEvent('formloom:clear-tooltip'))
+    dispatchLivery3DTransfer({
+      kind: 'insert_vinyl',
+      vinylSource: { kind: 'module_c', job: selected.id },
+      vinylName: label || '车标成品',
+    })
+    app.go('livery3d')
+  }
   const { visibleMark } = app
   useEffect(() => {
     visibleMark.current = app.page === '04' ? selected?.id ?? '' : ''
@@ -468,7 +485,9 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
     if (!stageDragRef.current) return
     stageDragRef.current = null
     setStageDragging(false)
-    try { e.currentTarget.releasePointerCapture(e.pointerId) } catch {}
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId)
+    }
   }
   function handleMarkViewChange(nextView: string) {
     if (nextView === 'split' && deliver && (!playback.atEnd || playback.playing)) {
@@ -820,6 +839,17 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                   >
                     进入编辑
                   </button>
+                  {canLivery3D && deliver && (
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      disabled={busy}
+                      data-tooltip="将当前车标成品直接发送到涂装编辑器并盖章到车身上"
+                      onClick={sendMarkToLivery3D}
+                    >
+                      送入 3D 涂装
+                    </button>
+                  )}
                   <button
                     className="btn-primary"
                     data-tooltip={!canGenerate && !routes.imageWorkerAvailable ? routes.help : undefined}
@@ -883,6 +913,7 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                   onPointerMove={onStagePointerMove}
                   onPointerUp={onStagePointerUp}
                   onPointerCancel={onStagePointerUp}
+                  onLostPointerCapture={onStagePointerUp}
                   onDoubleClick={() => { if (stageZoom > 1) resetStageView() }}
                 >
                   {stageZoom > 1 && (

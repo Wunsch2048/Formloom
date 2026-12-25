@@ -80,7 +80,7 @@ def check_executable(path, version):
             raise ValueError(f"{path.name}: expected Windows product version {version}, got {result.stdout.strip()!r}")
 
 
-def vulkan_manifest(root, manifest):
+def vulkan_manifest(root, manifest, *, require_current_runtime=True):
     variants = manifest.get("engine_variants")
     if variants is None:
         return None
@@ -94,17 +94,21 @@ def vulkan_manifest(root, manifest):
     if sha(child) != variants["vulkan"].get("manifest_sha256"):
         raise ValueError("Vulkan manifest changed after sealing")
     alt = read_json(child)
+    rt_ok = (alt["modules"]["runtime-base"] == read_json(ROOT / "tools/portable-first-run/runtime-vulkan.json")
+             if require_current_runtime else
+             isinstance(alt.get("modules", {}).get("runtime-base"), dict)
+             and alt["modules"]["runtime-base"].get("id") == "runtime-base")
     if (alt.get("engine") != "vulkan" or alt.get("engine_variants") is not None
             or alt.get("core_overrides") or from_manifest(alt) != from_manifest(manifest)
             or sha(folder / "FILES.json") != variants["vulkan"].get("catalog_sha256")
-            or alt["modules"]["runtime-base"] != read_json(ROOT / "tools/portable-first-run/runtime-vulkan.json")
+            or not rt_ok
             or any(alt["modules"][m] != manifest["modules"][m] for m in ("ai-models", "prereq-webview2"))):
         raise ValueError("Vulkan profile does not match the sealed release")
     return alt
 
 
-def verify_candidate(root, manifest, selected, *, starter_only=False):
-    alt = vulkan_manifest(root, manifest)
+def verify_candidate(root, manifest, selected, *, starter_only=False, require_current_runtime=True):
+    alt = vulkan_manifest(root, manifest, require_current_runtime=require_current_runtime)
     app = root / "app"
     use_vk = ((app / "engine-profile.json").is_file() or (app / "service/unified/portrait-vulkan").is_dir())
     if use_vk and not alt and not starter_only:
@@ -198,7 +202,7 @@ def check_local_upgrade(installed, candidate, *, allow_local_preview=False, repa
     old = read_json(installed / "starter/manifest.json")
     new = read_json(candidate / "starter/manifest.json")
     old_identity, new_identity = map(from_manifest, (old, new))
-    old_vk = vulkan_manifest(installed, old)
+    old_vk = vulkan_manifest(installed, old, require_current_runtime=False)
     active_vk = ((installed / "app/engine-profile.json").is_file() or
                  (installed / "app/service/unified/portrait-vulkan").is_dir())
     if active_vk:
@@ -222,7 +226,7 @@ def check_local_upgrade(installed, candidate, *, allow_local_preview=False, repa
                 and old_identity["version"] == current["version"] == new_identity["version"]
                 and old_identity["build"] < current["build"] < new_identity["build"]):
             raise ValueError("Repair requires consecutive newer preview identities within one software version")
-        verify_candidate(installed, old, old_identity, starter_only=True)
+        verify_candidate(installed, old, old_identity, starter_only=True, require_current_runtime=False)
         index = read_json(old_index)
         records = {row["path"]: row for row in index["files"]}
         if (index.get("schema") != 1 or len({name.casefold() for name in records}) != len(index["files"])

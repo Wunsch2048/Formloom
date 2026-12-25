@@ -193,7 +193,7 @@ export type SwipeAction = {
   label: string
   tone?: 'neutral' | 'danger'
   dismiss?: boolean
-  onClick: () => void
+  onClick: () => void | Promise<unknown>
 }
 
 /**
@@ -214,13 +214,16 @@ export function SwipeRow({
   actionLabel?: string
   danger?: boolean
   disabled?: boolean
-  onAction?: () => void
+  onAction?: () => void | Promise<unknown>
   className?: string
   children: ReactNode
 }) {
   const [offset, setOffset] = useState(0)
   const offsetRef = useRef(0)
   const suppressClickRef = useRef(false)
+  const busyRef = useRef(false)
+  const timerRef = useRef(0)
+  const mountedRef = useRef(true)
   const [dragging, setDragging] = useState(false)
   const [dismissing, setDismissing] = useState(false)
   const rowRef = useRef<HTMLDivElement>(null)
@@ -230,6 +233,17 @@ export function SwipeRow({
     offsetRef.current = next
     setOffset(next)
   }
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (timerRef.current) {
+        window.clearTimeout(timerRef.current)
+        timerRef.current = 0
+      }
+    }
+  }, [])
 
   const items: SwipeAction[] = actions && actions.length > 0
     ? actions
@@ -250,13 +264,50 @@ export function SwipeRow({
   }, [offset])
 
   const triggerAction = (item: SwipeAction) => {
+    if (disabled || busyRef.current) return
+    busyRef.current = true
+    const restore = () => {
+      if (!mountedRef.current) return
+      setDismissing(false)
+      applyOffset(0)
+    }
+    const invokeAction = () => {
+      let result: unknown
+      try {
+        result = item.onClick()
+      } catch {
+        restore()
+        busyRef.current = false
+        return
+      }
+      if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+        Promise.resolve(result).then(
+          (val) => {
+            if (!mountedRef.current) return
+            if (val === false && item.dismiss) restore()
+            busyRef.current = false
+          },
+          () => {
+            restore()
+            busyRef.current = false
+          },
+        )
+      } else {
+        if (result === false && item.dismiss) restore()
+        busyRef.current = false
+      }
+    }
     if (item.dismiss) {
       setDismissing(true)
       applyOffset(-260)
-      window.setTimeout(() => item.onClick(), 190)
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = 0
+        if (!mountedRef.current) return
+        invokeAction()
+      }, 190)
     } else {
       applyOffset(0)
-      item.onClick()
+      invokeAction()
     }
   }
 
@@ -612,7 +663,7 @@ export function FolderFloat({
   )
 }
 
-function RollingDigit({ char }: { char: string }) {
+function RollingDigit({ char, dir }: { char: string; dir?: 'up' | 'down' }) {
   const prevRef = useRef(char)
   const [roll, setRoll] = useState<{ from: string; dir: 'up' | 'down'; seq: number } | null>(null)
 
@@ -627,9 +678,9 @@ function RollingDigit({ char }: { char: string }) {
       setRoll(null)
       return
     }
-    const dir: 'up' | 'down' = char > prev ? 'up' : 'down'
-    setRoll((old) => ({ from: prev, dir, seq: (old?.seq ?? 0) + 1 }))
-  }, [char])
+    const rollDir: 'up' | 'down' = dir ?? (char > prev ? 'up' : 'down')
+    setRoll((old) => ({ from: prev, dir: rollDir, seq: (old?.seq ?? 0) + 1 }))
+  }, [char, dir])
 
   useEffect(() => {
     if (!roll) return
@@ -674,16 +725,46 @@ export function RollingNumber({
   suffix?: string
   className?: string
 }) {
-  const chars = String(value).split('')
+  const rawText = typeof value === 'number'
+    ? String(Number.isFinite(value) ? value : 0)
+    : (() => {
+        const s = String(value)
+        return s === 'NaN' || s === 'Infinity' || s === '-Infinity' ? '0' : s
+      })()
+  const numericVal = typeof value === 'number'
+    ? (Number.isFinite(value) ? value : 0)
+    : Number(rawText.replace(/,/g, ''))
+  const hasNumeric = Number.isFinite(numericVal)
+  const trendRef = useRef<{ prev: number; dir: 'up' | 'down' }>({
+    prev: hasNumeric ? numericVal : 0,
+    dir: 'up',
+  })
+  if (hasNumeric && numericVal !== trendRef.current.prev) {
+    trendRef.current = {
+      prev: numericVal,
+      dir: numericVal >= trendRef.current.prev ? 'up' : 'down',
+    }
+  }
+  const rollDir = hasNumeric ? trendRef.current.dir : undefined
+  const chars = rawText.split('')
+  const dotIdx = rawText.indexOf('.')
+  const intEnd = dotIdx >= 0 ? dotIdx : chars.length
   return (
-    <span className={'fl-odometer' + (className ? ' ' + className : '')} aria-label={String(value) + suffix}>
+    <span className={'fl-odometer' + (className ? ' ' + className : '')} aria-label={rawText + suffix}>
       <span className="fl-odometer-track" aria-hidden="true">
         {chars.map((ch, idx) => {
           const code = ch.charCodeAt(0)
-          if (code >= 48 && code <= 57) {
-            return <RollingDigit key={`d-${chars.length - idx}`} char={ch} />
+          const isDigit = code >= 48 && code <= 57
+          if (idx === dotIdx) {
+            return <span key="dot" className="fl-odo-sep">{ch}</span>
           }
-          return <span key={`sep-${chars.length - idx}`} className="fl-odo-sep">{ch}</span>
+          const slotKey = idx < intEnd
+            ? (isDigit ? `int-${intEnd - idx}` : `isep-${intEnd - idx}`)
+            : (isDigit ? `frac-${idx - dotIdx}` : `fsep-${idx - dotIdx}`)
+          if (isDigit) {
+            return <RollingDigit key={slotKey} char={ch} dir={rollDir} />
+          }
+          return <span key={slotKey} className="fl-odo-sep">{ch}</span>
         })}
         {suffix && <span className="fl-odo-sep">{suffix}</span>}
       </span>
@@ -901,6 +982,7 @@ export function ScrubField({
     pointerId: number
     startX: number
     anchorX: number
+    lastClientX: number
     anchorRaw: number
     before: number
     lastDisp: number
@@ -911,6 +993,9 @@ export function ScrubField({
 
   const multOf = (e: { shiftKey?: boolean; altKey?: boolean }) =>
     e.shiftKey ? coarseMultiplier : e.altKey ? fineMultiplier : 1
+
+  const callbacksRef = useRef({ onChange, onScrubEnd, multOf, unbendVal, applyLean })
+  callbacksRef.current = { onChange, onScrubEnd, multOf, unbendVal, applyLean }
 
   const updateGhost = (clientX: number, delta: number) => {
     const g = ghostRef.current
@@ -927,22 +1012,32 @@ export function ScrubField({
     const onMod = (e: KeyboardEvent) => {
       const d = dragRef.current
       if (!d || !d.active) return
-      const nextMult = multOf(e)
+      const cb = callbacksRef.current
+      const nextMult = cb.multOf(e)
       if (nextMult !== d.mult) {
-        d.anchorRaw = unbendVal(d.lastDisp)
+        d.anchorRaw = cb.unbendVal(d.lastDisp)
+        d.anchorX = d.lastClientX
         d.mult = nextMult
       }
       if (e.key === 'Escape') {
         e.preventDefault()
         e.stopPropagation()
         dragRef.current = null
+        const chip = chipRef.current
+        try {
+          if (chip?.hasPointerCapture(d.pointerId)) {
+            chip.releasePointerCapture(d.pointerId)
+          }
+        } catch {
+          /* ignore */
+        }
         document.documentElement.style.cursor = ''
         setScrubbing(false)
         setOverBound(false)
         setDisplayVal(d.before)
-        applyLean(d.before)
-        onChange(d.before, true)
-        onScrubEnd?.()
+        cb.applyLean(d.before)
+        cb.onChange(d.before, true)
+        cb.onScrubEnd?.()
       }
     }
     window.addEventListener('keydown', onMod, true)
@@ -986,11 +1081,12 @@ export function ScrubField({
         } catch {
           /* ignore */
         }
-        const safeStart = Number.isFinite(value) ? value : (min ?? 0)
+        const safeStart = Number.isFinite(value) ? value : (Number.isFinite(min) ? min : 0)
         dragRef.current = {
           pointerId: e.pointerId,
           startX: e.clientX,
           anchorX: e.clientX,
+          lastClientX: e.clientX,
           anchorRaw: safeStart,
           before: safeStart,
           lastDisp: safeStart,
@@ -1002,6 +1098,7 @@ export function ScrubField({
       onPointerMove={(e) => {
         const d = dragRef.current
         if (!d || d.pointerId !== e.pointerId) return
+        d.lastClientX = e.clientX
         const slack = e.pointerType === 'touch' ? 8 : 3
         if (!d.active) {
           if (Math.abs(e.clientX - d.startX) < slack) return

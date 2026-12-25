@@ -1,6 +1,6 @@
 import { version as appVersion } from '../package.json'
 import { Check, TooltipLayer } from './controls'
-import { Suspense, lazy, memo, useEffect, useLayoutEffect, useState, useRef, useCallback, type ReactNode } from 'react'
+import { Component, Fragment, Suspense, lazy, memo, useEffect, useLayoutEffect, useState, useRef, useCallback, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { listen } from '@tauri-apps/api/event'
@@ -43,9 +43,12 @@ const GarageTelemetry = lazy(() => import('./GarageTelemetry').then((m) => ({ de
 import { markFailure } from './errorMessages'
 import { formatUpgradeSummary, type UpdateInfo } from './Settings'
 import { DiagnosticButton } from './DiagnosticButton'
+import { recordDiagnostic } from './diagnostics'
 import { useModalFocus } from './useModalFocus'
 import { BootBackdrop } from './BootBackdrop'
+import { HomeSilkCorner } from './HomeSilkCorner'
 import { Onboarding } from './Onboarding'
+import { QuickStartPopover } from './QuickStartPopover'
 import { nextSplashQuote } from './splashQuotes'
 import { fetchAiModelsStatus } from './aiModels'
 import { RoboText, RoboUltraPill } from './RoboMaxBadge'
@@ -77,6 +80,54 @@ const pageTitles: Record<Page, string> = {
   settings: '设置',
 }
 const isTauriEnv = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+
+class PageErrorBoundary extends Component<
+  { pageId: Page; pageTitle: string; onGoSettings: () => void; children: ReactNode },
+  { error: Error | null; retryKey: number }
+> {
+  state: { error: Error | null; retryKey: number } = { error: null, retryKey: 0 }
+
+  static getDerivedStateFromError(error: Error) {
+    return { error }
+  }
+
+  componentDidCatch(error: Error) {
+    recordDiagnostic('window_error', error, { path: 'page/' + this.props.pageId })
+  }
+
+  retry = () => {
+    this.setState((prev) => ({ error: null, retryKey: prev.retryKey + 1 }))
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="fl-page-error-wrap">
+          <div className="panel fl-page-error-card" role="alert">
+            <strong>「{this.props.pageTitle}」页面加载或渲染异常</strong>
+            <p className="section-meta">
+              其他已打开页面的未保存内容不受影响。你可以尝试重新加载此页，或先切到设置页排查环境与导出诊断包。
+            </p>
+            {this.state.error.message && (
+              <code className="fl-page-error-detail">{this.state.error.message}</code>
+            )}
+            <div className="fl-diagnostic-actions">
+              <button type="button" className="btn-primary" onClick={this.retry}>
+                重试加载此页
+              </button>
+              {this.props.pageId !== 'settings' && (
+                <button type="button" className="btn-secondary" onClick={this.props.onGoSettings}>
+                  切到设置
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )
+    }
+    return <Fragment key={this.state.retryKey}>{this.props.children}</Fragment>
+  }
+}
 const resolved = (mode: ThemeMode) =>
   mode === 'system'
     ? document.documentElement.dataset.hostTheme === 'dark' ||
@@ -87,7 +138,8 @@ const resolved = (mode: ThemeMode) =>
 function useTheme() {
   const { settings, setSettings } = useApp()
   const pos = useRef({ x: window.innerWidth / 2, y: 30 }),
-    active = useRef<ViewTransition | null>(null)
+    active = useRef<ViewTransition | null>(null),
+    applySeq = useRef(0)
   const [tone, setTone] = useState(() => resolved(settings.theme))
   useEffect(() => {
     function pointer(e: PointerEvent) {
@@ -97,14 +149,17 @@ function useTheme() {
     return () => document.removeEventListener('pointerdown', pointer, true)
   }, [])
   const apply = useCallback((mode: ThemeMode, animate: boolean) => {
+    const seq = ++applySeq.current
     const next = resolved(mode),
       root = document.documentElement
     root.dataset.themeMode = mode
-    if (root.dataset.theme === next) {
+    if (!active.current && root.dataset.theme === next) {
       setTone(next)
       return
     }
     const update = () => {
+      if (seq !== applySeq.current) return
+      root.dataset.themeSwitching = '1'
       root.dataset.theme = next
       root.style.colorScheme = next
       setTone(next)
@@ -114,7 +169,10 @@ function useTheme() {
       !document.startViewTransition ||
       matchMedia('(prefers-reduced-motion: reduce)').matches
     ) {
+      active.current?.skipTransition()
+      active.current = null
       update()
+      delete root.dataset.themeSwitching
       return
     }
     active.current?.skipTransition()
@@ -143,7 +201,10 @@ function useTheme() {
       .catch(() => {})
     void t.finished
       .finally(() => {
-        if (active.current === t) active.current = null
+        if (active.current === t) {
+          active.current = null
+          delete root.dataset.themeSwitching
+        }
       })
       .catch(() => {})
   }, [])
@@ -1616,6 +1677,7 @@ export default function App() {
     [splashKey, replay] = useState(0),
     [queue, setQueue] = useState(false),
     [quickStart, setQuickStart] = useState(false),
+    [quickPinnedState, setQuickPinnedState] = useState(false),
     [cancel, confirmCancel] = useState<JobRef | null>(null)
   const [maximized, setMaximized] = useState(false)
   const [saveConfirm, setSaveConfirm] = useState<
@@ -1630,6 +1692,8 @@ export default function App() {
     project?: { id: string; revision: number; name: string }
     editor?: { id: string; name?: string; attached: boolean; projectId?: string }
   } | null>(null)
+  const exitRisksRef = useRef(exitRisks)
+  exitRisksRef.current = exitRisks
   const recoveryDialog = useRef<HTMLDivElement>(null)
   const [recoveryBusy, setRecoveryBusy] = useState(false)
   useModalFocus(recoveryDialog, !!app.workspaceRecovery, () => {})
@@ -1682,6 +1746,13 @@ export default function App() {
   }, [])
   const requestCloseWindow = useCallback(async () => {
     if (!isTauriEnv() || forceExitRef.current || exitChecking.current || exitAction.current) return
+    if (exitRisksRef.current) {
+      const win = getCurrentWindow()
+      void win.unminimize().catch(() => {})
+      void win.show().catch(() => {})
+      void win.setFocus().catch(() => {})
+      return
+    }
     if (app.workspaceRecovery) { closeNow(); return }
     exitChecking.current = true
     try {
@@ -1773,13 +1844,15 @@ export default function App() {
       setExitBusy(false)
     }
   }
+  const requestCloseWindowRef = useRef(requestCloseWindow)
+  requestCloseWindowRef.current = requestCloseWindow
   useEffect(() => {
     if (!isTauriEnv()) return
     const win = getCurrentWindow()
     let active = true
     let unlistenNative: (() => void) | undefined
     let unlistenTauri: (() => void) | undefined
-    const handleNativeClose = () => { void requestCloseWindow() }
+    const handleNativeClose = () => { void requestCloseWindowRef.current() }
     void listen('formloom://close-requested', handleNativeClose)
       .then((fn) => {
         if (!active) {
@@ -1793,7 +1866,7 @@ export default function App() {
     void win.onCloseRequested((event) => {
       if (forceExitRef.current) return
       event.preventDefault()
-      void requestCloseWindow()
+      void requestCloseWindowRef.current()
     }).then((fn) => {
       if (!active) {
         fn()
@@ -1807,7 +1880,7 @@ export default function App() {
       unlistenTauri?.()
       void invoke('arm_close_guard', { armed: false }).catch(() => {})
     }
-  }, [requestCloseWindow])
+  }, [])
   const railRef = useRef<HTMLElement>(null),
     railMainRef = useRef<HTMLDivElement>(null),
     railThumbRef = useRef<HTMLSpanElement>(null),
@@ -2063,12 +2136,29 @@ export default function App() {
     if (!updateInfo.native_upgrade || !targetVersion || launchingUpgrade) return
     setLaunchingUpgrade(true)
     try {
+      if (Boolean((window as Data).__FORMLOOM_EDITOR_RECOVERY_PENDING__) || app.workspaceRecovery) {
+        throw Error('请先处理待恢复的贴图或工程，再更新织形。')
+      }
       const work = await getExitWork()
-      if (collectExitRisks().length || work.projects || work.documents || work.controls)
+      if (
+        collectExitRisks().length ||
+        Boolean((window as Data).__FORMLOOM_EDITOR_RECOVERY_PENDING__) ||
+        work.projects ||
+        work.documents ||
+        work.controls
+      ) {
         throw Error('请先保存未完成的编辑并结束生成任务，再更新织形。')
+      }
+      await discardEphemeralLiveryDrafts()
+      if (work.cleanup) await finishExitWork(false)
+      if (
+        collectExitRisks().length ||
+        Boolean((window as Data).__FORMLOOM_EDITOR_RECOVERY_PENDING__)
+      ) {
+        throw Error('检测到新的未保存编辑或运行中任务，已取消更新，请先处理后再试。')
+      }
       await invoke('launch_versioned_upgrade', { version: targetVersion })
-      await requestCloseWindow()
-      if (!forceExitRef.current) setLaunchingUpgrade(false)
+      closeNow()
     } catch (error) {
       notify(String(error))
       setLaunchingUpgrade(false)
@@ -2129,15 +2219,27 @@ export default function App() {
   useModalFocus(cancelDialog, !!cancel, () => confirmCancel(null))
   const quickStartTimer = useRef<number | null>(null)
   const quickAnchor = useRef<HTMLDivElement>(null)
+  const quickPopoverRef = useRef<HTMLElement>(null)
   const quickPinned = useRef(false)
   const hideQuick = useCallback(() => {
+    if (quickStartTimer.current != null) {
+      window.clearTimeout(quickStartTimer.current)
+      quickStartTimer.current = null
+    }
     quickPinned.current = false
+    setQuickPinnedState(false)
     setQuickStart(false)
   }, [])
   useEffect(() => {
     if (!quickStart) return
     const outside = (e: PointerEvent) => {
-      if (!quickAnchor.current?.contains(e.target as Node)) hideQuick()
+      const target = e.target as Node | null
+      if (
+        !quickAnchor.current?.contains(target) &&
+        !quickPopoverRef.current?.contains(target)
+      ) {
+        hideQuick()
+      }
     }
     document.addEventListener('pointerdown', outside, true)
     return () => document.removeEventListener('pointerdown', outside, true)
@@ -2149,6 +2251,19 @@ export default function App() {
     }
     setQuickStart(true)
   }, [])
+  const pinQuickStart = useCallback(() => {
+    quickPinned.current = true
+    setQuickPinnedState(true)
+    openQuickStart()
+  }, [openQuickStart])
+  const toggleQuickPin = useCallback(() => {
+    if (quickPinned.current) {
+      quickPinned.current = false
+      setQuickPinnedState(false)
+    } else {
+      pinQuickStart()
+    }
+  }, [pinQuickStart])
   const closeQuickStartSoon = useCallback(() => {
     if (quickStartTimer.current != null) window.clearTimeout(quickStartTimer.current)
     quickStartTimer.current = window.setTimeout(() => {
@@ -2156,6 +2271,18 @@ export default function App() {
       if (!quickPinned.current) setQuickStart(false)
     }, 160)
   }, [])
+  const navigateFromQuick = useCallback((target: Page) => {
+    hideQuick()
+    go(target)
+  }, [go, hideQuick])
+  const openFullGuide = useCallback(() => {
+    hideQuick()
+    const url = 'https://github.com/Wunsch2048/Formloom'
+    void api('/system/open-url', { url }).catch(() => {
+      const opened = window.open(url, '_blank', 'noopener,noreferrer')
+      if (!opened) notify('无法打开完整使用说明，请稍后在浏览器访问：' + url)
+    })
+  }, [hideQuick, notify])
   useEffect(() => () => {
     if (quickStartTimer.current != null) window.clearTimeout(quickStartTimer.current)
   }, [])
@@ -2182,6 +2309,11 @@ export default function App() {
   }, [carLabel])
   const [elapsedAttempt, setElapsedAttempt] = useState(-1)
   const [bootDismissed, setBootDismissed] = useState(false)
+  const [hasBootedOnce, setHasBootedOnce] = useState(false)
+  useEffect(() => {
+    if (caps && !hasBootedOnce) setHasBootedOnce(true)
+  }, [caps, hasBootedOnce])
+  const pagesMounted = hasBootedOnce || Boolean(caps)
   const [reduceMotion, setReduceMotion] = useState(
     () => matchMedia('(prefers-reduced-motion: reduce)').matches,
   )
@@ -2324,9 +2456,25 @@ export default function App() {
     const t = setTimeout(() => toggleToast(false), 4000)
     return () => clearTimeout(t)
   }, [app.toast])
+  const anyGlobalModalOpen = Boolean(
+    saveConfirm ||
+      cancel ||
+      (updateModalOpen && updateInfo.state === 'manual') ||
+      onboardingOpen ||
+      termsOpen ||
+      app.workspaceRecovery ||
+      exitRisks ||
+      (bootDismissed && splash),
+  )
+  useEffect(() => {
+    if (anyGlobalModalOpen && quickStart) {
+      hideQuick()
+    }
+  }, [anyGlobalModalOpen, quickStart, hideQuick])
   useEffect(() => {
     const f = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (e.isComposing || e.defaultPrevented || document.querySelector('[aria-modal="true"], dialog[open]')) return
         setQueue(false)
         hideQuick()
         confirmCancel(null)
@@ -2421,6 +2569,10 @@ export default function App() {
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
       if (!(event.ctrlKey || event.metaKey) || event.altKey || event.key.toLowerCase() !== 's') return
+      if (!bootDismissed || splash || onboardingOpen) {
+        event.preventDefault()
+        return
+      }
       if (document.activeElement?.closest('.ed-shortcut-help')) return
       if (event.shiftKey) {
         if (page === '06') {
@@ -2436,7 +2588,7 @@ export default function App() {
     }
     window.addEventListener('keydown', key, true)
     return () => window.removeEventListener('keydown', key, true)
-  }, [requestSave, page])
+  }, [requestSave, page, bootDismissed, splash, onboardingOpen])
   const save = async () => {
     if (!saveConfirm || saving) return
     setSaving(true)
@@ -2465,7 +2617,9 @@ export default function App() {
   return (
     <>
       <TooltipLayer />
-      <div className="ambient-bg" />
+      <div className="ambient-bg">
+        <HomeSilkCorner paused={!bootDismissed || onboardingOpen || splash || page === 'livery3d'} />
+      </div>
       <div className="app-shell fl-frameless-shell">
         <header className="topbar fl-titlebar" data-tauri-drag-region>
           <div className="fl-titlebar-left">
@@ -2748,37 +2902,43 @@ export default function App() {
               >
                 <button
                   type="button"
-                  className="fl-rail-btn"
+                  className={'fl-rail-btn' + (quickPinnedState ? ' active' : '')}
                   aria-label="快速上手"
                   aria-expanded={quickStart}
                   aria-controls="quick-start"
                   onPointerEnter={(e) => moveRailHover(e.currentTarget)}
                   onFocus={openQuickStart}
-                  onBlur={closeQuickStartSoon}
+                  onBlur={(e) => {
+                    const next = e.relatedTarget as Node | null
+                    if (
+                      !quickAnchor.current?.contains(next) &&
+                      !quickPopoverRef.current?.contains(next)
+                    ) {
+                      closeQuickStartSoon()
+                    }
+                  }}
                   onClick={() => {
                     if (quickPinned.current) hideQuick()
-                    else {
-                      quickPinned.current = true
-                      openQuickStart()
-                    }
+                    else pinQuickStart()
                   }}
                 >
                   <Icon name="help" size={17} />
                 </button>
                 {quickStart && (
-                  <aside
-                    className="fl-quick-start is-rail-pop"
-                    id="quick-start"
-                    aria-label="快速上手"
+                  <QuickStartPopover
+                    page={page}
+                    settings={settings}
+                    pinned={quickPinnedState}
+                    anchorRef={quickAnchor}
+                    popoverRef={quickPopoverRef}
+                    onPin={pinQuickStart}
+                    onTogglePin={toggleQuickPin}
+                    onClose={hideQuick}
+                    onNavigate={navigateFromQuick}
+                    onOpenFullGuide={openFullGuide}
                     onMouseEnter={openQuickStart}
                     onMouseLeave={closeQuickStartSoon}
-                  >
-                    <div className="fl-quick-start-grid">
-                      <div><strong>做通用贴纸</strong><p>在「抠图配色」去背景取色，或直接进入「立绘生图」导入图片生成贴纸。</p></div>
-                      <div><strong>做指定车壳</strong><p>先在「选车排雷」绑定车型并排查 3D 畸变，生成后到「导入游戏」直接写入存档。</p></div>
-                      <div><strong>整理和精修</strong><p>在「贴图库」与「贴图编辑器」整理精修单张贴纸，在「涂装库」与「涂装编辑器」完成整车换漆与 3D 涂装。</p></div>
-                    </div>
-                  </aside>
+                  />
                 )}
               </div>
               <button
@@ -2832,16 +2992,23 @@ export default function App() {
                 aria-hidden={id !== page}
                 className={'page ' + (id === page ? 'active' : '')}
               >
-                {(caps || id === 'settings') && (
-                  <Suspense fallback={<div className="fl-page-loading"><LoadingIndicator label="正在载入模块…" /></div>}>
-                    {body[id]}
-                  </Suspense>
+                {(pagesMounted || id === 'settings') && (
+                  <PageErrorBoundary
+                    key={id}
+                    pageId={id}
+                    pageTitle={pageTitles[id] || id}
+                    onGoSettings={() => go('settings')}
+                  >
+                    <Suspense fallback={<div className="fl-page-loading"><LoadingIndicator label="正在载入模块…" /></div>}>
+                      {body[id]}
+                    </Suspense>
+                  </PageErrorBoundary>
                 )}
               </section>
             ))}
           </main>
         </div>
-        {!onboardingOpen && termsChecked && caps && <StudioTasks />}
+        {!onboardingOpen && termsChecked && pagesMounted && <StudioTasks />}
         {queue && <Queue close={hideQueue} act={action} onMark={(id, scope) => setMarkSelection({id, scope})} />}
       </div>
       {saveConfirm && createPortal(

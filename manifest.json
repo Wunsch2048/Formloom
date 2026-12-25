@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "repo": "Wunsch2048/Formloom",
-  "updated_at": "2026-12-23T16:50:41+00:00",
-  "version": "2.1.0",
+  "updated_at": "2026-12-25T13:08:50+00:00",
+  "version": "2.2.0",
   "core_overrides": [
     "service/deps/cuda/bin/msvcp140.dll",
     "service/deps/cuda/bin/vcruntime140.dll",
@@ -342,17 +342,17 @@
   "modules": {
     "runtime-base": {
       "id": "runtime-base",
-      "version": "v1",
+      "version": "v2",
       "required": true,
       "archive_type": "zip",
       "target_path": ".",
-      "asset_name": "formloom-runtime-base-v1.zip",
-      "size_bytes": 297289399,
-      "unpacked_bytes": 808152793,
-      "file_count": 10455,
-      "sha256": "1094d884975f8401c9af91d27492b4dcf30c8aab794b58ef20a8993c75ca99ea",
-      "release_tag": "assets-runtime-v1",
-      "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/assets-runtime-v1/formloom-runtime-base-v1.zip"
+      "asset_name": "formloom-runtime-base-v2.zip",
+      "size_bytes": 297282454,
+      "unpacked_bytes": 808137301,
+      "file_count": 10450,
+      "sha256": "ae1ce5b253bc86079fb34f5ee1d60b5ade150d95c8d2bb4c44c063d7e4e15d37",
+      "release_tag": "assets-runtime-v2",
+      "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/assets-runtime-v2/formloom-runtime-base-v2.zip"
     },
     "ai-models": {
       "id": "ai-models",
@@ -384,28 +384,35 @@
     },
     "app-core": {
       "id": "app-core",
-      "version": "2.1.0",
+      "version": "2.2.0",
       "channel": "stable",
       "build": 0,
       "required": true,
       "archive_type": "zip",
       "target_path": ".",
-      "asset_name": "formloom-app-core-v2.1.0.zip",
-      "size_bytes": 61533814,
-      "sha256": "87af448ff925f9df8e70165bc7deff10abbd2fde4bab226003e2cccbdbb2cad7",
-      "catalog_sha256": "ad299daf00ee0a777cfcfaafcf287f2eaf80a22e387aaaa069e48d9b561b35d3",
-      "unpacked_bytes": 129527931,
-      "file_count": 664,
-      "release_tag": "v2.1.0",
+      "asset_name": "formloom-app-core-v2.2.0.zip",
+      "size_bytes": 65170245,
+      "sha256": "8ff8c96689fe77062596cbea271183990ad16947d6192ac42e52ab3c799e1683",
+      "catalog_sha256": "abbd8a169b818aa7702c9bee076b62513c2ed8611947afb321626f120215e925",
+      "unpacked_bytes": 137649795,
+      "file_count": 668,
+      "release_tag": "v2.2.0",
       "download_url": null,
-      "notes": "✨ 才刚把 v2.0.0 端上桌，星弥转头又给 3D 涂装编辑器、涂装库和整套渲染引擎来了一波全方位大提速与精修！这回不仅有 3D 展厅实景光棚、车体热点无感切换外观改件、实时左右对称、全库原生材质真值还原、原厂车标透明贴图、一键复用游戏图标和顶替实车槽位，更把 3D 涂装 4K 超清编辑打磨到近 3,000 层拖拽提速 7 倍、880+ 字体全切纯矢量锐利高清，连「侧身借顶」排雷和 1,400+ 原生图元全中文译名都一并补齐。废话少说，看新货：",
+      "notes": "✨ 才刚交完 4K 展厅的答卷，星弥又憋了个从里到外全面进化的超大版本出来！这一版不仅端出了呼声超高的跨车拉花移植、3D 框选多选与双击穿透编组、全新双库自定义快捷顶栏、橡皮筋交互手感、黑白双主题启动页同源低耗流动背景和彻底推倒重做的安装向导，还顺手把前后端近百处边角顽疾全部清零。本喵出品，向来只玩真格的，直接看重点：",
       "changelog": [
-        "3D 涂装器 4K 超清通道与 7× 全链路零卡顿提速：当前编辑面独享 4096×4096 原生级超清通道（搭配实车原生遮罩精准隔离，交叠分区绝不串面）；重构局部脏区合并与按需上传管线，实测近 3,000 层 4K 拖拽耗时从 147.7ms 骤降至 20.8ms，右侧滑块/键盘微调、多选分散拖拽以及 2D 平面/双屏实时预览全链路零图层树重绘、丝滑跟手。",
-        "3D 展厅外观改件无感换装、全库材质真值还原、实景光棚与实时左右对称：顶栏居中升格为「贴纸编辑 / 整车换漆 / 外观改件」三模切换，可在 3D 车体热点上直接单帧无感切换宽体套件、前后杠、引擎盖、侧裙与尾翼且保持视角与未保存贴纸不丢；全库 700+ 实车改读原生着色器路径彻底告别碳纤/塑料被误判成镜面亮银，同步补全全部轮毂原生涂装哈希、剥离轮毂与卡钳硬件件，并拉齐车身/轮毂/卡钳等全部可上色部位的双色漆与特殊漆物理渲染；零体积增量新增「晴空正午 / 黄昏落日 / 首都高霓虹」三套实景验漆光棚并抬高吊顶灯、根治虚化误遮车窗贴图；全品牌 3D 实车原厂车标还原原生透明贴图；左侧栏新增「实时左右对称」开关（正向不倒字/镜面双模式与实车居中校准），60fps 双侧联动且绝不误伤对侧已有立绘。",
-        "原生图元与字体大焕新、游戏图标复用与编组快览：根治 FH6 3801 图元畸变并修复 880+ 字体被误判柔边发虚的问题，CUDA 与 Vulkan 双引擎全面切入纯矢量高清渲染，补全 1,400+ 原生图元中文译名；3D 编辑器新增「游戏图标」页签，自动汇总并一键复用你游戏涂装与草稿里已用过的原厂图标；全站 SVG 锐化、双端升级圆形 1–9 常用形状栏，图层树分支子图层新增 20×20 缩略图与悬停大图预览。",
-        "双编辑器防误触、切面保镜头、跨面剪切与实验室跨接缝投影：3D 编辑器取消选择模式误点瞬移与 2D 空白处隔空拖拽，手动转视角点击另一面贴纸仅切顶栏部件胶囊不重置 3D 镜头，修复 3D 选中高亮闪烁；3D/2D 双编辑器移除 Backspace 误删（仅留 Delete + 大批量删除撤销吐司）并补齐 Ctrl+X 跨面剪切粘贴；新增视口选中悬浮快捷条、F 键聚焦旋转枢轴、Shift 锁轴、Alt+拖 克隆、Ctrl+点 穿透编组、2D 全仿射智能吸附与坐标 HUD，并修复 3D 顶栏涂装名裁切；设置页实验室新增「3D 跨接缝投影贴花」。",
-        "涂装库「顶替实车槽位」、自定义排序与全站体验抛光：3D 发布支持直接顶替同款车型现有槽位（两阶段独立备份落盘防丢件，自动承接原厂条纹）；涂装库新增「已上传」蓝标、删槽双红线警告、「可收纳」严格闲置筛选、置顶与拖拽自定义排序、恢复自动刷新时间置顶与可选 FL 封面角标；选车排雷新增「侧身借顶」天青色 3D 预警，成就墙补全正反面说明，车库仪表盘升级内容指纹精准去重，并根治全站弹窗关闭后的悬停残留。",
-        "—— 这波大升级前前后后又过了一遍地狱级盲审与全链路实测，从 4K 拖拽帧率、全库实车材质与轮毂卡钳着色到双引擎断电备份护栏全给你焊得严严实实。快开台爱车去「首都高霓虹」里验漆飙一把，还有什么顺手的新点子或边角小毛病，直接甩过来，本喵照单全收~ ✨🐾"
+        "【涂装编辑器】新增跨车拉花与整车涂装移植，支持仅迁移拉花或连同底漆一并适配到目标新车。",
+        "【涂装编辑器】新增 3D 视口 Shift 多选批量变换、直接框选多图层，以及双击编组原地穿透编辑子图形。",
+        "【涂装编辑器】补全官方全系车漆材质目录与参数还原，新增发布前超限与越界体检护栏，并集中修复复杂编组与视角交互稳定性。",
+        "【贴图编辑器】对齐多选批量操作、双击穿透编组与画布响应优化，修复多处选区回弹与撤销栈边界问题。",
+        "【涂装库】重构顶栏按钮布局，将低频项按用途分类收纳，新增自定义快捷固定栏（支持编辑态晃动提示与固定最多 3 枚常用筛选）。",
+        "【涂装库】新增搜索栏与工具栏弹性展开过渡，统一圆形刷新按钮、补齐卡片大画廊统一圆角包边并修复窄宽布局下的异常换行。",
+        "【贴图库】同步升级顶栏分类收纳与自定义快捷固定体系，对齐多账号切换过渡动画、圆形刷新按钮与批量整理稳定性。",
+        "【车库仪表盘】重做 3D 成就铭牌卡片单段 60fps 丝滑翻面与指针倾角随动质感，并全面适配系统减弱动态偏好。",
+        "【车库仪表盘】车身分区占比升级为 60 格径向竖条刻度仪表环（支持入场扫亮、逐格波浪弹起、滚轮数字读数、点击锁定与占比进度底条联动），创作活动与全站分段切换器统一升级橡皮筋手感。",
+        "【全局与设置】黑白双主题视觉对称焕新：暗黑主题主页右下角延续启动页同源双层流动 3D 碳纤丝绸，浅色主题主页右下角与仪表盘驾照卡同步换装启动页同源流动水墨卷云轻雾，实时联动自定义强调色且零常驻 3D 负担。",
+        "【全局与设置】全面翻新左下角快速上手导览，全站复选框升级弹性勾选动效，并集中清零近百项前后端稳定性与并发数据隐患。",
+        "【安装与升级】全新重构 Windows 安装向导与独立升级器，采用黑曜石棱镜双栏界面、三步进度轴、硬件磁盘概览与高 DPI 清晰显示。",
+        "【安装与升级】安装与升级下载新增 HTTP 断点续传、实时网速与剩余时间预估及瞬断自动重试，并精简整理双引擎运行库体积。"
       ]
     }
   },
@@ -414,54 +421,54 @@
   "engine": "cuda",
   "engine_variants": {
     "vulkan": {
-      "manifest_sha256": "bc5f7975b29d5baa21878c8ec1c540946f8f84110503a4590b62bb81c825f191",
-      "catalog_sha256": "63644e3b98574040d625a58398256ef5f448fa3ee61a6197393c3cfa3743ec1a",
+      "manifest_sha256": "0ac8c8b486e4653a8b034d516c9f135a139a99d1eaa67549d68a026afc421c43",
+      "catalog_sha256": "bc93953f5fc3b13c1cfb1f5359660d72ae3f93f611f3676de500fc721939a4c9",
       "runtime": {
         "id": "runtime-base",
         "archive_type": "zip",
         "target_path": ".",
-        "asset_name": "formloom-runtime-vulkan-h2.zip",
-        "size_bytes": 250397300,
-        "unpacked_bytes": 622870197,
-        "file_count": 7760,
-        "sha256": "907da691f6a6a21f83037b1f1cdd55414bd6d67f136a33e60ff4026f52c1d94a",
-        "release_tag": "assets-runtime-vulkan-h2",
-        "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/assets-runtime-vulkan-h2/formloom-runtime-vulkan-h2.zip"
+        "asset_name": "formloom-runtime-vulkan-h2-v2.zip",
+        "size_bytes": 226229792,
+        "unpacked_bytes": 622854731,
+        "file_count": 7755,
+        "sha256": "c74d8cea81ff7370ab09bac54de009ac4113c78f7efafa8d75b10345e4475ba4",
+        "release_tag": "assets-runtime-vulkan-h2-v2",
+        "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/assets-runtime-vulkan-h2-v2/formloom-runtime-vulkan-h2-v2.zip"
       }
     }
   },
   "upgrade_data": {
-    "version": "2.1.0",
+    "version": "2.2.0",
     "channel": "stable",
     "build": 0,
-    "asset_name": "formloom-upgrade-data-v2.1.0.zip",
-    "sha256": "94539cf4716aa6a5872a3813ed18b3146952f7c80b2741295a7efa76b2428c2b",
-    "size_bytes": 63771049,
-    "catalog_sha256": "ad299daf00ee0a777cfcfaafcf287f2eaf80a22e387aaaa069e48d9b561b35d3",
-    "core_sha256": "87af448ff925f9df8e70165bc7deff10abbd2fde4bab226003e2cccbdbb2cad7",
-    "release_tag": "v2.1.0",
-    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v2.1.0/formloom-upgrade-data-v2.1.0.zip"
+    "asset_name": "formloom-upgrade-data-v2.2.0.zip",
+    "sha256": "a362ed6dfc92f122723fe859bd88b24b85b5b03d229c3b76d78e97b826799933",
+    "size_bytes": 67407838,
+    "catalog_sha256": "abbd8a169b818aa7702c9bee076b62513c2ed8611947afb321626f120215e925",
+    "core_sha256": "8ff8c96689fe77062596cbea271183990ad16947d6192ac42e52ab3c799e1683",
+    "release_tag": "v2.2.0",
+    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v2.2.0/formloom-upgrade-data-v2.2.0.zip"
   },
   "installer": {
-    "asset_name": "Formloom-v2.1.0-Windows-x64.zip",
-    "sha256": "c6d97531db39124e1c3bf26974436e2905be474dd66b7dcb2688ad988810b1af",
-    "size_bytes": 114126663,
-    "release_tag": "v2.1.0",
-    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v2.1.0/Formloom-v2.1.0-Windows-x64.zip",
+    "asset_name": "Formloom-v2.2.0-Windows-x64.zip",
+    "sha256": "68af243cbfc034d006fa7ce8888ea05807966278a9df4d3561d7f5052ae27188",
+    "size_bytes": 121725507,
+    "release_tag": "v2.2.0",
+    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v2.2.0/Formloom-v2.2.0-Windows-x64.zip",
     "release_page": "https://github.com/Wunsch2048/Formloom/releases/latest"
   },
   "installer_alias": {
     "asset_name": "Formloom-Windows-x64.zip",
-    "sha256": "c6d97531db39124e1c3bf26974436e2905be474dd66b7dcb2688ad988810b1af",
-    "size_bytes": 114126663,
-    "release_tag": "v2.1.0",
-    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v2.1.0/Formloom-Windows-x64.zip"
+    "sha256": "68af243cbfc034d006fa7ce8888ea05807966278a9df4d3561d7f5052ae27188",
+    "size_bytes": 121725507,
+    "release_tag": "v2.2.0",
+    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v2.2.0/Formloom-Windows-x64.zip"
   },
   "standalone_upgrade": {
-    "asset_name": "Formloom-Upgrade-v2.1.0-Windows-x64.exe",
-    "sha256": "c19518c7998a0e912e2bd2a451d53d4894c1805f1b736bfc84ae2c713fa5cbb2",
-    "size_bytes": 64061952,
-    "release_tag": "v2.1.0",
-    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v2.1.0/Formloom-Upgrade-v2.1.0-Windows-x64.exe"
+    "asset_name": "Formloom-Upgrade-v2.2.0-Windows-x64.exe",
+    "sha256": "16faf582d9e77e42c5e931d6a82d7e9f57a501990ff0c49786d2bfcd2b9cf700",
+    "size_bytes": 67718656,
+    "release_tag": "v2.2.0",
+    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v2.2.0/Formloom-Upgrade-v2.2.0-Windows-x64.exe"
   }
 }

@@ -763,6 +763,50 @@ export function Editor() {
   const [viewport, setViewport] = useState({width:0,height:0,ratio:1})
   const [detail, setDetail] = useState<(Readback & {id:string; revision:number; layers:Layer[]}) | null>(null)
   const detailUrl = useRef('')
+  const detailCacheRef = useRef(new Map<string, { url: string; image: HTMLImageElement; view: CanvasView; layers: Layer[] }>())
+  const detailInFlightRef = useRef(false)
+  const detailPendingRef = useRef<{
+    cacheKey: string
+    docId: string
+    revision: number
+    layers: Layer[]
+    useDocLayers: boolean
+    requested: CanvasView
+  } | null>(null)
+  const detailLatestKeyRef = useRef('')
+  const detailEpochRef = useRef(0)
+  const deferredDetailRevokeRef = useRef(new Set<string>())
+  const flushDeferredDetailRevokes = (keepUrl = detailUrl.current) => {
+    for (const staleUrl of Array.from(deferredDetailRevokeRef.current)) {
+      if (staleUrl === keepUrl) continue
+      deferredDetailRevokeRef.current.delete(staleUrl)
+      URL.revokeObjectURL(staleUrl)
+    }
+  }
+  const clearDetailCache = () => {
+    detailEpochRef.current += 1
+    const cache = detailCacheRef.current
+    const revoked = new Set<string>()
+    for (const entry of cache.values()) {
+      if (!revoked.has(entry.url)) {
+        revoked.add(entry.url)
+        URL.revokeObjectURL(entry.url)
+      }
+    }
+    cache.clear()
+    for (const staleUrl of deferredDetailRevokeRef.current) {
+      if (!revoked.has(staleUrl)) {
+        revoked.add(staleUrl)
+        URL.revokeObjectURL(staleUrl)
+      }
+    }
+    deferredDetailRevokeRef.current.clear()
+    if (detailUrl.current && !revoked.has(detailUrl.current)) {
+      URL.revokeObjectURL(detailUrl.current)
+    }
+    detailUrl.current = ''
+    detailPendingRef.current = null
+  }
   const [marquee, setMarquee] = useState<{from: Point; to: Point; startScreen?: Point; preserveMulti?: boolean} | null>(null)
   const space = useRef(false)
   const clipboard = useRef<{ layer: Layer; world: DOMMatrix }[]>([])
@@ -1272,8 +1316,7 @@ export function Editor() {
     activePreview.current = ''
     setPreview(null)
     setDetail(null)
-    if (detailUrl.current) URL.revokeObjectURL(detailUrl.current)
-    detailUrl.current = ''
+    clearDetailCache()
     previewPixels.current=null
     detailPixels.current=null
     retainedMotion.current=null
@@ -1540,7 +1583,7 @@ export function Editor() {
       opening.current++
       if (activePreview.current) URL.revokeObjectURL(activePreview.current)
       if (activeRef.current) URL.revokeObjectURL(activeRef.current)
-      if (detailUrl.current) URL.revokeObjectURL(detailUrl.current)
+      clearDetailCache()
     }
   }, [])
   useEffect(() => {
@@ -1718,23 +1761,9 @@ export function Editor() {
   const detailCacheKey = doc && detailView
     ? `${doc.id}@r${doc.revision}#L${detailLayersToken}|${detailVisibilityKey}|${detailKey}`
     : ''
-  const detailCacheRef = useRef(new Map<string, { url: string; image: HTMLImageElement; view: CanvasView; layers: Layer[] }>())
-  const detailInFlightRef = useRef(false)
-  const detailPendingRef = useRef<{
-    cacheKey: string
-    docId: string
-    revision: number
-    layers: Layer[]
-    useDocLayers: boolean
-    requested: CanvasView
-  } | null>(null)
-  const detailLatestKeyRef = useRef('')
   useEffect(() => {
-    const cache = detailCacheRef.current
     return () => {
-      for (const entry of cache.values()) URL.revokeObjectURL(entry.url)
-      cache.clear()
-      detailPendingRef.current = null
+      clearDetailCache()
     }
   }, [doc?.id])
   useEffect(() => {
@@ -1750,6 +1779,7 @@ export function Editor() {
       detailCacheRef.current.delete(detailCacheKey)
       detailCacheRef.current.set(detailCacheKey, cached)
       detailUrl.current = cached.url
+      flushDeferredDetailRevokes(cached.url)
       detailPixels.current = { element: cached.image, view: cached.view, url: cached.url }
       setDetail({ url: cached.url, view: cached.view, id: doc.id, revision: doc.revision, layers: scopedLayers })
       return
@@ -1768,6 +1798,7 @@ export function Editor() {
       if (!next) return
       detailPendingRef.current = null
       detailInFlightRef.current = true
+      const epoch = detailEpochRef.current
       let url = ''
       try {
         const png = await bytes('/editor/documents/' + next.docId + '/preview', {
@@ -1776,14 +1807,19 @@ export function Editor() {
           canvas: next.requested,
           detail: true,
         })
+        if (epoch !== detailEpochRef.current) return
         url = blobUrl(png)
         const image = new Image()
         image.src = url
         await image.decode()
+        if (epoch !== detailEpochRef.current) return
         // Store in bounded LRU cache (keyed by doc/revision/visibility/isolation/viewport)
         const cache = detailCacheRef.current
         const existing = cache.get(next.cacheKey)
-        if (existing && existing.url !== url) URL.revokeObjectURL(existing.url)
+        if (existing && existing.url !== url) {
+          if (existing.url === detailUrl.current) deferredDetailRevokeRef.current.add(existing.url)
+          else URL.revokeObjectURL(existing.url)
+        }
         cache.delete(next.cacheKey)
         cache.set(next.cacheKey, { url, image, view: next.requested, layers: next.layers })
         while (cache.size > 12) {
@@ -1791,12 +1827,16 @@ export function Editor() {
           if (oldestKey === undefined) break
           const evicted = cache.get(oldestKey)
           cache.delete(oldestKey)
-          if (evicted && evicted.url !== detailUrl.current) URL.revokeObjectURL(evicted.url)
+          if (evicted) {
+            if (evicted.url === detailUrl.current) deferredDetailRevokeRef.current.add(evicted.url)
+            else URL.revokeObjectURL(evicted.url)
+          }
         }
         const settledUrl = url
         url = ''
         if (detailLatestKeyRef.current === next.cacheKey) {
           detailUrl.current = settledUrl
+          flushDeferredDetailRevokes(settledUrl)
           detailPixels.current = { element: image, view: next.requested, url: settledUrl }
           setDetail({ url: settledUrl, view: next.requested, id: next.docId, revision: next.revision, layers: next.layers })
         }
@@ -1989,50 +2029,50 @@ export function Editor() {
       return
     }
     const current = docRef.current
-    if (!current || busy) return
+    if (!current) return
     if (!count) {
       notify('当前画布还没有图层，无法贴到涂装编辑器')
       return
     }
-    setBusy(true)
-    try {
-      const saved = await saveCurrent()
-      if (saved.source_kind === 'livery_layers' && saved.livery_source?.document_id) {
-        await api('/editor/documents/' + saved.id + '/writeback-livery', {
-          revision: saved.revision,
-          allow_ultra_layers: Boolean(settings.ultraLayers && caps?.ultra_layers?.supported),
-        })
-        await refreshAfterWrite(saved.id)
-        if (pageAvailable('livery3d', settings)) {
-          notify('已原位回写到 3D 涂装编辑器')
-          dispatchLivery3DTransfer({
-            kind: 'open_document',
-            documentId: String(saved.livery_source.document_id),
+    await perform(async () => {
+      try {
+        const saved = await saveCurrent()
+        if (saved.source_kind === 'livery_layers' && saved.livery_source?.document_id) {
+          await api('/editor/documents/' + saved.id + '/writeback-livery', {
+            revision: saved.revision,
+            allow_ultra_layers: Boolean(settings.ultraLayers && caps?.ultra_layers?.supported),
           })
-          go('livery3d')
-        } else {
-          notify('已原位回写到 3D 涂装草稿')
+          await refreshAfterWrite(saved.id)
+          if (pageAvailable('livery3d', settings)) {
+            notify('已原位回写到 3D 涂装编辑器')
+            dispatchLivery3DTransfer({
+              kind: 'open_document',
+              documentId: String(saved.livery_source.document_id),
+            })
+            go('livery3d')
+          } else {
+            notify('已原位回写到 3D 涂装草稿')
+          }
+          return
         }
-        return
+        if (!pageAvailable('livery3d', settings)) return
+        const sideHint = saved.binding?.side || current.binding?.side
+        dispatchLivery3DTransfer({
+          kind: 'insert_vinyl',
+          vinylSource: {
+            kind: 'editor_document',
+            id: saved.id,
+            revision: saved.revision,
+          },
+          vinylName: saved.name || current.name || '贴图编辑器草稿',
+          targetSection: sideHint ? sideToSectionId(sideHint) : undefined,
+        })
+        go('livery3d')
+      } catch (error) {
+        if (!isConflict(error)) notify(message(error))
+        throw error
       }
-      if (!pageAvailable('livery3d', settings)) return
-      const sideHint = saved.binding?.side || current.binding?.side
-      dispatchLivery3DTransfer({
-        kind: 'insert_vinyl',
-        vinylSource: {
-          kind: 'editor_document',
-          id: saved.id,
-          revision: saved.revision,
-        },
-        vinylName: saved.name || current.name || '贴图编辑器草稿',
-        targetSection: sideHint ? sideToSectionId(sideHint) : undefined,
-      })
-      go('livery3d')
-    } catch (error) {
-      notify(message(error))
-    } finally {
-      setBusy(false)
-    }
+    })
   }
   const { registerEditorSave, registerEditorReload } = useApp()
   const latestSave = useRef<(options: EditorSaveOptions) => Promise<Data | null>>(async () => null)
@@ -2323,21 +2363,27 @@ export function Editor() {
       if(replaceColor)setReplaceColor(hex)
     }
   }
-  function screenPicker(apply:(color:RGB)=>void=applyColor) {
+  const applyColorRef = useRef(applyColor)
+  applyColorRef.current = applyColor
+  const applyPenColorRef = useRef(applyPenColor)
+  applyPenColorRef.current = applyPenColor
+  function screenPicker(apply?:(color:RGB)=>void) {
     if(screenSession.current)return
+    const customApply = typeof apply === 'function' ? apply : undefined
+    const dispatchColor = (color: RGB) => (customApply ? customApply(color) : applyColorRef.current(color))
     const target=docRef.current?.id
     if(inHost){
       screenSession.current=true
       notify('单击屏幕采色，Esc 取消')
       void invoke<RGB|null>('pick_screen_color').then(color=>{
-        if(color&&docRef.current?.id===target)apply(color)
+        if(color&&docRef.current?.id===target)dispatchColor(color)
       }).catch(error=>notify(message(error))).finally(()=>{screenSession.current=false})
       return
     }
     const Picker=(window as any).EyeDropper
     if(!Picker)return notify('当前 WebView 不支持屏幕吸管')
     void new Picker().open().then((picked:{sRGBHex:string})=>{
-      if(docRef.current?.id===target)apply(rgbHex(picked.sRGBHex))
+      if(docRef.current?.id===target)dispatchColor(rgbHex(picked.sRGBHex))
     }).catch((error:Error)=>{if(error.name!=='AbortError')notify(error.message)})
   }
   useEffect(()=>{
@@ -2624,14 +2670,32 @@ export function Editor() {
     }
   }
 
-  function pasteLayers(overrideParent?: Path) {
-    const entries = clipboard.current
+  function unlockLayerTree(node: Layer) {
+    delete node.locked
+    if (node.type === 'group' && Array.isArray(node.children)) {
+      for (const child of node.children) unlockLayerTree(child)
+    }
+  }
+
+  function insertClonedEntries(
+    entries: { layer: Layer; world: DOMMatrix }[],
+    overrideParent?: Path,
+    overflowVerb = '粘贴',
+  ) {
     if (!entries.length) return
-    const copies = entries.map(entry => ({
-      layer: structuredClone(entry.layer),
-      world: DOMMatrix.fromMatrix(entry.world),
-    }))
-    if (count + countLayers(copies.map(c => c.layer)) > (caps?.offline_editor?.max_layers ?? 3000)) return
+    const copies = entries.map(entry => {
+      const layer = structuredClone(entry.layer)
+      unlockLayerTree(layer)
+      return {
+        layer,
+        world: DOMMatrix.fromMatrix(entry.world),
+      }
+    })
+    const maxLayers = caps?.offline_editor?.max_layers ?? 3000
+    if (count + countLayers(copies.map(c => c.layer)) > maxLayers) {
+      notify(`超出最大层数上限（${maxLayers} 层），无法${overflowVerb}`)
+      return
+    }
     const base = frame.current, nodes = structuredClone(base.layers)
     let parent: Path = overrideParent ?? (base.selected ? base.selected.slice(0, -1) : (groupScope ?? []))
     if (parent.length) {
@@ -2658,6 +2722,10 @@ export function Editor() {
     }
     if (!created.length) return
     change({ layers: nodes, selected: created[0], extra: created.slice(1) }, base)
+  }
+
+  function pasteLayers(overrideParent?: Path) {
+    insertClonedEntries(clipboard.current, overrideParent, '粘贴')
   }
   function copyLayers(unlockedOnly = false): number {
     const current = frame.current
@@ -2723,13 +2791,20 @@ export function Editor() {
   function duplicate(mirror = false, axis: 'x' | 'y' = 'x') {
     if (!mirror) {
       const base = frame.current
-      const paths = independent(selections(base)).filter((p) => !lockedPath(base.layers, p))
+      const paths = [...independent(selections(base))]
+        .filter((p) => !lockedPath(base.layers, p))
+        .sort((a, b) => a.join('.').localeCompare(b.join('.'), undefined, { numeric: true }))
       if (!paths.length) return
       const unlockedParent = base.selected && !lockedPath(base.layers, base.selected)
         ? base.selected.slice(0, -1)
         : paths[0].slice(0, -1)
-      copyLayers(true)
-      pasteLayers(unlockedParent)
+      const entries = paths.flatMap((path) => {
+        const node = lookup(base.layers, path)
+        if (!node) return []
+        const world = parentMatrix(base.layers, path).multiply(localMatrix(node))
+        return [{ layer: structuredClone(node), world }]
+      })
+      insertClonedEntries(entries, unlockedParent, '复写')
       return
     }
     const base = frame.current
@@ -2904,7 +2979,7 @@ export function Editor() {
     }
     let action:(()=>void)|undefined
     if(e.code==='Backslash'&&!ctrl&&!e.altKey)action=()=>setPeek(true)
-    else if(ctrl){
+    else if(ctrl && !e.altKey){
       if(e.code==='Backslash'||k===keys.peek)action=()=>setFocusMode(value=>!value)
       else if(k==='r')action=renameSelected
       else if(k==='z'||k==='y')action=()=>travel(k==='z'&&!e.shiftKey)
@@ -4126,7 +4201,7 @@ export function Editor() {
           name,
         })
         await refreshAfterWrite(saved.id)
-        if (saved.source_kind === 'project_face' && project?.id)
+        if (saved.source_kind === 'project_face' && project?.id && saved.binding?.project === project.id)
           await openProject(project.id)
         if (saved.source_kind === 'module_c' && saved.binding?.job) {
           const id = saved.binding.job,
@@ -5466,7 +5541,7 @@ export function Editor() {
           <section className="ctrl-card ed-compact-card ed-default-pen">
             <span className="ctrl-label">落笔默认色</span>
             <ColorPanel value={pen} apply={applyPenColor} replace={null} pickerOpen={pickerVisible && colorPicker?.mode === 'pen'} togglePicker={t => toggleColorPicker(t, 'pen')}
-              screen={()=>screenPicker(applyPenColor)} palettes={paintPalettes}/>
+              screen={()=>screenPicker(color => applyPenColorRef.current(color))} palettes={paintPalettes}/>
           </section>
         </>:<>
           <div className="section-head ed-properties-head">
@@ -5784,8 +5859,21 @@ export function Editor() {
             onPointerUp={(e) => {
               if (refFloatDrag.current?.mode === 'move') {
                 refFloatDrag.current = null
-                e.currentTarget.releasePointerCapture(e.pointerId)
+                if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                  e.currentTarget.releasePointerCapture(e.pointerId)
+                }
               }
+            }}
+            onPointerCancel={(e) => {
+              if (refFloatDrag.current?.mode === 'move') {
+                refFloatDrag.current = null
+                if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                  e.currentTarget.releasePointerCapture(e.pointerId)
+                }
+              }
+            }}
+            onLostPointerCapture={() => {
+              if (refFloatDrag.current?.mode === 'move') refFloatDrag.current = null
             }}
           >
             <span className="fl-ed-ref-float-title">参考悬浮窗</span>
@@ -5836,8 +5924,21 @@ export function Editor() {
             onPointerUp={(e) => {
               if (refFloatDrag.current?.mode === 'resize') {
                 refFloatDrag.current = null
-                e.currentTarget.releasePointerCapture(e.pointerId)
+                if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                  e.currentTarget.releasePointerCapture(e.pointerId)
+                }
               }
+            }}
+            onPointerCancel={(e) => {
+              if (refFloatDrag.current?.mode === 'resize') {
+                refFloatDrag.current = null
+                if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                  e.currentTarget.releasePointerCapture(e.pointerId)
+                }
+              }
+            }}
+            onLostPointerCapture={() => {
+              if (refFloatDrag.current?.mode === 'resize') refFloatDrag.current = null
             }}
           />
         </div>,
@@ -6046,7 +6147,8 @@ export function Editor() {
                     {EXPORT_FORMAT_LABELS[exportFormat].button}
                   </Button>
                   {(doc?.source_kind === 'project_face' ||
-                    doc?.source_kind === 'module_c') && (
+                    doc?.source_kind === 'module_c' ||
+                    doc?.source_kind === 'livery_layers') && (
                     <button
                       disabled={deliveryDisabled}
                       className="btn-primary"
@@ -6054,7 +6156,9 @@ export function Editor() {
                     >
                       {doc?.source_kind === 'project_face'
                         ? '采用到' + ({ left: '左车身', right: '右车身', front: '前部', rear: '后部', top_rear: '车顶' } as Data)[doc.binding.side]
-                        : '采用到车标成品'}
+                        : doc?.source_kind === 'livery_layers'
+                          ? '回写到 3D 涂装'
+                          : '采用到车标成品'}
                     </button>
                   )}
                 </div>

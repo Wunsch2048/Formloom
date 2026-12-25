@@ -1,11 +1,14 @@
 {
   "id": "runtime-base",
+  "version": "v2",
+  "required": true,
   "archive_type": "zip",
   "target_path": ".",
-  "asset_name": "formloom-runtime-base-v1.zip",
-  "size_bytes": 297289399,
-  "unpacked_bytes": 808152793,
-  "file_count": 10455,
-  "sha256": "1094d884975f8401c9af91d27492b4dcf30c8aab794b58ef20a8993c75ca99ea",
-  "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/assets-runtime-v1/formloom-runtime-base-v1.zip"
+  "asset_name": "formloom-runtime-base-v2.zip",
+  "size_bytes": 297282454,
+  "unpacked_bytes": 808137301,
+  "file_count": 10450,
+  "sha256": "ae1ce5b253bc86079fb34f5ee1d60b5ade150d95c8d2bb4c44c063d7e4e15d37",
+  "release_tag": "assets-runtime-v2",
+  "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/assets-runtime-v2/formloom-runtime-base-v2.zip"
 }

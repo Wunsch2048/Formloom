@@ -8,10 +8,90 @@ import { pageAvailable, resolveWorkspaceMode, useApp } from './store'
 import type { Data, Side } from './types'
 import { Icon, Seg } from './ui'
 import { useModalFocus } from './useModalFocus'
+import { useToolbarFlip } from './useToolbarFlip'
 import { dispatchLivery3DTransfer, openProjectsTab } from './livery3d'
+import {
+  favoriteStickerKey,
+  upsertFavoriteStickers,
+  useFavoriteStickers,
+  type FavoriteStickerInput,
+} from './favoriteAssets'
 import './markLibrary.css'
 
+function clearMarkTooltips(): void {
+  window.dispatchEvent(new CustomEvent('formloom:clear-tooltip'))
+}
+
 const VINYL_DRAG_MIME = 'application/x-formloom-vinyl-slots'
+const TOOLBAR_PIN_MIME = 'application/x-formloom-mark-pin'
+const PINNED_CONTROLS_KEY = 'formloom.markLibrary.pinnedControls.v1'
+const MAX_PINNED = 3
+
+type MarkPinId =
+  | 'fav'
+  | 'trash'
+  | 'size_light'
+  | 'size_mid'
+  | 'size_portrait'
+  | 'dup'
+  | 'folders'
+
+const VALID_MARK_PINS: readonly MarkPinId[] = [
+  'fav',
+  'trash',
+  'size_light',
+  'size_mid',
+  'size_portrait',
+  'dup',
+  'folders',
+]
+
+function readPinnedControls(): MarkPinId[] {
+  try {
+    const raw = localStorage.getItem(PINNED_CONTROLS_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    const seen = new Set<MarkPinId>()
+    const out: MarkPinId[] = []
+    for (const item of parsed) {
+      if (typeof item === 'string' && (VALID_MARK_PINS as readonly string[]).includes(item)) {
+        const id = item as MarkPinId
+        if (!seen.has(id)) {
+          seen.add(id)
+          out.push(id)
+          if (out.length >= MAX_PINNED) break
+        }
+      }
+    }
+    return out
+  } catch {
+    return []
+  }
+}
+
+function writePinnedControls(pins: MarkPinId[]): void {
+  try {
+    localStorage.setItem(PINNED_CONTROLS_KEY, JSON.stringify(pins.slice(0, MAX_PINNED)))
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function PinGlyph({ filled = false }: { filled?: boolean }) {
+  return (
+    <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path
+        d="M9.5 2.3 13.7 6.5l-1.2 1.2-1.4-.4-2.4 2.4.3 1.7-1.1 1.1-4.4-4.4 1.1-1.1 1.7.3 2.4-2.4-.4-1.4 1.2-1.2Z"
+        fill={filled ? 'currentColor' : 'none'}
+        stroke="currentColor"
+        strokeWidth="1.35"
+        strokeLinejoin="round"
+      />
+      <path d="M5.7 10.3 2.5 13.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+    </svg>
+  )
+}
 
 function ViewportMenu({
   x,
@@ -203,6 +283,8 @@ export function MarkLibrary() {
     return snap
   }, [])
   const [accounts, setAccounts] = useState<Data[]>(() => initialVinylSnap?.accounts ?? [])
+  const accountsRef = useRef<Data[]>(accounts)
+  accountsRef.current = accounts
   const [account, setAccount] = useState(() => initialVinylSnap?.account ?? '')
   const [scope, setScope] = useState(librarySavedRequest ? 'editor' : 'all')
   const [query, setQuery] = useState('')
@@ -216,6 +298,8 @@ export function MarkLibrary() {
     }
   })
   const [customFolders, setCustomFolders] = useState<CustomFolder[]>(() => initialVinylSnap?.folders ?? [])
+  const customFoldersRef = useRef<CustomFolder[]>(customFolders)
+  customFoldersRef.current = customFolders
   const [foldersCollapsed, setFoldersCollapsed] = useState(false)
   const [creatingFolder, setCreatingFolder] = useState(false)
   const [newFolderName, setNewFolderName] = useState('')
@@ -261,6 +345,176 @@ export function MarkLibrary() {
   const [onlyTrash, setOnlyTrash] = useState(false)
   const [dupOnly, setDupOnly] = useState(false)
   const [hotRefresh, setHotRefresh] = useState(true)
+  const [filterOpen, setFilterOpen] = useState(false)
+  const [viewOpen, setViewOpen] = useState(false)
+  const filterBtnRef = useRef<HTMLButtonElement>(null)
+  const toolbarRef = useRef<HTMLDivElement>(null)
+  const filterPopoverRef = useRef<HTMLDivElement>(null)
+  const [filterPos, setFilterPos] = useState<{ top: number; left: number; width: number }>({ top: 0, left: 0, width: 356 })
+  const viewBtnRef = useRef<HTMLButtonElement>(null)
+  const viewPopoverRef = useRef<HTMLDivElement>(null)
+  const [viewPos, setViewPos] = useState<{ top: number; left: number; width: number }>({ top: 0, left: 0, width: 328 })
+  const [pinnedControls, setPinnedControls] = useState<MarkPinId[]>(() => readPinnedControls())
+  const pinnedControlsRef = useRef<MarkPinId[]>(pinnedControls)
+  pinnedControlsRef.current = pinnedControls
+  const [editingPins, setEditingPins] = useState(false)
+  const editingPinsRef = useRef(editingPins)
+  editingPinsRef.current = editingPins
+  const [pressingPinId, setPressingPinId] = useState<MarkPinId | null>(null)
+  const pinLongPressRef = useRef<{ timer: number; id: MarkPinId; startX: number; startY: number } | null>(null)
+  const suppressNextPinClickRef = useRef<MarkPinId | null>(null)
+  const suppressClickClearTimerRef = useRef<number | null>(null)
+  const suppressReleaseCleanupRef = useRef<(() => void) | null>(null)
+  const pinZoneRef = useRef<HTMLDivElement>(null)
+  const [draggingPin, setDraggingPin] = useState<{ id: MarkPinId; from: 'popover' | 'bar' } | null>(null)
+  const draggingPinRef = useRef<{ id: MarkPinId; from: 'popover' | 'bar' } | null>(null)
+  draggingPinRef.current = draggingPin
+  const [pinZoneOver, setPinZoneOver] = useState(false)
+  const [pinReorderOver, setPinReorderOver] = useState<{ id: MarkPinId; edge: 'before' | 'after' } | null>(null)
+
+  const cancelPinLongPress = useCallback(() => {
+    if (pinLongPressRef.current !== null) {
+      window.clearTimeout(pinLongPressRef.current.timer)
+      pinLongPressRef.current = null
+    }
+    setPressingPinId(null)
+  }, [])
+
+  const clearPinSuppress = useCallback(() => {
+    if (suppressReleaseCleanupRef.current !== null) {
+      const cleanup = suppressReleaseCleanupRef.current
+      suppressReleaseCleanupRef.current = null
+      cleanup()
+    }
+    if (suppressClickClearTimerRef.current !== null) {
+      window.clearTimeout(suppressClickClearTimerRef.current)
+      suppressClickClearTimerRef.current = null
+    }
+    suppressNextPinClickRef.current = null
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (pinLongPressRef.current !== null) {
+        window.clearTimeout(pinLongPressRef.current.timer)
+        pinLongPressRef.current = null
+      }
+      if (suppressReleaseCleanupRef.current !== null) {
+        const cleanup = suppressReleaseCleanupRef.current
+        suppressReleaseCleanupRef.current = null
+        cleanup()
+      }
+      if (suppressClickClearTimerRef.current !== null) {
+        window.clearTimeout(suppressClickClearTimerRef.current)
+        suppressClickClearTimerRef.current = null
+      }
+      suppressNextPinClickRef.current = null
+    }
+  }, [])
+
+  useEffect(() => {
+    writePinnedControls(pinnedControls)
+  }, [pinnedControls])
+
+  useEffect(() => {
+    if (!editingPins) {
+      cancelPinLongPress()
+      clearPinSuppress()
+      return
+    }
+    const onPointerDown = (e: PointerEvent) => {
+      const t = e.target as Node | null
+      if (
+        pinZoneRef.current?.contains(t) ||
+        filterBtnRef.current?.contains(t) ||
+        viewBtnRef.current?.contains(t) ||
+        filterPopoverRef.current?.contains(t) ||
+        viewPopoverRef.current?.contains(t)
+      ) {
+        return
+      }
+      setEditingPins(false)
+      clearMarkTooltips()
+    }
+    window.addEventListener('pointerdown', onPointerDown)
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown)
+    }
+  }, [editingPins, cancelPinLongPress, clearPinSuppress])
+
+  useEffect(() => {
+    if (!draggingPin) return
+    const clearDrag = () => {
+      draggingPinRef.current = null
+      setDraggingPin(null)
+      setPinZoneOver(false)
+      setPinReorderOver(null)
+    }
+    window.addEventListener('dragend', clearDrag)
+    window.addEventListener('drop', clearDrag)
+    return () => {
+      window.removeEventListener('dragend', clearDrag)
+      window.removeEventListener('drop', clearDrag)
+    }
+  }, [draggingPin])
+
+  const pinControl = useCallback((id: MarkPinId) => {
+    const cur = pinnedControlsRef.current
+    if (cur.includes(id)) return
+    if (cur.length >= MAX_PINNED) {
+      notify('顶栏最多固定 3 个快捷项，请先移除一项再固定')
+      return
+    }
+    setPinnedControls((prev) => {
+      if (prev.includes(id) || prev.length >= MAX_PINNED) return prev
+      return [...prev, id]
+    })
+  }, [notify])
+
+  const unpinControl = useCallback((id: MarkPinId) => {
+    setPinnedControls((prev) => prev.filter((item) => item !== id))
+    clearMarkTooltips()
+  }, [])
+
+  const togglePinControl = useCallback((id: MarkPinId) => {
+    if (pinnedControlsRef.current.includes(id)) {
+      unpinControl(id)
+    } else {
+      pinControl(id)
+    }
+  }, [pinControl, unpinControl])
+
+  const reorderPinnedControl = useCallback((fromId: MarkPinId, targetId: MarkPinId, edge: 'before' | 'after') => {
+    if (fromId === targetId) return
+    setPinnedControls((prev) => {
+      if (!prev.includes(fromId) || !prev.includes(targetId)) return prev
+      const without = prev.filter((item) => item !== fromId)
+      const targetIdx = without.indexOf(targetId)
+      if (targetIdx < 0) return prev
+      const insertIdx = edge === 'after' ? targetIdx + 1 : targetIdx
+      without.splice(insertIdx, 0, fromId)
+      return without
+    })
+  }, [])
+
+  const isPinDragEvent = (dt: DataTransfer) =>
+    Boolean(draggingPinRef.current) || dt.types.includes(TOOLBAR_PIN_MIME)
+
+  const readDraggedPinId = (dt: DataTransfer): MarkPinId | null => {
+    const raw = dt.getData(TOOLBAR_PIN_MIME) || draggingPinRef.current?.id || ''
+    return (VALID_MARK_PINS as readonly string[]).includes(raw) ? (raw as MarkPinId) : null
+  }
+
+  const startPinDrag = (e: React.DragEvent, id: MarkPinId, from: 'popover' | 'bar') => {
+    e.stopPropagation()
+    cancelPinLongPress()
+    clearMarkTooltips()
+    e.dataTransfer.setData(TOOLBAR_PIN_MIME, id)
+    e.dataTransfer.effectAllowed = from === 'bar' ? 'move' : 'copyMove'
+    draggingPinRef.current = { id, from }
+    setDraggingPin({ id, from })
+  }
+  const favoriteStickers = useFavoriteStickers()
   const [vinylMeta, setVinylMeta] = useState<Record<string, { fav?: boolean; trash?: boolean }>>(() => {
     try {
       const raw = localStorage.getItem('formloom.vinyl.meta.v1')
@@ -269,42 +523,117 @@ export function MarkLibrary() {
       return {}
     }
   })
+  useEffect(() => {
+    if (!account) return
+    setVinylMeta((prev) => {
+      const bareKeys = Object.keys(prev).filter((k) => !k.includes(':'))
+      if (bareKeys.length === 0) return prev
+      const next = { ...prev }
+      for (const bare of bareKeys) {
+        const scoped = `${account}:${bare}`
+        if (!next[scoped]) next[scoped] = next[bare]
+        delete next[bare]
+      }
+      try { localStorage.setItem('formloom.vinyl.meta.v1', JSON.stringify(next)) } catch {}
+      return next
+    })
+  }, [account])
   const getVinylMeta = useCallback(
     (slotKey: string) => {
-      if (!slotKey) return undefined
-      const scopedKey = account ? `${account}:${slotKey}` : slotKey
-      return vinylMeta[scopedKey] ?? vinylMeta[slotKey]
+      if (!slotKey || !account) return undefined
+      return vinylMeta[`${account}:${slotKey}`]
     },
     [account, vinylMeta],
   )
   const toggleVinylMeta = useCallback((slotKey: string, field: 'fav' | 'trash') => {
-    const scopedKey = account ? `${account}:${slotKey}` : slotKey
+    if (!slotKey || !account) return
+    const scopedKey = `${account}:${slotKey}`
     setVinylMeta((prev) => {
-      const cur = prev[scopedKey] ?? prev[slotKey] ?? {}
+      const cur = prev[scopedKey] ?? {}
       const next = { ...prev, [scopedKey]: { ...cur, [field]: !cur[field] } }
       try { localStorage.setItem('formloom.vinyl.meta.v1', JSON.stringify(next)) } catch {}
       return next
     })
   }, [account])
-  const sendToLivery3D = useCallback((row: Data) => {
+  const toFavoriteInput = useCallback(
+    (row: Data): FavoriteStickerInput => {
+      const version = row.revision || row.thumbnail_revision
+      const thumbUrl = version
+        ? pathOf(account, row, version) + (row.revision ? '/thumbnail' : '/local-thumbnail')
+        : null
+      return {
+        key: favoriteStickerKey(account, String(row.slot)),
+        slot: String(row.slot),
+        account,
+        name: String(row.name || row.label || '未命名贴图'),
+        layers: typeof row.layer_count === 'number' ? row.layer_count : null,
+        thumbUrl,
+        revision: row.revision ? String(row.revision) : null,
+        liveRevision: row.live_revision ? String(row.live_revision) : null,
+      }
+    },
+    [account],
+  )
+  const isRowFavorited = useCallback(
+    (row: Data) => {
+      if (!account || !row?.slot) return false
+      return favoriteStickers.isFavorite(favoriteStickerKey(account, String(row.slot)))
+    },
+    [account, favoriteStickers],
+  )
+  const legacyFavMigratedRef = useRef(new Set<string>())
+  const toggleRowFavorite = useCallback(
+    (row: Data) => {
+      if (!account || !row?.slot) return
+      favoriteStickers.toggle(toFavoriteInput(row))
+    },
+    [account, favoriteStickers, toFavoriteInput],
+  )
+  const sendToLivery3D = useCallback((target: Data | Data[]) => {
     if (!pageAvailable('livery3d', settings)) {
       notify('当前工作区模式未开启「涂装编辑器」，请在「设置」中开启后再使用')
       return
     }
-    if (!eligible(row)) {
-      notify('仅支持将本账号可编辑贴图贴到涂装编辑器')
+    if (!account) return
+    const list = (Array.isArray(target) ? target : [target]).filter(eligible)
+    if (!list.length) {
+      notify('仅支持将本账号可编辑贴图送入 3D 涂装编辑器')
       return
     }
-    const groupRef = row.revision
-      ? { account, slot: row.slot, revision: row.revision }
-      : { account, slot: row.slot, live_revision: row.live_revision || row.thumbnail_revision }
+    if (list.length > 50) {
+      notify('单次最多送入 50 组贴图，请缩小选中范围后重试')
+      return
+    }
+    clearMarkTooltips()
+    const vinylName =
+      list.length === 1
+        ? String(list[0].name || list[0].label || '贴图组')
+        : `${String(list[0].name || list[0].label || '贴图组')} 等 ${list.length} 组`
     dispatchLivery3DTransfer({
       kind: 'insert_vinyl',
-      vinylSource: { kind: 'vinyl_library', groups: [groupRef] },
-      vinylName: row.name || row.label || '贴图组',
+      vinylSource: { kind: 'vinyl_library', groups: list.map((row) => groupRef(account, row)) },
+      vinylName,
     })
     go('livery3d')
   }, [account, go, notify, settings])
+  const sendDraftToLivery3D = useCallback((doc: Data, label: string) => {
+    if (!pageAvailable('livery3d', settings)) {
+      notify('当前工作区模式未开启「涂装编辑器」，请在「设置」中开启后再使用')
+      return
+    }
+    if (!doc?.id) return
+    clearMarkTooltips()
+    dispatchLivery3DTransfer({
+      kind: 'insert_vinyl',
+      vinylSource: {
+        kind: 'editor_document',
+        id: String(doc.id),
+        ...(typeof doc.revision === 'number' ? { revision: doc.revision } : {}),
+      },
+      vinylName: label || '贴图草稿',
+    })
+    go('livery3d')
+  }, [go, notify, settings])
   const lastAnchorRef = useRef('')
   const [dropFolderId, setDropFolderId] = useState('')
   const [droppedFolderId, setDroppedFolderId] = useState('')
@@ -351,8 +680,9 @@ export function MarkLibrary() {
       return raw ? JSON.parse(raw) : null
     } catch { return null }
   })
+  type VinylImportPayload = { path?: string; data_base64?: string; filename: string; folder_id?: string }
   const [duplicateAlert, setDuplicateAlert] = useState<{
-    payload: { path?: string; data_base64?: string; filename: string; folder_id?: string }
+    payloads: VinylImportPayload[]
     addedCount: number
     existingCount: number
     existingItems: Data[]
@@ -565,7 +895,155 @@ export function MarkLibrary() {
     })
   }, [rows])
 
-  useEffect(() => { setChecked([]); setLimit(pageSize) }, [account, query, scope, libraryPicker])
+  useEffect(() => { setChecked([]); setLimit(pageSize) }, [account, query, scope, libraryPicker, onlyFav, onlyTrash, dupOnly, layerBand])
+  useEffect(() => {
+    if (page !== 'library' || scope === 'editor') {
+      setFilterOpen(false)
+      setViewOpen(false)
+      setEditingPins(false)
+      cancelPinLongPress()
+      clearPinSuppress()
+      draggingPinRef.current = null
+      setDraggingPin(null)
+      setPinZoneOver(false)
+      setPinReorderOver(null)
+    }
+  }, [page, scope, cancelPinLongPress, clearPinSuppress])
+  // One-time migration of legacy vinylMeta.fav -> favoriteAssets.ts so external callers
+  // (e.g. 3D quick tray) can freely unstar without being overwritten by stale local meta.
+  useEffect(() => {
+    if (!account || rows.length === 0) return
+    if (legacyFavMigratedRef.current.has(account)) return
+    legacyFavMigratedRef.current.add(account)
+    const bestLegacyByKey = new Map<string, Data>()
+    const migratedScopedKeys = new Set<string>()
+    for (const row of rows) {
+      if (!row?.slot) continue
+      const scopedKey = `${account}:${row.slot}`
+      if (!vinylMeta[scopedKey]?.fav) continue
+      migratedScopedKeys.add(scopedKey)
+      const favKey = favoriteStickerKey(account, String(row.slot))
+      const prev = bestLegacyByKey.get(favKey)
+      if (!prev) {
+        bestLegacyByKey.set(favKey, row)
+      } else {
+        const candInGame = Boolean(row.in_game)
+        const prevInGame = Boolean(prev.in_game)
+        if (candInGame !== prevInGame) {
+          if (candInGame) bestLegacyByKey.set(favKey, row)
+        } else if ((Number(row.recent_key) || 0) > (Number(prev.recent_key) || 0)) {
+          bestLegacyByKey.set(favKey, row)
+        }
+      }
+    }
+    if (bestLegacyByKey.size > 0) {
+      upsertFavoriteStickers(Array.from(bestLegacyByKey.values(), (row) => toFavoriteInput(row)))
+      setVinylMeta((prev) => {
+        const next = { ...prev }
+        for (const k of migratedScopedKeys) {
+          if (!next[k]) continue
+          const { fav: _drop, ...rest } = next[k]
+          if (Object.keys(rest).length === 0) delete next[k]
+          else next[k] = rest
+        }
+        try { localStorage.setItem('formloom.vinyl.meta.v1', JSON.stringify(next)) } catch {}
+        return next
+      })
+    }
+  }, [account, rows, vinylMeta, toFavoriteInput])
+  // Keep already-starred sticker metadata (name, layers, thumbUrl, revision) fresh on refresh.
+  useEffect(() => {
+    if (!account || rows.length === 0 || favoriteStickers.keys.size === 0) return
+    const bestByKey = new Map<string, Data>()
+    for (const row of rows) {
+      if (!row?.slot) continue
+      const favKey = favoriteStickerKey(account, String(row.slot))
+      if (!favoriteStickers.keys.has(favKey)) continue
+      const prev = bestByKey.get(favKey)
+      if (!prev) {
+        bestByKey.set(favKey, row)
+        continue
+      }
+      const candInGame = Boolean(row.in_game)
+      const prevInGame = Boolean(prev.in_game)
+      if (candInGame !== prevInGame) {
+        if (candInGame) bestByKey.set(favKey, row)
+      } else if ((Number(row.recent_key) || 0) > (Number(prev.recent_key) || 0)) {
+        bestByKey.set(favKey, row)
+      }
+    }
+    if (bestByKey.size > 0) {
+      upsertFavoriteStickers(Array.from(bestByKey.values(), (row) => toFavoriteInput(row)))
+    }
+  }, [account, rows, favoriteStickers.keys, toFavoriteInput])
+  useLayoutEffect(() => {
+    if (!filterOpen) return
+    clearMarkTooltips()
+    const updatePos = () => {
+      const btn = filterBtnRef.current
+      if (!btn) return
+      const rect = btn.getBoundingClientRect()
+      const vw = window.innerWidth
+      const width = Math.min(368, Math.max(292, vw - 24))
+      let left = rect.left
+      if (left + width > vw - 12) left = Math.max(12, vw - width - 12)
+      const top = Math.min(rect.bottom + 6, Math.max(12, window.innerHeight - 160))
+      setFilterPos({ top, left, width })
+    }
+    updatePos()
+    const onPointerDown = (e: PointerEvent) => {
+      const t = e.target as Node | null
+      if (
+        filterPopoverRef.current?.contains(t) ||
+        filterBtnRef.current?.contains(t) ||
+        (editingPinsRef.current && pinZoneRef.current?.contains(t))
+      ) {
+        return
+      }
+      setFilterOpen(false)
+      clearMarkTooltips()
+    }
+    window.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('resize', updatePos)
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('resize', updatePos)
+    }
+  }, [filterOpen])
+  useLayoutEffect(() => {
+    if (!viewOpen) return
+    clearMarkTooltips()
+    const updatePos = () => {
+      const btn = viewBtnRef.current
+      if (!btn) return
+      const rect = btn.getBoundingClientRect()
+      const vw = window.innerWidth
+      const width = Math.min(340, Math.max(288, vw - 24))
+      let left = rect.left
+      if (left + width > vw - 12) left = Math.max(12, vw - width - 12)
+      const top = Math.min(rect.bottom + 6, Math.max(12, window.innerHeight - 180))
+      setViewPos({ top, left, width })
+    }
+    updatePos()
+    const onPointerDown = (e: PointerEvent) => {
+      const t = e.target as Node | null
+      if (
+        viewPopoverRef.current?.contains(t) ||
+        viewBtnRef.current?.contains(t) ||
+        (editingPinsRef.current && pinZoneRef.current?.contains(t))
+      ) {
+        return
+      }
+      setViewOpen(false)
+      clearMarkTooltips()
+    }
+    window.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('resize', updatePos)
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('resize', updatePos)
+    }
+  }, [viewOpen])
   useLayoutEffect(() => {
     if (vaultWritable) return
     setRenamingVinyl(null)
@@ -605,22 +1083,9 @@ export function MarkLibrary() {
         setDraftMenu(null)
       }
     }
-    const key = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        if (folderMenu) {
-          window.dispatchEvent(new CustomEvent('formloom:clear-tooltip'))
-          folderMenuAnchor.current?.focus({ preventScroll: true })
-        }
-        setMenu(null)
-        setFolderMenu(null)
-        setDraftMenu(null)
-      }
-    }
     window.addEventListener('pointerdown', dismiss)
-    window.addEventListener('keydown', key)
     return () => {
       window.removeEventListener('pointerdown', dismiss)
-      window.removeEventListener('keydown', key)
     }
   }, [menu, folderMenu, draftMenu])
 
@@ -631,9 +1096,21 @@ export function MarkLibrary() {
     return true
   }), [rows, libraryPicker])
 
-  const rowBySlot = useMemo(() => new Map(baseRows.map(r => [r.slot, r])), [baseRows])
+  const rowsBySlot = useMemo(() => {
+    const map = new Map<string, Data[]>()
+    for (const r of baseRows) {
+      const list = map.get(r.slot)
+      if (list) list.push(r)
+      else map.set(r.slot, [r])
+    }
+    return map
+  }, [baseRows])
   const inGameRows = useMemo(() => baseRows.filter(r => r.in_game), [baseRows])
   const archivedRows = useMemo(() => baseRows.filter(r => r.archived && !r.in_game), [baseRows])
+  const favRowsCount = useMemo(
+    () => baseRows.filter((r) => isRowFavorited(r)).length,
+    [baseRows, isRowFavorited],
+  )
 
   const recentPeeks = useCallback((list: Data[]) =>
     [...list]
@@ -687,12 +1164,18 @@ export function MarkLibrary() {
 
   const scopeRows = useMemo(() => {
     if (activeFolder) {
-      return activeFolder.slots.map(s => rowBySlot.get(s)).filter((r): r is Data => Boolean(r))
+      const seen = new Set<string>()
+      return activeFolder.slots.flatMap(s => rowsBySlot.get(s) ?? []).filter(r => {
+        const k = keyOf(r)
+        if (seen.has(k)) return false
+        seen.add(k)
+        return true
+      })
     }
     if (scope === 'in_game') return inGameRows
     if (scope === 'archived') return archivedRows
     return baseRows
-  }, [activeFolder, scope, rowBySlot, inGameRows, archivedRows, baseRows])
+  }, [activeFolder, scope, rowsBySlot, inGameRows, archivedRows, baseRows])
 
   const foldersBySlot = useMemo(() => {
     const map = new Map<string, CustomFolder[]>()
@@ -740,7 +1223,7 @@ export function MarkLibrary() {
     return map
   }, [rows])
 
-  const duplicateKeys = useMemo(() => {
+  const { duplicateKeys, duplicateGroupCount } = useMemo(() => {
     const groups = new Map<string, string[]>()
     for (const r of scopeRows) {
       const k = keyOf(r)
@@ -751,10 +1234,14 @@ export function MarkLibrary() {
       groups.set(norm, list)
     }
     const set = new Set<string>()
+    let groupCount = 0
     for (const list of groups.values()) {
-      if (list.length >= 2) for (const k of list) set.add(k)
+      if (list.length >= 2) {
+        groupCount += 1
+        for (const k of list) set.add(k)
+      }
     }
-    return set
+    return { duplicateKeys: set, duplicateGroupCount: groupCount }
   }, [scopeRows])
 
   const needle = deferredQuery.toLocaleLowerCase().replace(/\s/g, '')
@@ -763,15 +1250,15 @@ export function MarkLibrary() {
       const folderStr = (folderNamesBySlot.get(row.slot) || []).join(' ')
       if (!(row.name + ' ' + row.label + ' ' + folderStr).toLocaleLowerCase().replace(/\s/g, '').includes(needle)) return false
       const meta = getVinylMeta(row.slot)
-      if (onlyFav && !meta?.fav) return false
+      if (onlyFav && !isRowFavorited(row)) return false
       if (onlyTrash && !meta?.trash) return false
       if (dupOnly && !duplicateKeys.has(keyOf(row))) return false
       if (layerBand !== 'all') {
         const lc = typeof row.layer_count === 'number' ? row.layer_count : null
         if (lc === null) return false
-        if (layerBand === 'light' && lc > 300) return false
-        if (layerBand === 'mid' && (lc <= 300 || lc > 1000)) return false
-        if (layerBand === 'heavy' && lc <= 1000) return false
+        if (layerBand === 'light' && lc >= 100) return false
+        if (layerBand === 'mid' && (lc < 100 || lc > 600)) return false
+        if (layerBand === 'heavy' && lc <= 600) return false
       }
       return true
     })
@@ -794,9 +1281,50 @@ export function MarkLibrary() {
       }
       return String(a.name || '').localeCompare(String(b.name || ''), 'zh-CN')
     })
-  }, [scopeRows, needle, sortBy, folderNamesBySlot, getVinylMeta, onlyFav, onlyTrash, dupOnly, duplicateKeys, layerBand])
+  }, [scopeRows, needle, sortBy, folderNamesBySlot, getVinylMeta, isRowFavorited, onlyFav, onlyTrash, dupOnly, duplicateKeys, layerBand])
   const selected = filtered.filter(row => checked.includes(keyOf(row)))
   const count = filtered.length
+
+  const pureFilterCount = (onlyFav ? 1 : 0) + (onlyTrash ? 1 : 0) + (layerBand !== 'all' ? 1 : 0)
+  const viewNonDefault = sortBy !== 'name' || dupOnly || foldersCollapsed
+
+  const activeFilterChips = useMemo(() => {
+    const chips: Array<{ id: string; label: string; tone?: 'amber' | 'warn'; onRemove: () => void }> = []
+    if (onlyFav) {
+      chips.push({ id: 'fav', label: '★ 收藏', tone: 'amber', onRemove: () => setOnlyFav(false) })
+    }
+    if (layerBand === 'light') {
+      chips.push({ id: 'layer_light', label: '轻标 (<100)', onRemove: () => setLayerBand('all') })
+    } else if (layerBand === 'mid') {
+      chips.push({ id: 'layer_mid', label: '中等 (100–600)', onRemove: () => setLayerBand('all') })
+    } else if (layerBand === 'heavy') {
+      chips.push({ id: 'layer_heavy', label: '立绘 (>600)', onRemove: () => setLayerBand('all') })
+    }
+    if (onlyTrash) {
+      chips.push({ id: 'trash', label: '待清理', tone: 'warn', onRemove: () => setOnlyTrash(false) })
+    }
+    if (dupOnly) {
+      chips.push({ id: 'dup', label: '按疑似重复聚组', onRemove: () => setDupOnly(false) })
+    }
+    return chips
+  }, [onlyFav, layerBand, onlyTrash, dupOnly])
+
+  const activeFilterCount = activeFilterChips.length
+
+  const resetPureFilters = useCallback(() => {
+    setOnlyFav(false)
+    setLayerBand('all')
+    setOnlyTrash(false)
+    clearMarkTooltips()
+  }, [])
+
+  const resetAllFilters = useCallback(() => {
+    setOnlyFav(false)
+    setLayerBand('all')
+    setOnlyTrash(false)
+    setDupOnly(false)
+    clearMarkTooltips()
+  }, [])
 
   useEffect(() => {
     if (page !== 'library' || limit >= count || !tail.current) return
@@ -842,13 +1370,14 @@ export function MarkLibrary() {
       : multi ? [...old, key].slice(-50) : [key])
   }
   useEffect(() => {
-    if (page !== 'library' || libraryPicker) return
+    if (page !== 'library') return
     const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing) return
       const target = e.target as HTMLElement | null
       const inInput = !!target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)
-      if (inInput) return
       if (previewRow) {
-        if (e.key === 'Escape' || e.key === ' ') {
+        if (inInput || libraryPicker) return
+        if (e.key === ' ') {
           e.preventDefault()
           setPreviewRow(null)
           return
@@ -867,17 +1396,91 @@ export function MarkLibrary() {
         }
         return
       }
-      if (menu || folderMenu || draftMenu || confirm || confirmDraft || confirmBatchDrafts || confirmDeleteFolder || renamingVinyl || duplicateAlert) return
+      if (e.key === 'Escape') {
+        if (
+          e.defaultPrevented ||
+          confirm ||
+          confirmDraft ||
+          confirmBatchDrafts ||
+          confirmDeleteFolder ||
+          renamingVinyl ||
+          duplicateAlert ||
+          document.querySelector('[aria-modal="true"], dialog[open]')
+        ) {
+          return
+        }
+        // Priority 1: Context menus
+        if (menu || folderMenu || draftMenu) {
+          e.preventDefault()
+          e.stopImmediatePropagation()
+          if (folderMenu) {
+            window.dispatchEvent(new CustomEvent('formloom:clear-tooltip'))
+            folderMenuAnchor.current?.focus({ preventScroll: true })
+          }
+          setMenu(null)
+          setFolderMenu(null)
+          setDraftMenu(null)
+          return
+        }
+        // Priority 2: Filter / View popovers
+        if (filterOpen) {
+          e.preventDefault()
+          e.stopImmediatePropagation()
+          setFilterOpen(false)
+          clearMarkTooltips()
+          filterBtnRef.current?.focus({ preventScroll: true })
+          return
+        }
+        if (viewOpen) {
+          e.preventDefault()
+          e.stopImmediatePropagation()
+          setViewOpen(false)
+          clearMarkTooltips()
+          viewBtnRef.current?.focus({ preventScroll: true })
+          return
+        }
+        // Priority 3: Toolbar pin edit mode
+        if (editingPins) {
+          e.preventDefault()
+          e.stopImmediatePropagation()
+          setEditingPins(false)
+          clearMarkTooltips()
+          return
+        }
+        // Priority 4: Clear single selection
+        if (!inInput && !libraryPicker && !multiple && checked.length > 0) {
+          e.preventDefault()
+          e.stopImmediatePropagation()
+          setChecked([])
+        }
+        return
+      }
+      if (inInput || libraryPicker) return
+      if (
+        filterOpen ||
+        viewOpen ||
+        editingPins ||
+        menu ||
+        folderMenu ||
+        draftMenu ||
+        confirm ||
+        confirmDraft ||
+        confirmBatchDrafts ||
+        confirmDeleteFolder ||
+        renamingVinyl ||
+        duplicateAlert ||
+        document.querySelector('[aria-modal="true"], dialog[open]')
+      ) {
+        return
+      }
       if (e.key === ' ' && !multiple && selected.length === 1 && scope !== 'editor') {
         e.preventDefault()
         setPreviewRow(selected[0])
-      } else if (e.key === 'Escape' && !multiple && checked.length > 0) {
-        setChecked([])
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [page, libraryPicker, previewRow, filtered, menu, folderMenu, draftMenu, confirm, confirmDraft, confirmBatchDrafts, confirmDeleteFolder, renamingVinyl, duplicateAlert, multiple, selected, scope, checked.length])
+  }, [page, libraryPicker, previewRow, filtered, filterOpen, viewOpen, editingPins, menu, folderMenu, draftMenu, confirm, confirmDraft, confirmBatchDrafts, confirmDeleteFolder, renamingVinyl, duplicateAlert, multiple, selected, scope, checked.length])
 
   function edit(targets: Data[]) {
     const refs = targets.map(row => groupRef(account, row))
@@ -918,6 +1521,25 @@ export function MarkLibrary() {
       setBusy(false)
     }
   }
+  const syncVinylSnapshot = useCallback(
+    (acct: string, nextRows?: Data[], nextFolders?: CustomFolder[]) => {
+      if (!acct) return
+      if (accountRef.current === acct) {
+        const rowsSnap = nextRows ?? listCache.get(acct) ?? currentVault.current.rows
+        const foldersSnap = nextFolders ?? customFoldersRef.current
+        writeVinylSnapshot({
+          account: acct,
+          accounts: accountsRef.current,
+          rows: rowsSnap,
+          folders: foldersSnap,
+        })
+        return
+      }
+      const existing = readVinylSnapshot()
+      if (existing?.account === acct) writeVinylSnapshot(null)
+    },
+    [],
+  )
   async function syncSlot(acct: string, row: Data, change: 'archive' | 'restore' | 'remove' | 'delete-archive') {
     const epochs = listEpochs.current
     epochs.set(acct, (epochs.get(acct) ?? 0) + 1)
@@ -946,19 +1568,21 @@ export function MarkLibrary() {
     }
     const before = listCache.get(acct)
     if (before) listCache.set(acct, transform(before))
-    if (accountRef.current !== acct) return
-    const remaining = listCache.get(acct)
-    if (remaining) {
-      setRows(remaining)
-      const valid = new Set(remaining.map(keyOf))
-      setChecked(keys => keys.filter(key => valid.has(key)))
-    } else {
-      setRows(transform)
+    if (accountRef.current !== acct) {
+      syncVinylSnapshot(acct)
+      return
     }
+    const nextRows = listCache.get(acct) ?? transform(currentVault.current.rows)
+    setRows(nextRows)
+    const valid = new Set(nextRows.map(keyOf))
+    setChecked(keys => keys.filter(key => valid.has(key)))
+    let nextFolders = customFoldersRef.current
     if (change === 'delete-archive' && updated?.length === 0) {
-      setCustomFolders(folders => folders.map(folder => folder.slots.includes(row.slot)
-        ? { ...folder, slots: folder.slots.filter(slot => slot !== row.slot) } : folder))
+      nextFolders = nextFolders.map(folder => folder.slots.includes(row.slot)
+        ? { ...folder, slots: folder.slots.filter(slot => slot !== row.slot) } : folder)
+      setCustomFolders(nextFolders)
     }
+    syncVinylSnapshot(acct, nextRows, nextFolders)
     setMenu(menu => menu && menu.row.slot === row.slot ? null : menu)
   }
   function canWrite() {
@@ -1095,10 +1719,14 @@ export function MarkLibrary() {
       const created = await api<CustomFolder>('/vinyl-library/' + encodeURIComponent(reqAccount) + '/folders', payload)
       bumpAccountEpoch(reqAccount)
       if (accountRef.current === reqAccount) {
-        setCustomFolders(prev => [...prev, created])
+        const nextFolders = [...customFoldersRef.current, created]
+        setCustomFolders(nextFolders)
+        syncVinylSnapshot(reqAccount, undefined, nextFolders)
         setNewFolderName('')
         setCreatingFolder(false)
         setScope('folder:' + created.id)
+      } else {
+        syncVinylSnapshot(reqAccount)
       }
       notify(parentId ? `已新建子文件夹「${created.name}」` : `已新建文件夹「${created.name}」`)
     } catch (err) {
@@ -1129,8 +1757,12 @@ export function MarkLibrary() {
       )
       bumpAccountEpoch(reqAccount)
       if (accountRef.current === reqAccount) {
-        setCustomFolders(prev => prev.map(f => (f.id === res.id ? { ...f, name: res.name } : f)))
+        const nextFolders = customFoldersRef.current.map(f => (f.id === res.id ? { ...f, name: res.name } : f))
+        setCustomFolders(nextFolders)
+        syncVinylSnapshot(reqAccount, undefined, nextFolders)
         setRenamingFolder(null)
+      } else {
+        syncVinylSnapshot(reqAccount)
       }
       notify(`已重命名为「${res.name}」`)
     } catch (err) {
@@ -1167,6 +1799,8 @@ export function MarkLibrary() {
         notify('名称未改变')
         return
       }
+      const existingSnap = readVinylSnapshot()
+      if (existingSnap?.account === account) writeVinylSnapshot(null)
       setChecked([])
       setRefresh(n => n + 1)
       notify(res.in_game_updated ? `已重命名为「${res.name}」（已同步游戏存档）` : `已重命名为「${res.name}」`)
@@ -1198,7 +1832,7 @@ export function MarkLibrary() {
       })
       bumpAccountEpoch(reqAccount)
       if (accountRef.current === reqAccount) {
-        setCustomFolders(prev => prev.map(f => {
+        const nextFolders = customFoldersRef.current.map(f => {
           if (f.id === toFolder.id) {
             return { ...f, slots: Array.from(new Set([...uniqueSlots, ...f.slots])) }
           }
@@ -1206,11 +1840,17 @@ export function MarkLibrary() {
             return { ...f, slots: f.slots.filter(s => !uniqueSlots.includes(s)) }
           }
           return f
-        }))
+        })
+        setCustomFolders(nextFolders)
+        syncVinylSnapshot(reqAccount, undefined, nextFolders)
+      } else {
+        syncVinylSnapshot(reqAccount)
       }
       notify(`已将 ${uniqueSlots.length} 组移入「${toFolder.name}」`)
     } catch (err) {
       bumpAccountEpoch(reqAccount)
+      const existingSnap = readVinylSnapshot()
+      if (existingSnap?.account === reqAccount) writeVinylSnapshot(null)
       if (accountRef.current === reqAccount) setRefresh(n => n + 1)
       notify('移动贴图失败 · ' + ((err as Error).message || String(err)))
     } finally {
@@ -1231,12 +1871,14 @@ export function MarkLibrary() {
       await api('/vinyl-library/' + encodeURIComponent(reqAccount) + '/folders/' + encodeURIComponent(folder.id) + '/delete', {})
       bumpAccountEpoch(reqAccount)
       if (accountRef.current === reqAccount) {
-        setCustomFolders(prev =>
-          prev
-            .filter(f => f.id !== folder.id)
-            .map(f => (f.parent_id === folder.id ? { ...f, parent_id: null } : f)),
-        )
+        const nextFolders = customFoldersRef.current
+          .filter(f => f.id !== folder.id)
+          .map(f => (f.parent_id === folder.id ? { ...f, parent_id: null } : f))
+        setCustomFolders(nextFolders)
+        syncVinylSnapshot(reqAccount, undefined, nextFolders)
         setScope(cur => (cur === 'folder:' + folder.id ? (folder.parent_id ? 'folder:' + folder.parent_id : 'all') : cur))
+      } else {
+        syncVinylSnapshot(reqAccount)
       }
       notify(`已删除文件夹「${folder.name}」（贴图与子文件夹均已保留）`)
     } catch (err) {
@@ -1262,7 +1904,22 @@ export function MarkLibrary() {
         action,
       })
       bumpAccountEpoch(reqAccount)
-      if (accountRef.current === reqAccount) setRefresh(n => n + 1)
+      if (accountRef.current === reqAccount) {
+        const nextFolders = customFoldersRef.current.map(f => {
+          if (f.id !== folderId) return f
+          return {
+            ...f,
+            slots: action === 'add'
+              ? Array.from(new Set([...uniqueSlots, ...f.slots]))
+              : f.slots.filter(s => !uniqueSlots.includes(s)),
+          }
+        })
+        setCustomFolders(nextFolders)
+        syncVinylSnapshot(reqAccount, undefined, nextFolders)
+        setRefresh(n => n + 1)
+      } else {
+        syncVinylSnapshot(reqAccount)
+      }
       notify(
         action === 'add'
           ? `已将 ${uniqueSlots.length} 组贴图归入「${folderName}」`
@@ -1276,10 +1933,19 @@ export function MarkLibrary() {
     }
   }
 
-  async function handleImportPayload(payload: { path?: string; data_base64?: string; filename: string; folder_id?: string }, duplicate = false) {
-    if (busyRef.current) return
-    if (!canWrite()) return
-    if (!account || account !== accountRef.current) { notify('请先选择要导入的贴图库'); return }
+  async function handleImportPayload(
+    payload: VinylImportPayload,
+    duplicate = false,
+    opts?: { suppressDuplicateAlert?: boolean },
+  ): Promise<{
+    addedCount: number
+    existingCount: number
+    existingItems: Data[]
+    duplicatePayload?: VinylImportPayload
+  } | null> {
+    if (busyRef.current) return null
+    if (!canWrite()) return null
+    if (!account || account !== accountRef.current) { notify('请先选择要导入的贴图库'); return null }
     const targetFolderId = payload.folder_id ?? (activeFolder ? activeFolder.id : undefined)
     busyRef.current = true
     setBusy(true)
@@ -1292,46 +1958,93 @@ export function MarkLibrary() {
       })
       const resolvedAccount = String(res.account || account)
       listCache.delete(resolvedAccount)
+      const existingSnap = readVinylSnapshot()
+      if (existingSnap?.account === resolvedAccount) writeVinylSnapshot(null)
       if (res.account && res.account !== account) setAccount(res.account)
       if (targetFolderId) setScope('folder:' + targetFolderId)
       else if (scope === 'in_game' || scope === 'editor') setScope('archived')
       setRefresh((n) => n + 1)
-      setDuplicateImport(res.existing_count > 0)
+      const addedCount = Number(res.count || 0)
+      const existingCount = Number(res.existing_count || 0)
+      const existingItems = Array.isArray(res.existing) ? res.existing : []
+      setDuplicateImport(existingCount > 0)
       const clock = new Date().toLocaleTimeString('zh-CN', { hour12: false })
-      if (res.existing_count > 0) {
-        const status = res.count ? `已导入 ${res.count} 个，另有 ${res.existing_count} 个已存在并跳过` : `检测到 ${res.existing_count} 个重复图组，未重复导入`
+      if (existingCount > 0) {
+        const status = addedCount ? `已导入 ${addedCount} 个，另有 ${existingCount} 个已存在并跳过` : `检测到 ${existingCount} 个重复图组，未重复导入`
         notify(status)
         saveImportReceipt({
           account: resolvedAccount,
           time: clock,
-          summary: res.count ? `部分导入成功：新增 ${res.count} 个，跳过 ${res.existing_count} 个重复项` : `未新增：${res.existing_count} 个图组已在贴图库中存在`,
+          summary: addedCount ? `部分导入成功：新增 ${addedCount} 个，跳过 ${existingCount} 个重复项` : `未新增：${existingCount} 个图组已在贴图库中存在`,
           detail: payload.filename,
           tone: 'warn',
         })
-        setDuplicateAlert({
-          payload: { ...payload, folder_id: targetFolderId },
-          addedCount: Number(res.count || 0),
-          existingCount: Number(res.existing_count || 0),
-          existingItems: Array.isArray(res.existing) ? res.existing : [],
-        })
-      } else {
-        const summary = res.count > 1
-          ? `导入成功：已导入 ${res.count} 个图组（共 ${res.layers} 层）`
-          : `导入成功：「${res.name}」（${res.format} · ${res.layers} 层）`
-        notify(summary)
-        saveImportReceipt({
-          account: resolvedAccount,
-          time: clock,
-          summary,
-          detail: payload.filename,
-          tone: 'ok',
-        })
+        const dupPayload: VinylImportPayload = { ...payload, folder_id: targetFolderId }
+        if (!opts?.suppressDuplicateAlert) {
+          setDuplicateAlert({
+            payloads: [dupPayload],
+            addedCount,
+            existingCount,
+            existingItems,
+          })
+        }
+        return { addedCount, existingCount, existingItems, duplicatePayload: dupPayload }
       }
+      const summary = addedCount > 1
+        ? `导入成功：已导入 ${addedCount} 个图组（共 ${res.layers} 层）`
+        : `导入成功：「${res.name}」（${res.format} · ${res.layers} 层）`
+      notify(summary)
+      saveImportReceipt({
+        account: resolvedAccount,
+        time: clock,
+        summary,
+        detail: payload.filename,
+        tone: 'ok',
+      })
+      return { addedCount, existingCount: 0, existingItems: [] }
     } catch (err) {
       notify('导入贴图失败 · ' + ((err as Error).message || String(err)))
+      return null
     } finally {
       busyRef.current = false
       setBusy(false)
+    }
+  }
+  async function handleBatchDropImport(fileList: FileList | File[], targetFolderId?: string) {
+    if (!canWrite()) return
+    const files = Array.from(fileList || []).filter((f) => Boolean(f))
+    if (!files.length || busyRef.current) return
+    let totalAdded = 0
+    let totalExisting = 0
+    const allExistingItems: Data[] = []
+    const dupPayloads: VinylImportPayload[] = []
+    for (const f of files) {
+      const buf = new Uint8Array(await f.arrayBuffer())
+      const result = await handleImportPayload(
+        {
+          data_base64: fileToBase64(buf),
+          filename: f.name,
+          ...(targetFolderId ? { folder_id: targetFolderId } : {}),
+        },
+        false,
+        { suppressDuplicateAlert: files.length > 1 },
+      )
+      if (!result) continue
+      totalAdded += result.addedCount
+      totalExisting += result.existingCount
+      if (result.existingItems.length) allExistingItems.push(...result.existingItems)
+      if (result.duplicatePayload) dupPayloads.push(result.duplicatePayload)
+    }
+    if (files.length > 1 && totalExisting > 0 && dupPayloads.length > 0) {
+      setDuplicateAlert({
+        payloads: dupPayloads,
+        addedCount: totalAdded,
+        existingCount: totalExisting,
+        existingItems: allExistingItems,
+      })
+    }
+    if (targetFolderId && (totalAdded > 0 || totalExisting > 0)) {
+      pulseFolderDrop(targetFolderId)
     }
   }
   async function handleImportClick(targetFolderId?: string, duplicate = false) {
@@ -1380,11 +2093,185 @@ export function MarkLibrary() {
   const canRead = !busy && !error && !!account
   const safe = canRead && vaultWritable
 
+  const getPinMeta = (id: MarkPinId): {
+    label: string
+    active: boolean
+    tone?: 'amber' | 'warn'
+    tooltip: string
+    onToggle: () => void
+  } => {
+    switch (id) {
+      case 'fav':
+        return {
+          label: '★ 收藏',
+          active: onlyFav,
+          tone: 'amber',
+          tooltip: onlyFav ? '已筛选收藏贴图（拖动排序，右键取消固定）' : '仅看收藏贴图（拖动排序，右键取消固定）',
+          onToggle: () => setOnlyFav((v) => !v),
+        }
+      case 'trash':
+        return {
+          label: '待清理',
+          active: onlyTrash,
+          tone: 'warn',
+          tooltip: onlyTrash ? '已筛选待清理贴图（拖动排序，右键取消固定）' : '仅看待清理贴图（拖动排序，右键取消固定）',
+          onToggle: () => setOnlyTrash((v) => !v),
+        }
+      case 'size_light':
+        return {
+          label: '轻标',
+          active: layerBand === 'light',
+          tooltip: '筛选轻标 (<100 层)（拖动排序，右键取消固定）',
+          onToggle: () => setLayerBand((v) => (v === 'light' ? 'all' : 'light')),
+        }
+      case 'size_mid':
+        return {
+          label: '中等',
+          active: layerBand === 'mid',
+          tooltip: '筛选中等 (100–600 层)（拖动排序，右键取消固定）',
+          onToggle: () => setLayerBand((v) => (v === 'mid' ? 'all' : 'mid')),
+        }
+      case 'size_portrait':
+        return {
+          label: '立绘',
+          active: layerBand === 'heavy',
+          tooltip: '筛选立绘 (>600 层)（拖动排序，右键取消固定）',
+          onToggle: () => setLayerBand((v) => (v === 'heavy' ? 'all' : 'heavy')),
+        }
+      case 'dup':
+        return {
+          label: duplicateGroupCount > 0 ? `查重复 (${duplicateGroupCount})` : '查重复',
+          active: dupOnly,
+          tooltip: '切换按疑似重复聚组展示（拖动排序，右键取消固定）',
+          onToggle: () => setDupOnly((v) => !v),
+        }
+      case 'folders':
+        return {
+          label: foldersCollapsed ? '展开文件夹' : '文件夹',
+          active: !foldersCollapsed,
+          tooltip: foldersCollapsed ? '展开文件夹货架（拖动排序，右键取消固定）' : '收起文件夹货架（拖动排序，右键取消固定）',
+          onToggle: () => setFoldersCollapsed((v) => !v),
+        }
+    }
+  }
+
+  const renderPinnableChip = ({
+    pinId,
+    label,
+    countBadge,
+    active,
+    tone,
+    onClick,
+  }: {
+    pinId: MarkPinId
+    label: string
+    countBadge?: ReactNode
+    active: boolean
+    tone?: 'amber' | 'warn'
+    onClick: () => void
+  }) => {
+    const pinned = pinnedControls.includes(pinId)
+    const isFullUnpinned = !pinned && pinnedControls.length >= MAX_PINNED
+    const isDraggingThis = draggingPin?.id === pinId && draggingPin.from === 'popover'
+    return (
+      <div
+        key={pinId}
+        className={`fl-lib-pinnable-chip${active && !editingPins ? ' active' : ''}${tone && !editingPins ? ` is-${tone}` : ''}${pinned ? ' is-pinned' : ''}${editingPins ? ' is-edit-mode' : ''}${editingPins && isFullUnpinned ? ' is-edit-muted' : ''}${isDraggingThis ? ' is-dragging' : ''}`}
+        draggable
+        onDragStart={(e) => startPinDrag(e, pinId, 'popover')}
+        onDragEnd={() => {
+          setDraggingPin(null)
+          setPinZoneOver(false)
+          setPinReorderOver(null)
+        }}
+      >
+        <button
+          type="button"
+          className="fl-lib-pinnable-main"
+          aria-pressed={editingPins ? pinned : active}
+          onClick={() => {
+            if (editingPins) {
+              togglePinControl(pinId)
+              return
+            }
+            onClick()
+          }}
+        >
+          <span>{label}</span>
+          {countBadge !== undefined && countBadge !== null && (
+            <span className="fl-lib-pop-cnt">{countBadge}</span>
+          )}
+        </button>
+        {editingPins ? (
+          <button
+            type="button"
+            className={`fl-lib-pin-state-badge${pinned ? ' is-pinned' : ''}${isFullUnpinned ? ' is-muted' : ''}`}
+            aria-label={pinned ? `取消固定「${label}」` : `固定「${label}」到顶栏`}
+            aria-pressed={pinned}
+            data-tooltip={
+              pinned
+                ? '点击取消固定'
+                : isFullUnpinned
+                  ? `已达 ${MAX_PINNED} 项上限，请先移除一项`
+                  : `点击固定到顶栏（${pinnedControls.length}/${MAX_PINNED}）`
+            }
+            onClick={(e) => {
+              e.stopPropagation()
+              togglePinControl(pinId)
+            }}
+          >
+            {pinned ? '✓' : '+'}
+          </button>
+        ) : (
+          <button
+            type="button"
+            className={`fl-lib-pin-toggle${pinned ? ' is-pinned' : ''}`}
+            aria-label={pinned ? `取消固定「${label}」` : `固定「${label}」到顶栏`}
+            aria-pressed={pinned}
+            data-tooltip={pinned ? '取消固定到顶栏' : `固定到顶栏（${pinnedControls.length}/${MAX_PINNED}）`}
+            onClick={(e) => {
+              e.stopPropagation()
+              togglePinControl(pinId)
+            }}
+          >
+            <PinGlyph filled={pinned} />
+          </button>
+        )}
+      </div>
+    )
+  }
+
+  const showPinZone = pinnedControls.length > 0 || draggingPin !== null || editingPins
+  const scopeSegValue = activeFolder
+    ? ('' as 'all' | 'in_game' | 'archived')
+    : scope === 'in_game' || scope === 'archived'
+      ? scope
+      : 'all'
+  const sortLabelMap: Record<'name' | 'recent' | 'layers', string> = {
+    name: '名称',
+    recent: '最近修改',
+    layers: '层数',
+  }
+
+  useToolbarFlip(toolbarRef, [
+    pinnedControls.join(','),
+    editingPins,
+    Boolean(draggingPin),
+    pureFilterCount,
+    sortBy,
+    dupOnly,
+    foldersCollapsed,
+    accounts.length,
+    draftTotal > 0,
+    scope,
+  ])
+
   return <div
     className={'m04-sub active fl-file-drop' + (dragOver ? ' fl-file-over' : '')}
     data-drop-label="拖放贴图包（.zip / .json / C_group）导入贴图库"
     onDragOver={(e) => {
-      if (e.dataTransfer.types.includes('Files') && !e.dataTransfer.types.includes(VINYL_DRAG_MIME)) {
+      if (isPinDragEvent(e.dataTransfer)) return
+      if (vaultWritable && e.dataTransfer.types.includes('Files') && !e.dataTransfer.types.includes(VINYL_DRAG_MIME)) {
         e.preventDefault()
         e.dataTransfer.dropEffect = 'copy'
         setDragOver(true)
@@ -1394,125 +2281,584 @@ export function MarkLibrary() {
       if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragOver(false)
     }}
     onDrop={async (e) => {
+      if (isPinDragEvent(e.dataTransfer)) return
       if (!e.dataTransfer.types.includes('Files') || e.dataTransfer.types.includes(VINYL_DRAG_MIME)) return
       e.preventDefault()
       setDragOver(false)
       setDropFolderId('')
-      if (!canWrite()) return
-      const files = Array.from(e.dataTransfer.files || [])
-      if (!files.length || busyRef.current) return
-      for (const f of files) {
-        const buf = new Uint8Array(await f.arrayBuffer())
-        await handleImportPayload({ data_base64: fileToBase64(buf), filename: f.name })
-      }
+      await handleBatchDropImport(e.dataTransfer.files)
     }}
   >
     <div className="panel car-wall-box fl-lib-panel">
       <div className="fl-lib-sticky">
       <div className="fl-lib-bar">
-        <div className="fl-inline fl-lib-query-tools">
-          {libraryPicker && <strong>{libraryPicker === 'insert' ? '插入贴图库图组' : '从贴图库载入'}</strong>}
-          <Seg
-            label="贴图来源筛选"
-            value={activeFolder ? '' : scope}
-            options={[
-              { value: 'all', label: `全部 ${baseRows.length}` },
-              { value: 'in_game', label: `游戏内 ${inGameRows.length}` },
-              { value: 'archived', label: `仅本地 ${archivedRows.length}` },
-            ]}
-            onChange={(next) => {
-              if (next) setScope(next)
-            }}
-          />
-          {!libraryPicker && canProjects && draftTotal > 0 && (
-            <button
-              type="button"
-              className="btn-secondary"
-              data-tooltip="前往「工程与草稿 → 贴图草稿」管理未发布的贴图草稿"
-              onClick={() => {
-                if (!pageAvailable('projects', settings)) {
-                  notify('当前工作区模式未开启「工程列表」，请在「设置」中开启')
-                  return
-                }
-                openProjectsTab('stickers')
-                go('projects')
-              }}
-            >
-              未发布草稿 ({draftTotal}) →
-            </button>
-          )}
-          {scope === 'editor' ? <>
-            {draftCursors.length > 0 && <button type="button" className="btn-secondary" disabled={editorLoading}
-              onClick={() => setDraftCursors(cursors => cursors.slice(0, -1))}>上一页草稿</button>}
-            <span className="section-meta">{draftTotal} 份草稿{draftCursors.length || nextDraftCursor ? ` · 第 ${draftCursors.length + 1} 页` : ''}</span>
-            {nextDraftCursor != null && <button type="button" className="btn-secondary" disabled={editorLoading}
-              onClick={() => setDraftCursors(cursors => [...cursors, nextDraftCursor])}>下一页草稿</button>}
-          </> : (
-            <div className="fl-lib-query-fields">
-              <input className="text-input"
-                placeholder={activeFolder ? `在「${activeFolder.name}」中搜索…` : '搜索贴图库…'}
-                aria-label="搜索贴图库"
-                value={query} onChange={event => setQuery(event.target.value)} />
-              {accounts.length > 1 && <SelectMenu aria-label="贴图库账户" disabled={busy} value={account} onValueChange={value => {
-                accountRef.current = value
-                setRows(listCache.get(value) || [])
-                setCustomFolders([])
-                setScope('all')
-                saveImportReceipt(null)
-                setChecked([])
-                setAccount(value)
-              }}>
-                <Choice value="" disabled>请选择贴图库</Choice>
-                {accounts.map((item, index) => <Choice key={item.account} value={item.account}>{item.label || `本机账号 ${index + 1}`}</Choice>)}
-              </SelectMenu>}
+        {scope === 'editor' ? (
+          <>
+            <div className="fl-inline fl-lib-query-tools">
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => setScope('all')}
+              >
+                ← 全部贴图
+              </button>
+              {draftCursors.length > 0 && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={editorLoading}
+                  onClick={() => setDraftCursors(cursors => cursors.slice(0, -1))}
+                >
+                  上一页草稿
+                </button>
+              )}
+              <span className="section-meta">
+                {draftTotal} 份草稿{draftCursors.length || nextDraftCursor ? ` · 第 ${draftCursors.length + 1} 页` : ''}
+              </span>
+              {nextDraftCursor != null && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={editorLoading}
+                  onClick={() => setDraftCursors(cursors => [...cursors, nextDraftCursor])}
+                >
+                  下一页草稿
+                </button>
+              )}
             </div>
-          )}
-        </div>
-        <div className="fl-inline">
-          {!activeFolder && scope !== 'editor' && (
-            <button
-              type="button"
-              className="btn-secondary"
-              aria-expanded={!foldersCollapsed}
-              data-tooltip={foldersCollapsed ? '展开自定义动态文件夹' : '收起文件夹架以展示更多贴图'}
-              onClick={() => setFoldersCollapsed(v => !v)}
-            >
-              {foldersCollapsed ? `展开文件夹 (${customFolders.length})` : `收起文件夹`}
-            </button>
-          )}
-          <button type="button" className="btn-secondary" disabled={busy || !account || !vaultWritable}
-            data-tooltip={!vaultWritable ? '本地备份库暂不可用，请先恢复或前往设置切换目录' : '支持导入 Forza Painter (.json)、织形贴图包 (.zip)、原生 C_group / .vinyl（也可直接拖入窗口或文件夹）'}
-            onClick={() => void handleImportClick()}>导入贴图</button>
-          {duplicateImport && <button type="button" className="btn-secondary" disabled={busy || !vaultWritable}
-            onClick={() => void handleImportClick(undefined, true)}>导入副本</button>}
-          <button type="button" className="btn-secondary" disabled={busy || reading || editorLoading}
-            onClick={() => setRefresh(n => n + 1)}>刷新</button>
-          {!libraryPicker && <button type="button" className="btn-secondary" aria-pressed={multiple}
-            onClick={() => { setMultiple(value => !value); setChecked([]); setCheckedDrafts([]) }}>批量编辑</button>}
-        </div>
+            <div className="fl-inline fl-lib-bar-right">
+              <button
+                type="button"
+                className={`btn-secondary fl-lib-icon-btn${reading || editorLoading ? ' is-spinning' : ''}`}
+                aria-label="刷新草稿列表"
+                data-tooltip="刷新草稿列表"
+                disabled={busy || reading || editorLoading}
+                onClick={() => setRefresh(n => n + 1)}
+              >
+                <Icon name="refresh" size={14} />
+              </button>
+              {!libraryPicker && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  aria-pressed={multiple}
+                  onClick={() => { setMultiple(value => !value); setChecked([]); setCheckedDrafts([]) }}
+                >
+                  批量编辑
+                </button>
+              )}
+            </div>
+          </>
+        ) : (
+          <>
+            <div ref={toolbarRef} className="fl-inline fl-lib-query-tools">
+              {libraryPicker && (
+                <strong className="fl-lib-picker-title">
+                  {libraryPicker === 'insert' ? '插入贴图库图组' : '从贴图库载入'}
+                </strong>
+              )}
+              <div className="fl-lib-nav-group">
+                <Seg
+                  className="fl-lib-scope-seg"
+                  label="贴图范围筛选"
+                  value={scopeSegValue}
+                  onChange={(v) => {
+                    setCreatingFolder(false)
+                    setScope(v)
+                    clearMarkTooltips()
+                  }}
+                  options={[
+                    { value: 'all', label: '全部', title: `全部贴图 (${baseRows.length})` },
+                    { value: 'in_game', label: '游戏内', title: `游戏内贴图 (${inGameRows.length})` },
+                    { value: 'archived', label: '仅本地', title: `仅本地备份贴图 (${archivedRows.length})` },
+                  ]}
+                />
+                {!libraryPicker && canProjects && draftTotal > 0 && (
+                  <button
+                    type="button"
+                    className="fl-lib-draft-pill"
+                    data-tooltip={`查看 ${draftTotal} 份未发布贴图草稿（前往工程与草稿）`}
+                    onClick={() => {
+                      clearMarkTooltips()
+                      if (!pageAvailable('projects', settings)) {
+                        notify('当前工作区模式未开启「工程列表」，请在「设置」中开启')
+                        return
+                      }
+                      openProjectsTab('stickers')
+                      go('projects')
+                    }}
+                  >
+                    <span>草稿</span>
+                    <span className="fl-lib-draft-count">({draftTotal > 99 ? '99+' : draftTotal})</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="fl-lib-search-wrap" data-tb-flip="search">
+                <svg className="fl-lib-search-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <circle cx="7.2" cy="7.2" r="4.8" stroke="currentColor" strokeWidth="1.5" />
+                  <path d="M10.9 10.9L14 14" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+                </svg>
+                <input
+                  className="text-input fl-lib-search-input"
+                  placeholder={activeFolder ? `在「${activeFolder.name}」中搜索…` : '搜索贴图名称或文件夹…'}
+                  aria-label="搜索贴图库"
+                  value={query}
+                  onChange={event => setQuery(event.target.value)}
+                />
+                {query && (
+                  <button
+                    type="button"
+                    className="fl-lib-search-clear"
+                    data-tb-search-clear="1"
+                    aria-label="清空搜索"
+                    onClick={() => setQuery('')}
+                  >
+                    ×
+                  </button>
+                )}
+              </div>
+
+              {accounts.length > 1 && (
+                <div className="fl-lib-account-wrap" data-tb-flip="account">
+                  <SelectMenu
+                    className="fl-select-compact fl-lib-account-select"
+                    aria-label="贴图库账户"
+                    disabled={busy}
+                    value={account}
+                    onValueChange={value => {
+                      accountRef.current = value
+                      setRows(listCache.get(value) || [])
+                      setCustomFolders([])
+                      setScope('all')
+                      saveImportReceipt(null)
+                      setChecked([])
+                      setAccount(value)
+                    }}
+                  >
+                    <Choice value="" disabled>请选择贴图库</Choice>
+                    {accounts.map((item, index) => (
+                      <Choice key={item.account} value={item.account}>{item.label || `本机账号 ${index + 1}`}</Choice>
+                    ))}
+                  </SelectMenu>
+                </div>
+              )}
+
+              <button
+                ref={filterBtnRef}
+                type="button"
+                data-tb-flip="filter"
+                className={`fl-lib-filter-trigger${pureFilterCount > 0 ? ' active' : ''}${filterOpen ? ' is-open' : ''}`}
+                aria-expanded={filterOpen}
+                aria-haspopup="dialog"
+                data-tooltip="按收藏、待清理与层数规模过滤贴图"
+                onClick={() => {
+                  setViewOpen(false)
+                  setFilterOpen(v => !v)
+                  clearMarkTooltips()
+                }}
+              >
+                <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M2.2 3.4h11.6L9.4 8.5v4.1l-2.8-1.4V8.5L2.2 3.4Z" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" />
+                </svg>
+                <span>{pureFilterCount > 0 ? `筛选 · ${pureFilterCount}` : '筛选'}</span>
+                <span className="fl-lib-caret" aria-hidden="true">▾</span>
+              </button>
+
+              <button
+                ref={viewBtnRef}
+                type="button"
+                data-tb-flip="view"
+                className={`fl-lib-filter-trigger fl-lib-view-trigger${viewOpen ? ' is-open' : ''}${viewNonDefault ? ' has-indicator' : ''}`}
+                aria-expanded={viewOpen}
+                aria-haspopup="dialog"
+                data-tooltip={`排序：${sortLabelMap[sortBy]}${dupOnly ? ' · 重复聚组' : ''}${foldersCollapsed ? ' · 文件夹已收起' : ''}`}
+                onClick={() => {
+                  setFilterOpen(false)
+                  setViewOpen(v => !v)
+                  clearMarkTooltips()
+                }}
+              >
+                <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <rect x="2.2" y="2.4" width="4.7" height="4.7" rx="1.1" stroke="currentColor" strokeWidth="1.35" />
+                  <rect x="9.1" y="2.4" width="4.7" height="4.7" rx="1.1" stroke="currentColor" strokeWidth="1.35" />
+                  <rect x="2.2" y="9.1" width="4.7" height="4.7" rx="1.1" stroke="currentColor" strokeWidth="1.35" />
+                  <rect x="9.1" y="9.1" width="4.7" height="4.7" rx="1.1" stroke="currentColor" strokeWidth="1.35" />
+                </svg>
+                <span>视图</span>
+                {viewNonDefault && <i className="fl-lib-view-dot" aria-hidden="true" />}
+                <span className="fl-lib-caret" aria-hidden="true">▾</span>
+              </button>
+
+              {showPinZone && (
+                <div
+                  ref={pinZoneRef}
+                  data-tb-flip="pins"
+                  className={`fl-lib-pin-zone${editingPins ? ' is-editing' : ''}${draggingPin?.from === 'popover' ? ' is-receiving' : ''}${pinZoneOver ? ' is-over' : ''}`}
+                  role="group"
+                  aria-label="已固定的快捷控制项"
+                  onDragOver={(e) => {
+                    if (!isPinDragEvent(e.dataTransfer)) return
+                    e.preventDefault()
+                    e.stopPropagation()
+                    e.dataTransfer.dropEffect = draggingPinRef.current?.from === 'bar' ? 'move' : 'copy'
+                    if (draggingPinRef.current?.from === 'popover') setPinZoneOver(true)
+                  }}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                      setPinZoneOver(false)
+                      setPinReorderOver(null)
+                    }
+                  }}
+                  onDrop={(e) => {
+                    if (!isPinDragEvent(e.dataTransfer)) return
+                    e.preventDefault()
+                    e.stopPropagation()
+                    const pinId = readDraggedPinId(e.dataTransfer)
+                    const from = draggingPinRef.current?.from
+                    setPinZoneOver(false)
+                    setPinReorderOver(null)
+                    draggingPinRef.current = null
+                    setDraggingPin(null)
+                    if (!pinId) return
+                    if (from !== 'bar') {
+                      pinControl(pinId)
+                    }
+                  }}
+                >
+                  {pinnedControls.map((pinId) => {
+                    const meta = getPinMeta(pinId)
+                    const isOverThis = pinReorderOver?.id === pinId
+                    const edgeClass = isOverThis ? (pinReorderOver?.edge === 'before' ? ' is-drop-before' : ' is-drop-after') : ''
+                    const isDraggingThis = draggingPin?.id === pinId && draggingPin.from === 'bar'
+                    const isPressingThis = pressingPinId === pinId
+                    return (
+                      <div
+                        key={pinId}
+                        className={`fl-lib-pinned-pill${editingPins ? ' is-editing' : ''}${meta.active ? ' active' : ''}${meta.tone ? ` is-${meta.tone}` : ''}${isPressingThis ? ' is-pressing' : ''}${isDraggingThis ? ' is-dragging' : ''}${edgeClass}`}
+                        draggable
+                        onPointerDown={(e) => {
+                          if (e.button !== 0 || editingPins) return
+                          if ((e.target as HTMLElement | null)?.closest('.fl-lib-pinned-remove, .fl-lib-pinned-badge-x')) return
+                          cancelPinLongPress()
+                          setPressingPinId(pinId)
+                          const startX = e.clientX
+                          const startY = e.clientY
+                          const timer = window.setTimeout(() => {
+                            pinLongPressRef.current = null
+                            clearPinSuppress()
+                            suppressNextPinClickRef.current = pinId
+                            setPressingPinId(null)
+                            setEditingPins(true)
+                            clearMarkTooltips()
+                            const onRelease = () => {
+                              cleanup()
+                              suppressClickClearTimerRef.current = window.setTimeout(() => {
+                                suppressNextPinClickRef.current = null
+                                suppressClickClearTimerRef.current = null
+                              }, 0)
+                            }
+                            const cleanup = () => {
+                              window.removeEventListener('pointerup', onRelease)
+                              window.removeEventListener('pointercancel', onRelease)
+                              if (suppressReleaseCleanupRef.current === cleanup) {
+                                suppressReleaseCleanupRef.current = null
+                              }
+                            }
+                            suppressReleaseCleanupRef.current = cleanup
+                            window.addEventListener('pointerup', onRelease)
+                            window.addEventListener('pointercancel', onRelease)
+                          }, 380)
+                          pinLongPressRef.current = { timer, id: pinId, startX, startY }
+                        }}
+                        onPointerMove={(e) => {
+                          const cur = pinLongPressRef.current
+                          if (!cur || cur.id !== pinId) return
+                          if (Math.hypot(e.clientX - cur.startX, e.clientY - cur.startY) > 6) {
+                            cancelPinLongPress()
+                          }
+                        }}
+                        onPointerUp={cancelPinLongPress}
+                        onPointerCancel={cancelPinLongPress}
+                        onPointerLeave={cancelPinLongPress}
+                        onDragStart={(e) => startPinDrag(e, pinId, 'bar')}
+                        onDragEnd={() => {
+                          draggingPinRef.current = null
+                          setDraggingPin(null)
+                          setPinZoneOver(false)
+                          setPinReorderOver(null)
+                        }}
+                        onDragOver={(e) => {
+                          if (!isPinDragEvent(e.dataTransfer)) return
+                          e.preventDefault()
+                          e.stopPropagation()
+                          if (draggingPinRef.current?.from === 'bar' && draggingPinRef.current.id !== pinId) {
+                            const rect = e.currentTarget.getBoundingClientRect()
+                            const edge = e.clientX - rect.left < rect.width / 2 ? 'before' : 'after'
+                            setPinReorderOver({ id: pinId, edge })
+                          } else if (draggingPinRef.current?.from === 'popover') {
+                            setPinZoneOver(true)
+                          }
+                        }}
+                        onDrop={(e) => {
+                          if (!isPinDragEvent(e.dataTransfer)) return
+                          e.preventDefault()
+                          e.stopPropagation()
+                          const draggedId = readDraggedPinId(e.dataTransfer)
+                          const from = draggingPinRef.current?.from
+                          const edge = pinReorderOver?.id === pinId ? pinReorderOver.edge : 'after'
+                          setPinZoneOver(false)
+                          setPinReorderOver(null)
+                          draggingPinRef.current = null
+                          setDraggingPin(null)
+                          if (!draggedId) return
+                          if (from === 'bar') {
+                            reorderPinnedControl(draggedId, pinId, edge)
+                          } else {
+                            pinControl(draggedId)
+                          }
+                        }}
+                        onContextMenu={(e) => {
+                          e.preventDefault()
+                          e.stopPropagation()
+                          cancelPinLongPress()
+                          unpinControl(pinId)
+                        }}
+                      >
+                        <button
+                          type="button"
+                          className="fl-lib-pinned-main"
+                          aria-pressed={meta.active}
+                          data-tooltip={editingPins ? '拖动调整顺序，点击右上角 × 移除' : `${meta.tooltip}（长按进入编辑）`}
+                          onClick={(e) => {
+                            if (suppressNextPinClickRef.current === pinId) {
+                              e.preventDefault()
+                              e.stopPropagation()
+                              clearPinSuppress()
+                              return
+                            }
+                            if (editingPins) {
+                              e.preventDefault()
+                              return
+                            }
+                            meta.onToggle()
+                            clearMarkTooltips()
+                          }}
+                        >
+                          {meta.label}
+                        </button>
+                        {editingPins ? (
+                          <button
+                            type="button"
+                            className="fl-lib-pinned-badge-x"
+                            aria-label={`移除固定「${meta.label}」`}
+                            data-tooltip="移除固定"
+                            onPointerDown={(e) => e.stopPropagation()}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              unpinControl(pinId)
+                            }}
+                          >
+                            ×
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="fl-lib-pinned-remove"
+                            aria-label={`取消固定「${meta.label}」`}
+                            data-tooltip="取消固定"
+                            onPointerDown={(e) => e.stopPropagation()}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              unpinControl(pinId)
+                            }}
+                          >
+                            ×
+                          </button>
+                        )}
+                      </div>
+                    )
+                  })}
+                  {(draggingPin?.from === 'popover' || editingPins) && (() => {
+                    if (draggingPin?.from === 'popover') {
+                      const alreadyPinned = pinnedControls.includes(draggingPin.id)
+                      const isFull = !alreadyPinned && pinnedControls.length >= MAX_PINNED
+                      return (
+                        <span
+                          className={`fl-lib-pin-dropzone${isFull ? ' is-full' : ''}${pinZoneOver ? ' is-over' : ''}`}
+                        >
+                          {alreadyPinned
+                            ? '已在顶栏固定'
+                            : isFull
+                              ? `已达 ${MAX_PINNED} 项上限`
+                              : `拖到此处固定 (${pinnedControls.length}/${MAX_PINNED})`}
+                        </span>
+                      )
+                    }
+                    const isFull = pinnedControls.length >= MAX_PINNED
+                    if (isFull) return null
+                    return (
+                      <button
+                        type="button"
+                        className={`fl-lib-pin-dropzone is-interactive${isFull ? ' is-full-idle' : ''}${pinZoneOver ? ' is-over' : ''}`}
+                        data-tooltip={
+                          isFull
+                            ? `顶栏最多固定 ${MAX_PINNED} 项，请先移除一项`
+                            : '从「筛选」或「视图」弹层拖入或点选添加快捷项'
+                        }
+                        onClick={() => {
+                          clearMarkTooltips()
+                          if (isFull) {
+                            notify('顶栏最多固定 3 个快捷项，请先移除一项再固定')
+                            return
+                          }
+                          if (!filterOpen && !viewOpen) {
+                            setFilterOpen(true)
+                          }
+                        }}
+                      >
+                        {isFull
+                          ? `已满 (${MAX_PINNED}/${MAX_PINNED})`
+                          : `+ 拖入或点选 (${pinnedControls.length}/${MAX_PINNED})`}
+                      </button>
+                    )
+                  })()}
+                  {editingPins && (
+                    <button
+                      type="button"
+                      className="fl-lib-pin-done-btn"
+                      onClick={() => {
+                        setEditingPins(false)
+                        clearMarkTooltips()
+                      }}
+                    >
+                      完成
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="fl-inline fl-lib-bar-right">
+              <button
+                type="button"
+                className="btn-secondary fl-lib-bar-btn"
+                disabled={busy || !account || !vaultWritable}
+                data-tooltip={!vaultWritable ? '本地备份库暂不可用，请先恢复或前往设置切换目录' : '支持导入 Forza Painter (.json)、织形贴图包 (.zip)、原生 C_group / .vinyl（也可直接拖入窗口或文件夹）'}
+                onClick={() => void handleImportClick()}
+              >
+                导入贴图
+              </button>
+              {duplicateImport && importReceipt?.account !== account && (
+                <button
+                  type="button"
+                  className="btn-secondary fl-lib-bar-btn"
+                  disabled={busy || !vaultWritable}
+                  data-tooltip="忽略去重检测，重新选择文件作为新副本导入"
+                  onClick={() => void handleImportClick(undefined, true)}
+                >
+                  导入副本
+                </button>
+              )}
+              {!libraryPicker && (
+                <button
+                  type="button"
+                  className="btn-secondary fl-lib-bar-btn"
+                  aria-pressed={multiple}
+                  onClick={() => { setMultiple(value => !value); setChecked([]); setCheckedDrafts([]) }}
+                >
+                  批量编辑
+                </button>
+              )}
+              <button
+                type="button"
+                className={`btn-secondary fl-lib-icon-btn${reading || editorLoading ? ' is-spinning' : ''}`}
+                aria-label="刷新贴图库"
+                data-tooltip="刷新贴图库"
+                disabled={busy || reading || editorLoading}
+                onClick={() => {
+                  clearMarkTooltips()
+                  setRefresh(n => n + 1)
+                }}
+              >
+                <Icon name="refresh" size={14} />
+              </button>
+              <button
+                type="button"
+                className={`fl-lib-hot-toggle${hotRefresh ? ' is-on' : ''}`}
+                aria-pressed={hotRefresh}
+                data-tooltip={hotRefresh ? '后台监听贴图存档变动（已开启，点击关闭）' : '后台监听贴图存档变动（已关闭，点击开启）'}
+                onClick={() => {
+                  setHotRefresh((v) => !v)
+                  clearMarkTooltips()
+                }}
+              >
+                <i className={`fl-lib-status-dot${hotRefresh ? ' is-on' : ''}`} aria-hidden="true" />
+                <span>热刷新</span>
+              </button>
+            </div>
+          </>
+        )}
       </div>
+
+      {/* Active Filter Chips Strip (0px footprint when idle) */}
+      {scope !== 'editor' && activeFilterChips.length > 0 && (
+        <div className="fl-lib-active-bar" role="region" aria-label="已启用的贴图筛选条件">
+          <div className="fl-lib-active-chips">
+            {activeFilterChips.map((chip) => (
+              <span
+                key={chip.id}
+                className={`fl-lib-active-pill${chip.tone ? ` is-${chip.tone}` : ''}`}
+              >
+                <span>{chip.label}</span>
+                <button
+                  type="button"
+                  aria-label={`移除筛选：${chip.label}`}
+                  onClick={() => {
+                    chip.onRemove()
+                    clearMarkTooltips()
+                  }}
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+          </div>
+          <button
+            type="button"
+            className="fl-lib-active-clear"
+            onClick={resetAllFilters}
+          >
+            清除全部
+          </button>
+        </div>
+      )}
 
       <MorphHeight>
       {(() => {
         const renderFolderShelf = (foldersToShow: CustomFolder[], parentForNew: string | null) => (
           <div className="fl-folder-shelf" role="navigation" aria-label={parentForNew ? '子文件夹' : '自定义贴图文件夹'} tabIndex={0}>
             {foldersToShow.map((folder) => {
-              const directRows = folder.slots.map(s => rowBySlot.get(s)).filter((r): r is Data => Boolean(r))
+              const seenDirect = new Set<string>()
+              const directRows = folder.slots.flatMap(s => rowsBySlot.get(s) ?? []).filter(r => {
+                const k = keyOf(r)
+                if (seenDirect.has(k)) return false
+                seenDirect.add(k)
+                return true
+              })
               const children = !folder.parent_id ? childFoldersOf(folder.id) : []
               const subCount = children.length
-              const peekRows: Data[] = []
-              const seenSlots = new Set<string>()
-              for (const r of directRows) {
-                if (!seenSlots.has(r.slot)) { seenSlots.add(r.slot); peekRows.push(r) }
-              }
+              const peekRows: Data[] = [...directRows]
+              const seenKeys = new Set<string>(seenDirect)
               for (const child of children) {
-                for (const s of child.slots) {
-                  if (seenSlots.has(s)) continue
-                  const r = rowBySlot.get(s)
-                  if (r) { seenSlots.add(s); peekRows.push(r) }
+                for (const r of child.slots.flatMap(s => rowsBySlot.get(s) ?? [])) {
+                  const k = keyOf(r)
+                  if (seenKeys.has(k)) continue
+                  seenKeys.add(k)
+                  peekRows.push(r)
                 }
               }
-              const totalInTree = seenSlots.size
+              const totalInTree = seenKeys.size
               const subtitle = subCount > 0 ? `${subCount} 个子文件夹 · ${totalInTree} 组` : `${directRows.length} 组`
               if (renamingFolder?.id === folder.id) {
                 return (
@@ -1567,19 +2913,21 @@ export function MarkLibrary() {
                       ⋯
                     </button>
                   ) : undefined}
-                  onDragOver={!libraryPicker ? (e) => {
+                  onDragOver={!libraryPicker && vaultWritable ? (e) => {
+                    if (isPinDragEvent(e.dataTransfer)) return
                     if (e.dataTransfer.types.includes(VINYL_DRAG_MIME) || e.dataTransfer.types.includes('Files')) {
                       e.preventDefault()
                       e.stopPropagation()
                       setDropFolderId(folder.id)
                     }
                   } : undefined}
-                  onDragLeave={!libraryPicker ? (e) => {
+                  onDragLeave={!libraryPicker && vaultWritable ? (e) => {
                     if (!e.currentTarget.contains(e.relatedTarget as Node)) {
                       setDropFolderId(cur => (cur === folder.id ? '' : cur))
                     }
                   } : undefined}
-                  onDrop={!libraryPicker ? async (e) => {
+                  onDrop={!libraryPicker && vaultWritable ? async (e) => {
+                    if (isPinDragEvent(e.dataTransfer)) return
                     e.preventDefault()
                     e.stopPropagation()
                     setDropFolderId('')
@@ -1597,15 +2945,8 @@ export function MarkLibrary() {
                           pulseFolderDrop(folder.id)
                         }
                       } catch { /* ignore malformed drag payload */ }
-                    } else if (e.dataTransfer.files?.[0] && !busyRef.current) {
-                      const f = e.dataTransfer.files[0]
-                      const buf = new Uint8Array(await f.arrayBuffer())
-                      await handleImportPayload({
-                        data_base64: fileToBase64(buf),
-                        filename: f.name,
-                        folder_id: folder.id,
-                      })
-                      pulseFolderDrop(folder.id)
+                    } else if (e.dataTransfer.files?.length) {
+                      await handleBatchDropImport(e.dataTransfer.files, folder.id)
                     }
                   } : undefined}
                 />
@@ -1672,7 +3013,7 @@ export function MarkLibrary() {
                     className={'btn-secondary' + (dropCrumb === 'all' ? ' is-drop-target' : '')}
                     data-tooltip="返回全部贴图（也可将贴图拖到此按钮直接移出当前文件夹）"
                     onClick={() => { setCreatingFolder(false); setScope('all') }}
-                    onDragOver={!libraryPicker ? (e) => {
+                    onDragOver={!libraryPicker && vaultWritable ? (e) => {
                       if (e.dataTransfer.types.includes(VINYL_DRAG_MIME)) {
                         e.preventDefault()
                         e.stopPropagation()
@@ -1680,7 +3021,7 @@ export function MarkLibrary() {
                       }
                     } : undefined}
                     onDragLeave={() => setDropCrumb(c => (c === 'all' ? '' : c))}
-                    onDrop={!libraryPicker ? async (e) => {
+                    onDrop={!libraryPicker && vaultWritable ? async (e) => {
                       e.preventDefault()
                       e.stopPropagation()
                       setDropCrumb('')
@@ -1702,7 +3043,7 @@ export function MarkLibrary() {
                         className={'btn-secondary' + (dropCrumb === 'parent' ? ' is-drop-target' : '')}
                         data-tooltip={`返回「${activeParent.name}」（也可将贴图拖到此按钮移回上级）`}
                         onClick={() => { setCreatingFolder(false); setScope('folder:' + activeParent.id) }}
-                        onDragOver={!libraryPicker ? (e) => {
+                        onDragOver={!libraryPicker && vaultWritable ? (e) => {
                           if (e.dataTransfer.types.includes(VINYL_DRAG_MIME)) {
                             e.preventDefault()
                             e.stopPropagation()
@@ -1710,7 +3051,7 @@ export function MarkLibrary() {
                           }
                         } : undefined}
                         onDragLeave={() => setDropCrumb(c => (c === 'parent' ? '' : c))}
-                        onDrop={!libraryPicker ? async (e) => {
+                        onDrop={!libraryPicker && vaultWritable ? async (e) => {
                           e.preventDefault()
                           e.stopPropagation()
                           setDropCrumb('')
@@ -1759,8 +3100,23 @@ export function MarkLibrary() {
                   )}
                   <span className="section-meta">{count} 组</span>
                 </div>
-                {!libraryPicker && (
-                  <div className="fl-inline">
+                <div className="fl-inline">
+                  {isTopLevel && (
+                    <button
+                      type="button"
+                      className="fl-folder-toggle-btn"
+                      aria-expanded={!foldersCollapsed}
+                      data-tooltip={foldersCollapsed ? '展开子文件夹货架' : '收起子文件夹货架'}
+                      onClick={() => {
+                        setFoldersCollapsed((v) => !v)
+                        clearMarkTooltips()
+                      }}
+                    >
+                      <span>{foldersCollapsed ? '展开子文件夹' : '收起子文件夹'}</span>
+                      <span className="fl-folder-toggle-caret" aria-hidden="true">{foldersCollapsed ? '▾' : '▴'}</span>
+                    </button>
+                  )}
+                  {!libraryPicker && (
                     <button
                       type="button"
                       className="btn-secondary"
@@ -1768,15 +3124,67 @@ export function MarkLibrary() {
                     >
                       管理文件夹 ⋯
                     </button>
-                  </div>
-                )}
+                  )}
+                </div>
               </div>
-              {isTopLevel && renderFolderShelf(subFolders, activeFolder.id)}
+              {isTopLevel && !foldersCollapsed && renderFolderShelf(subFolders, activeFolder.id)}
             </>
           )
         }
-        if (account && scope !== 'editor' && !foldersCollapsed) {
-          return renderFolderShelf(topFolders, null)
+        if (account && scope !== 'editor') {
+          if (foldersCollapsed) {
+            return (
+              <div
+                className="fl-folder-collapsed-bar"
+                role="region"
+                aria-label="已收起的文件夹货架"
+                onDragOver={!libraryPicker && vaultWritable ? (e) => {
+                  if (isPinDragEvent(e.dataTransfer)) return
+                  if (e.dataTransfer.types.includes(VINYL_DRAG_MIME) || e.dataTransfer.types.includes('Files')) {
+                    e.preventDefault()
+                    setFoldersCollapsed(false)
+                  }
+                } : undefined}
+              >
+                <span className="fl-folder-collapsed-label">
+                  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M2 4.4A1.4 1.4 0 0 1 3.4 3h2.8l1.3 1.5h5.1A1.4 1.4 0 0 1 14 5.9v5.7A1.4 1.4 0 0 1 12.6 13H3.4A1.4 1.4 0 0 1 2 11.6V4.4Z" stroke="currentColor" strokeWidth="1.35" strokeLinejoin="round" />
+                  </svg>
+                  <span>文件夹货架已收起{topFolders.length > 0 ? ` · ${topFolders.length} 个文件夹` : ''}</span>
+                </span>
+                <button
+                  type="button"
+                  className="fl-folder-toggle-btn"
+                  aria-expanded={false}
+                  onClick={() => {
+                    setFoldersCollapsed(false)
+                    clearMarkTooltips()
+                  }}
+                >
+                  <span>展开文件夹</span>
+                  <span className="fl-folder-toggle-caret" aria-hidden="true">▾</span>
+                </button>
+              </div>
+            )
+          }
+          return (
+            <div className="fl-folder-shelf-wrap">
+              {renderFolderShelf(topFolders, null)}
+              <button
+                type="button"
+                className="fl-folder-toggle-btn fl-folder-edge-toggle"
+                aria-expanded={true}
+                data-tooltip="收起文件夹货架，释放更多贴图浏览空间"
+                onClick={() => {
+                  setFoldersCollapsed(true)
+                  clearMarkTooltips()
+                }}
+              >
+                <span>收起</span>
+                <span className="fl-folder-toggle-caret" aria-hidden="true">▴</span>
+              </button>
+            </div>
+          )
         }
         return null
       })()}
@@ -1789,6 +3197,17 @@ export function MarkLibrary() {
             <strong>{importReceipt.summary}</strong>
             <span className="section-meta">{importReceipt.time}{importReceipt.detail ? ' · ' + importReceipt.detail : ''}</span>
           </div>
+          {duplicateImport && importReceipt.tone === 'warn' && (
+            <button
+              type="button"
+              className="btn-secondary fl-receipt-close"
+              disabled={busy || !vaultWritable}
+              data-tooltip="忽略去重检测，重新选择文件作为新副本导入"
+              onClick={() => void handleImportClick(undefined, true)}
+            >
+              导入副本
+            </button>
+          )}
           <button type="button" className="btn-secondary fl-receipt-close" onClick={() => saveImportReceipt(null)}>我知道了</button>
         </div>
       )}
@@ -1937,71 +3356,6 @@ export function MarkLibrary() {
             })}
           </>}
         </>}
-        <div className="fl-lib-quick-filters" style={{ width: '100%', paddingTop: 4 }}>
-          {(
-            [
-              ['all', '全部层数'],
-              ['light', '轻标 ≤300'],
-              ['mid', '中等 ≤1000'],
-              ['heavy', '立绘 >1000'],
-            ] as const
-          ).map(([k, lbl]) => (
-            <button
-              key={k}
-              type="button"
-              className={`fl-lib-quick-pill${layerBand === k ? ' active' : ''}`}
-              onClick={() => setLayerBand(k)}
-            >
-              {lbl}
-            </button>
-          ))}
-          <button
-            type="button"
-            className={`fl-lib-quick-pill${onlyFav ? ' active' : ''}`}
-            onClick={() => setOnlyFav((v) => !v)}
-          >
-            ★ 收藏
-          </button>
-          <button
-            type="button"
-            className={`fl-lib-quick-pill${onlyTrash ? ' active' : ''}`}
-            onClick={() => setOnlyTrash((v) => !v)}
-          >
-            待清理
-          </button>
-          <button
-            type="button"
-            className={`fl-lib-quick-pill${dupOnly ? ' active' : ''}`}
-            onClick={() => setDupOnly((v) => !v)}
-            data-tooltip="聚组显示疑似重复或同名前缀多版本贴图"
-          >
-            查重复 ({duplicateKeys.size})
-          </button>
-          <button
-            type="button"
-            className={`fl-lib-quick-pill${hotRefresh ? ' active' : ''}`}
-            onClick={() => setHotRefresh((v) => !v)}
-            data-tooltip="3.5 秒后台自动感知游戏存档贴图增删"
-          >
-            热刷新
-          </button>
-          <div style={{ marginLeft: 'auto', display: 'inline-flex', alignItems: 'center' }}>
-            <SelectMenu
-              className="fl-select-compact"
-              aria-label="贴图列表排序方式"
-              value={sortBy}
-              onValueChange={(value) => {
-                const next = (value === 'recent' || value === 'layers' ? value : 'name') as 'name' | 'recent' | 'layers'
-                setSortBy(next)
-                try { localStorage.setItem('library.sortBy', next) } catch {}
-              }}
-            >
-              <Choice value="name">排序：名称</Choice>
-              <Choice value="recent">排序：最近修改</Choice>
-              <Choice value="layers">排序：层数从高到低</Choice>
-            </SelectMenu>
-          </div>
-        </div>
       </div>
       )}
       {vaultUnavailable && (
@@ -2152,13 +3506,14 @@ export function MarkLibrary() {
             slotFolders.join(' / '),
             row.label && row.label !== title && !slotFolders.includes(row.label) ? row.label : '',
           ].filter(Boolean).join(' · ')
-          const version = row.revision || row.live_revision
           const layers = typeof row.layer_count === 'number' ? row.layer_count : null
-          return <button type="button" key={account + keyOf(row)} className={'art-slot' + (isSelected ? ' active' : '')}
+          const rowMeta = getVinylMeta(row.slot)
+          const isFav = isRowFavorited(row)
+          return <div role="button" tabIndex={0} key={account + keyOf(row)} className={'art-slot' + (isSelected ? ' active' : '')}
             aria-label={[title, layers !== null ? `${layers} 层` : '', fullDetails].filter(Boolean).join(' · ')}
-            draggable={!libraryPicker}
+            draggable={!libraryPicker && vaultWritable}
             onDragStart={(e) => {
-              if (libraryPicker) return
+              if (libraryPicker || !vaultWritable) return
               const dragSlots = isSelected && selected.length > 0 ? selected.map(r => r.slot) : [row.slot]
               e.dataTransfer.setData(VINYL_DRAG_MIME, JSON.stringify(dragSlots))
               e.dataTransfer.effectAllowed = 'copyMove'
@@ -2185,6 +3540,12 @@ export function MarkLibrary() {
               setMenu({ row, x: event.clientX, y: event.clientY })
             }}
             onKeyDown={event => {
+              if (event.target !== event.currentTarget) return
+              if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault()
+                select(row)
+                return
+              }
               if (libraryPicker || (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10'))) return
               event.preventDefault()
               const box = event.currentTarget.getBoundingClientRect()
@@ -2194,55 +3555,28 @@ export function MarkLibrary() {
             }}>
             <span className="fl-lib-thumb-wrap">
               <TileImage account={account} row={row} />
-              {(() => {
-                const rowMeta = getVinylMeta(row.slot)
-                return (rowMeta?.fav || rowMeta?.trash) && (
-                  <span
-                    style={{
-                      position: 'absolute',
-                      top: 6,
-                      left: 6,
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 4,
-                      pointerEvents: 'none',
-                    }}
-                  >
-                    {rowMeta?.fav && (
-                      <span
-                        style={{
-                          padding: '1px 6px',
-                          borderRadius: 999,
-                          fontSize: 10,
-                          lineHeight: 1.45,
-                          color: '#fbbf24',
-                          background: 'rgba(15, 17, 21, 0.76)',
-                          border: '1px solid rgba(251, 191, 36, 0.45)',
-                          backdropFilter: 'blur(6px)',
-                        }}
-                      >
-                        ★
-                      </span>
-                    )}
-                    {rowMeta?.trash && (
-                      <span
-                        style={{
-                          padding: '1px 6px',
-                          borderRadius: 999,
-                          fontSize: 10,
-                          lineHeight: 1.45,
-                          color: '#ffd7d9',
-                          background: 'rgba(127, 29, 29, 0.78)',
-                          border: '1px solid rgba(239, 68, 68, 0.5)',
-                          backdropFilter: 'blur(6px)',
-                        }}
-                      >
-                        待清理
-                      </span>
-                    )}
-                  </span>
-                )
-              })()}
+              {rowMeta?.trash && (
+                <span className="fl-lib-card-badges-tl">
+                  <span className="fl-lib-card-trash-pill">待清理</span>
+                </span>
+              )}
+              <button
+                type="button"
+                className={'fl-lib-star-btn' + (isFav ? ' is-active' : '')}
+                aria-label={isFav ? `取消收藏「${title}」` : `星标收藏「${title}」`}
+                aria-pressed={isFav}
+                data-tooltip={isFav ? '取消收藏' : '星标收藏（快捷筛选与 3D 快捷调用）'}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  toggleRowFavorite(row)
+                }}
+                onDoubleClick={(e) => e.stopPropagation()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') e.stopPropagation()
+                }}
+              >
+                {isFav ? '★' : '☆'}
+              </button>
               {layers !== null && (
                 <span className={'fl-lib-layer-pill dot-num' + (layers > 3000 ? ' is-heavy' : '')}>
                   {layers} 层
@@ -2253,7 +3587,7 @@ export function MarkLibrary() {
               <strong>{title}</strong>
               <span className="section-meta fl-lib-card-info">{details}</span>
             </span>
-          </button>
+          </div>
         })}
       </div>
       <div ref={tail} className="fl-vinyl-tail" aria-hidden="true" />
@@ -2269,7 +3603,20 @@ export function MarkLibrary() {
               <strong style={{ fontSize: 14, color: 'var(--text-1)' }}>尚未选择贴图库账号</strong>
               <span className="section-meta">请在上方选择本机游戏存档账号，或确认游戏存档目录已就绪。</span>
             </>
-          ) : query.trim() || layerBand !== 'all' || onlyFav || onlyTrash || dupOnly ? (
+          ) : onlyFav && favRowsCount === 0 && !query.trim() && layerBand === 'all' && !onlyTrash && !dupOnly ? (
+            <>
+              <strong style={{ fontSize: 14, color: 'var(--text-1)' }}>还没有星标收藏的贴图</strong>
+              <span className="section-meta">将鼠标悬停在任意贴图卡片右上角点亮 ★，即可收入收藏夹以便随时调用。</span>
+              <button
+                type="button"
+                className="btn-secondary btn-compact"
+                style={{ marginTop: 4 }}
+                onClick={() => setOnlyFav(false)}
+              >
+                查看全部贴图
+              </button>
+            </>
+          ) : query.trim() || activeFilterCount > 0 ? (
             <>
               <strong style={{ fontSize: 14, color: 'var(--text-1)' }}>当前筛选下没有匹配的贴图</strong>
               <span className="section-meta">试试调整搜索关键字或筛选条件，或一键重置全部筛选。</span>
@@ -2279,10 +3626,7 @@ export function MarkLibrary() {
                 style={{ marginTop: 4 }}
                 onClick={() => {
                   setQuery('')
-                  setLayerBand('all')
-                  setOnlyFav(false)
-                  setOnlyTrash(false)
-                  setDupOnly(false)
+                  resetAllFilters()
                 }}
               >
                 清空筛选
@@ -2305,6 +3649,196 @@ export function MarkLibrary() {
       )}
       </div>
     </div>
+
+    {page === 'library' && filterOpen && scope !== 'editor' && createPortal(
+      <div
+        ref={filterPopoverRef}
+        className={`fl-lib-popover${editingPins ? ' is-editing-pins' : ''}${draggingPin?.from === 'popover' ? ' is-drag-faded' : ''}`}
+        role="dialog"
+        aria-label="贴图库筛选"
+        style={{ top: filterPos.top, left: filterPos.left, width: filterPos.width }}
+      >
+        <div className="fl-lib-pop-section">
+          <div className="fl-lib-pop-label">收藏与清理</div>
+          <div className="fl-lib-pop-pills">
+            {renderPinnableChip({
+              pinId: 'fav',
+              label: '★ 收藏',
+              countBadge: activeFolder ? scopeRows.filter((r) => isRowFavorited(r)).length : favRowsCount,
+              active: onlyFav,
+              tone: 'amber',
+              onClick: () => setOnlyFav((v) => !v),
+            })}
+            {renderPinnableChip({
+              pinId: 'trash',
+              label: '待清理',
+              active: onlyTrash,
+              tone: 'warn',
+              onClick: () => setOnlyTrash((v) => !v),
+            })}
+          </div>
+        </div>
+
+        <div className="fl-lib-pop-section">
+          <div className="fl-lib-pop-label">层数规模</div>
+          <div className="fl-lib-pop-pills">
+            <button
+              type="button"
+              className={`fl-lib-pop-chip${layerBand === 'all' ? ' active' : ''}`}
+              aria-pressed={layerBand === 'all'}
+              onClick={() => setLayerBand('all')}
+            >
+              全部
+            </button>
+            {renderPinnableChip({
+              pinId: 'size_light',
+              label: '轻标 (<100)',
+              active: layerBand === 'light',
+              onClick: () => setLayerBand((v) => (v === 'light' ? 'all' : 'light')),
+            })}
+            {renderPinnableChip({
+              pinId: 'size_mid',
+              label: '中等 (100–600)',
+              active: layerBand === 'mid',
+              onClick: () => setLayerBand((v) => (v === 'mid' ? 'all' : 'mid')),
+            })}
+            {renderPinnableChip({
+              pinId: 'size_portrait',
+              label: '立绘 (>600)',
+              active: layerBand === 'heavy',
+              onClick: () => setLayerBand((v) => (v === 'heavy' ? 'all' : 'heavy')),
+            })}
+          </div>
+        </div>
+
+        <div className="fl-lib-pop-foot">
+          <span className="fl-lib-pop-summary">
+            当前命中 <strong>{count}</strong> / {scopeRows.length} 组
+          </span>
+          <button
+            type="button"
+            className="btn-secondary btn-compact"
+            disabled={pureFilterCount === 0}
+            onClick={resetPureFilters}
+          >
+            重置筛选
+          </button>
+        </div>
+
+        <div className="fl-lib-pop-custom-bar">
+          <span className="fl-lib-pop-hint-inline">
+            {editingPins
+              ? `点击带 + / ✓ 条目固定或移除 (${pinnedControls.length}/${MAX_PINNED})`
+              : `可拖到顶栏快捷固定 (${pinnedControls.length}/${MAX_PINNED})`}
+          </span>
+          <button
+            type="button"
+            className={`fl-lib-pop-edit-btn${editingPins ? ' is-active' : ''}`}
+            aria-pressed={editingPins}
+            onClick={() => {
+              setEditingPins((v) => !v)
+              clearMarkTooltips()
+            }}
+          >
+            {editingPins ? '完成自定义' : '自定义顶栏'}
+          </button>
+        </div>
+      </div>,
+      document.body,
+    )}
+
+    {page === 'library' && viewOpen && scope !== 'editor' && createPortal(
+      <div
+        ref={viewPopoverRef}
+        className={`fl-lib-popover${editingPins ? ' is-editing-pins' : ''}${draggingPin?.from === 'popover' ? ' is-drag-faded' : ''}`}
+        role="dialog"
+        aria-label="贴图库视图与排序"
+        style={{ top: viewPos.top, left: viewPos.left, width: viewPos.width }}
+      >
+        <div className="fl-lib-pop-section">
+          <div className="fl-lib-pop-label">排序方式</div>
+          <div className="fl-lib-pop-pills">
+            {(
+              [
+                ['name', '名称'],
+                ['recent', '最近修改'],
+                ['layers', '层数'],
+              ] as const
+            ).map(([k, lbl]) => (
+              <button
+                key={k}
+                type="button"
+                className={`fl-lib-pop-chip${sortBy === k ? ' active' : ''}`}
+                aria-pressed={sortBy === k}
+                onClick={() => {
+                  setSortBy(k)
+                  try { localStorage.setItem('library.sortBy', k) } catch {}
+                }}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="fl-lib-pop-section">
+          <div className="fl-lib-pop-label">展示模式</div>
+          <div className="fl-lib-pop-pills">
+            <button
+              type="button"
+              className={`fl-lib-pop-chip${!dupOnly ? ' active' : ''}`}
+              aria-pressed={!dupOnly}
+              onClick={() => setDupOnly(false)}
+            >
+              常规网格
+            </button>
+            {renderPinnableChip({
+              pinId: 'dup',
+              label: '按疑似重复聚组',
+              countBadge: `${duplicateGroupCount} 组`,
+              active: dupOnly,
+              onClick: () => setDupOnly((v) => !v),
+            })}
+          </div>
+        </div>
+
+        <div className="fl-lib-pop-section">
+          <div className="fl-lib-pop-label">文件夹货架</div>
+          <div className="fl-lib-pop-pills">
+            {renderPinnableChip({
+              pinId: 'folders',
+              label: foldersCollapsed ? '显示文件夹货架' : '收起文件夹货架',
+              countBadge: customFolders.length,
+              active: !foldersCollapsed,
+              onClick: () => {
+                setFoldersCollapsed((v) => !v)
+                clearMarkTooltips()
+              },
+            })}
+          </div>
+        </div>
+
+        <div className="fl-lib-pop-custom-bar">
+          <span className="fl-lib-pop-hint-inline">
+            {editingPins
+              ? `点击带 + / ✓ 条目固定或移除 (${pinnedControls.length}/${MAX_PINNED})`
+              : `可拖到顶栏快捷固定 (${pinnedControls.length}/${MAX_PINNED})`}
+          </span>
+          <button
+            type="button"
+            className={`fl-lib-pop-edit-btn${editingPins ? ' is-active' : ''}`}
+            aria-pressed={editingPins}
+            onClick={() => {
+              setEditingPins((v) => !v)
+              clearMarkTooltips()
+            }}
+          >
+            {editingPins ? '完成自定义' : '自定义顶栏'}
+          </button>
+        </div>
+      </div>,
+      document.body,
+    )}
 
     {folderMenu && (
       <ViewportMenu x={folderMenu.x} y={folderMenu.y} label="文件夹操作">
@@ -2376,16 +3910,25 @@ export function MarkLibrary() {
     {draftMenu && (
       <ViewportMenu x={draftMenu.x} y={draftMenu.y} label="草稿操作">
         {canEditor && (
-          <>
-            <button type="button" className="btn-secondary" onClick={() => {
-              const id = draftMenu.doc.id
-              setDraftMenu(null)
-              openEditor({ document: id })
-            }}>
-              打开贴图编辑
-            </button>
-            <div className="fl-vinyl-menu-sep" role="separator" />
-          </>
+          <button type="button" className="btn-secondary" onClick={() => {
+            const id = draftMenu.doc.id
+            setDraftMenu(null)
+            openEditor({ document: id })
+          }}>
+            打开贴图编辑
+          </button>
+        )}
+        {!libraryPicker && canLivery3D && (
+          <button type="button" className="btn-secondary" onClick={() => {
+            const doc = draftMenu.doc
+            setDraftMenu(null)
+            sendDraftToLivery3D(doc, draftTitle(doc))
+          }}>
+            送入 3D 涂装
+          </button>
+        )}
+        {(canEditor || (!libraryPicker && canLivery3D)) && (
+          <div className="fl-vinyl-menu-sep" role="separator" />
         )}
         <button type="button" className="btn-secondary fl-menu-danger" disabled={busy} onClick={() => {
           const doc = draftMenu.doc
@@ -2402,13 +3945,13 @@ export function MarkLibrary() {
         <button ref={menuButton} type="button" className="btn-secondary" disabled={!canRead || !eligible(menu.row)}
           onClick={() => { edit([menu.row]); setMenu(null) }}>进入贴图编辑器</button>
       )}
-      {canLivery3D && (
+      {!libraryPicker && canLivery3D && (
         <button ref={!canEditor ? menuButton : undefined} type="button" className="btn-secondary" disabled={!canRead || !eligible(menu.row)}
-          onClick={() => { const t = menu.row; setMenu(null); sendToLivery3D(t) }}>贴到涂装编辑器</button>
+          onClick={() => { const t = menu.row; setMenu(null); sendToLivery3D(t) }}>送入 3D 涂装</button>
       )}
-      <button ref={!canEditor && !canLivery3D ? menuButton : undefined} type="button" className="btn-secondary"
-        onClick={() => { toggleVinylMeta(menu.row.slot, 'fav'); setMenu(null) }}>
-        {getVinylMeta(menu.row.slot)?.fav ? '★ 取消收藏' : '☆ 标记收藏'}
+      <button ref={!canEditor && (libraryPicker || !canLivery3D) ? menuButton : undefined} type="button" className="btn-secondary"
+        onClick={() => { toggleRowFavorite(menu.row); setMenu(null) }}>
+        {isRowFavorited(menu.row) ? '★ 取消收藏' : '☆ 标记收藏'}
       </button>
       <button type="button" className="btn-secondary"
         onClick={() => { toggleVinylMeta(menu.row.slot, 'trash'); setMenu(null) }}>
@@ -2505,6 +4048,7 @@ export function MarkLibrary() {
           const restorable = selected.filter(r => !r.in_game && r.archived && canDo('restore', r))
           const archivable = selected.filter(r => r.in_game && !r.archived && canDo('archive', r))
           const removable = selected.filter(r => r.in_game && canDo('archive-delete', r))
+          const sendable3D = selected.filter(eligible)
           return (
             <div className="fl-lib-action-dock" role="toolbar" aria-label="批量选中贴图快捷操作">
               <div className="fl-lib-dock-meta">
@@ -2522,6 +4066,21 @@ export function MarkLibrary() {
               </div>
               <span className="fl-lib-dock-sep" aria-hidden="true" />
               <div className="fl-lib-dock-group" role="group" aria-label="归类与上车">
+                {canLivery3D && sendable3D.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn-secondary btn-compact"
+                    disabled={!canRead || sendable3D.length > 50}
+                    data-tooltip={
+                      sendable3D.length > 50
+                        ? '单次最多送入 50 组贴图'
+                        : `将选中的 ${sendable3D.length} 组贴图直接发送到涂装编辑器盖章上车`
+                    }
+                    onClick={() => sendToLivery3D(sendable3D)}
+                  >
+                    送入 3D 涂装
+                  </button>
+                )}
                 {canAddToFace && (
                   <button
                     type="button"
@@ -2651,10 +4210,11 @@ export function MarkLibrary() {
                 <button
                   type="button"
                   className="btn-secondary btn-compact"
-                  data-tooltip="发送到 3D 涂装编辑器贴到车身上"
+                  disabled={!canRead}
+                  data-tooltip="将此贴图一键发送到涂装编辑器并盖章到车身上"
                   onClick={() => sendToLivery3D(activeRow)}
                 >
-                  贴到涂装编辑器 →
+                  送入 3D 涂装
                 </button>
               )}
               {canAddToFace && (
@@ -2811,7 +4371,7 @@ export function MarkLibrary() {
         const pVer = previewRow.revision || previewRow.thumbnail_revision
         const pIdx = filtered.findIndex((r) => keyOf(r) === keyOf(previewRow))
         const pRank = inGameRankBySlot.get(previewRow.slot)
-        const pMeta = getVinylMeta(previewRow.slot)
+        const pFav = isRowFavorited(previewRow)
         const faceLabel = faces.find((item) => item.value === face)?.label || '车面'
         const stepPreview = (delta: number) => {
           if (pIdx < 0 || filtered.length < 2) return
@@ -2890,8 +4450,19 @@ export function MarkLibrary() {
                     y: previewPanDrag.current.py + (e.clientY - previewPanDrag.current.y),
                   })
                 }}
-                onPointerUp={() => { previewPanDrag.current = null }}
-                onPointerCancel={() => { previewPanDrag.current = null }}
+                onPointerUp={(e) => {
+                  previewPanDrag.current = null
+                  if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                    e.currentTarget.releasePointerCapture(e.pointerId)
+                  }
+                }}
+                onPointerCancel={(e) => {
+                  previewPanDrag.current = null
+                  if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                    e.currentTarget.releasePointerCapture(e.pointerId)
+                  }
+                }}
+                onLostPointerCapture={() => { previewPanDrag.current = null }}
               >
                 {filtered.length > 1 && (
                   <button
@@ -2953,18 +4524,19 @@ export function MarkLibrary() {
                   <button
                     type="button"
                     className="btn-secondary"
-                    onClick={() => toggleVinylMeta(previewRow.slot, 'fav')}
+                    onClick={() => toggleRowFavorite(previewRow)}
                   >
-                    {pMeta?.fav ? '★ 已收藏' : '☆ 收藏'}
+                    {pFav ? '★ 已收藏' : '☆ 收藏'}
                   </button>
-                  {canLivery3D && (
+                  {!libraryPicker && canLivery3D && (
                     <button
                       type="button"
                       className="btn-secondary"
                       disabled={!canRead || !eligible(previewRow)}
+                      data-tooltip="将此贴图一键发送到涂装编辑器并盖章到车身上"
                       onClick={() => { const t = previewRow; setPreviewRow(null); sendToLivery3D(t) }}
                     >
-                      贴到涂装编辑器
+                      送入 3D 涂装
                     </button>
                   )}
                   {canEditor && (
@@ -3179,10 +4751,12 @@ export function MarkLibrary() {
             </ul>
           )}
           <div className="fl-hard-alert-actions">
-            <button type="button" className="btn-secondary" disabled={busy} onClick={() => {
-              const req = duplicateAlert.payload
+            <button type="button" className="btn-secondary" disabled={busy} onClick={async () => {
+              const reqs = duplicateAlert.payloads
               setDuplicateAlert(null)
-              void handleImportPayload(req, true)
+              for (const req of reqs) {
+                await handleImportPayload(req, true)
+              }
             }}>仍作为副本强制导入</button>
             <button type="button" className="btn-primary" onClick={() => setDuplicateAlert(null)}>知道了</button>
           </div>

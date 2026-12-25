@@ -649,6 +649,10 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
   type StudioHdTile = { url: string; x0: number; y0: number; x1: number; y1: number; key: string }
   const [studioHdAfter, setStudioHdAfter] = useState<StudioHdTile | null>(null)
   const [studioHdBefore, setStudioHdBefore] = useState<StudioHdTile | null>(null)
+  const studioHdAfterUrlRef = useRef('')
+  const studioHdBeforeUrlRef = useRef('')
+  studioHdAfterUrlRef.current = studioHdAfter?.url || ''
+  studioHdBeforeUrlRef.current = studioHdBefore?.url || ''
   const studioHdCacheRef = useRef(new Map<string, string>())
   const studioHdInFlightRef = useRef(false)
   const studioHdPendingRef = useRef<{
@@ -1557,9 +1561,19 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     const token = `${prefix}|${kinds.join('+')}|${boxSig}`
     studioHdLatestRef.current = token
     const keyOf = (k: 'result' | 'reference') => `${prefix}|${k}|${boxSig}`
-    const hitAfter = studioHdCacheRef.current.get(keyOf('result'))
-    const hitBefore = compare ? studioHdCacheRef.current.get(keyOf('reference')) : undefined
+    const touchCache = (cacheKey: string) => {
+      const cache = studioHdCacheRef.current
+      const hit = cache.get(cacheKey)
+      if (!hit) return undefined
+      cache.delete(cacheKey)
+      cache.set(cacheKey, hit)
+      return hit
+    }
+    const hitAfter = touchCache(keyOf('result'))
+    const hitBefore = compare ? touchCache(keyOf('reference')) : undefined
     if (hitAfter && (!compare || hitBefore)) {
+      studioHdAfterUrlRef.current = hitAfter
+      studioHdBeforeUrlRef.current = hitBefore || ''
       setStudioHdAfter({ url: hitAfter, x0, y0, x1, y1, key: keyOf('result') })
       setStudioHdBefore(hitBefore ? { url: hitBefore, x0, y0, x1, y1, key: keyOf('reference') } : null)
       return
@@ -1573,7 +1587,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
       try {
         const fetchOne = async (kind: 'result' | 'reference') => {
           const k = `${next.prefix}|${kind}|${next.x0},${next.y0},${next.x1},${next.y1}@${next.pw}x${next.ph}`
-          const hit = studioHdCacheRef.current.get(k)
+          const hit = touchCache(k)
           if (hit) return { key: k, url: hit }
           const epochAtStart = studioHdEpochRef.current
           const params = new URLSearchParams({
@@ -1609,19 +1623,26 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
             return { key: k, url: '' }
           }
           const cache = studioHdCacheRef.current
+          const prevUrl = cache.get(k)
+          if (prevUrl && prevUrl !== url && prevUrl !== studioHdAfterUrlRef.current && prevUrl !== studioHdBeforeUrlRef.current) {
+            URL.revokeObjectURL(prevUrl)
+          }
           cache.delete(k)
           cache.set(k, url)
-          while (cache.size > 12) {
-            const oldest = cache.keys().next().value
-            if (oldest === undefined) break
-            const evicted = cache.get(oldest)
-            cache.delete(oldest)
-            if (evicted) URL.revokeObjectURL(evicted)
+          if (cache.size > 12) {
+            for (const [oldestKey, evicted] of cache) {
+              if (cache.size <= 12) break
+              if (oldestKey === k || evicted === studioHdAfterUrlRef.current || evicted === studioHdBeforeUrlRef.current) continue
+              cache.delete(oldestKey)
+              URL.revokeObjectURL(evicted)
+            }
           }
           return { key: k, url }
         }
         const results = await Promise.all(next.kinds.map(fetchOne))
         if (studioHdLatestRef.current === next.token && results[0]?.url) {
+          studioHdAfterUrlRef.current = results[0].url
+          studioHdBeforeUrlRef.current = results[1]?.url || ''
           setStudioHdAfter({ url: results[0].url, x0: next.x0, y0: next.y0, x1: next.x1, y1: next.y1, key: results[0].key })
           setStudioHdBefore(
             results[1]?.url
@@ -2248,18 +2269,54 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
             />
           </div>
           <div className="dock-actions">
-            {project?.id && jobId && <PortraitPatch key={patchContext} path={patchPath} revision={project.revision}
-              image={patchImage || nativeImg} aspect={workingAspect} safeLimit={effectiveSafeLimit}
-              baseJob={jobId} split={patchSplit} section={patchSection}
-              onVersion={(version,layers) => setPatchResult({context:patchContext,version,layers})}
-              onChanged={async () => {
-                if (patchSplit && splitJobs.every(row => row.row.status === 'complete') &&
-                    splitJobs.length === job?.row.studio?.sections?.length) {
-                  await refreshSplitDelivery(project.id,side,patchSplit,
-                    Object.fromEntries(splitJobs.map(row => [row.row.studio.section,row.id])),app.addItem)
-                }
-              }}
-              visible={completed && view !== '3d'} />}
+            {project?.id && jobId && (() => {
+              const splitDeliveryItem =
+                patchSplit && patchSection
+                  ? app.items.find((it) => it.id === `${project.id}-${patchSplit}-${patchSection}`)
+                  : undefined
+              return (
+                <PortraitPatch key={patchContext} path={patchPath} revision={project.revision}
+                  image={patchImage || nativeImg} aspect={workingAspect} safeLimit={effectiveSafeLimit}
+                  baseJob={jobId} split={patchSplit} section={patchSection}
+                  deliveredVersion={splitDeliveryItem ? ((splitDeliveryItem.meta?.patchVersion as string | null | undefined) ?? null) : undefined}
+                  deliveredLayers={splitDeliveryItem?.layers}
+                  onVersion={(version,layers) => setPatchResult({context:patchContext,version,layers})}
+                  onChanged={async (syncedVersion) => {
+                    if (patchSplit && splitJobs.every(row => row.row.status === 'complete') &&
+                        splitJobs.length === job?.row.studio?.sections?.length) {
+                      const existingPatchVersions = new Map<string, string | null>()
+                      for (const existing of app.items) {
+                        if (existing.project === project.id && existing.meta?.splitId === patchSplit && existing.meta?.section) {
+                          if (Object.prototype.hasOwnProperty.call(existing.meta, 'patchVersion')) {
+                            existingPatchVersions.set(existing.meta.section, existing.meta.patchVersion ?? null)
+                          }
+                        }
+                      }
+                      await refreshSplitDelivery(
+                        project.id,
+                        side,
+                        patchSplit,
+                        Object.fromEntries(splitJobs.map(row => [row.row.studio.section, row.id])),
+                        (item) => {
+                          const sec = item.meta?.section
+                          const nextPatchVer =
+                            sec && sec === patchSection && syncedVersion !== undefined
+                              ? syncedVersion
+                              : sec && existingPatchVersions.has(sec)
+                                ? existingPatchVersions.get(sec)
+                                : undefined
+                          app.addItem(
+                            nextPatchVer !== undefined
+                              ? { ...item, meta: { ...item.meta, patchVersion: nextPatchVer } }
+                              : item,
+                          )
+                        },
+                      )
+                    }
+                  }}
+                  visible={completed && view !== '3d'} />
+              )
+            })()}
             {pageAvailable('06', settings) && <button
               className={'btn-secondary' + (!sourceEditor ? ' is-disabled-hint' : '')}
               aria-disabled={!sourceEditor}

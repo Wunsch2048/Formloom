@@ -673,7 +673,7 @@ input.ed-row-name { background:var(--surface-solid); color:var(--text-1); font:i
   transition:background 120ms ease,border-color 120ms ease,color 120ms ease;
 }
 .ed-quick-grid .active .ed-quick-key,.ed-quick-grid .active small {
-  background:var(--nothing-red); border-color:var(--nothing-red); color:#fff;
+  background:var(--nothing-red); border-color:var(--nothing-red); color:var(--nothing-red-fg, #FFFFFF);
 }
 .ed-quick-legend {
   width:40px; height:40px; border-radius:50%; border:1px dashed var(--border-strong);

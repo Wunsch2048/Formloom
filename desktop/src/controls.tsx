@@ -29,10 +29,17 @@ export function SelectMenu({ value, children, onValueChange, disabled, className
       if (!button.current?.contains(event.target as Node) && !list.current?.contains(event.target as Node)) setMenu(undefined)
     }
     const close = () => setMenu(undefined)
+    const onScroll = (event: Event) => {
+      const target = event.target as Node | null
+      if (target && list.current && (target === list.current || list.current.contains(target))) return
+      setMenu(undefined)
+    }
     document.addEventListener('pointerdown', outside, true)
+    window.addEventListener('scroll', onScroll, true)
     window.addEventListener('resize', close)
     return () => {
       document.removeEventListener('pointerdown', outside, true)
+      window.removeEventListener('scroll', onScroll, true)
       window.removeEventListener('resize', close)
     }
   }, [menu])
@@ -62,10 +69,10 @@ export function SelectMenu({ value, children, onValueChange, disabled, className
     const width = Math.min(innerWidth - 16, Math.max(170, rect.width))
     const available = innerHeight - rect.bottom - 12
     const above = available < 170 && rect.top > available
-    const maxHeight = Math.min(290, above ? rect.top - 10 : available)
+    const maxHeight = Math.max(40, Math.min(290, above ? rect.top - 13 : available))
     const height = Math.min(maxHeight, options.length * 34 + 10)
     setMenu({ left: Math.max(8, Math.min(rect.left, innerWidth - 8 - width)),
-      top: above ? rect.top - height - 5 : rect.bottom + 5, width, maxHeight })
+      top: above ? Math.max(8, rect.top - height - 5) : Math.max(8, Math.min(rect.bottom + 5, innerHeight - 8 - height)), width, maxHeight })
     setActive(selected >= 0 && !options[selected].disabled ? selected : options.findIndex(item => !item.disabled))
   }
   function choose(index: number) {
@@ -91,9 +98,10 @@ export function SelectMenu({ value, children, onValueChange, disabled, className
         if (!menu) { open(); return }
         if (e.key === 'Enter' || e.key === ' ') { choose(active); return }
         const order = options.map((_, i) => i).filter(i => !options[i].disabled)
+        if (!order.length) return
         const current = order.indexOf(active)
         if (e.key === 'ArrowDown') setActive(order[(current + 1) % order.length])
-        else if (e.key === 'ArrowUp') setActive(order[(current + order.length - 1) % order.length])
+        else if (e.key === 'ArrowUp') setActive(order[current <= 0 ? order.length - 1 : current - 1])
         else if (e.key === 'Home') setActive(order[0])
         else if (e.key === 'End') setActive(order.at(-1) ?? -1)
         else {
@@ -103,7 +111,8 @@ export function SelectMenu({ value, children, onValueChange, disabled, className
       }}>
       <span>{options[selected]?.children ?? '请选择'}</span><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 4l4 4 4-4" fill="none" stroke="currentColor" /></svg>
     </button>
-    {menu && createPortal(<div id={id} ref={list} role="listbox" className="fl-select-list" style={menu} aria-label={label}>
+    {menu && createPortal(<div id={id} ref={list} role="listbox" className="fl-select-list" style={menu} aria-label={label}
+      onPointerDown={e => e.preventDefault()}>
       <div ref={glide} className="fl-select-glide" aria-hidden="true" />
       {options.map((item, n) => <div key={item.value} id={id + '-' + n} role="option"
         data-tooltip={item.title}
@@ -740,12 +749,18 @@ export function TooltipLayer() {
     }
   }
 
+  const clearNowRef = useRef<() => void>(() => {})
+
   const startLoop = () => {
     const s = stateRef.current
     if (s.raf) return
     s.lastTs = performance.now()
     const tick = (now: number) => {
       s.raf = 0
+      if (s.target && !s.target.isConnected) {
+        clearNowRef.current()
+        return
+      }
       const rawDt = Math.min(0.05, Math.max(0.001, (now - s.lastTs) / 1000))
       s.lastTs = now
 
@@ -810,6 +825,7 @@ export function TooltipLayer() {
       s.pres = 0
       setTip(undefined)
     }
+    clearNowRef.current = clearHard
 
     const clearOnAction = () => {
       suppressFocusUntil = performance.now() + 340
@@ -846,6 +862,7 @@ export function TooltipLayer() {
     }
 
     const enter = (event: Event) => {
+      if (s.target && !s.target.isConnected) clearHard()
       const item = (event.target as Element | null)?.closest<HTMLElement>('[data-tooltip]')
       if (!item?.dataset.tooltip || item === s.target) return
       const isFocus = event.type === 'focusin'
@@ -914,6 +931,10 @@ export function TooltipLayer() {
     }
 
     const leave = (event: Event) => {
+      if (s.target && !s.target.isConnected) {
+        clearHard()
+        return
+      }
       const next = (event as FocusEvent).relatedTarget
       if (next instanceof Node && s.target?.contains(next)) return
       if (s.target?.contains(event.target as Node)) {
@@ -928,12 +949,17 @@ export function TooltipLayer() {
       }
     }
 
+    const move = () => {
+      if (s.target && !s.target.isConnected) clearHard()
+    }
+
     const key = (event: KeyboardEvent) => {
       if (event.key === 'Escape') clearOnAction()
       else if (event.key === 'Tab') suppressFocusUntil = 0
     }
     document.addEventListener('pointerover', enter)
     document.addEventListener('pointerout', leave)
+    document.addEventListener('pointermove', move, { passive: true })
     document.addEventListener('pointerdown', clearOnAction, true)
     document.addEventListener('focusin', enter)
     document.addEventListener('focusout', leave)
@@ -950,6 +976,7 @@ export function TooltipLayer() {
       clearHard()
       document.removeEventListener('pointerover', enter)
       document.removeEventListener('pointerout', leave)
+      document.removeEventListener('pointermove', move)
       document.removeEventListener('pointerdown', clearOnAction, true)
       document.removeEventListener('focusin', enter)
       document.removeEventListener('focusout', leave)
@@ -1059,8 +1086,19 @@ export function TooltipLayer() {
       )
     })
     watch.observe(tip.element, { attributes: true, attributeFilter: ['data-tooltip'] })
+    const removalWatch = new MutationObserver(() => {
+      if (!tip.element.isConnected || tip.element.getClientRects().length === 0) {
+        clearNowRef.current()
+      }
+    })
+    for (let parent: Node | null = tip.element.parentNode; parent; parent = parent.parentNode) {
+      if (parent.nodeType === Node.ELEMENT_NODE || parent.nodeType === Node.DOCUMENT_FRAGMENT_NODE) {
+        removalWatch.observe(parent, { childList: true })
+      }
+    }
     return () => {
       watch.disconnect()
+      removalWatch.disconnect()
       if (before === null) described.removeAttribute('aria-describedby')
       else described.setAttribute('aria-describedby', before)
     }

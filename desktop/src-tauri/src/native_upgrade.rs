@@ -112,8 +112,8 @@ pub async fn launch_versioned_upgrade(version: String, host: tauri::State<'_, cr
             return Err("本地升级向导校验失败，请使用官方完整包".into());
         }
         let directory = std::env::current_exe().map_err(|_| "无法定位当前程序路径".to_string())?;
-        let app = directory.parent().ok_or("本机程序目录不可用")?;
-        std::process::Command::new(&path).arg(version).arg(app)
+        let app = crate::process::strip_windows_verbatim(directory.parent().ok_or("本机程序目录不可用")?);
+        std::process::Command::new(&path).arg(version).arg(&app)
             .args([channel, build.to_string(), payload, catalog, core])
             .spawn().map(|_| ()).map_err(|e| {
                 if matches!(e.raw_os_error(), Some(5) | Some(32)) {

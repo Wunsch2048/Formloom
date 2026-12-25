@@ -1,5 +1,5 @@
 import { version as appVersion } from '../package.json'
-import release from '../../docs/release-2.1.0.json'
+import release from '../../docs/release-2.2.0.json'
 import { Check, Choice, Info, Range, SelectMenu, SliderReset } from './controls'
 import { RoboText, RoboUltraPill } from './RoboMaxBadge'
 import wechatRewardQr from './design/wechat-reward-qr.webp'
@@ -358,7 +358,7 @@ export function Preferences({
   update: UpdateInfo
   checkUpdate: () => Promise<UpdateInfo>
 }) {
-  const { settings, setSettings, caps, notify, refreshCapabilities, refreshModels, retryModels, applyInstallMode, page: useAppPage } = useApp(),
+  const { settings, setSettings, caps, notify, refreshCapabilities, refreshModels, retryModels, applyInstallMode, page: useAppPage, editorWorkspace } = useApp(),
     [busy, setBusy] = useState(false)
   const [sources, setSources] = useState<{media_dir:string}[]>([])
   const [notesOpen, setNotesOpen] = useState(false)
@@ -382,10 +382,33 @@ export function Preferences({
   useModalFocus(qrDialogRef, useAppPage === 'settings' && qrZoomOpen, () => setQrZoomOpen(false))
   const [accentPickerOpen, setAccentPickerOpen] = useState(false)
   const workspaceGuardRef = useRef(false)
-  const guardHideLivery3D = async (nextScope: Pick<Settings, 'workspaceMode' | 'simpleMode' | 'customPages'>): Promise<boolean> => {
-    if (pageAvailable('livery3d', nextScope)) return true
+  const guardHiddenPages = async (nextScope: Pick<Settings, 'workspaceMode' | 'simpleMode' | 'customPages'>): Promise<boolean> => {
     const win = window as unknown as Record<string, unknown>
-    if (!win.__FORMLOOM_LIVERY3D_DIRTY__) return true
+    if (!pageAvailable('06', nextScope)) {
+      if (win.__FORMLOOM_EDITOR_RECOVERY_PENDING__) {
+        notify('贴图编辑器尚有待恢复的贴图，请先处理后再隐藏贴图编辑器')
+        return false
+      }
+      if (win.__FORMLOOM_EDITOR_DIRTY__ || editorWorkspace?.dirty) {
+        notify('贴图编辑器尚有未保存的图层修改，请先保存后再隐藏贴图编辑器')
+        return false
+      }
+    }
+    if (!pageAvailable('02', nextScope) && win.__FORMLOOM_ARTWORK_DIRTY__) {
+      notify('抠图配色尚有未应用的修改，请先应用或清空后再隐藏抠图配色')
+      return false
+    }
+    if (!pageAvailable('03', nextScope)) {
+      if (win.__FORMLOOM_PATCH_RUNNING__) {
+        notify('立绘局部补画任务正在运行，请等待完成后再隐藏立绘生图')
+        return false
+      }
+      if (win.__FORMLOOM_PATCH_DIRTY__) {
+        notify('立绘局部精修尚有未提交的圈选区域，请先处理后再隐藏立绘生图')
+        return false
+      }
+    }
+    if (pageAvailable('livery3d', nextScope) || !win.__FORMLOOM_LIVERY3D_DIRTY__) return true
     if (workspaceGuardRef.current) return false
     const saveLivery = win.__FORMLOOM_LIVERY3D_SAVE__ as (() => Promise<boolean>) | undefined
     if (typeof saveLivery !== 'function') {
@@ -1124,13 +1147,13 @@ export function Preferences({
                       settings.customPages && settings.customPages.length > 0
                         ? normalizeCustomPages(settings.customPages)
                         : presetPagesForMode(activeMode === 'custom' ? 'full' : activeMode)
-                    if (!(await guardHideLivery3D({ workspaceMode: 'custom', simpleMode: false, customPages: basePages }))) {
+                    if (!(await guardHiddenPages({ workspaceMode: 'custom', simpleMode: false, customPages: basePages }))) {
                       return
                     }
                     setSettings({ workspaceMode: 'custom', customPages: basePages })
                     return
                   }
-                  if (!(await guardHideLivery3D({ workspaceMode: nextMode, simpleMode: nextMode === 'minimal' }))) {
+                  if (!(await guardHiddenPages({ workspaceMode: nextMode, simpleMode: nextMode === 'minimal' }))) {
                     return
                   }
                   const nextStart = nextMode === 'handdraw' ? '06' : nextMode === 'minimal' ? '03' : undefined
@@ -1158,7 +1181,7 @@ export function Preferences({
                   return
                 }
                 const nextPages = has ? activePages.filter((p) => p !== id) : [...activePages, id]
-                if (!(await guardHideLivery3D({ workspaceMode: 'custom', simpleMode: false, customPages: nextPages }))) {
+                if (!(await guardHiddenPages({ workspaceMode: 'custom', simpleMode: false, customPages: nextPages }))) {
                   return
                 }
                 setSettings({ workspaceMode: 'custom', customPages: nextPages })
@@ -1255,7 +1278,7 @@ export function Preferences({
                 软件版本
                 <Info text="同意使用约定后，启动时会自动从 GitHub 读取版本清单。检查更新无需上传账号、素材或存档。" />
               </span>
-              <span className="fl-about-ver-val fl-about-robo-ver" title={`v${appVer}`}>
+              <span className="fl-about-ver-val fl-about-robo-ver" data-tooltip={`v${appVer}`}>
                 <RoboText text={`V${appVer}`} height={14} accent label={`软件版本 v${appVer}`} />
               </span>
               <div className="fl-about-ver-pills">
@@ -1327,11 +1350,13 @@ export function Preferences({
             const backendCode = isVk ? 'VULKAN H2' : 'CUDA'
             const backendHeight = isVk ? 8.5 : 9.5
             const backendTracking = isVk ? 24 : undefined
-            const backendTip = enginePkg.deviceName
-              ? `${isVk ? '通用引擎 · Vulkan H2' : '标准引擎 · CUDA'} · ${enginePkg.deviceName}`
-              : isVk
-                ? '通用引擎 · Vulkan H2'
-                : '标准引擎 · CUDA'
+            const backendBaseLabel = isVk ? '通用引擎 · Vulkan H2' : '标准引擎 · CUDA'
+            const portraitChipTip = portrait.name
+              ? `${backendBaseLabel} · ${portrait.name}`
+              : backendBaseLabel
+            const markChipTip = markRouteInfo.deviceName
+              ? `${backendBaseLabel} · ${markRouteInfo.deviceName}`
+              : backendBaseLabel
             return (
               <div className="fl-about-versions">
                 <div className="fl-about-ver-tile">
@@ -1340,7 +1365,7 @@ export function Preferences({
                     {caps && (
                       <span
                         className={'fl-about-robo-chip' + (!portrait.ready ? ' is-muted' : '')}
-                        data-tooltip={backendTip}
+                        data-tooltip={portraitChipTip}
                       >
                         <RoboText
                           text={backendCode}
@@ -1353,7 +1378,7 @@ export function Preferences({
                     )}
                   </div>
                   <div className="fl-about-ver-row">
-                    <span className="fl-about-ver-val fl-about-robo-ver" title={engineVer}>
+                    <span className="fl-about-ver-val fl-about-robo-ver" data-tooltip={engineVer}>
                       <RoboText text="FORMLOOM 1.2" height={13} accent label={engineVer} />
                     </span>
                   </div>
@@ -1365,12 +1390,12 @@ export function Preferences({
                       >
                         <span>{portrait.ready ? '已就绪' : portrait.badge}</span>
                       </span>
-                      {portrait.ready && enginePkg.deviceName && (
+                      {portrait.ready && portrait.name && (
                         <span
                           className="section-meta fl-about-tile-dev"
-                          data-tooltip={enginePkg.deviceName}
+                          data-tooltip={portrait.name}
                         >
-                          {enginePkg.deviceName}
+                          {portrait.name}
                         </span>
                       )}
                     </div>
@@ -1382,7 +1407,7 @@ export function Preferences({
                     {caps && (
                       <span
                         className={'fl-about-robo-chip' + (!markRouteInfo.gpuAvailable ? ' is-muted' : '')}
-                        data-tooltip={backendTip}
+                        data-tooltip={markChipTip}
                       >
                         <RoboText
                           text={backendCode}
@@ -1395,7 +1420,7 @@ export function Preferences({
                     )}
                   </div>
                   <div className="fl-about-ver-row">
-                    <span className="fl-about-ver-val fl-about-robo-ver" title={markEngineVer}>
+                    <span className="fl-about-ver-val fl-about-robo-ver" data-tooltip={markEngineVer}>
                       <RoboText text="MARK 2.1" height={13} accent label={markEngineVer} />
                     </span>
                   </div>

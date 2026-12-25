@@ -314,6 +314,7 @@ export function Delivery() {
   const [liveryVaultOk, setLiveryVaultOk] = useState(true)
   const [liveryDrafts, setLiveryDrafts] = useState<LiveryDocument[]>([])
   const [liveryImporting, setLiveryImporting] = useState(false)
+  const liveryImportingRef = useRef(false)
   const [liveryDropOver, setLiveryDropOver] = useState(false)
   const liveryFileInputRef = useRef<HTMLInputElement>(null)
   const [pendingRemoval, setPendingRemoval] = useState<Card | null>(null)
@@ -712,7 +713,7 @@ export function Delivery() {
   }, [merge, name, selected, resolvedGameNames])
   const nameOK =
     !merge
-      ? (selected.length >= 2 || !!name.trim()) && !/[\x00-\x1F]/.test(name)
+      ? !gameNameProblem && !/[\x00-\x1F]/.test(name)
       : validName(name.trim())
   const enabled =
     !loading &&
@@ -772,7 +773,7 @@ export function Delivery() {
         resolvedGameNames,
       )
       let bundleZip = output.zip
-      if (exportFormat === 'zip' && !merge && Object.keys(output.nameOverrides).length > 0) {
+      if (!merge && Object.keys(output.nameOverrides).length > 0) {
         const renamed = await api<{ zip_base64: string }>('/editor/documents/rename-bundle', {
           zip_base64: asBase64(output.zip),
           name_overrides: output.nameOverrides,
@@ -895,75 +896,99 @@ export function Delivery() {
   }, [page, importTrack])
 
   const handleImportLiveryFiles = async (files: FileList | null) => {
-    if (!files?.length) return
+    if (!files?.length || liveryImportingRef.current) return
     const acc = liveryAccount || liveryAccounts[0]?.key
     if (!acc) {
       notify('未检测到可用的 FH6 游戏存档账号')
       return
     }
     const list = Array.from(files)
-    const ultra = Boolean(settings.ultraLayers)
+    const ultra = ultraActive
+    liveryImportingRef.current = true
     setLiveryImporting(true)
+    let openedDocId = ''
+    let draftCount = 0
+    let archivedCount = 0
+    const failedErrors: string[] = []
     try {
       const zipFiles = list.filter((f) => f.name.toLowerCase().endsWith('.zip'))
       const rawLivery = list.find((f) => f.name === 'C_livery' || f.name.toLowerCase().endsWith('c_livery'))
       const rawHeader = list.find((f) => f.name === 'header' || f.name.toLowerCase().endsWith('.header'))
 
-      let openedDocId = ''
-      let archivedCount = 0
-
       if (rawLivery && rawHeader) {
-        const [clBuf, hdBuf] = await Promise.all([rawLivery.arrayBuffer(), rawHeader.arrayBuffer()])
-        const res = await importLiveryPack(acc, {
-          c_livery_base64: fileToBase64(new Uint8Array(clBuf)),
-          header_base64: fileToBase64(new Uint8Array(hdBuf)),
-          mode: liveryMode,
-          allow_ultra_layers: ultra,
-        })
-        if (liveryMode === 'draft' && (res?.id || res?.document?.id)) {
-          openedDocId = res.id || res.document.id
-        } else {
-          archivedCount += 1
-        }
-      } else if (zipFiles.length > 0) {
-        for (const zf of zipFiles) {
-          const buf = new Uint8Array(await zf.arrayBuffer())
+        try {
+          const [clBuf, hdBuf] = await Promise.all([rawLivery.arrayBuffer(), rawHeader.arrayBuffer()])
           const res = await importLiveryPack(acc, {
-            zip_base64: fileToBase64(buf),
+            c_livery_base64: fileToBase64(new Uint8Array(clBuf)),
+            header_base64: fileToBase64(new Uint8Array(hdBuf)),
             mode: liveryMode,
             allow_ultra_layers: ultra,
           })
           if (liveryMode === 'draft' && (res?.id || res?.document?.id)) {
             openedDocId = res.id || res.document.id
+            draftCount += 1
           } else {
             archivedCount += 1
+          }
+        } catch (err) {
+          failedErrors.push(err instanceof Error ? err.message : '导入原件失败')
+        }
+      } else if (zipFiles.length > 0) {
+        for (const zf of zipFiles) {
+          try {
+            const buf = new Uint8Array(await zf.arrayBuffer())
+            const res = await importLiveryPack(acc, {
+              zip_base64: fileToBase64(buf),
+              mode: liveryMode,
+              allow_ultra_layers: ultra,
+            })
+            if (liveryMode === 'draft' && (res?.id || res?.document?.id)) {
+              openedDocId = res.id || res.document.id
+              draftCount += 1
+            } else {
+              archivedCount += 1
+            }
+          } catch (err) {
+            failedErrors.push(`${zf.name}：${err instanceof Error ? err.message : '导入失败'}`)
           }
         }
       } else {
         notify('请拖入整车涂装包（.zip），或同时拖入 C_livery 与 header 两个原件文件')
         return
       }
-
-      dispatchLiveryLibraryRefresh()
-      if (openedDocId) {
-        if (pageAvailable('livery3d', settings)) {
-          notify('整车涂装已导入为 3D 草稿，正在打开涂装编辑器…')
-          dispatchLivery3DTransfer({ kind: 'open_document', documentId: openedDocId })
-          go('livery3d')
-        } else {
-          notify('整车涂装已导入为本地 3D 草稿（当前工作区未开启涂装编辑器）')
-          const docsRes = await listLiveryDocuments().catch(() => ({ documents: [] as LiveryDocument[] }))
-          setLiveryDrafts(docsRes.documents || [])
-        }
-      } else if (archivedCount > 0) {
-        notify(`已将 ${archivedCount} 份整车涂装包存入本地备份库`)
-        const docsRes = await listLiveryDocuments().catch(() => ({ documents: [] as LiveryDocument[] }))
-        setLiveryDrafts(docsRes.documents || [])
-      }
     } catch (err) {
-      notify(err instanceof Error ? err.message : '导入整车涂装包失败')
+      failedErrors.push(err instanceof Error ? err.message : '导入整车涂装包失败')
     } finally {
-      setLiveryImporting(false)
+      const okCount = draftCount + archivedCount
+      try {
+        if (okCount > 0 || openedDocId) {
+          dispatchLiveryLibraryRefresh()
+          if (failedErrors.length > 0) {
+            const docsRes = await listLiveryDocuments().catch(() => ({ documents: [] as LiveryDocument[] }))
+            setLiveryDrafts(docsRes.documents || [])
+            notify(`已成功导入 ${okCount} 份，另有 ${failedErrors.length} 份失败：${failedErrors[0]}`)
+          } else if (openedDocId) {
+            if (pageAvailable('livery3d', settings)) {
+              notify('整车涂装已导入为 3D 草稿，正在打开涂装编辑器…')
+              dispatchLivery3DTransfer({ kind: 'open_document', documentId: openedDocId })
+              go('livery3d')
+            } else {
+              notify('整车涂装已导入为本地 3D 草稿（当前工作区未开启涂装编辑器）')
+              const docsRes = await listLiveryDocuments().catch(() => ({ documents: [] as LiveryDocument[] }))
+              setLiveryDrafts(docsRes.documents || [])
+            }
+          } else if (archivedCount > 0) {
+            notify(`已将 ${archivedCount} 份整车涂装包存入本地备份库`)
+            const docsRes = await listLiveryDocuments().catch(() => ({ documents: [] as LiveryDocument[] }))
+            setLiveryDrafts(docsRes.documents || [])
+          }
+        } else if (failedErrors.length > 0) {
+          notify(failedErrors[0])
+        }
+      } finally {
+        liveryImportingRef.current = false
+        setLiveryImporting(false)
+      }
     }
   }
 
@@ -987,6 +1012,7 @@ export function Delivery() {
             className={'panel export-stage fl-file-drop' + (liveryDropOver ? ' fl-file-over' : '')}
             data-drop-label="拖放整车涂装包（.zip 或 C_livery + header）"
             onDragOver={(e) => {
+              if (liveryImporting || liveryImportingRef.current) return
               if (e.dataTransfer.types.includes('Files')) {
                 e.preventDefault()
                 e.dataTransfer.dropEffect = 'copy'
@@ -1000,6 +1026,7 @@ export function Delivery() {
               if (!e.dataTransfer.types.includes('Files')) return
               e.preventDefault()
               setLiveryDropOver(false)
+              if (liveryImporting || liveryImportingRef.current) return
               void handleImportLiveryFiles(e.dataTransfer.files)
             }}
           >
@@ -1039,11 +1066,16 @@ export function Delivery() {
             <div
               className={'fl-exp-livery-drop' + (liveryDropOver ? ' is-over' : '')}
               role="button"
-              tabIndex={0}
-              onClick={() => liveryFileInputRef.current?.click()}
+              tabIndex={liveryImporting ? -1 : 0}
+              aria-disabled={liveryImporting || undefined}
+              onClick={() => {
+                if (liveryImporting || liveryImportingRef.current) return
+                liveryFileInputRef.current?.click()
+              }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' || e.key === ' ') {
                   e.preventDefault()
+                  if (liveryImporting || liveryImportingRef.current) return
                   liveryFileInputRef.current?.click()
                 }
               }}
@@ -1054,7 +1086,7 @@ export function Delivery() {
                   ? '导入后将直接生成 3D 整车草稿并在「涂装编辑器」中打开，可预览全车 11 面与车漆后再发布到游戏。'
                   : '导入后将安全检查并存入「涂装库 → 本地备份库」，随时可一键恢复回游戏存档。'}
               </span>
-              {settings.ultraLayers && (
+              {ultraActive && (
                 <span className="badge ok">已开启超限模式 · 支持单面最高 30,000 层整车包</span>
               )}
             </div>

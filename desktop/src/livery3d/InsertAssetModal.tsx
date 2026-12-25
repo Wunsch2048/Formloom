@@ -530,7 +530,7 @@ export function InsertAssetModal({
                         <LazyThumb url={thumb} alt={title} />
                       </div>
                       <div className="fl-ins-card-meta">
-                        <strong title={title}>{title}</strong>
+                        <strong data-tooltip={title}>{title}</strong>
                         <span>
                           {insertingKey === key
                             ? '正在贴入…'
@@ -575,7 +575,7 @@ export function InsertAssetModal({
                       <em className="fl-ins-tag">{item.badge}</em>
                     </div>
                     <div className="fl-ins-card-meta">
-                      <strong title={item.title}>{item.title}</strong>
+                      <strong data-tooltip={item.title}>{item.title}</strong>
                       <span>{insertingKey === item.key ? '正在贴入…' : item.meta}</span>
                     </div>
                   </button>
@@ -616,7 +616,7 @@ export function InsertAssetModal({
                         <LazyThumb url={`/editor/documents/${encodeURIComponent(id)}/thumbnail`} alt={title} />
                       </div>
                       <div className="fl-ins-card-meta">
-                        <strong title={title}>{title}</strong>
+                        <strong data-tooltip={title}>{title}</strong>
                         <span>
                           {insertingKey === key
                             ? '正在贴入…'
