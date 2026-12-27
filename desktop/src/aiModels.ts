@@ -36,6 +36,9 @@ export async function runInstallAiModels(
   if (!isTauriEnv()) {
     throw new Error('仅桌面端支持在线补装本地 AI 模型')
   }
+  const win = typeof window !== 'undefined' ? (window as unknown as Record<string, unknown>) : null
+  const prevInstalling = Boolean(win?.__FORMLOOM_MODELS_INSTALLING__)
+  if (win) win.__FORMLOOM_MODELS_INSTALLING__ = true
   let unlisten: (() => void) | undefined
   try {
     if (onProgress) {
@@ -46,6 +49,7 @@ export async function runInstallAiModels(
     return await invoke<AiModelsStatus>('install_ai_models')
   } finally {
     unlisten?.()
+    if (win && !prevInstalling) win.__FORMLOOM_MODELS_INSTALLING__ = false
   }
 }
 

@@ -7,12 +7,13 @@ import {
   type PointerEvent,
 } from 'react'
 import { createPortal } from 'react-dom'
-import { api, blobUrl, bytes } from './api'
+import { api, ApiError, blobUrl, bytes } from './api'
 import { Range, SliderReset } from './controls'
 import { Seg } from './ui'
 import { useModalFocus } from './useModalFocus'
 import { useApp } from './store'
-import type { Data } from './types'
+import { TICK_GAUGE_COUNT, TickProgressBar } from './TickProgressBar'
+import type { Data, Side } from './types'
 
 type Limits = {
   available: boolean
@@ -23,8 +24,22 @@ type Limits = {
   version: string | null
   active: string | null
 }
-type Job = { id: string; status: string; error?: string }
-type Progress = { stage_progress?: { completed: number; total: number }; eta_sec?: number }
+export type PatchJob = { id: string; status: string; error?: string }
+export type PatchProgress = { stage_progress?: { completed: number; total: number }; eta_sec?: number }
+export type ActivePatchTask = {
+  projectId: string
+  side: Side
+  baseJob: string
+  split?: string
+  section?: string
+  path: string
+  safeLimit: number
+  contextKey: string
+  job: PatchJob
+  progress?: PatchProgress
+}
+export const isActivePatchJob = (j?: PatchJob) =>
+  Boolean(j && ['queued', 'running', 'stopping'].includes(j.status))
 type Tool = 'rect' | 'ellipse' | 'brush' | 'eraser'
 type ViewMode = 'result' | 'reference' | 'heatmap' | 'compare'
 type DetailMode = 'standard' | 'fine'
@@ -35,8 +50,37 @@ type DraftHandle = 'move' | 'n' | 's' | 'w' | 'e' | 'nw' | 'ne' | 'sw' | 'se'
 
 const PATCH_MASK_OPACITY_KEY = 'formloom.patch.maskOpacity'
 const DEFAULT_MASK_OPACITY = 0.42
+const MIN_MASK_SIDE = 6
+const MIN_MASK_PIXELS = 9
 const clamp = (n: number, min = 0, max = 1) => Math.min(max, Math.max(min, n))
-const activeJob = (j?: Job) => Boolean(j && ['queued', 'running', 'stopping'].includes(j.status))
+
+function measureMaskCanvas(canvas: HTMLCanvasElement) {
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return { pixels: 0, width: 0, height: 0, pct: 0 }
+  const { width, height } = canvas
+  const data = ctx.getImageData(0, 0, width, height).data
+  let pixels = 0
+  let minX = width
+  let minY = height
+  let maxX = -1
+  let maxY = -1
+  for (let y = 0; y < height; y++) {
+    const row = y * width * 4
+    for (let x = 0; x < width; x++) {
+      if (data[row + x * 4 + 3] >= 128) {
+        pixels++
+        if (x < minX) minX = x
+        if (x > maxX) maxX = x
+        if (y < minY) minY = y
+        if (y > maxY) maxY = y
+      }
+    }
+  }
+  const total = Math.max(1, width * height)
+  const bboxW = maxX >= minX ? maxX - minX + 1 : 0
+  const bboxH = maxY >= minY ? maxY - minY + 1 : 0
+  return { pixels, width: bboxW, height: bboxH, pct: (pixels / total) * 100 }
+}
 function readSavedMaskOpacity(): number {
   try {
     const raw = Number(localStorage.getItem(PATCH_MASK_OPACITY_KEY))
@@ -68,6 +112,12 @@ export function PortraitPatch({
   section,
   deliveredVersion,
   deliveredLayers,
+  externalTask,
+  projectPatchRunning = false,
+  forceOpenToken = 0,
+  completedSignal,
+  onStartTask,
+  onUpdateTask,
   onVersion,
   onChanged,
 }: {
@@ -82,13 +132,19 @@ export function PortraitPatch({
   section?: string
   deliveredVersion?: string | null
   deliveredLayers?: number
+  externalTask?: ActivePatchTask | null
+  projectPatchRunning?: boolean
+  forceOpenToken?: number
+  completedSignal?: { token: number; jobId: string; version: string | null; layers?: number } | null
+  onStartTask?: (job: PatchJob) => void
+  onUpdateTask?: (job: PatchJob) => void
   onVersion: (version: string | null, layers?: number) => void
   onChanged: (version?: string | null) => Promise<unknown>
 }) {
-  const { mutateProject, setProject, notify } = useApp()
+  const { mutateProject, notify } = useApp()
   const [limits, setLimits] = useState<Limits>()
-  const [job, setJob] = useState<Job>()
-  const [progress, setProgress] = useState<Progress>()
+  const job = externalTask?.job
+  const progress = externalTask?.progress
   const [count, setCount] = useState(300)
   const [detailMode, setDetailMode] = useState<DetailMode>('standard')
   const [open, setOpen] = useState(false)
@@ -143,9 +199,12 @@ export function PortraitPatch({
   hdMainUrlRef.current = hdMain?.url || ''
   hdBeforeUrlRef.current = hdBefore?.url || ''
   const hdCacheRef = useRef(new Map<string, string>())
+  const hdBlockedRef = useRef(new Set<string>())
+  const hdBackoffUntilRef = useRef(0)
   const hdInFlightRef = useRef(false)
   const hdPendingRef = useRef<{
     token: string
+    prefix: string
     kinds: ('result' | 'before' | 'reference')[]
     path: string
     baseJob: string
@@ -177,14 +236,16 @@ export function PortraitPatch({
     handle?: DraftHandle
     originBox?: NormBox
   } | null>(null)
-  const completedRef = useRef<string | undefined>(undefined)
-  const callbacks = useRef({ onVersion, onChanged })
-  callbacks.current = { onVersion, onChanged }
+  const callbacks = useRef({ onVersion, onChanged, onStartTask, onUpdateTask })
+  callbacks.current = { onVersion, onChanged, onStartTask, onUpdateTask }
+  const externalJobIdRef = useRef(job?.id)
+  externalJobIdRef.current = job?.id
   const deliveryStateRef = useRef({ deliveredVersion, deliveredLayers })
   deliveryStateRef.current = { deliveredVersion, deliveredLayers }
   const autoSyncedDeliveryRef = useRef('')
 
-  const running = activeJob(job)
+  const running = isActivePatchJob(job)
+  const jobId = job?.id
   const safeAspect = Number.isFinite(aspect) && aspect > 0.1 ? aspect : 1.45
   const maskW = 1000
   const maskH = Math.max(64, Math.round(maskW / safeAspect))
@@ -230,12 +291,25 @@ export function PortraitPatch({
 
   useEffect(() => {
     ;(window as Data).__FORMLOOM_PATCH_DIRTY__ = open && (maskPct > 0 || Boolean(draftShape)) && !running
-    ;(window as Data).__FORMLOOM_PATCH_RUNNING__ = running
     return () => {
       ;(window as Data).__FORMLOOM_PATCH_DIRTY__ = false
-      ;(window as Data).__FORMLOOM_PATCH_RUNNING__ = false
     }
   }, [open, maskPct, draftShape, running])
+
+  const lastForceOpenRef = useRef(forceOpenToken)
+  useEffect(() => {
+    if (forceOpenToken > 0 && forceOpenToken !== lastForceOpenRef.current) {
+      lastForceOpenRef.current = forceOpenToken
+      setOpen((prev) => {
+        if (!prev) {
+          setZoom(1)
+          setPan([0, 0])
+          setViewMode('result')
+        }
+        return true
+      })
+    }
+  }, [forceOpenToken, setZoom, setPan])
 
   // Track unscaled base width of frameRef for exact screen-space brush ring & handle radii
   useEffect(() => {
@@ -257,7 +331,7 @@ export function PortraitPatch({
     const stage = stageRef.current
     if (!stage) return
     const onWheel = (e: globalThis.WheelEvent) => {
-      if (!e.deltaY || drawStateRef.current?.mode === 'pan') return
+      if (!e.deltaY || drawStateRef.current) return
       e.preventDefault()
       const sr = stage.getBoundingClientRect()
       const c0x = sr.left + sr.width / 2
@@ -299,9 +373,9 @@ export function PortraitPatch({
         setLimits(next)
         callbacks.current.onVersion(next.version, next.layers)
         if (next.active) {
-          setJob((current) =>
-            current?.id === next.active ? current : { id: next.active!, status: 'queued' },
-          )
+          if (externalJobIdRef.current !== next.active) {
+            callbacks.current.onStartTask?.({ id: next.active, status: 'queued' })
+          }
         } else if (split && section) {
           const { deliveredVersion: knownVer, deliveredLayers: knownLayers } = deliveryStateRef.current
           const versionMismatch = knownVer !== undefined && (next.version ?? null) !== knownVer
@@ -474,11 +548,13 @@ export function PortraitPatch({
           : ['result']
 
     const boxSig = `${x0},${y0},${x1},${y1}@${pw}x${ph}`
-    const token = `${path}|${baseJob}|${activeVersion}|${split || ''}|${section || ''}|${kinds.join('+')}|${boxSig}`
+    const prefix = `${path}|${baseJob}|${activeVersion}|${split || ''}|${section || ''}`
+    if (hdBlockedRef.current.has(prefix)) return
+    const token = `${prefix}|${kinds.join('+')}|${boxSig}`
     hdLatestTokenRef.current = token
 
     const keyOf = (k: 'result' | 'before' | 'reference') =>
-      `${path}|${baseJob}|${activeVersion}|${split || ''}|${section || ''}|${k}|${boxSig}`
+      `${prefix}|${k}|${boxSig}`
 
     // Fast path: all needed tiles already cached (refresh LRU recency on hit)
     const touchCache = (cacheKey: string) => {
@@ -571,7 +647,13 @@ export function PortraitPatch({
               : null,
           )
         }
-      } catch {
+      } catch (err) {
+        const status = err instanceof ApiError ? err.status : (err as { status?: number })?.status
+        if (status === 409 || status === 404) {
+          hdBlockedRef.current.add(job.prefix)
+        } else if (status === 503) {
+          hdBackoffUntilRef.current = Date.now() + 2500
+        }
         // Keep base readback image visible seamlessly on transient failure
       } finally {
         hdInFlightRef.current = false
@@ -579,10 +661,12 @@ export function PortraitPatch({
       }
     }
 
+    const waitMs = Math.max(140, hdBackoffUntilRef.current - Date.now())
     const timer = window.setTimeout(() => {
-      if (hdLatestTokenRef.current !== token) return
+      if (hdLatestTokenRef.current !== token || hdBlockedRef.current.has(prefix)) return
       hdPendingRef.current = {
         token,
+        prefix,
         kinds,
         path,
         baseJob,
@@ -598,12 +682,12 @@ export function PortraitPatch({
         ph,
       }
       void pump()
-    }, 140)
+    }, waitMs)
     return () => {
       window.clearTimeout(timer)
       if (hdPendingRef.current?.token === token) hdPendingRef.current = null
     }
-  }, [open, zoom, pan, viewMode, path, baseJob, activeVersion, split, section, beforeUrl, afterUrl])
+  }, [open, zoom, pan, frameBaseW, viewMode, path, baseJob, activeVersion, split, section, beforeUrl, afterUrl])
 
   // Compute client-side 1:1 error heatmap when heatmap mode is active
   const currentResultSrc = afterUrl || image || ''
@@ -694,15 +778,7 @@ export function PortraitPatch({
       setMaskPct(0)
       return 0
     }
-    const ctx = canvas.getContext('2d')
-    if (!ctx) return 0
-    const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data
-    let filled = 0
-    const step = 16 // sample every 4th pixel for instant feedback
-    for (let i = 3; i < data.length; i += step) {
-      if (data[i] >= 128) filled++
-    }
-    const pct = (filled / (data.length / step)) * 100
+    const { pct } = measureMaskCanvas(canvas)
     setMaskPct(pct)
     return pct
   }, [])
@@ -776,7 +852,7 @@ export function PortraitPatch({
       draftShapeRef.current = null
       setDraftShape(null)
       setDraftDragging(false)
-      if (w < 4 || h < 4) return false
+      if (w < MIN_MASK_SIDE || h < MIN_MASK_SIDE) return false
       pushUndoSnapshot()
       const mask = ensureMaskCanvas()
       const ctx = mask.getContext('2d')
@@ -929,76 +1005,35 @@ export function PortraitPatch({
     }
   }, [open, running, viewMode, leaveConfirm, undoMaskStroke, commitDraftShape])
 
-  // Poll running patch job
-  const jobId = job?.id
+  // Sync UI state when project-level patch runner reports completion for this context
+  const handledCompletionTokenRef = useRef(0)
   useEffect(() => {
-    if (!jobId || completedRef.current === jobId) return
+    if (!completedSignal || completedSignal.token === handledCompletionTokenRef.current) return
+    handledCompletionTokenRef.current = completedSignal.token
     let live = true
-    let timer: number | undefined
-    let failCount = 0
-    async function read() {
-      try {
-        const [row, events] = await Promise.all([
-          api<Job>('/jobs/' + jobId),
-          api<Progress[]>('/jobs/' + jobId + '/events'),
-        ])
+    void refreshLimits()
+      .then((fresh) => {
         if (!live) return
-        failCount = 0
-        setJob(row)
-        setProgress([...events].reverse().find((e) => e.stage_progress))
-        if (!activeJob(row)) {
-          if (completedRef.current === jobId) return
-          completedRef.current = jobId
-          if (row.status === 'complete') {
-            const [project, freshLimits] = await Promise.all([
-              api(path.split('/faces/')[0]),
-              refreshLimits().catch(() => undefined),
-            ])
-            if (!live) return
-            setProject(project)
-            if (freshLimits) {
-              setLimits(freshLimits)
-              callbacks.current.onVersion(freshLimits.version, freshLimits.layers)
-            }
-            // Clear committed mask and jump straight to Before/After comparison!
-            const mask = maskCanvasRef.current
-            if (mask) {
-              mask.getContext('2d')?.clearRect(0, 0, mask.width, mask.height)
-              undoStackRef.current = []
-              setCanUndoStroke(false)
-              setMaskPct(0)
-              renderOverlayRef.current()
-            }
-            setViewMode('compare')
-            setWipePct(50)
-            await callbacks.current
-              .onChanged(freshLimits?.version)
-              .then(() => notify('局部补画完成，已切至补画前后对比'))
-              .catch(() => notify('补画已保存，导出预览待刷新'))
-          } else if (row.status === 'failed') {
-            notify(row.error || '补画失败')
-          }
-          return
-        }
-      } catch (err) {
-        if (!live) return
-        const status = (err as { status?: number })?.status
-        failCount += 1
-        if (status === 404 || failCount >= 8) {
-          completedRef.current = jobId
-          setJob(undefined)
-          notify('补画任务状态已失效或服务中断，已停止轮询')
-          return
-        }
-      }
-      if (live) timer = window.setTimeout(read, 650)
+        setLimits(fresh)
+        callbacks.current.onVersion(fresh.version, fresh.layers)
+      })
+      .catch(() => {})
+    const mask = maskCanvasRef.current
+    if (mask) {
+      mask.getContext('2d')?.clearRect(0, 0, mask.width, mask.height)
+      undoStackRef.current = []
+      setCanUndoStroke(false)
+      setMaskPct(0)
+      renderOverlayRef.current()
     }
-    void read()
+    if (open) {
+      setViewMode('compare')
+      setWipePct(50)
+    }
     return () => {
       live = false
-      window.clearTimeout(timer)
     }
-  }, [jobId, path, notify, setProject, refreshLimits])
+  }, [completedSignal, refreshLimits, open])
 
   if ((!visible && !running && !open) || (!limits?.available && !limits?.version && !running && !open)) {
     return null
@@ -1049,8 +1084,8 @@ export function PortraitPatch({
     if (handle.includes('e')) x1 = cur[0]
     if (handle.includes('n')) y0 = cur[1]
     if (handle.includes('s')) y1 = cur[1]
-    const minW = 4 / maskW
-    const minH = 4 / maskH
+    const minW = MIN_MASK_SIDE / maskW
+    const minH = MIN_MASK_SIDE / maskH
     const ax0 = clamp(Math.min(x0, x1), 0, 1 - minW)
     const ay0 = clamp(Math.min(y0, y1), 0, 1 - minH)
     const ax1 = clamp(Math.max(x0, x1), ax0 + minW, 1)
@@ -1127,7 +1162,12 @@ export function PortraitPatch({
     if (st.mode === 'pan') {
       const dx = e.clientX - st.start[0]
       const dy = e.clientY - st.start[1]
-      setPan([st.panOrigin[0] + dx, st.panOrigin[1] + dy])
+      const maxPanX = Math.max((sr?.width || 400) * 0.55, frameBaseW * zoom * 0.6)
+      const maxPanY = Math.max((sr?.height || 300) * 0.55, (frameBaseW / safeAspect) * zoom * 0.6)
+      setPan([
+        clamp(st.panOrigin[0] + dx, -maxPanX, maxPanX),
+        clamp(st.panOrigin[1] + dy, -maxPanY, maxPanY),
+      ])
       return
     }
     const pt = normPoint(e.clientX, e.clientY)
@@ -1174,7 +1214,7 @@ export function PortraitPatch({
       const x1 = Math.max(st.start[0], st.last[0])
       const y1 = Math.max(st.start[1], st.last[1])
       renderOverlay()
-      if ((x1 - x0) * maskW >= 4 && (y1 - y0) * maskH >= 4) {
+      if ((x1 - x0) * maskW >= MIN_MASK_SIDE && (y1 - y0) * maskH >= MIN_MASK_SIDE) {
         setDraftShape({ kind: tool, box: [x0, y0, x1, y1] })
       }
       return
@@ -1234,13 +1274,21 @@ export function PortraitPatch({
       commitDraftShape()
     }
     const mask = maskCanvasRef.current
-    const activePct = mask ? computeMaskPct() : 0
-    if (!mask || activePct <= 0) {
+    const metrics = mask ? measureMaskCanvas(mask) : { pixels: 0, width: 0, height: 0, pct: 0 }
+    setMaskPct(metrics.pct)
+    if (!mask || metrics.pixels <= 0) {
       notify('请先在画布上圈选或涂抹需要补画的区域')
       return
     }
+    if (
+      metrics.width < MIN_MASK_SIDE ||
+      metrics.height < MIN_MASK_SIDE ||
+      metrics.pixels < MIN_MASK_PIXELS
+    ) {
+      notify(`补画选区过小（宽高至少 ${MIN_MASK_SIDE} px 且不少于 ${MIN_MASK_PIXELS} 像素），请适当扩大选区后再试`)
+      return
+    }
     const encoded = mask.toDataURL('image/png').split(',')[1]
-    setProgress(undefined)
     const next = await mutateProject(path, {
       safe_limit: safeLimit,
       layers: count,
@@ -1251,7 +1299,7 @@ export function PortraitPatch({
       split,
       section,
     })
-    setJob(next as Job)
+    callbacks.current.onStartTask?.(next as PatchJob)
   }
 
   async function undoLastPatch() {
@@ -1308,8 +1356,9 @@ export function PortraitPatch({
     <>
       {(limits?.available || running) && (
         <button
+          type="button"
           className="btn-secondary"
-          disabled={!image}
+          disabled={!image || (projectPatchRunning && !running)}
           onClick={() => {
             if (!running && limits) {
               setCount(clamp(300, limits.minimum, limits.maximum))
@@ -1325,8 +1374,9 @@ export function PortraitPatch({
       )}
       {limits?.version && (
         <button
+          type="button"
           className="btn-secondary"
-          disabled={running || requesting}
+          disabled={running || projectPatchRunning || requesting}
           onClick={() => void act(undoLastPatch)}
         >
           撤销上次补画
@@ -1372,31 +1422,34 @@ export function PortraitPatch({
                 onChange={(v) => setViewMode(v as ViewMode)}
               />
 
-              <div className="studio-refine-zoom">
+              <div className="zoom-ctrl">
                 <button
                   type="button"
-                  className="btn-secondary"
+                  className="zoom-btn"
+                  aria-label="缩小"
                   onClick={() => setZoom((z) => clamp(Number((z / 1.25).toFixed(2)), 1, 6))}
                 >
                   −
                 </button>
-                <span className="dot-num">{Math.round(zoom * 100)}%</span>
                 <button
                   type="button"
-                  className="btn-secondary"
-                  onClick={() => setZoom((z) => clamp(Number((z * 1.25).toFixed(2)), 1, 6))}
-                >
-                  +
-                </button>
-                <button
-                  type="button"
-                  className="btn-secondary"
+                  className="zoom-btn dot-num"
+                  aria-label="重置缩放与位置"
+                  data-tooltip="点击适配画面"
                   onClick={() => {
                     setZoom(1)
                     setPan([0, 0])
                   }}
                 >
-                  适配
+                  {Math.round(zoom * 100)}%
+                </button>
+                <button
+                  type="button"
+                  className="zoom-btn"
+                  aria-label="放大"
+                  onClick={() => setZoom((z) => clamp(Number((z * 1.25).toFixed(2)), 1, 6))}
+                >
+                  ＋
                 </button>
               </div>
             </header>
@@ -1713,7 +1766,15 @@ export function PortraitPatch({
                     <div className="slider-row">
                       <div className="slider-top">
                         <span className="section-meta">笔刷粗细 ([ / ])</span>
-                        <span className="dot-num section-meta">{brushSize} px</span>
+                        <span className="fl-slider-val-wrap">
+                          <span className="dot-num section-meta">{brushSize} px</span>
+                          <SliderReset
+                            dirty={brushSize !== 34}
+                            disabled={running}
+                            label="重置笔刷粗细"
+                            onReset={() => setBrushSize(34)}
+                          />
+                        </span>
                       </div>
                       <Range
                         aria-label="笔刷粗细"
@@ -1774,10 +1835,12 @@ export function PortraitPatch({
                     className="full"
                     value={detailMode}
                     options={[
-                      { value: 'standard', label: '标准补画' },
-                      { value: 'fine', label: '极细五官' },
+                      { value: 'standard', label: '标准补画', disabled: running },
+                      { value: 'fine', label: '极细五官', disabled: running },
                     ]}
-                    onChange={(v) => setDetailMode(v as DetailMode)}
+                    onChange={(v) => {
+                      if (!running) setDetailMode(v as DetailMode)
+                    }}
                   />
                   <span className="section-meta">
                     {detailMode === 'fine'
@@ -1796,7 +1859,8 @@ export function PortraitPatch({
                       <button
                         key={n}
                         type="button"
-                        className={count === n ? 'btn-primary' : 'btn-secondary'}
+                        className={'preset-chip' + (count === n ? ' active' : '')}
+                        aria-pressed={count === n}
                         disabled={running || requesting || !limits?.available || n < limits.minimum || n > limits.maximum}
                         onClick={() => setCount(n)}
                       >
@@ -1807,7 +1871,7 @@ export function PortraitPatch({
                       className="num-input"
                       aria-label="自定义新增层数"
                       type="number"
-                      min={limits?.minimum}
+                      min={limits?.minimum ?? 5}
                       max={limits?.maximum}
                       step={1}
                       value={count || ''}
@@ -1851,14 +1915,18 @@ export function PortraitPatch({
                   {running ? (
                     <>
                       <div className="studio-patch-running">
-                        <div className="studio-patch-bar" aria-hidden="true">
-                          <i
-                            style={{
-                              width: `${job?.status === 'queued' ? 6 : Math.max(4, pct)}%`,
-                            }}
-                          />
-                        </div>
-                        <span role="status" className="dot-num">
+                        <TickProgressBar
+                          filledCount={
+                            job?.status === 'queued'
+                              ? 0
+                              : Math.max(1, Math.round((pct / 100) * TICK_GAUGE_COUNT))
+                          }
+                          scanning={job?.status === 'queued'}
+                          live
+                          ariaLabel="局部补画进度"
+                          ariaValueNow={job?.status === 'queued' ? undefined : pct}
+                        />
+                        <span role="status" className="dot-num section-meta">
                           {job?.status === 'queued'
                             ? '排队中…'
                             : job?.status === 'stopping'
@@ -1871,7 +1939,10 @@ export function PortraitPatch({
                         className="btn-secondary"
                         disabled={requesting || job?.status === 'stopping'}
                         onClick={() =>
-                          void act(async () => setJob(await api<Job>('/jobs/' + jobId + '/cancel', {})))
+                          void act(async () => {
+                            const updated = await api<PatchJob>('/jobs/' + jobId + '/cancel', {})
+                            callbacks.current.onUpdateTask?.(updated)
+                          })
                         }
                       >
                         取消补画
@@ -1881,7 +1952,7 @@ export function PortraitPatch({
                     <button
                       type="button"
                       className="btn-primary"
-                      disabled={!ready || requesting || viewMode === 'compare'}
+                      disabled={!ready || requesting || projectPatchRunning || viewMode === 'compare'}
                       onClick={() => void act(submitPatch)}
                     >
                       {viewMode === 'compare'
@@ -1902,11 +1973,20 @@ export function PortraitPatch({
                 aria-label="退出局部精修确认"
                 onClick={() => setLeaveConfirm(null)}
               >
-                <div ref={leaveDialogRef} className="fl-hard-alert" onClick={(e) => e.stopPropagation()}>
-                  <h3>{leaveConfirm === 'running' ? '局部补画正在运行中' : '当前有未提交的圈选区域'}</h3>
-                  <p className="fl-hard-alert-desc">
+                <div ref={leaveDialogRef} className="fl-hard-alert-card" onClick={(e) => e.stopPropagation()}>
+                  <div className="fl-hard-alert-head">
+                    <span className="fl-hard-alert-icon" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M12 9v4m0 4h.01M10.3 3.8 2.6 17.2A2 2 0 0 0 4.3 20h15.4a2 2 0 0 0 1.7-2.8L13.7 3.8a2 2 0 0 0-3.4 0Z" />
+                      </svg>
+                    </span>
+                    <strong className="fl-hard-alert-title">
+                      {leaveConfirm === 'running' ? '局部补画正在运行中' : '当前有未提交的圈选区域'}
+                    </strong>
+                  </div>
+                  <p className="fl-hard-alert-body">
                     {leaveConfirm === 'running'
-                      ? '现在返回立绘生成页后，补画任务仍会在后台继续；你可以随时再点「补画进度」回来查看对比。'
+                      ? '现在返回立绘生成页后，补画任务仍会在后台继续；你可以随时通过进度栏或「补画进度」回来查看对比。'
                       : '画布上圈选的区域尚未提交补画，返回后本次选区将被清空。'}
                   </p>
                   <div className="fl-hard-alert-actions">

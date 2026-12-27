@@ -1494,7 +1494,7 @@ namespace Formloom.Portable
                 engineGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
                 engineGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
-                cudaChoice = EngineCard("cuda", "标准引擎 · CUDA", "NVIDIA RTX 独显 · 画质与速度更佳", "推荐", 6);
+                cudaChoice = EngineCard("cuda", "标准引擎 · CUDA", "NVIDIA RTX / GTX 16 系独显 · 画质与速度更佳", "推荐", 6);
                 vulkanChoice = EngineCard("vulkan", "通用引擎 · Vulkan", "AMD / Intel / NVIDIA 跨显卡 · 更省显存", "通用", 0);
                 engineGrid.Controls.Add(cudaChoice, 0, 0);
                 engineGrid.Controls.Add(vulkanChoice, 1, 0);

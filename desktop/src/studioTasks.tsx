@@ -5,6 +5,18 @@ import { applyBackingColor } from './backingColor'
 import { sideNames, type Data, type DeliveryItem, type JobRef, type Side } from './types'
 
 const finishing = new Set<string>()
+const projectWriteQueues = new Map<string, Promise<unknown>>()
+
+function enqueueProjectWrite<T>(pid: string, fn: () => Promise<T>): Promise<T> {
+  const prev = projectWriteQueues.get(pid) ?? Promise.resolve()
+  const next = prev.then(fn, fn)
+  const tail = next.catch(() => {})
+  projectWriteQueues.set(pid, tail)
+  void tail.finally(() => {
+    if (projectWriteQueues.get(pid) === tail) projectWriteQueues.delete(pid)
+  })
+  return next
+}
 
 // The status shown in 03 and the decision to hand off to 05 must agree.
 export function splitDeliveryState(context: Data | undefined, records: JobRef[]) {
@@ -88,27 +100,62 @@ export function StudioTasks() {
           )
           await refreshSplitDelivery(pid,side,context.split,jobMap,current.current.addItem)
         } else {
-          let project = await api(root)
-          if (project.faces[side]?.accepted?.job !== work.id) {
-            project = await api(faceUrl + '/adopt', {
-              revision: project.revision,
-              job_id: work.id,
-            })
-          }
-          project = await applyBackingColor(project, side, context.shadowColor)
-          if (current.current.project?.id === pid)
-            current.current.setProject(project)
-          const pf = await api(
-              root + '/export-preflight?revision=' + project.revision,
-            ),
-            entry = pf.faces[side]
-          const layers = Number(
-            entry.editable_group_layers ??
-              entry.current_adopted_layers ??
-              result.layers,
-          )
-          if (!Number.isInteger(layers) || layers < 3)
-            throw Error('导出成品缺少有效的图层数')
+          const { project, layers } = await enqueueProjectWrite(pid, async () => {
+            let adopted: Data | null = null
+            for (let attempt = 0; attempt < 3; attempt++) {
+              try {
+                const latest = await api(root)
+                let nextProject: Data
+                if (latest.faces[side]?.accepted?.job !== work.id) {
+                  if (current.current.isActiveProject(pid)) {
+                    const res = await current.current.mutateProject(
+                      faceUrl + '/adopt',
+                      { job_id: work.id },
+                    )
+                    nextProject = res?.project?.faces
+                      ? res.project
+                      : res?.faces && res?.id
+                        ? res
+                        : await api(root)
+                  } else {
+                    nextProject = await api(faceUrl + '/adopt', {
+                      revision: latest.revision,
+                      job_id: work.id,
+                    })
+                  }
+                } else {
+                  nextProject = latest
+                }
+                nextProject = await applyBackingColor(nextProject, side, context.shadowColor)
+                adopted = nextProject
+                if (current.current.isActiveProject(pid))
+                  current.current.setProject(nextProject)
+                break
+              } catch (err) {
+                if (err instanceof ApiError && err.status === 409 && attempt < 2) {
+                  const fresh = await api(root).catch(() => null)
+                  if (fresh && current.current.isActiveProject(pid))
+                    current.current.setProject(fresh)
+                  continue
+                }
+                throw err
+              }
+            }
+            if (!adopted) throw Error('未能读回最新工程状态')
+            const pf = await api(
+              root + '/export-preflight?revision=' + adopted.revision,
+            )
+            const entry = pf.faces[side]
+            const count = Number(
+              entry.editable_group_layers ??
+                entry.current_adopted_layers ??
+                result.layers,
+            )
+            if (!Number.isInteger(count) || count < 3)
+              throw Error('导出成品缺少有效的图层数')
+            return { project: adopted, layers: count }
+          })
+          void project
           current.current.addItem({
             id: pid + '-' + side,
             kind: 'face',

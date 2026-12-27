@@ -102,12 +102,14 @@ export function useMarkPlayback({
   progress,
   deliver,
   revision,
+  active = true,
 }: {
   jobId: string | undefined
   status: string | undefined
   progress: MarkProgress | undefined
   deliver: boolean
   revision: number
+  active?: boolean
 }) {
   const running = status === 'queued' || status === 'running'
   const activeKey = `${jobId || ''}@${revision}`
@@ -152,6 +154,7 @@ export function useMarkPlayback({
       clearLivePreview()
       return
     }
+    if (!active) return
     const reqKey = `${jobId}#${liveSeq}`
     if (liveReqKeyRef.current === reqKey) return
 
@@ -185,7 +188,7 @@ export function useMarkPlayback({
     return () => {
       cancelled = true
     }
-  }, [jobId, running, liveSeq, clearLivePreview])
+  }, [jobId, running, liveSeq, active, clearLivePreview])
 
   // ── 2. Completed native layer buildup replay ───────────────────────────────
   const [manifest, setManifest] = useState<MarkReplayManifest | null>(null)
@@ -193,9 +196,16 @@ export function useMarkPlayback({
   const [playingKey, setPlayingKey] = useState<string | null>(null)
   const [displayedFrame, setDisplayedFrame] = useState<DisplayedReplayFrame | null>(null)
   const [loadingTargetKey, setLoadingTargetKey] = useState<string | null>(null)
+  const [frameError, setFrameError] = useState<string | null>(null)
   const [retryNonce, setRetryNonce] = useState(0)
 
   const frameCacheRef = useRef<Map<string, string>>(new Map())
+  const playingKeyRef = useRef<string | null>(null)
+  playingKeyRef.current = playingKey
+  const indexStateRef = useRef(indexState)
+  indexStateRef.current = indexState
+  const displayedFrameRef = useRef<DisplayedReplayFrame | null>(null)
+  displayedFrameRef.current = displayedFrame
 
   const clearReplayCache = useCallback(() => {
     for (const url of frameCacheRef.current.values()) {
@@ -204,6 +214,7 @@ export function useMarkPlayback({
     frameCacheRef.current.clear()
     setDisplayedFrame(null)
     setLoadingTargetKey(null)
+    setFrameError(null)
   }, [])
 
   useEffect(() => () => {
@@ -213,13 +224,27 @@ export function useMarkPlayback({
     frameCacheRef.current.clear()
   }, [])
 
+  // Pause autoplay when tab/page becomes inactive
+  useEffect(() => {
+    if (!active) {
+      setPlayingKey(null)
+    }
+  }, [active])
+
+  // Reset cache & manifest only when target job/revision/deliver changes
   useEffect(() => {
     setPlayingKey(null)
     clearReplayCache()
-    if (!deliver || !jobId) {
-      setManifest(null)
-      return
-    }
+    setManifest(null)
+  }, [deliver, jobId, revision, clearReplayCache])
+
+  const hasActiveManifest = Boolean(
+    deliver && manifest && manifest.job_id === jobId && manifest.revision === revision,
+  )
+
+  // Fetch replay manifest only when active (pauses in background tabs/other pages)
+  useEffect(() => {
+    if (!active || !deliver || !jobId || hasActiveManifest) return
     let cancelled = false
     const reqJob = jobId
     const reqRev = revision
@@ -243,7 +268,7 @@ export function useMarkPlayback({
     return () => {
       cancelled = true
     }
-  }, [deliver, jobId, revision, clearReplayCache])
+  }, [active, deliver, jobId, revision, hasActiveManifest])
 
   // Synchronously gate ALL replay state by current jobId + revision so switching
   // tasks NEVER flashes stale frames, stale layer counts, or stale playback state.
@@ -283,9 +308,16 @@ export function useMarkPlayback({
 
   // Fetch & decode the target replay frame (with 503 Retry-After handling)
   useEffect(() => {
+    if (!active) {
+      setLoadingTargetKey(null)
+      return
+    }
     if (!deliver || !jobId || !activeManifest || !currentFrame || atEnd) {
       setLoadingTargetKey(null)
-      if (atEnd) setDisplayedFrame(null)
+      if (atEnd) {
+        setDisplayedFrame(null)
+        setFrameError(null)
+      }
       return
     }
     const reqJob = jobId
@@ -305,6 +337,7 @@ export function useMarkPlayback({
         layers: reqLayers,
         url: cached,
       })
+      setFrameError(null)
       setLoadingTargetKey(null)
       return
     }
@@ -312,6 +345,7 @@ export function useMarkPlayback({
     let cancelled = false
     let retryTimer: number | null = null
     setLoadingTargetKey(frameKey)
+    setFrameError(null)
 
     const fetchFrame = (attempt: number) => {
       void bytes(targetUrl)
@@ -339,6 +373,7 @@ export function useMarkPlayback({
             layers: reqLayers,
             url,
           })
+          setFrameError(null)
           setLoadingTargetKey((cur) => (cur === frameKey ? null : cur))
         })
         .catch((err) => {
@@ -347,10 +382,17 @@ export function useMarkPlayback({
             retryTimer = window.setTimeout(() => fetchFrame(attempt + 1), 1000)
             return
           }
-          // Failed to load target frame: keep showing the last valid image & stop autoplay
-          // so we never advance past an unshown frame or mislabel the final image.
+          // Failed to load target frame: keep showing the last valid image, stop autoplay,
+          // surface a concise hint, and realign index to the actually displayed image.
           setLoadingTargetKey((cur) => (cur === frameKey ? null : cur))
           setPlayingKey((cur) => (cur === reqKey ? null : cur))
+          setFrameError('回放帧暂不可用，已对齐当前画面')
+          const shown = displayedFrameRef.current
+          const fallbackIndex =
+            shown && shown.jobId === reqJob && shown.revision === reqRev
+              ? shown.index
+              : lastIndex
+          setIndexState({ key: reqKey, value: fallbackIndex })
         })
     }
     fetchFrame(0)
@@ -359,27 +401,29 @@ export function useMarkPlayback({
       cancelled = true
       if (retryTimer !== null) window.clearTimeout(retryTimer)
     }
-  }, [deliver, jobId, revision, activeKey, activeManifest, currentFrame, clampedIndex, atEnd, retryNonce])
+  }, [active, deliver, jobId, revision, activeKey, activeManifest, currentFrame, clampedIndex, lastIndex, atEnd, retryNonce])
 
   // Frame-gated autoplay: ONLY start the 420ms dwell timer AFTER the current frame
-  // has actually been fetched, decoded, and painted on screen.
+  // has actually been fetched, decoded, and painted on screen. Stop immediately on lastIndex.
   useEffect(() => {
-    if (!playing || frames.length < 2 || !isCurrentFrameReady) return
+    if (!active || !playing || frames.length < 2 || !isCurrentFrameReady) return
+    if (clampedIndex >= lastIndex) {
+      setPlayingKey(null)
+      return
+    }
     const timer = window.setTimeout(() => {
-      setIndexState((prev) => {
-        const cur = prev.key === activeKey ? prev.value : lastIndex
-        if (cur >= lastIndex) {
-          setPlayingKey(null)
-          return { key: activeKey, value: lastIndex }
-        }
-        return { key: activeKey, value: cur + 1 }
-      })
+      const next = Math.min(lastIndex, clampedIndex + 1)
+      setIndexState({ key: activeKey, value: next })
+      if (next >= lastIndex) {
+        setPlayingKey(null)
+      }
     }, 420)
     return () => window.clearTimeout(timer)
-  }, [playing, frames.length, isCurrentFrameReady, activeKey, lastIndex, clampedIndex])
+  }, [active, playing, frames.length, isCurrentFrameReady, activeKey, lastIndex, clampedIndex])
 
   const seek = useCallback((nextIndex: number) => {
     setPlayingKey(null)
+    setFrameError(null)
     setIndexState({
       key: activeKeyRef.current,
       value: Math.max(0, Math.min(Math.max(0, frames.length - 1), nextIndex)),
@@ -389,6 +433,7 @@ export function useMarkPlayback({
 
   const snapToEnd = useCallback(() => {
     setPlayingKey(null)
+    setFrameError(null)
     setIndexState({
       key: activeKeyRef.current,
       value: Math.max(0, frames.length - 1),
@@ -398,15 +443,15 @@ export function useMarkPlayback({
   const togglePlay = useCallback(() => {
     if (frames.length < 2) return
     const key = activeKeyRef.current
-    setPlayingKey((was) => {
-      if (was === key) return null
-      setIndexState((prev) => {
-        const cur = prev.key === key ? prev.value : lastIndex
-        return { key, value: cur >= lastIndex ? 0 : cur }
-      })
-      setRetryNonce((n) => n + 1)
-      return key
-    })
+    if (playingKeyRef.current === key) {
+      setPlayingKey(null)
+      return
+    }
+    setFrameError(null)
+    const cur = indexStateRef.current.key === key ? indexStateRef.current.value : lastIndex
+    setIndexState({ key, value: cur >= lastIndex ? 0 : cur })
+    setRetryNonce((n) => n + 1)
+    setPlayingKey(key)
   }, [frames.length, lastIndex])
 
   const hasReliableSteps =
@@ -434,6 +479,7 @@ export function useMarkPlayback({
     atEnd,
     playing,
     loadingFrame,
+    frameError,
     showingPrefix,
     frameUrl: displayedUrl,
     currentLayers: displayedLayers,

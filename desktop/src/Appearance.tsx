@@ -58,13 +58,18 @@ export function AppearancePanel({ ordinal, value, onSave }: {
   const [saveError, setSaveError] = useState('')
   const [saving, setSaving] = useState(false)
   const savingNow = useRef(false)
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
   useEffect(() => {
     const reload = () => { setCatalog(undefined); setRetry(n => n + 1) }
     window.addEventListener('formloom:vehicle-index', reload)
     return () => window.removeEventListener('formloom:vehicle-index', reload)
   }, [])
   useEffect(() => {
-    if (catalog) return
+    if (catalog && catalog.ordinal === ordinal) return
     let current = true
     setReadError('')
     api<Catalog>('/vehicles/' + ordinal + '/appearance').then(result => {
@@ -84,15 +89,19 @@ export function AppearancePanel({ ordinal, value, onSave }: {
     try {
       await onSave(next)
     } catch (error) {
-      setSaveError(error instanceof Error ? error.message : String(error))
+      if (mounted.current) setSaveError(error instanceof Error ? error.message : String(error))
     } finally {
       savingNow.current = false
-      setSaving(false)
+      if (mounted.current) setSaving(false)
     }
   }
   function configure(nextBody: number | null, explicit: Record<string, number>) {
     if (!catalog) return
-    const compatible = { ...explicit }
+    const validSlotKeys = new Set(catalog.slots.map(slot => String(slot.part_type)))
+    const compatible: Record<string, number> = {}
+    for (const [key, val] of Object.entries(explicit)) {
+      if (validSlotKeys.has(String(key))) compatible[key] = val
+    }
     for (const kit of catalog.bodies) delete compatible[kit.part_type]
     // Removing an incompatible part can change the prerequisites for other selected parts.
     let removed: boolean
@@ -114,11 +123,12 @@ export function AppearancePanel({ ordinal, value, onSave }: {
   const bodyOptions = catalog?.bodies.filter(option => !option.stock) ?? []
   const bodyLabel = catalog?.bodies.find(option => option.slot_label)?.slot_label || '车身套件'
   const stockBodyName = catalog?.bodies.find(option => option.stock && option.name_source === 'game_exact')?.label || '原厂车身'
+  const staleBodySaved = body !== null && !bodyOptions.some(option => option.id === body)
   const visibleSlots = (catalog?.slots ?? []).map(slot => ({
     slot,
     options: slot.options.filter(option => !option.default && fits(option, choices)),
-  })).filter(entry => entry.options.length > 0)
-  const hasAnyOptions = bodyOptions.length > 0 || visibleSlots.length > 0
+  })).filter(entry => entry.options.length > 0 || upgrades[entry.slot.part_type] !== undefined)
+  const hasAnyOptions = bodyOptions.length > 0 || staleBodySaved || visibleSlots.length > 0
   return <section className="appearance-panel" aria-busy={saving}>
     <div className="section-head appearance-head">
       <strong className="section-title">外观改件</strong>
@@ -134,20 +144,27 @@ export function AppearancePanel({ ordinal, value, onSave }: {
       {readError ? <div role="alert" className="appearance-note">{readError} <button type="button" className="btn-secondary" onClick={() => setRetry(n => n + 1)}>重试</button></div>
         : !catalog ? <span className="section-meta" role="status">正在读取改件…</span>
         : !hasAnyOptions ? <span className="section-meta">当前车型暂无可选改件</span> : null}
-      {!!bodyOptions.length && <label className="appearance-field"><span data-tooltip={bodyLabel}>{bodyLabel}</span>
+      {(!!bodyOptions.length || staleBodySaved) && <label className="appearance-field"><span data-tooltip={bodyLabel}>{bodyLabel}</span>
         <SelectMenu value={body ?? 'stock'} aria-label={bodyLabel} disabled={saving}
           onValueChange={raw => configure(raw === 'stock' ? null : Number(raw), upgrades)}>
           <Choice value="stock" title={stockBodyName}>{stockBodyName}</Choice>
-          {menuOptions(bodyOptions).map(({ option, name, title }) => <Choice key={option.choice_id} value={option.id ?? 'missing-' + option.choice_id}
-            title={title} disabled={option.id === null || option.available === false}>{name}</Choice>)}
+          {staleBodySaved && <Choice key={'stale-body-' + body} value={body!} title="原车身套件选项已不可用" disabled>原选项已不可用</Choice>}
+          {menuOptions(bodyOptions).map(({ option, name, title }, idx) => {
+            const key = option.id != null ? 'body-' + option.id : 'body-c-' + String(option.choice_id ?? 'null') + '-' + idx
+            const choiceVal = option.id ?? 'missing-' + String(option.choice_id ?? 'null') + '-' + idx
+            return <Choice key={key} value={choiceVal}
+              title={title} disabled={option.id === null || option.available === false}>{name}</Choice>
+          })}
         </SelectMenu>
       </label>}
       {visibleSlots.map(({ slot, options }) => {
         const defaultOption = slot.options.find(option => option.default && fits(option, choices) &&
           (option.name_source === 'game_exact' || (option.name_source === 'game_category' && option.text_key?.startsWith('Upgrades.'))))
         const defaultName = defaultOption?.label || (body === null ? '原厂' : '套件默认')
+        const savedId = upgrades[slot.part_type]
+        const stalePartSaved = savedId !== undefined && !options.some(option => option.id === savedId)
         return <label key={slot.part_type} className="appearance-field"><span data-tooltip={slot.label}>{slot.label}</span>
-          <SelectMenu aria-label={slot.label} value={upgrades[slot.part_type] ?? 'default'} disabled={saving}
+          <SelectMenu aria-label={slot.label} value={savedId ?? 'default'} disabled={saving}
             onValueChange={raw => {
               const next = { ...upgrades }
               if (raw === 'default') delete next[slot.part_type]
@@ -155,7 +172,8 @@ export function AppearancePanel({ ordinal, value, onSave }: {
               configure(body, next)
             }}>
             <Choice value="default" title={defaultName}>{defaultName}</Choice>
-            {menuOptions(options).map(({ option, name, title }) => <Choice key={option.id} value={option.id}
+            {stalePartSaved && <Choice key={'stale-' + slot.part_type + '-' + savedId} value={savedId!} title="原改件选项已不可用" disabled>原选项已不可用</Choice>}
+            {menuOptions(options).map(({ option, name, title }) => <Choice key={slot.part_type + '-' + option.id} value={option.id}
               title={title} disabled={option.available === false}>{name}</Choice>)}
           </SelectMenu>
         </label>

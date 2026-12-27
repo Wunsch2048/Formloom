@@ -22,6 +22,33 @@ export async function bitmapAsset(path: string) {
   if (!path.toLowerCase().endsWith('.svg')) return api('/assets', { path })
   return rasterizeSvg(await readPickedFile(path))
 }
+function parseSvgLength(raw: string | null): number | null {
+  if (!raw) return null
+  const text = raw.trim()
+  if (!text || text.includes('%')) return null
+  const match = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)\s*(px|pt|pc|in|cm|mm)?$/i.exec(text)
+  if (!match) return null
+  const value = Number(match[1])
+  if (!Number.isFinite(value) || value <= 0) return null
+  switch ((match[2] || 'px').toLowerCase()) {
+    case 'pt': return value * (96 / 72)
+    case 'pc': return value * 16
+    case 'in': return value * 96
+    case 'cm': return value * (96 / 2.54)
+    case 'mm': return value * (96 / 25.4)
+    default: return value
+  }
+}
+
+function parseSvgViewBox(raw: string | null): [number, number] | null {
+  if (!raw) return null
+  const parts = raw.trim().split(/[\s,]+/).map(Number)
+  if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) return null
+  const [, , vw, vh] = parts
+  if (vw <= 0 || vh <= 0) return null
+  return [vw, vh]
+}
+
 export async function rasterizeSvg(raw: Uint8Array) {
   const doc = new DOMParser().parseFromString(
     new TextDecoder().decode(raw),
@@ -44,16 +71,63 @@ export async function rasterizeSvg(raw: Uint8Array) {
     )
   )
     throw Error('请将外部图像嵌入 SVG 后导入')
-  const url = blobUrl(raw, 'image/svg+xml')
+
+  const root = doc.documentElement
+  const attrW = parseSvgLength(root.getAttribute('width'))
+  const attrH = parseSvgLength(root.getAttribute('height'))
+  const vb = parseSvgViewBox(root.getAttribute('viewBox'))
+
+  let baseW = 0
+  let baseH = 0
+  if (attrW && attrH) {
+    baseW = attrW
+    baseH = attrH
+  } else if (attrW && vb) {
+    baseW = attrW
+    baseH = attrW * (vb[1] / vb[0])
+  } else if (attrH && vb) {
+    baseH = attrH
+    baseW = attrH * (vb[0] / vb[1])
+  } else if (vb) {
+    baseW = vb[0]
+    baseH = vb[1]
+  }
+
+  let payload: Uint8Array = raw
+  let targetW = 0
+  let targetH = 0
+  if (baseW > 0 && baseH > 0) {
+    const maxDim = Math.max(baseW, baseH)
+    const targetMax = maxDim < 1024 ? 1024 : Math.min(2048, maxDim)
+    const scale = targetMax / maxDim
+    targetW = Math.max(1, Math.round(baseW * scale))
+    targetH = Math.max(1, Math.round(baseH * scale))
+    const cloned = doc.cloneNode(true) as Document
+    const svg = cloned.documentElement
+    if (!vb) {
+      svg.setAttribute('viewBox', `0 0 ${baseW} ${baseH}`)
+    }
+    svg.setAttribute('width', String(targetW))
+    svg.setAttribute('height', String(targetH))
+    payload = new TextEncoder().encode(new XMLSerializer().serializeToString(cloned))
+  }
+
+  const url = blobUrl(payload, 'image/svg+xml')
   try {
     const i = new Image()
     i.src = url
     await i.decode()
-    const scale = Math.min(
-        4,
-        2048 / Math.max(1, i.naturalWidth, i.naturalHeight),
-      ),
-      { c, ctx } = canvas2d(i.naturalWidth * scale, i.naturalHeight * scale)
+    if (!Number.isFinite(i.naturalWidth) || !Number.isFinite(i.naturalHeight) || i.naturalWidth <= 0 || i.naturalHeight <= 0) {
+      throw Error('SVG 缺少有效尺寸（width/height 或 viewBox），无法导入')
+    }
+    if (!targetW || !targetH) {
+      const maxDim = Math.max(i.naturalWidth, i.naturalHeight)
+      const targetMax = maxDim < 1024 ? 1024 : Math.min(2048, maxDim)
+      const scale = targetMax / maxDim
+      targetW = Math.max(1, Math.round(i.naturalWidth * scale))
+      targetH = Math.max(1, Math.round(i.naturalHeight * scale))
+    }
+    const { c, ctx } = canvas2d(targetW, targetH)
     ctx.drawImage(i, 0, 0, c.width, c.height)
     return importPng(new Uint8Array(await (await png(c)).arrayBuffer()))
   } finally {
@@ -61,19 +135,23 @@ export async function rasterizeSvg(raw: Uint8Array) {
   }
 }
 export async function textAsset(input: string, family: string) {
-  const text = input.trim()
+  const text = input.replace(/[\x00-\x1F\x7F-\x9F\u2028\u2029]/g, '').trim()
   if (!text) throw Error('请输入字标')
   const font = '160px "' + family.replace(/["\\]/g, '') + '"'
   const a = canvas2d(1, 1)
   a.ctx.font = font
   const m = a.ctx.measureText(text)
-  const left = Math.ceil(Math.max(0, m.actualBoundingBoxLeft)),
-    right = Math.ceil(Math.max(1, m.actualBoundingBoxRight))
-  const up = Math.ceil(m.actualBoundingBoxAscent || 150),
-    down = Math.ceil(m.actualBoundingBoxDescent || 16)
+  const left = Math.ceil(Math.max(0, m.actualBoundingBoxLeft || 0))
+  const right = Math.ceil(Math.max(1, m.actualBoundingBoxRight || m.width || 1))
+  let up = Math.ceil(Math.max(0, Number.isFinite(m.actualBoundingBoxAscent) ? m.actualBoundingBoxAscent : 0))
+  let down = Math.ceil(Math.max(0, Number.isFinite(m.actualBoundingBoxDescent) ? m.actualBoundingBoxDescent : 0))
+  if (up + down <= 0) {
+    up = Math.ceil(Math.max(1, m.fontBoundingBoxAscent || 150))
+    down = Math.ceil(Math.max(0, m.fontBoundingBoxDescent || 16))
+  }
   const w = left + right + 20,
     h = up + down + 20,
-    k = Math.min(1, 4096 / w)
+    k = Math.min(1, 4096 / Math.max(1, w, h))
   const { c, ctx } = canvas2d(w * k, h * k)
   ctx.scale(k, k)
   ctx.font = font

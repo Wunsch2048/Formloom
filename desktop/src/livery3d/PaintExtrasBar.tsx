@@ -16,6 +16,7 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from 'react'
 import { createPortal } from 'react-dom'
+import { Choice, SelectMenu } from '../controls'
 import { Icon } from '../ui'
 import { useModalFocus } from '../useModalFocus'
 import {
@@ -241,6 +242,10 @@ export function PaintExtrasBar({
       const btn = dictBtnRef.current
       if (!btn) return
       const rect = btn.getBoundingClientRect()
+      if (rect.width < 1 && rect.height < 1) {
+        closeDict()
+        return
+      }
       const vw = window.innerWidth
       const vh = window.innerHeight
       const width = Math.min(380, Math.max(300, vw - 24))
@@ -285,14 +290,17 @@ export function PaintExtrasBar({
     }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && slotMenu) {
+        e.preventDefault()
+        e.stopPropagation()
+        e.stopImmediatePropagation()
         setSlotMenu(null)
       }
     }
     window.addEventListener('mousedown', onPointerDown)
-    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('keydown', onKeyDown, true)
     return () => {
       window.removeEventListener('mousedown', onPointerDown)
-      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('keydown', onKeyDown, true)
     }
   }, [dictOpen, slotMenu, closeDict])
 
@@ -533,46 +541,11 @@ export function PaintExtrasBar({
             clearGlobalTooltips()
             setDictOpen((v) => !v)
           }}
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: 5,
-            height: 26,
-            padding: '0 9px',
-            borderRadius: 999,
-            border:
-              unnamedCount > 0
-                ? '1px solid color-mix(in srgb, var(--nothing-red) 48%, var(--border-strong))'
-                : dictOpen
-                  ? '1px solid color-mix(in srgb, var(--accent) 44%, var(--border-strong))'
-                  : '1px solid var(--border-strong)',
-            background:
-              unnamedCount > 0
-                ? 'color-mix(in srgb, var(--nothing-red) 11%, var(--surface-subtle))'
-                : dictOpen
-                  ? 'color-mix(in srgb, var(--accent) 12%, var(--surface-subtle))'
-                  : 'var(--surface-subtle)',
-            color:
-              unnamedCount > 0
-                ? 'var(--nothing-red-ink, var(--nothing-red))'
-                : 'var(--text-1)',
-            fontSize: 11,
-            fontWeight: unnamedCount > 0 || dictOpen ? 600 : 500,
-            whiteSpace: 'nowrap',
-            flex: 'none',
-            transition: 'background 120ms ease, border-color 120ms ease',
-          }}
         >
           {unnamedCount > 0 ? (
             <span
               aria-hidden="true"
-              style={{
-                width: 6,
-                height: 6,
-                borderRadius: '50%',
-                background: 'var(--nothing-red)',
-                flex: 'none',
-              }}
+              className="fl-pe-unnamed-dot"
             />
           ) : (
             <svg
@@ -636,6 +609,7 @@ export function PaintExtrasBar({
             >
               <button
                 type="button"
+                className="fl-pe-slot-main"
                 disabled={disabled}
                 onClick={(e) => handleSlotClick(slot, e)}
                 onContextMenu={(e) => handleSlotContextMenu(slot, e)}
@@ -644,19 +618,6 @@ export function PaintExtrasBar({
                     ? `${entry.label} · 点击瞬时切换对比，右键或 Shift+点击覆盖/清空`
                     : `点击将当前整车漆面存入方案 ${slot}`
                 }
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: 5,
-                  flex: '1 1 auto',
-                  minWidth: 0,
-                  height: '100%',
-                  color: 'inherit',
-                  fontSize: 'inherit',
-                  fontWeight: 'inherit',
-                  whiteSpace: 'nowrap',
-                }}
               >
                 <span
                   aria-hidden="true"
@@ -678,22 +639,13 @@ export function PaintExtrasBar({
               {entry && (
                 <button
                   type="button"
+                  className="fl-pe-slot-clear"
                   disabled={disabled}
                   aria-label={`清空方案 ${slot}`}
                   data-tooltip={`清空方案 ${slot}`}
                   onClick={(e) => {
                     e.stopPropagation()
                     onClearSlot(slot)
-                  }}
-                  style={{
-                    width: 15,
-                    height: 15,
-                    borderRadius: '50%',
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    color: 'var(--text-3)',
-                    flex: 'none',
                   }}
                 >
                   <Icon name="close" size={9} />
@@ -711,38 +663,15 @@ export function PaintExtrasBar({
             ref={slotMenuRef}
             className="fl-livery3d-paint-extras-slot-menu"
             role="menu"
-            style={{
-              position: 'fixed',
-              top: slotMenu.y,
-              left: slotMenu.x,
-              zIndex: 9600,
-              minWidth: 148,
-              padding: 4,
-              borderRadius: 10,
-              border: '1px solid var(--border-strong)',
-              background: 'var(--surface-solid)',
-              boxShadow: 'var(--shadow-float)',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 2,
-            }}
+            style={{ top: slotMenu.y, left: slotMenu.x }}
           >
             <button
               type="button"
               role="menuitem"
+              className="fl-pe-menu-item"
               onClick={() => {
                 onSaveSlot(slotMenu.slot)
                 setSlotMenu(null)
-              }}
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 7,
-                padding: '6px 9px',
-                borderRadius: 7,
-                fontSize: 12,
-                color: 'var(--text-1)',
-                textAlign: 'left',
               }}
             >
               <Icon name="check" size={12} />
@@ -752,19 +681,10 @@ export function PaintExtrasBar({
               <button
                 type="button"
                 role="menuitem"
+                className="fl-pe-menu-item is-danger"
                 onClick={() => {
                   onClearSlot(slotMenu.slot)
                   setSlotMenu(null)
-                }}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 7,
-                  padding: '6px 9px',
-                  borderRadius: 7,
-                  fontSize: 12,
-                  color: 'var(--nothing-red-ink, var(--nothing-red))',
-                  textAlign: 'left',
                 }}
               >
                 <Icon name="trash" size={12} />
@@ -830,17 +750,9 @@ export function PaintExtrasBar({
               </div>
               <button
                 type="button"
+                className="fl-pe-dict-close"
                 aria-label="关闭车漆字典"
                 onClick={closeDict}
-                style={{
-                  width: 24,
-                  height: 24,
-                  borderRadius: 7,
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  color: 'var(--text-2)',
-                }}
               >
                 <Icon name="close" size={13} />
               </button>
@@ -874,23 +786,9 @@ export function PaintExtrasBar({
               </div>
               <button
                 type="button"
+                className="fl-pe-dict-refresh"
                 disabled={refreshingDict}
                 onClick={() => void handleRefreshDictionary()}
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 5,
-                  height: 28,
-                  padding: '0 10px',
-                  borderRadius: 8,
-                  border: '1px solid var(--border-strong)',
-                  background: 'var(--surface-solid)',
-                  color: 'var(--text-1)',
-                  fontSize: 11.5,
-                  fontWeight: 500,
-                  whiteSpace: 'nowrap',
-                  flex: 'none',
-                }}
               >
                 <Icon name="refresh" size={12} />
                 <span>{refreshingDict ? '检查中…' : '检查新车漆字典'}</span>
@@ -907,11 +805,11 @@ export function PaintExtrasBar({
                   borderBottom: '1px solid var(--border)',
                   color:
                     dictStatus.kind === 'ok'
-                      ? 'var(--ok, #16a34a)'
+                      ? 'var(--ok-ink, var(--ok))'
                       : 'var(--nothing-red-ink, var(--nothing-red))',
                   background:
                     dictStatus.kind === 'ok'
-                      ? 'color-mix(in srgb, var(--ok, #16a34a) 9%, var(--surface-solid))'
+                      ? 'color-mix(in srgb, var(--ok-ink, var(--ok)) 9%, var(--surface-solid))'
                       : 'color-mix(in srgb, var(--nothing-red) 9%, var(--surface-solid))',
                 }}
               >
@@ -920,16 +818,7 @@ export function PaintExtrasBar({
             )}
 
             {/* Learned Unknown Finishes List */}
-            <div
-              style={{
-                flex: '1 1 auto',
-                overflowY: 'auto',
-                padding: 10,
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 8,
-              }}
-            >
+            <div className="fl-pe-dict-list">
               {learnedPresets.length === 0 ? (
                 <div
                   style={{
@@ -1000,10 +889,10 @@ export function PaintExtrasBar({
                                 borderRadius: 999,
                                 background: isUnnamed
                                   ? 'color-mix(in srgb, var(--nothing-red) 14%, transparent)'
-                                  : 'color-mix(in srgb, var(--ok, #16a34a) 14%, transparent)',
+                                  : 'color-mix(in srgb, var(--ok-ink, var(--ok)) 14%, transparent)',
                                 color: isUnnamed
                                   ? 'var(--nothing-red-ink, var(--nothing-red))'
-                                  : 'var(--ok, #16a34a)',
+                                  : 'var(--ok-ink, var(--ok))',
                               }}
                             >
                               {isUnnamed ? '待命名' : '已命名'}
@@ -1034,20 +923,11 @@ export function PaintExtrasBar({
                         </div>
                         <button
                           type="button"
+                          className="fl-pe-dict-del"
                           disabled={isDeleting || isSaving}
                           aria-label={`删除车漆编码 #${code}`}
                           data-tooltip="移除此条收录记录"
                           onClick={() => void handleDeleteLearned(code)}
-                          style={{
-                            width: 24,
-                            height: 24,
-                            borderRadius: 6,
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                            color: 'var(--text-3)',
-                            flex: 'none',
-                          }}
                         >
                           <Icon name="trash" size={12} />
                         </button>
@@ -1086,56 +966,28 @@ export function PaintExtrasBar({
                             outline: 'none',
                           }}
                         />
-                        <select
-                          value={draft.category}
+                        <SelectMenu
+                          className="fl-select-compact"
                           aria-label={`车漆编码 #${code} 的分类`}
-                          onChange={(e) => {
-                            const nextCategory = e.target.value as PaintCategory
+                          value={draft.category}
+                          onValueChange={(nextCategory) => {
                             setDrafts((prev) => ({
                               ...prev,
-                              [code]: { label: draft.label, category: nextCategory },
+                              [code]: { label: draft.label, category: nextCategory as PaintCategory },
                             }))
-                          }}
-                          style={{
-                            height: 28,
-                            padding: '0 6px',
-                            borderRadius: 7,
-                            border: '1px solid var(--border-strong)',
-                            background: 'var(--surface-solid)',
-                            color: 'var(--text-1)',
-                            fontSize: 11.5,
-                            outline: 'none',
-                            flex: 'none',
                           }}
                         >
                           {CATEGORY_OPTIONS.map((cat) => (
-                            <option
-                              key={cat}
-                              value={cat}
-                              style={{
-                                background: 'var(--surface-solid)',
-                                color: 'var(--text-1)',
-                              }}
-                            >
+                            <Choice key={cat} value={cat}>
                               {PAINT_CATEGORY_LABELS[cat]}
-                            </option>
+                            </Choice>
                           ))}
-                        </select>
+                        </SelectMenu>
                         <button
                           type="button"
+                          className="fl-pe-dict-save"
                           disabled={isSaving || isDeleting || !draft.label.trim()}
                           onClick={() => void handleSaveLearned(preset)}
-                          style={{
-                            height: 28,
-                            padding: '0 10px',
-                            borderRadius: 7,
-                            background: 'var(--accent)',
-                            color: 'var(--accent-inv)',
-                            fontSize: 11.5,
-                            fontWeight: 600,
-                            whiteSpace: 'nowrap',
-                            flex: 'none',
-                          }}
                         >
                           {isSaving ? '保存中…' : '保存命名'}
                         </button>

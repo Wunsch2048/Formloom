@@ -29,8 +29,19 @@ const SIDE_SHORT: Record<Side, string> = {
   top_rear: '顶',
 }
 
+export function isUltraCard(card: Card): boolean {
+  if (card.faceExport) {
+    const editableLayers =
+      typeof card.meta?.editableGroupLayers === 'number'
+        ? card.meta.editableGroupLayers
+        : card.layers
+    return editableLayers > 3000
+  }
+  return Boolean(card.meta?.splitId && card.layers > 3000)
+}
+
 export function trimUtf16Units(raw: string, maxUnits = 11): string {
-  const cleaned = (raw || '').replace(/[\x00-\x1F\\/:*?"<>|]/g, '').trim()
+  const cleaned = (raw || '').replace(/[\x00-\x1F\x7F-\x9F]/g, '').trim()
   let out = ''
   for (const ch of cleaned) {
     if (out.length + ch.length > maxUnits) break
@@ -42,23 +53,22 @@ export function trimUtf16Units(raw: string, maxUnits = 11): string {
 export function deriveGameGroupName(prefix: string, card: Card, index: number, total: number): string {
   const base = trimUtf16Units(prefix, 11)
   if (total <= 1) {
-    return base || trimUtf16Units(card.label, 11) || 'Formloom'
+    return base || trimUtf16Units(card.label, 11) || '作品'
   }
   let suffix = ''
   if (card.faceExport && card.side) {
-    suffix = '-' + (SIDE_SHORT[card.side] || String(index + 1))
+    suffix = '-' + (SIDE_SHORT[card.side] || String(index + 1).slice(0, 2))
   } else if (card.meta?.splitId && card.side) {
     const numMatch = String(card.meta?.section || card.label).match(/\d+/)
-    suffix = '-' + (SIDE_SHORT[card.side] || '') + (numMatch ? numMatch[0] : String(index + 1))
+    const digits = numMatch ? numMatch[0].slice(-2) : String(index + 1).slice(-2)
+    suffix = '-' + (SIDE_SHORT[card.side] || '') + digits
   } else {
-    suffix = '-' + String(index + 1)
+    suffix = '-' + String(index + 1).slice(-3)
   }
-  if (!base) {
-    return trimUtf16Units(card.label, 11) || trimUtf16Units('贴图' + suffix, 11)
-  }
+  if (suffix.length > 4) suffix = suffix.slice(0, 4)
   const maxBase = Math.max(1, 11 - suffix.length)
-  const head = trimUtf16Units(base, maxBase)
-  return head + suffix
+  const head = trimUtf16Units(base || card.label || '作品', maxBase) || '作品'
+  return trimUtf16Units(head + suffix, 11) || '作品'
 }
 export function asBase64(data: Uint8Array) {
   let s = ''
@@ -99,13 +109,73 @@ function nativeGroups(zip: Uint8Array) {
   if (!keys.length) throw Error('交付压缩包中缺少原生图组')
   return keys.map((k) => files[k])
 }
+async function sha256Hex(data: Uint8Array): Promise<string> {
+  const view = data.buffer instanceof ArrayBuffer
+    ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+    : new Uint8Array(data)
+  if (globalThis.crypto?.subtle) {
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', view)
+    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('')
+  }
+  // Pure JS SHA-256 fallback for non-secure test contexts.
+  const K = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ])
+  const H = new Uint32Array([
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+  ])
+  const bitLen = view.length * 8
+  const paddedLen = Math.ceil((view.length + 9) / 64) * 64
+  const buf = new Uint8Array(paddedLen)
+  buf.set(view)
+  buf[view.length] = 0x80
+  const dv = new DataView(buf.buffer)
+  dv.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false)
+  dv.setUint32(paddedLen - 4, bitLen >>> 0, false)
+  const W = new Uint32Array(64)
+  const r = (x: number, n: number) => (x >>> n) | (x << (32 - n))
+  for (let off = 0; off < paddedLen; off += 64) {
+    for (let i = 0; i < 16; i++) W[i] = dv.getUint32(off + i * 4, false)
+    for (let i = 16; i < 64; i++) {
+      const s0 = r(W[i - 15], 7) ^ r(W[i - 15], 18) ^ (W[i - 15] >>> 3)
+      const s1 = r(W[i - 2], 17) ^ r(W[i - 2], 19) ^ (W[i - 2] >>> 10)
+      W[i] = (W[i - 16] + s0 + W[i - 7] + s1) >>> 0
+    }
+    let [a, b, c, d, e, f, g, h] = H
+    for (let i = 0; i < 64; i++) {
+      const S1 = r(e, 6) ^ r(e, 11) ^ r(e, 25)
+      const ch = (e & f) ^ (~e & g)
+      const t1 = (h + S1 + ch + K[i] + W[i]) >>> 0
+      const S0 = r(a, 2) ^ r(a, 13) ^ r(a, 22)
+      const maj = (a & b) ^ (a & c) ^ (b & c)
+      const t2 = (S0 + maj) >>> 0
+      h = g; g = f; f = e; e = (d + t1) >>> 0
+      d = c; c = b; b = a; a = (t1 + t2) >>> 0
+    }
+    H[0] = (H[0] + a) >>> 0; H[1] = (H[1] + b) >>> 0; H[2] = (H[2] + c) >>> 0; H[3] = (H[3] + d) >>> 0
+    H[4] = (H[4] + e) >>> 0; H[5] = (H[5] + f) >>> 0; H[6] = (H[6] + g) >>> 0; H[7] = (H[7] + h) >>> 0
+  }
+  return Array.from(H, (n) => n.toString(16).padStart(8, '0')).join('')
+}
+
 export function fileName(name: string) {
-  const clean = name
-    .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_')
-    .replace(/[ .]+$/, '')
-    .slice(0, 80)
+  const sanitized = (name || '').replace(/[<>:"/\\|?*\x00-\x1F\x7F-\x9F]/g, '_')
+  let truncated = ''
+  for (const ch of sanitized) {
+    if (truncated.length + ch.length > 80) break
+    truncated += ch
+  }
+  const clean = truncated.replace(/[ .]+$/, '')
   if (!clean) return 'Formloom'
-  return /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(clean)
+  return /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)/i.test(clean)
     ? 'FL_' + clean
     : clean
 }
@@ -118,32 +188,66 @@ export async function prepareExport(
   refresh: (p: Data) => void,
   customNames?: Record<string, string>,
 ) {
-  const ultra = cards.find(c => c.layers > 3000 && (c.faceExport || c.meta?.splitId))
+  const ultra = cards.find(isUltraCard)
   if (ultra) {
+    if (ultra.faceExport && Number(ultra.meta?.markLayers ?? 0) > 0) {
+      throw Error('高层数立绘不支持与挂载车标同面导出，请先移出挂载车标')
+    }
     if (!project || ultra.project !== project.id || ultra.blocked || merge || cards.length !== 1 || limit !== 3000)
       throw Error('请单独选择一幅高层数立绘，按对齐图组导出')
-    const stem = customNames?.[ultra.id] || name || 'Formloom'
+    const stem = customNames?.[ultra.id]?.trim() || name.trim() || 'Formloom'
     let zip: Uint8Array
     if (ultra.faceExport) {
       zip = await bytes('/projects/' + project.id + '/faces/' + ultra.side + '/aligned?revision=' +
         project.revision + '&name=' + encodeURIComponent(stem))
     } else {
-      const info = await api('/projects/'+project.id+'/vehicle-split/'+ultra.meta?.splitId+'/export', {jobs:ultra.meta?.jobs})
+      const job = ultra.meta?.jobs?.[ultra.meta?.section]
+      if (!job) throw Error('分区缺少实际生成任务')
+      const latestProject = await api('/projects/' + project.id)
+      const vehicle = latestProject.vehicle
+      const info = await api('/projects/' + project.id + '/vehicle-split/' + ultra.meta?.splitId + '/export', { jobs: ultra.meta?.jobs })
       const full = unzipSync(await bytes(info.download_url))
-      zip = full['groups/'+ultra.meta?.section+'/aligned.zip']
+      if (!full?.['placement.json']) throw Error('分区交付缺少正式摆位清单')
+      const placement = JSON.parse(strFromU8(full['placement.json']))
+      const entry = placement.sections?.[ultra.meta?.section]
+      if (!entry) throw Error('分区与正式清单不符')
+      if (
+        placement.project !== project.id ||
+        placement.split !== ultra.meta?.splitId ||
+        placement.vehicle_ordinal !== vehicle?.ordinal ||
+        (placement.kit ?? 'stock') !== (vehicle?.kit ?? 'stock') ||
+        appearanceKey(placement.appearance) !== appearanceKey(vehicle?.appearance)
+      ) {
+        throw Error('该分区属于其他车壳或改件方案，请重新准备分区')
+      }
+      if ((entry.job ?? entry.job_id) && job !== (entry.job ?? entry.job_id)) {
+        throw Error('分区生成任务与交付不符')
+      }
+      zip = full['groups/' + ultra.meta?.section + '/aligned.zip']
       if (!zip) throw Error('分区对齐组已变化，请刷新')
     }
     const manifest = JSON.parse(strFromU8(unzipSync(zip)['alignment.json']))
-    if (manifest.layers !== ultra.layers) throw Error('交付层数已变化，请刷新')
-    const nameOverrides: Record<string,string> = {}
+    const expectedUltraLayers = ultra.faceExport
+      ? Number(ultra.meta?.editableGroupLayers ?? ultra.layers)
+      : ultra.layers
+    if (manifest.layers !== expectedUltraLayers) throw Error('交付层数已变化，请刷新')
+    const nameOverrides: Record<string, string> = {}
     manifest.groups.forEach((g: Data, i: number) => {
-      nameOverrides[g.path+'C_group'] = trimUtf16Units(stem,8)+'-'+(i+1)
+      const suffix = '-' + (i + 1)
+      const head = trimUtf16Units(stem, Math.max(1, 11 - suffix.length)) || '作品'
+      nameOverrides[g.path + 'C_group'] = head + suffix
     })
-    return {zip, name:fileName(stem)+'.zip', nameOverrides, notes:[manifest.instruction] as string[]}
+    return { zip, name: fileName(stem) + '.zip', nameOverrides, notes: [manifest.instruction] as string[] }
   }
-  if (!cards.length || cards.some((v) => v.blocked || v.layers > limit))
+  const exceedsLimit = (v: Card) => {
+    if (v.faceExport && typeof v.meta?.editableGroupLayers === 'number') {
+      return v.meta.editableGroupLayers > limit
+    }
+    return v.layers > limit
+  }
+  if (!cards.length || cards.some((v) => v.blocked || exceedsLimit(v)))
     throw Error('请选择安全层数以内且通过预检的内容')
-  if (merge && !validName(name)) throw Error('合包名称须为 1–11 个 UTF-16 单元')
+  if (merge && !validName(name)) throw Error('合包名称须为 1–11 个字符')
   const currentSplits = new Map<string, Promise<Data>>()
   const sides = cards.filter((v) => v.faceExport).map((v) => v.side!)
   const chunks: Payload[] = []
@@ -179,8 +283,11 @@ export async function prepareExport(
       refresh(latest)
       throw Error('工程已更新，请复核当前选择后再导出')
     }
-    for (const side of sides) latest = await applyBackingColor(latest, side)
-    refresh(latest)
+    try {
+      for (const side of sides) latest = await applyBackingColor(latest, side)
+    } finally {
+      if (latest.revision !== project.revision) refresh(latest)
+    }
     const checks = await api(
       '/projects/' +
         latest.id +
@@ -231,7 +338,8 @@ export async function prepareExport(
           // A shared physical group has one header, even across several faces.
           if (Object.hasOwn(faceNameMap, key)) return
           const suffix = targets.length > 1 ? '-' + (i + 1) : ''
-          const title = suffix ? trimUtf16Units(custom, 11 - suffix.length) + suffix : custom
+          const head = suffix ? (trimUtf16Units(custom, Math.max(1, 11 - suffix.length)) || '作品') : custom
+          const title = suffix ? head + suffix : head
           if (Object.values(faceNameMap).some(n => n.toLowerCase() === title.toLowerCase()))
             throw Error('车面图组名称重复，请缩短或区分各面名称')
           faceNameMap[key] = title
@@ -335,27 +443,49 @@ export async function prepareExport(
   }
   if (!chunks.length) throw Error('没有可导出的内容')
   const expected=chunks.reduce((sum,chunk) => sum+chunk.layers,0)
-  if (merge && (expected<3 || expected>limit)) throw Error('所选实际层数超出单组范围')
+  if (merge && (expected<1 || expected>limit)) throw Error('所选实际层数超出单组范围')
   const zipName = fileName(name) + '.zip'
   const notes = [...new Set(surfaces.map(item => item.vehicle_surface.note)
     .filter((value): value is string => typeof value === 'string' && value.length > 0))]
-  if (!merge && chunks.length === 1)
+  if (!merge && chunks.length === 1) {
+    const seenSingle = new Set<string>()
+    for (const title of Object.values(chunks[0].nameMap)) {
+      const key = title.toLowerCase()
+      if (seenSingle.has(key)) throw Error(`存在重复的游戏内名称「${title}」，请修改后再导出`)
+      seenSingle.add(key)
+    }
     return { zip: chunks[0].zip, name: zipName, notes, nameOverrides: chunks[0].nameMap }
+  }
   if (!merge) {
     const files: Record<string, Uint8Array> = {}
     const nameOverrides: Record<string, string> = {}
-    chunks.forEach((p, i) => {
+    const seenTitles = new Set<string>()
+    const selectionEntries: { label: string; layers: number; path: string; sha256: string }[] = []
+    for (let i = 0; i < chunks.length; i++) {
+      const p = chunks[i]
       const entryName = String(i + 1).padStart(2, '0') + '-' + fileName(p.label) + '.zip'
       files[entryName] = p.zip
       for (const [innerPath, title] of Object.entries(p.nameMap)) {
+        const key = title.toLowerCase()
+        if (seenTitles.has(key)) {
+          throw Error(`存在重复的游戏内名称「${title}」，请区分后再导出或写入`)
+        }
+        seenTitles.add(key)
         nameOverrides[entryName + '/' + innerPath] = title
       }
-    })
+      selectionEntries.push({
+        label: p.label,
+        layers: p.layers,
+        path: entryName,
+        sha256: await sha256Hex(p.zip),
+      })
+    }
     files['selection.json'] = strToU8(
       JSON.stringify(
         {
+          schema: 1,
           layers: expected,
-          entries: chunks.map((c) => ({ label: c.label, layers: c.layers })),
+          entries: selectionEntries,
         },
         null,
         2,
@@ -366,14 +496,31 @@ export async function prepareExport(
   const docs: Data[] = []
   for (const chunk of chunks) {
     verifyMergeHeaders(chunk.zip)
-    for (const group of chunk.groups)
-      docs.push(
+    const chunkDocs: Data[] = []
+    for (const group of chunk.groups) {
+      chunkDocs.push(
         await api('/editor/documents/imports', { source: { kind: 'c_group', data_base64: asBase64(group) } }),
       )
+    }
+    let chunkTotal = chunkDocs.reduce((sum, d) => sum + countLayers(d.layers || []), 0)
+    if (chunkDocs.length === 1 && chunk.layers >= 1 && chunk.layers < 3 && chunkTotal === 3) {
+      const list = Array.isArray(chunkDocs[0].layers) ? [...chunkDocs[0].layers] : []
+      while (
+        list.length > chunk.layers &&
+        list[list.length - 1]?.type === 101 &&
+        Number(list[list.length - 1]?.alpha ?? 255) <= 0 &&
+        !list[list.length - 1]?.is_mask
+      ) {
+        list.pop()
+      }
+      chunkDocs[0] = { ...chunkDocs[0], layers: list }
+      chunkTotal = countLayers(list)
+    }
+    docs.push(...chunkDocs)
   }
   const layers = docs.map((d, i) => sourceGroup(d.layers, i)),
     total = countLayers(layers)
-  if (total !== expected || total > limit || total < 3)
+  if (total !== expected || total > limit || total < 1)
     throw Error('原生图组回读 ' + total + ' 层，与所选预算不符')
   const views = docs.map((d) => d.canvas)
   const minX = Math.min(...views.map((v) => v.center_x - v.world_width / 2)),

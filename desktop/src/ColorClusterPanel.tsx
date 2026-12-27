@@ -146,12 +146,16 @@ export function ColorClusterPanel({
   disabled,
   onSelectCluster,
   onApplyShift,
+  embedded = false,
+  active = true,
 }: {
   layers: Layer[]
   selectedPaths: Path[]
   disabled: boolean
   onSelectCluster: (paths: Path[]) => void
   onApplyShift: (paths: Path[], dH: number, dS: number, dL: number) => void
+  embedded?: boolean
+  active?: boolean
 }) {
   const [open, setOpen] = useState(false)
   const [activeId, setActiveId] = useState<number>(0)
@@ -170,13 +174,110 @@ export function ColorClusterPanel({
     setDL(0)
   }, [scopeKey])
 
+  const isExpanded = embedded ? active : open
   const clusters = useMemo(
-    () => (open ? buildClusters(layers, selectedPaths) : []),
-    [open, layers, selectedPaths],
+    () => (isExpanded ? buildClusters(layers, selectedPaths) : []),
+    [isExpanded, layers, selectedPaths],
   )
   const current = clusters.find((c) => c.id === activeId) ?? clusters[0]
   const previewHex = current ? rgbToHex(shiftRgbHsl(current.rgb, dH, dS, dL)) : '#000000'
   const dirty = dH !== 0 || dS !== 0 || dL !== 0
+
+  const body = isExpanded ? (
+    <div className={embedded ? 'ed-cluster-body ed-cluster-embedded' : 'ed-cluster-body'}>
+      {embedded && (
+        <span className="section-meta">
+          作用域：{selectedPaths.length ? `当前选区（${selectedPaths.length} 项）` : '整图可见图层'}
+        </span>
+      )}
+      {!clusters.length ? (
+        <span className="section-meta">无可调色的可见图层</span>
+      ) : (
+        <>
+          <div className="ed-cluster-swatches" role="listbox" aria-label="主色聚类">
+            {clusters.map((c) => (
+              <button
+                key={c.id}
+                type="button"
+                role="option"
+                aria-selected={current?.id === c.id}
+                className={'ed-cluster-chip' + (current?.id === c.id ? ' active' : '')}
+                onClick={() => {
+                  setActiveId(c.id)
+                  setDH(0); setDS(0); setDL(0)
+                }}
+                data-tooltip={`${c.hex.toUpperCase()} · ${c.paths.length} 层`}
+              >
+                <span className="ed-cluster-dot" style={{ background: c.hex }} />
+                <span className="dot-num">{c.paths.length}</span>
+              </button>
+            ))}
+          </div>
+          {current && (
+            <div className="ed-cluster-controls">
+              <div className="ed-cluster-preview-row">
+                <span className="ed-cluster-pair">
+                  <span className="ed-cluster-dot" style={{ background: current.hex }} />
+                  <span>→</span>
+                  <span className="ed-cluster-dot" style={{ background: previewHex }} />
+                  <small className="section-meta">{current.paths.length} 层</small>
+                </span>
+                <button
+                  type="button"
+                  className="btn-secondary btn-compact"
+                  disabled={disabled}
+                  onClick={() => onSelectCluster(current.paths)}
+                >
+                  选中该色组
+                </button>
+              </div>
+              <label className="ed-cluster-slider">
+                <span>色相</span>
+                <Range min="-30" max="30" value={dH} disabled={disabled} onChange={(e) => setDH(+e.target.value)} />
+                <kbd className="dot-num">{dH > 0 ? `+${dH}°` : `${dH}°`}</kbd>
+                <SliderReset dirty={dH !== 0} disabled={disabled} onReset={() => setDH(0)} />
+              </label>
+              <label className="ed-cluster-slider">
+                <span>饱和</span>
+                <Range min="-40" max="40" value={dS} disabled={disabled} onChange={(e) => setDS(+e.target.value)} />
+                <kbd className="dot-num">{dS > 0 ? `+${dS}%` : `${dS}%`}</kbd>
+                <SliderReset dirty={dS !== 0} disabled={disabled} onReset={() => setDS(0)} />
+              </label>
+              <label className="ed-cluster-slider">
+                <span>明度</span>
+                <Range min="-30" max="30" value={dL} disabled={disabled} onChange={(e) => setDL(+e.target.value)} />
+                <kbd className="dot-num">{dL > 0 ? `+${dL}%` : `${dL}%`}</kbd>
+                <SliderReset dirty={dL !== 0} disabled={disabled} onReset={() => setDL(0)} />
+              </label>
+              <div className="ed-cluster-actions">
+                <button
+                  type="button"
+                  className="btn-secondary btn-compact"
+                  disabled={!dirty || disabled}
+                  onClick={() => { setDH(0); setDS(0); setDL(0) }}
+                >
+                  重置
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary btn-compact"
+                  disabled={!dirty || disabled}
+                  onClick={() => {
+                    onApplyShift(current.paths, dH, dS, dL)
+                    setDH(0); setDS(0); setDL(0)
+                  }}
+                >
+                  应用相对调色
+                </button>
+              </div>
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  ) : null
+
+  if (embedded) return body
 
   return (
     <section className="ctrl-card ed-compact-card ed-cluster-card">
@@ -191,94 +292,7 @@ export function ColorClusterPanel({
         </span>
         <span className="section-meta">{open ? '收起' : '展开'}</span>
       </button>
-      {open && (
-        <div className="ed-cluster-body">
-          {!clusters.length ? (
-            <span className="section-meta">无可调色的可见图层</span>
-          ) : (
-            <>
-              <div className="ed-cluster-swatches" role="listbox" aria-label="主色聚类">
-                {clusters.map((c) => (
-                  <button
-                    key={c.id}
-                    type="button"
-                    role="option"
-                    aria-selected={current?.id === c.id}
-                    className={'ed-cluster-chip' + (current?.id === c.id ? ' active' : '')}
-                    onClick={() => {
-                      setActiveId(c.id)
-                      setDH(0); setDS(0); setDL(0)
-                    }}
-                    data-tooltip={`${c.hex.toUpperCase()} · ${c.paths.length} 层`}
-                  >
-                    <span className="ed-cluster-dot" style={{ background: c.hex }} />
-                    <span className="dot-num">{c.paths.length}</span>
-                  </button>
-                ))}
-              </div>
-              {current && (
-                <div className="ed-cluster-controls">
-                  <div className="ed-cluster-preview-row">
-                    <span className="ed-cluster-pair">
-                      <span className="ed-cluster-dot" style={{ background: current.hex }} />
-                      <span>→</span>
-                      <span className="ed-cluster-dot" style={{ background: previewHex }} />
-                      <small className="section-meta">{current.paths.length} 层</small>
-                    </span>
-                    <button
-                      type="button"
-                      className="btn-secondary btn-compact"
-                      disabled={disabled}
-                      onClick={() => onSelectCluster(current.paths)}
-                    >
-                      选中该色组
-                    </button>
-                  </div>
-                  <label className="ed-cluster-slider">
-                    <span>色相</span>
-                    <Range min="-30" max="30" value={dH} disabled={disabled} onChange={(e) => setDH(+e.target.value)} />
-                    <kbd className="dot-num">{dH > 0 ? `+${dH}°` : `${dH}°`}</kbd>
-                    <SliderReset dirty={dH !== 0} disabled={disabled} onReset={() => setDH(0)} />
-                  </label>
-                  <label className="ed-cluster-slider">
-                    <span>饱和</span>
-                    <Range min="-40" max="40" value={dS} disabled={disabled} onChange={(e) => setDS(+e.target.value)} />
-                    <kbd className="dot-num">{dS > 0 ? `+${dS}%` : `${dS}%`}</kbd>
-                    <SliderReset dirty={dS !== 0} disabled={disabled} onReset={() => setDS(0)} />
-                  </label>
-                  <label className="ed-cluster-slider">
-                    <span>明度</span>
-                    <Range min="-30" max="30" value={dL} disabled={disabled} onChange={(e) => setDL(+e.target.value)} />
-                    <kbd className="dot-num">{dL > 0 ? `+${dL}%` : `${dL}%`}</kbd>
-                    <SliderReset dirty={dL !== 0} disabled={disabled} onReset={() => setDL(0)} />
-                  </label>
-                  <div className="ed-cluster-actions">
-                    <button
-                      type="button"
-                      className="btn-secondary btn-compact"
-                      disabled={!dirty || disabled}
-                      onClick={() => { setDH(0); setDS(0); setDL(0) }}
-                    >
-                      重置
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-primary btn-compact"
-                      disabled={!dirty || disabled}
-                      onClick={() => {
-                        onApplyShift(current.paths, dH, dS, dL)
-                        setDH(0); setDS(0); setDL(0)
-                      }}
-                    >
-                      应用相对调色
-                    </button>
-                  </div>
-                </div>
-              )}
-            </>
-          )}
-        </div>
-      )}
+      {body}
     </section>
   )
 }

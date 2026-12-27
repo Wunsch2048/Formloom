@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { api, blobUrl, bytes, subscribeJob } from './api'
 import type { Data } from './types'
 
-export function useReplay(id: string | undefined, status: string | undefined) {
+export function useReplay(id: string | undefined, status: string | undefined, active = true) {
   const [snapshot, setSnapshot] = useState<{id?: string; frames: Data; regions: Data}>({ frames: {}, regions: {} }),
     [sequence, setSequence] = useState<Data[]>([])
   const frames = id && snapshot.id === id ? snapshot.frames : {}
@@ -12,20 +12,39 @@ export function useReplay(id: string | undefined, status: string | undefined) {
     [preloaded, setPreloaded] = useState<Record<string, string>>({})
   const end = useRef(status)
   const prevStatus = useRef(status)
+  const eventStateRef = useRef<{ id?: string; after: number; log: Data[] }>({ after: 0, log: [] })
   end.current = status
 
+  // Reset per-job state only when id changes.
   useEffect(() => {
     setSnapshot({ frames: {}, regions: {} })
     setSequence([])
     setCursor(null)
     setPlaying(false)
-    if (!id) return
+    eventStateRef.current = { id, after: 0, log: [] }
+  }, [id])
+
+  // Snap to latest frame when a running job transitions to complete.
+  useEffect(() => {
+    const was = prevStatus.current
+    prevStatus.current = status
+    if (!id || status !== 'complete') return
+    if (was !== 'complete') {
+      setCursor(null)
+      setPlaying(false)
+    }
+  }, [id, status])
+
+  // Unified polling & SSE subscription: suspended while hidden (!active), syncs immediately on resume.
+  useEffect(() => {
+    if (!id || !active) return
+    if (eventStateRef.current.id !== id) {
+      eventStateRef.current = { id, after: 0, log: [] }
+    }
     let live = true,
-      after = 0,
       unsubscribe: (() => void) | undefined,
-      timer: ReturnType<typeof setTimeout>
-    let log: Data[] = [],
-      finalChecks = 0
+      timer: ReturnType<typeof setTimeout> | undefined
+    let finalChecks = 0
     const route = '/jobs/' + id
     function consume(event: Data) {
       if (!live) return
@@ -34,21 +53,26 @@ export function useReplay(id: string | undefined, status: string | undefined) {
         return
       }
       const seq = Number(event.seq)
-      if (!Number.isInteger(seq) || seq <= 0 || log.some((e) => e.seq === seq))
+      const st = eventStateRef.current
+      if (!Number.isInteger(seq) || seq <= 0 || st.log.some((e) => e.seq === seq))
         return
-      log = [...log, event].sort((a, b) => a.seq - b.seq)
-      setSequence(log)
+      st.log = [...st.log, event].sort((a, b) => a.seq - b.seq)
+      if (seq > st.after) st.after = seq
+      setSequence(st.log)
     }
     async function tick() {
       const [events, images, regions] = await Promise.allSettled([
-        api<Data[]>(route + '/events?after=' + after),
+        api<Data[]>(route + '/events?after=' + eventStateRef.current.after),
         api(route + '/replay/frames.json'),
         api(route + '/replay/regions.json'),
       ])
       if (!live) return
       if (events.status === 'fulfilled') {
         events.value.forEach(consume)
-        after = events.value.at(-1)?.seq ?? after
+        const lastSeq = events.value.at(-1)?.seq
+        if (typeof lastSeq === 'number' && lastSeq > eventStateRef.current.after) {
+          eventStateRef.current.after = lastSeq
+        }
       }
       if (images.status === 'fulfilled' || regions.status === 'fulfilled') {
         setSnapshot((old) => ({
@@ -77,7 +101,7 @@ export function useReplay(id: string | undefined, status: string | undefined) {
         end.current || '',
       )
     ) {
-      subscribeJob(id, 0, consume)
+      subscribeJob(id, eventStateRef.current.after, consume)
         .then((stop) => {
           if (live) unsubscribe = stop
           else stop()
@@ -86,46 +110,10 @@ export function useReplay(id: string | undefined, status: string | undefined) {
     }
     return () => {
       live = false
-      clearTimeout(timer)
+      if (timer != null) clearTimeout(timer)
       unsubscribe?.()
     }
-  }, [id])
-
-  useEffect(() => {
-    const was = prevStatus.current
-    prevStatus.current = status
-    if (!id || status !== 'complete') return
-    if (was !== 'complete') {
-      setCursor(null)
-      setPlaying(false)
-    }
-    let live = true,
-      tries = 0,
-      timer: ReturnType<typeof setTimeout>
-    const route = '/jobs/' + id
-    async function refreshFinal() {
-      const [images, regions] = await Promise.allSettled([
-        api(route + '/replay/frames.json'),
-        api(route + '/replay/regions.json'),
-      ])
-      if (!live) return
-      if (images.status === 'fulfilled' || regions.status === 'fulfilled') {
-        setSnapshot((old) => ({
-          id,
-          frames: images.status === 'fulfilled' ? images.value : (old.id === id ? old.frames : {}),
-          regions: regions.status === 'fulfilled' ? regions.value : (old.id === id ? old.regions : {}),
-        }))
-      }
-      if ((images.status !== 'fulfilled' || !images.value.final) && tries++ < 15) {
-        timer = setTimeout(refreshFinal, 400)
-      }
-    }
-    void refreshFinal()
-    return () => {
-      live = false
-      clearTimeout(timer)
-    }
-  }, [id, status])
+  }, [id, active, status])
 
   const hasBuildup = useMemo(
     () => Object.values(frames).some((data) => data?.kind === 'layer_buildup'),
@@ -163,16 +151,27 @@ export function useReplay(id: string | undefined, status: string | undefined) {
     [accessible, hasBuildup, id, root],
   )
 
-  // Preload lightweight layer-buildup WebP frames so scrubbing and playback are 0ms flicker-free.
+  // Track preloaded blob URLs per buildupPathsKey and pause fetching while hidden (!active).
+  const preloadedMapRef = useRef<{ key: string; map: Record<string, string> }>({ key: '', map: {} })
   useEffect(() => {
-    if (!buildupPathsKey) {
-      setPreloaded({})
-      return
+    const owned = preloadedMapRef.current.map
+    preloadedMapRef.current = { key: buildupPathsKey, map: {} }
+    for (const u of Object.values(owned)) URL.revokeObjectURL(u)
+    setPreloaded({})
+    return () => {
+      const current = preloadedMapRef.current.map
+      preloadedMapRef.current = { key: '', map: {} }
+      for (const u of Object.values(current)) URL.revokeObjectURL(u)
     }
+  }, [buildupPathsKey])
+
+  useEffect(() => {
+    if (!active || !buildupPathsKey) return
     let live = true
-    const urls: string[] = []
-    const map: Record<string, string> = {}
-    const paths = buildupPathsKey.split('|').filter(Boolean)
+    const paths = buildupPathsKey
+      .split('|')
+      .filter((p) => Boolean(p) && !preloadedMapRef.current.map[p])
+    if (!paths.length) return
 
     void (async () => {
       const BATCH = 4
@@ -193,7 +192,7 @@ export function useReplay(id: string | undefined, status: string | undefined) {
             return [p, url] as const
           }),
         )
-        if (!live) {
+        if (!live || preloadedMapRef.current.key !== buildupPathsKey) {
           for (const item of settled) {
             if (item.status === 'fulfilled' && item.value) URL.revokeObjectURL(item.value[1])
           }
@@ -203,38 +202,32 @@ export function useReplay(id: string | undefined, status: string | undefined) {
         for (const item of settled) {
           if (item.status === 'fulfilled' && item.value) {
             const [p, url] = item.value
-            urls.push(url)
-            map[p] = url
-            added = true
+            if (preloadedMapRef.current.map[p]) {
+              URL.revokeObjectURL(url)
+            } else {
+              preloadedMapRef.current.map[p] = url
+              added = true
+            }
           }
         }
-        if (added) setPreloaded({ ...map })
+        if (added) setPreloaded({ ...preloadedMapRef.current.map })
       }
     })()
 
     return () => {
       live = false
-      for (const u of urls) URL.revokeObjectURL(u)
-      setPreloaded({})
     }
-  }, [buildupPathsKey])
+  }, [buildupPathsKey, active])
 
   const index =
     cursor === null
       ? Math.max(0, accessible.length - 1)
       : Math.min(cursor, Math.max(0, accessible.length - 1))
+  const indexRef = useRef(index)
+  indexRef.current = index
   const frame = accessible[index]?.[1]
   const framePath = frame?.src ? root + frame.src : undefined
   const source = frames.source
-  const [timeline, setTimeline] = useState<{ id: string; frame?: Data }>()
-  useEffect(() => {
-    if (!id || !source?.src) return
-    let current = true
-    api(root + 'timeline.json').then((data) => {
-      if (current) setTimeline({ id, frame: data.framing })
-    }).catch(() => { if (current) setTimeline({ id }) })
-    return () => { current = false }
-  }, [id, root, source?.src, status])
   const fitFrame = [frames.final, frames.first, frame].find((f) =>
     f?.src && source?.kind === 'aligned_source' &&
     source.coordinate_space === 'working' && f.coordinate_space === 'working' &&
@@ -246,22 +239,19 @@ export function useReplay(id: string | undefined, status: string | undefined) {
     .filter((r) => Array.isArray(r.focus_bbox) && r.focus_bbox.length === 4)
 
   useEffect(() => {
-    if (!playing) return
+    if (!playing || !active) return
     const intervalMs = hasBuildup ? 170 : 650
-    const timer = setInterval(
-      () =>
-        setCursor((i) => {
-          const next = (i ?? -1) + 1
-          if (next >= accessible.length) {
-            setPlaying(false)
-            return Math.max(0, accessible.length - 1)
-          }
-          return next
-        }),
-      intervalMs,
-    )
+    const timer = setInterval(() => {
+      const next = indexRef.current + 1
+      if (next >= accessible.length) {
+        setPlaying(false)
+        setCursor(Math.max(0, accessible.length - 1))
+      } else {
+        setCursor(next)
+      }
+    }, intervalMs)
     return () => clearInterval(timer)
-  }, [playing, accessible.length, hasBuildup])
+  }, [playing, active, accessible.length, hasBuildup])
 
   const totalLayers =
     typeof frame?.total_layers === 'number'
@@ -280,8 +270,6 @@ export function useReplay(id: string | undefined, status: string | undefined) {
     cachedFrameUrl: framePath ? preloaded[framePath] : undefined,
     original: frames.source?.src ? root + frames.source.src : undefined,
     workingAspect: source?.width > 0 && source?.height > 0 ? source.width / source.height : undefined,
-    framing: timeline?.id === id ? timeline?.frame : undefined,
-    framingLoading: !!id && !!source?.src && timeline?.id !== id,
     native: fitFrame ? root + fitFrame.src : undefined,
     nativeStage: fitFrame?.kind,
     isLayerBuildup: hasBuildup,

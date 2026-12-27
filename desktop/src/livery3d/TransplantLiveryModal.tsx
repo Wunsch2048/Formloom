@@ -11,6 +11,7 @@
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useApp } from '../store'
+import { LoadingIndicator } from '../motion/MicroPrimitives'
 import type { Data } from '../types'
 import { Icon, Seg, Switch } from '../ui'
 import { SpringCheck } from '../SpringCheck'
@@ -108,7 +109,19 @@ export function TransplantLiveryModal({
 }: TransplantLiveryModalProps) {
   const { project, notify } = useApp()
   const containerRef = useRef<HTMLDivElement>(null)
+  const mountedRef = useRef(true)
+  const openRef = useRef(open)
+  openRef.current = open
+  const sessionSeqRef = useRef(0)
   const [submitting, setSubmitting] = useState(false)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      sessionSeqRef.current += 1
+    }
+  }, [])
 
   const handleClose = useCallback(() => {
     if (!submitting) onClose()
@@ -136,6 +149,8 @@ export function TransplantLiveryModal({
 
   const [vehicles, setVehicles] = useState<VehicleOption[]>([])
   const [vehiclesLoading, setVehiclesLoading] = useState(false)
+  const [vehiclesError, setVehiclesError] = useState<string | null>(null)
+  const [vehiclesReloadTick, setVehiclesReloadTick] = useState(0)
   const [vehicleQuery, setVehicleQuery] = useState('')
   const deferredVehicleQuery = useDeferredValue(vehicleQuery)
   const [targetCarId, setTargetCarId] = useState<number>(0)
@@ -149,10 +164,15 @@ export function TransplantLiveryModal({
 
   // Reset modal session state whenever opened for a source
   useEffect(() => {
-    if (!open || !source) return
+    sessionSeqRef.current += 1
+    if (!open || !source) {
+      setSubmitting(false)
+      return
+    }
     modeRef.current = 'decals_only'
     skipPortraitGroupsRef.current = true
     targetNameEditedRef.current = false
+    setSubmitting(false)
     setMode('decals_only')
     setSkipPortraitGroups(true)
     setIncludePaint(true)
@@ -205,11 +225,12 @@ export function TransplantLiveryModal({
     }
   }, [open, srcKey])
 
-  // Load full FH6 vehicle catalog once
+  // Load full FH6 vehicle catalog once (with explicit retry on failure)
   useEffect(() => {
     if (!open || vehicles.length > 0) return
     let alive = true
     setVehiclesLoading(true)
+    setVehiclesError(null)
     void fetchVehiclesCatalog()
       .then((res) => {
         if (!alive) return
@@ -241,8 +262,11 @@ export function TransplantLiveryModal({
           .filter((v) => v.ordinal > 0)
         setVehicles(mapped)
       })
-      .catch(() => {
-        if (alive) setVehicles([])
+      .catch((err) => {
+        if (alive) {
+          setVehicles([])
+          setVehiclesError(err instanceof Error ? err.message : '加载本机实车目录失败')
+        }
       })
       .finally(() => {
         if (alive) setVehiclesLoading(false)
@@ -250,7 +274,7 @@ export function TransplantLiveryModal({
     return () => {
       alive = false
     }
-  }, [open, vehicles.length])
+  }, [open, vehicles.length, vehiclesReloadTick])
 
   const sourceCarId = preview?.source_car_id ?? source?.carId ?? 0
   const sourceVehicle = useMemo(
@@ -452,6 +476,7 @@ export function TransplantLiveryModal({
 
   const handleSubmit = useCallback(async () => {
     if (!source || !preview || !canSubmit) return
+    const reqSession = sessionSeqRef.current
     setSubmitting(true)
     setSubmitError(null)
     try {
@@ -474,15 +499,19 @@ export function TransplantLiveryModal({
         selected_top_indices: selectedTopIndices,
         auto_fit_aspect: autoFitAspect,
       })
+      if (!mountedRef.current || !openRef.current || sessionSeqRef.current !== reqSession) return
       notify(`已为「${res.target_car_name}」生成移植草稿（迁入 ${res.copied_layers.toLocaleString()} 层）`)
       onSuccess(res)
       onClose()
     } catch (err) {
+      if (!mountedRef.current || sessionSeqRef.current !== reqSession) return
       const msg = err instanceof Error ? err.message : '跨车型移植失败，请稍后重试'
       setSubmitError(msg)
       notify(msg)
     } finally {
-      setSubmitting(false)
+      if (mountedRef.current && sessionSeqRef.current === reqSession) {
+        setSubmitting(false)
+      }
     }
   }, [
     autoFitAspect,
@@ -509,8 +538,7 @@ export function TransplantLiveryModal({
     <div className="fl-hard-alert-backdrop" onClick={handleClose}>
       <div
         ref={containerRef}
-        className="fl-ins-modal"
-        style={{ width: 'min(880px, 94vw)', height: 'min(680px, 88vh)', maxHeight: '88vh' }}
+        className="fl-ins-modal fl-tp-modal"
         role="dialog"
         aria-modal="true"
         aria-label="跨车型移植拉花与涂装"
@@ -523,7 +551,7 @@ export function TransplantLiveryModal({
             <span
               className="fl-ins-badge"
               style={{ maxWidth: 360, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-              title={`${sourceTitle}${sourceCarLabel ? ` · ${sourceCarLabel}` : ''}`}
+              data-tooltip={`${sourceTitle}${sourceCarLabel ? ` · ${sourceCarLabel}` : ''}`}
             >
               {sourceTitle}
               {sourceCarLabel ? ` · ${sourceCarLabel}` : ''}
@@ -560,64 +588,44 @@ export function TransplantLiveryModal({
         />
 
         {/* Body: Two-Column Workspace */}
-        <div
-          style={{
-            flex: '1 1 0',
-            minHeight: 0,
-            display: 'grid',
-            gridTemplateColumns: 'minmax(270px, 0.95fr) minmax(320px, 1.15fr)',
-            gap: 14,
-            overflow: 'hidden',
-          }}
-        >
+        <div className="fl-tp-body">
           {/* Left Column: Target Vehicle Picker & Draft Name */}
-          <div
-            style={{
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 10,
-              minHeight: 0,
-              padding: 12,
-              borderRadius: 12,
-              border: '1px solid var(--border)',
-              background: 'var(--surface-subtle)',
-              overflow: 'hidden',
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-              <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-1)' }}>1. 选择目标车型</span>
-              <span style={{ fontSize: 11, color: 'var(--text-3)', fontVariantNumeric: 'tabular-nums' }}>
-                {vehiclesLoading ? '加载车库…' : `匹配 ${filteredVehicles.total} 台`}
+          <div className="fl-tp-col">
+            <div className="fl-tp-col-head">
+              <span className="fl-tp-col-title">1. 选择目标车型</span>
+              <span className="fl-tp-col-meta">
+                {vehiclesLoading ? '加载车库…' : vehiclesError ? '目录加载失败' : `匹配 ${filteredVehicles.total} 台`}
               </span>
             </div>
 
             <input
               type="search"
               data-modal-initial-focus=""
-              className="fl-liv-search"
-              style={{ width: '100%', boxSizing: 'border-box', flex: 'none', height: 34, minHeight: 34 }}
+              className="fl-liv-search fl-tp-search"
               placeholder="搜索品牌、车名、年份或编号…"
               value={vehicleQuery}
               onChange={(e) => setVehicleQuery(e.target.value)}
             />
 
-            <div
-              style={{
-                flex: '1 1 0',
-                minHeight: 0,
-                overflowY: 'auto',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 5,
-                paddingRight: 2,
-              }}
-            >
+            <div className="fl-tp-list">
               {vehiclesLoading && vehicles.length === 0 ? (
-                <div style={{ padding: '28px 12px', textAlign: 'center', fontSize: 12, color: 'var(--text-3)' }}>
-                  正在读取本机实车目录…
+                <div className="fl-tp-state">
+                  <LoadingIndicator label="正在读取本机实车目录…" size={16} />
+                </div>
+              ) : vehiclesError && vehicles.length === 0 ? (
+                <div className="fl-tp-error-box">
+                  <span>{vehiclesError}</span>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    style={{ height: 28, minHeight: 28, padding: '0 12px', fontSize: 11.5 }}
+                    onClick={() => setVehiclesReloadTick((n) => n + 1)}
+                  >
+                    重试加载
+                  </button>
                 </div>
               ) : filteredVehicles.items.length === 0 ? (
-                <div style={{ padding: '28px 12px', textAlign: 'center', fontSize: 12, color: 'var(--text-3)' }}>
+                <div className="fl-tp-state">
                   未找到匹配车型，请换个关键词试试。
                 </div>
               ) : (
@@ -739,21 +747,9 @@ export function TransplantLiveryModal({
           </div>
 
           {/* Right Column: Options & Section/Group Checklist */}
-          <div
-            style={{
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 10,
-              minHeight: 0,
-              padding: 12,
-              borderRadius: 12,
-              border: '1px solid var(--border)',
-              background: 'var(--surface-subtle)',
-              overflow: 'hidden',
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-              <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-1)' }}>2. 移植规则与分区筛选</span>
+          <div className="fl-tp-col">
+            <div className="fl-tp-col-head">
+              <span className="fl-tp-col-title">2. 移植规则与分区筛选</span>
               {preview && preview.sections.length > 0 && (
                 <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 11 }}>
                   <button
@@ -782,25 +778,14 @@ export function TransplantLiveryModal({
             </div>
 
             {/* Control Switches */}
-            <div
-              style={{
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 8,
-                padding: '9px 11px',
-                borderRadius: 10,
-                background: 'var(--surface-solid)',
-                border: '1px solid var(--border)',
-                flex: 'none',
-              }}
-            >
+            <div className="fl-tp-switches">
               {mode === 'decals_only' && (
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                <div className="fl-tp-switch-row">
                   <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-1)' }}>
+                    <div className="fl-tp-switch-title">
                       自动跳过超大立绘组（≥ {PORTRAIT_THRESHOLD} 层）
                     </div>
-                    <div style={{ fontSize: 11, color: 'var(--text-3)' }}>
+                    <div className="fl-tp-switch-desc">
                       {summary.portraitGroupsDetected > 0
                         ? `已识别 ${summary.portraitGroupsDetected} 组疑似立绘（共 ${summary.portraitLayersDetected.toLocaleString()} 层），下方仍可单独勾回`
                         : '当前源涂装未检测到 ≥ 300 层的立绘大组'}
@@ -815,10 +800,10 @@ export function TransplantLiveryModal({
                 </div>
               )}
 
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+              <div className="fl-tp-switch-row">
                 <div style={{ minWidth: 0 }}>
                   <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-1)' }}>同步移植整车车漆</span>
+                    <span className="fl-tp-switch-title">同步移植整车车漆</span>
                     {preview?.paint_summary?.body_hex && (
                       <span
                         style={{
@@ -850,7 +835,7 @@ export function TransplantLiveryModal({
                       </span>
                     )}
                   </div>
-                  <div style={{ fontSize: 11, color: 'var(--text-3)' }}>
+                  <div className="fl-tp-switch-desc">
                     {preview?.has_custom_paint
                       ? '迁移车身/机盖/尾翼/轮毂/卡钳/车窗与贴纸光泽，并自动解绑云端共享头'
                       : '源涂装使用默认车漆，可按需一并带入'}
@@ -864,10 +849,10 @@ export function TransplantLiveryModal({
                 />
               </div>
 
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+              <div className="fl-tp-switch-row">
                 <div style={{ minWidth: 0 }}>
-                  <div style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-1)' }}>按目标车比例等比居中适配</div>
-                  <div style={{ fontSize: 11, color: 'var(--text-3)' }}>
+                  <div className="fl-tp-switch-title">按目标车比例等比居中适配</div>
+                  <div className="fl-tp-switch-desc">
                     温和缩放至目标车身尺寸（0.65×–1.45×），保持所有圆形车标长宽比不拉扁
                   </div>
                 </div>
@@ -881,20 +866,10 @@ export function TransplantLiveryModal({
             </div>
 
             {/* Section Capsules & Expandable Top-Level Groups */}
-            <div
-              style={{
-                flex: '1 1 0',
-                minHeight: 0,
-                overflowY: 'auto',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 7,
-                paddingRight: 2,
-              }}
-            >
+            <div className="fl-tp-sec-list">
               {previewLoading ? (
-                <div style={{ padding: '32px 12px', textAlign: 'center', fontSize: 12, color: 'var(--text-3)' }}>
-                  正在分析源涂装的 11 个分区与图层组…
+                <div className="fl-tp-state">
+                  <LoadingIndicator label="正在分析源涂装的 11 个分区与图层组…" size={16} />
                 </div>
               ) : previewError ? (
                 <div
@@ -1014,18 +989,7 @@ export function TransplantLiveryModal({
 
                       {/* Expanded Top-Level Items */}
                       {expanded && (
-                        <div
-                          style={{
-                            borderTop: '1px solid var(--border)',
-                            padding: '6px 10px 8px',
-                            display: 'flex',
-                            flexDirection: 'column',
-                            gap: 4,
-                            maxHeight: 180,
-                            overflowY: 'auto',
-                            background: 'color-mix(in srgb, var(--surface-subtle) 55%, var(--surface-solid))',
-                          }}
-                        >
+                        <div className="fl-tp-sec-items">
                           {sec.top_items.map((item) => {
                             const checked = picked.has(item.index)
                             return (
@@ -1066,7 +1030,7 @@ export function TransplantLiveryModal({
                                       overflow: 'hidden',
                                       textOverflow: 'ellipsis',
                                     }}
-                                    title={item.name}
+                                    data-tooltip={item.name}
                                   >
                                     {item.name}
                                   </span>
@@ -1151,7 +1115,7 @@ export function TransplantLiveryModal({
           <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flex: 'none' }}>
             <button
               type="button"
-              className="btn-ghost"
+              className="btn-secondary"
               style={{ height: 32, minHeight: 32, padding: '0 14px', fontSize: 12 }}
               disabled={submitting}
               onClick={handleClose}

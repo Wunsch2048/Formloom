@@ -932,6 +932,21 @@ function estimateLocalBounds(leaves: FlatLeaf[]): [number, number, number, numbe
   return [minX - pad, minY - pad, Math.max(1, maxX - minX + pad * 2), Math.max(1, maxY - minY + pad * 2)]
 }
 
+function areGroupSpriteAssetsReady(leaves: FlatLeaf[]): boolean {
+  for (let i = 0; i < leaves.length; i++) {
+    const node = leaves[i].node
+    if (node.type === 'group') continue
+    const id = typeof node.type === 'number' ? node.type : 0
+    if (!Number.isFinite(id) || id <= 0) continue
+    if (node.native_word === 0x8000) {
+      if (!nativeDecalCache.has(id) && !missingNativeDecals.has(id)) return false
+    } else if (!shapeCache.has(id) && !missingShapes.has(id)) {
+      return false
+    }
+  }
+  return true
+}
+
 async function ensureGroupSprite(
   childrenRef: Layer[],
   runIndex: number,
@@ -967,7 +982,9 @@ async function ensureGroupSprite(
   }
 
   const entry: GroupSpriteEntry = { canvas, minX, minY, worldW, worldH, tier, leafCount: leaves.length }
-  setGroupSprite(childrenRef, runIndex, entry)
+  if (areGroupSpriteAssetsReady(leaves)) {
+    setGroupSprite(childrenRef, runIndex, entry)
+  }
   return entry
 }
 
@@ -998,7 +1015,9 @@ function ensureGroupSpriteSync(
     drawLeaf(ctx, leaves[i], base)
   }
   const entry: GroupSpriteEntry = { canvas, minX, minY, worldW, worldH, tier, leafCount: leaves.length }
-  setGroupSprite(childrenRef, runIndex, entry)
+  if (areGroupSpriteAssetsReady(leaves)) {
+    setGroupSprite(childrenRef, runIndex, entry)
+  }
   return entry
 }
 
@@ -1593,6 +1612,7 @@ export class LiveryAtlasBaker {
     for (const spec of layout.sections) {
       if (spec.available) {
         this.sectionSpecs.set(spec.id, spec)
+        this.ensureSectionCacheSync(spec)
         if (spec.mask_url) void this.ensureSectionCache(spec)
       }
     }
@@ -1710,7 +1730,7 @@ export class LiveryAtlasBaker {
     if (cache) cache.dragKey = null
   }
 
-  private async ensureSectionCache(spec: LiverySectionSpec): Promise<SectionRenderCache> {
+  private ensureSectionCacheSync(spec: LiverySectionSpec): SectionRenderCache {
     const [srcW, srcH] = this.layout.atlas_size_px
     const planeW = spec.plane === 0 ? this.atlasW : this.glassAtlasW
     const planeH = spec.plane === 0 ? this.atlasH : this.glassAtlasH
@@ -1793,6 +1813,12 @@ export class LiveryAtlasBaker {
       entry.lastMovingRects = null
       entry.pendingDirtyRects = null
     }
+
+    return entry
+  }
+
+  private async ensureSectionCache(spec: LiverySectionSpec): Promise<SectionRenderCache> {
+    const entry = this.ensureSectionCacheSync(spec)
 
     if (spec.mask_url) {
       if (entry.maskUrl !== spec.mask_url) {
@@ -2138,8 +2164,8 @@ export class LiveryAtlasBaker {
   public bakeSectionInteractive(sectionId: SectionId, layers: Layer[], movingPaths: Path[]): void {
     if (this.disposed) return
     const spec = this.sectionSpecs.get(sectionId)
-    const cache = this.sections.get(sectionId)
-    if (!spec || !cache) return
+    if (!spec) return
+    const cache = this.sections.get(sectionId) ?? this.ensureSectionCacheSync(spec)
     this.layersBySection.set(sectionId, layers)
     cache.epoch++
     this.setPlaneInteractive(spec.plane, true)

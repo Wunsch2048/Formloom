@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useLayoutEffect, useState, type CSSProperties, type ReactNode, type RefObject } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import { pageAvailable } from './store'
 import { Icon, Seg } from './ui'
@@ -390,6 +390,7 @@ export interface QuickStartPopoverProps {
   onClose: () => void
   onNavigate: (target: Page) => void
   onOpenFullGuide: () => void
+  onOpenShortcuts?: () => void
   onMouseEnter: () => void
   onMouseLeave: () => void
 }
@@ -419,11 +420,22 @@ export function QuickStartPopover({
   onClose,
   onNavigate,
   onOpenFullGuide,
+  onOpenShortcuts,
   onMouseEnter,
   onMouseLeave,
 }: QuickStartPopoverProps) {
   const [tab, setTab] = useState<GuideTab>('flows')
   const [popoverStyle, setPopoverStyle] = useState<CSSProperties>(() => computePopoverStyle(anchorRef.current))
+  const localAsideRef = useRef<HTMLElement | null>(null)
+  const bindAsideRef = useCallback(
+    (node: HTMLElement | null) => {
+      localAsideRef.current = node
+      if (popoverRef && 'current' in popoverRef) {
+        ;(popoverRef as { current: HTMLElement | null }).current = node
+      }
+    },
+    [popoverRef],
+  )
 
   useLayoutEffect(() => {
     const updatePosition = () => {
@@ -477,7 +489,7 @@ export function QuickStartPopover({
 
   return createPortal(
     <aside
-      ref={popoverRef}
+      ref={bindAsideRef}
       className={'fl-quick-start is-rail-pop' + (pinned ? ' is-pinned' : '')}
       id="quick-start"
       role="dialog"
@@ -485,6 +497,13 @@ export function QuickStartPopover({
       style={popoverStyle}
       onMouseEnter={onMouseEnter}
       onMouseLeave={onMouseLeave}
+      onBlur={(e) => {
+        if (pinned) return
+        const next = e.relatedTarget as Node | null
+        if (!next) return
+        if (localAsideRef.current?.contains(next) || anchorRef.current?.contains(next)) return
+        onClose()
+      }}
     >
       <div className="fl-quick-start-head">
         <Seg
@@ -586,11 +605,7 @@ export function QuickStartPopover({
                             aria-disabled={!enabled || undefined}
                             tabIndex={enabled ? 0 : -1}
                             data-tooltip={
-                              enabled
-                                ? isCurrent
-                                  ? `当前正在「${PAGE_LABELS[nodeId]}」`
-                                  : `直达「${PAGE_LABELS[nodeId]}」`
-                                : `当前工作区未启用「${PAGE_LABELS[nodeId]}」，可在设置中开启`
+                              enabled ? undefined : `当前工作区未启用「${PAGE_LABELS[nodeId]}」，可在设置中开启`
                             }
                             onClick={(e) => {
                               e.stopPropagation()
@@ -646,17 +661,28 @@ export function QuickStartPopover({
           <span className={'fl-quick-start-hint-dot' + (pinned ? ' is-pinned' : '')} aria-hidden="true" />
           <span>{pinned ? '已钉住 · 点击外部或 Esc 关闭' : '悬停速览 · 点击钉住 · Esc 关闭'}</span>
         </span>
-        <button
-          type="button"
-          className="fl-quick-start-guide-btn"
-          onClick={onOpenFullGuide}
-          data-tooltip="在浏览器打开织形官方完整使用说明"
-        >
-          <span>查看完整使用说明</span>
-          <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <path d="M5 11 11 5M6.5 5H11v4.5" />
-          </svg>
-        </button>
+        <div className="fl-quick-start-foot-actions">
+          {onOpenShortcuts && (
+            <button
+              type="button"
+              className="fl-quick-start-guide-btn"
+              onClick={onOpenShortcuts}
+            >
+              <span>快捷键速查</span>
+              <kbd className="fl-quick-start-kbd">Ctrl+/</kbd>
+            </button>
+          )}
+          <button
+            type="button"
+            className="fl-quick-start-guide-btn"
+            onClick={onOpenFullGuide}
+          >
+            <span>完整使用说明</span>
+            <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M5 11 11 5M6.5 5H11v4.5" />
+            </svg>
+          </button>
+        </div>
       </div>
     </aside>,
     document.body,

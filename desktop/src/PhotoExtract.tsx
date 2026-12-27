@@ -6,7 +6,7 @@ import { useArtImage } from './artTools'
 import type { Data } from './types'
 import { Seg } from './ui'
 import { Info } from './controls'
-import { RollingNumber } from './motion/MicroPrimitives'
+import { RollingNumber, LoadingIndicator } from './motion/MicroPrimitives'
 import { useMatteZoom } from './useMatteZoom'
 import { useModalFocus } from './useModalFocus'
 import './photoExtract.css'
@@ -26,6 +26,8 @@ type HoverItem =
   | { kind: 'quad'; index: number }
   | { kind: 'handle'; handle: BoxHandle }
   | null
+
+const MAX_POINTS_PER_LABEL = 16
 
 function clamp(v: number, lo: number, hi: number) {
   return Math.min(hi, Math.max(lo, v))
@@ -66,7 +68,7 @@ export function PhotoExtract({ input, cancel, keepOriginal, commit }: {
   const asset = input.photo.source_asset_id as string
   const original = useArtImage(input.photo.image_url)
   const preview = useArtImage(result?.preview_url, undefined, result?.preview_sha256, false, true)
-  const zoom = useMatteZoom(Boolean(original), asset, false)
+  const zoom = useMatteZoom(Boolean(original), asset, false, { allowInModal: true })
 
   useEffect(() => {
     const el = svgRef.current
@@ -134,7 +136,7 @@ export function PhotoExtract({ input, cancel, keepOriginal, commit }: {
     if (tool === 'quad') setQuad(old => old.length === 4 ? [[x, y]] : [...old, [x, y]])
     else setPoints(old => {
       const rest = old.filter(p => p.label !== tool && (p.x !== x || p.y !== y))
-      const prior = old.filter(p => p.label === tool && (p.x !== x || p.y !== y)).slice(-1)
+      const prior = old.filter(p => p.label === tool && (p.x !== x || p.y !== y)).slice(-(MAX_POINTS_PER_LABEL - 1))
       return [...rest, ...prior, { x, y, label: tool }]
     })
   }
@@ -158,7 +160,20 @@ export function PhotoExtract({ input, cancel, keepOriginal, commit }: {
     if (handle.includes('e')) x1 = cur[0]
     if (handle.includes('n')) y0 = cur[1]
     if (handle.includes('s')) y1 = cur[1]
-    return between([x0, y0], [x1, y1])
+    let [bx0, by0, bx1, by1] = between([x0, y0], [x1, y1])
+    const minW = Math.min(8, w)
+    const minH = Math.min(8, h)
+    if (bx1 - bx0 < minW) {
+      if (handle.includes('w') && !handle.includes('e')) bx0 = Math.max(0, bx1 - minW)
+      else bx1 = Math.min(w, bx0 + minW)
+      if (bx1 - bx0 < minW) bx0 = Math.max(0, bx1 - minW)
+    }
+    if (by1 - by0 < minH) {
+      if (handle.includes('n') && !handle.includes('s')) by0 = Math.max(0, by1 - minH)
+      else by1 = Math.min(h, by0 + minH)
+      if (by1 - by0 < minH) by0 = Math.max(0, by1 - minH)
+    }
+    return [bx0, by0, bx1, by1]
   }
   function resetBox() {
     invalidate()
@@ -251,8 +266,9 @@ export function PhotoExtract({ input, cancel, keepOriginal, commit }: {
   }
   function endDrag(event: PointerEvent<SVGSVGElement>, cancelled = false) {
     zoom.endPan(event)
-    if (event.button === 2) {
+    if (cancelled || event.button === 2) {
       rightPanOrigin.current = null
+      if (cancelled) rightPanMoved.current = false
     }
     const op = drag.current
     if (!op || op.pointerId !== event.pointerId) return
@@ -382,8 +398,20 @@ export function PhotoExtract({ input, cancel, keepOriginal, commit }: {
       timer.current = null
     }
   }, [box, dragging, quad.length, request])
+  const hasVisibleForeground = typeof result?.visible_pixels === 'number'
+    ? result.visible_pixels > 0
+    : Boolean(result?.preview_url)
+  const needsPointHint = Boolean(result && result.status === 'needs_points')
+  const canConfirm = Boolean(
+    !applying &&
+    !working &&
+    preview &&
+    result &&
+    result.source_asset_id === asset &&
+    (result.status === 'preview' || (result.status === 'needs_points' && hasVisibleForeground)),
+  )
   async function confirm() {
-    if (applying || !preview || result?.status !== 'preview' || result.source_asset_id !== asset) return
+    if (!canConfirm || !result) return
     setApplying(true)
     try {
       const key = await session.current
@@ -392,9 +420,10 @@ export function PhotoExtract({ input, cancel, keepOriginal, commit }: {
         generation: result.generation,
         sha256: result.preview_sha256,
       })
+      session.current = null
       await commit(adopted.asset_id)
     } catch (e) {
-      session.current = null
+      closeSession()
       setResult(null)
       setApplying(false)
       setError(e instanceof Error ? e.message : String(e))
@@ -417,13 +446,18 @@ export function PhotoExtract({ input, cancel, keepOriginal, commit }: {
     <section ref={dialog} role="dialog" tabIndex={-1} aria-modal="true" aria-label="框选提标" className="panel fl-photo-dialog">
       <header className="fl-photo-head">
         <h2 className="fl-help-label">框选提标 <Info text="滚轮放大细节、空格/右键平移；拖出选框后可拉边角微调不丢标点，已有标点支持直接拖动微调或右键单删。" /></h2>
-        <button className="btn-secondary" disabled={applying} onClick={() => dismiss(cancel)}>取消</button>
+        <button type="button" className="btn-secondary" disabled={applying} onClick={() => dismiss(cancel)}>取消</button>
       </header>
       <div className="fl-photo-tools">
         <Seg value={tool} options={tools.map(([value, label]) => ({ value, label, disabled: applying }))}
           onChange={next => { setTool(next); setAnchor(null) }} label="提标标记工具" />
-        <button className="btn-secondary" disabled={applying || (!points.length && !quad.length)} onClick={() => { invalidate(); setPoints([]); setQuad([]) }}>清除标点</button>
-        {tool === 'quad' && <span className="fl-help-label">{quad.length}/4 <Info text="依次标记左上、右上、右下和左下；放错点可直接拖动微调或右键删除。" /></span>}
+        <button type="button" className="btn-secondary" disabled={applying || (!points.length && !quad.length)} onClick={() => { invalidate(); setPoints([]); setQuad([]) }}>清除标点</button>
+        {(tool === 'quad' || (quad.length > 0 && quad.length < 4)) && (
+          <span className="fl-help-label">
+            {quad.length}/4{tool !== 'quad' ? '（透视四点未标满）' : ''}{' '}
+            <Info text="依次标记左上、右上、右下和左下；放错点可直接拖动微调或右键删除。" />
+          </span>
+        )}
       </div>
       <div className="fl-photo-panes">
         <div>
@@ -587,11 +621,21 @@ export function PhotoExtract({ input, cancel, keepOriginal, commit }: {
           </div>
         </div>
         <div><h3>透明预览</h3><div className="fl-photo-frame fl-photo-preview">
-          {preview ? <img src={preview} alt="提取透明预览" /> : <span>{working ? '提取中…' : '暂无预览'}</span>}
+          {preview ? (
+            <img src={preview} alt="提取透明预览" />
+          ) : working ? (
+            <LoadingIndicator label="提取中…" size={16} inline />
+          ) : (
+            <span>暂无预览</span>
+          )}
         </div></div>
       </div>
       <div aria-live="polite" className="fl-photo-status">
-        {error || (result && result.status !== 'preview' ? '提取需补标' :
+        {error || (needsPointHint
+          ? (hasVisibleForeground
+            ? '边缘或背景较复杂，可继续补点；若预览满意也可直接确认提取'
+            : '未检测到有效前景，请调整选框或补充前景点')
+          : result && result.status !== 'preview' ? '提取需补标' :
           anchor ? '已定起点，请移到对角并按 Enter。' :
           hover?.kind === 'point' || hover?.kind === 'quad' ? '拖动微调标点位置 · 右键删除此点' :
           box ? (box[2] - box[0]) + ' × ' + (box[3] - box[1]) + ' px · 可拉边角微调，滚轮放大细节' : '拖出选框，滚轮可放大定位小车标')}
@@ -600,11 +644,11 @@ export function PhotoExtract({ input, cancel, keepOriginal, commit }: {
         {keyboard && <span className="dot-num"> · {cursor[0]}, {cursor[1]}</span>}
       </div>
       <footer className="fl-photo-actions">
-        <button className="btn-secondary" disabled={applying} onClick={() => dismiss(keepOriginal)}>保留原图</button>
+        <button type="button" className="btn-secondary" disabled={applying} onClick={() => dismiss(keepOriginal)}>保留原图</button>
         <div className="fl-photo-actions-right">
-          <button className="btn-secondary" disabled={!box || box[2] - box[0] < 8 || box[3] - box[1] < 8 || working || applying || (quad.length > 0 && quad.length < 4)}
+          <button type="button" className="btn-secondary" disabled={!box || box[2] - box[0] < 8 || box[3] - box[1] < 8 || working || applying || (quad.length > 0 && quad.length < 4)}
             onClick={request}>提取预览</button>
-          <button className="btn-primary" disabled={result?.status !== 'preview' || !preview || applying}
+          <button type="button" className="btn-primary" disabled={!canConfirm}
             onClick={() => void confirm()}>确认提取</button>
         </div>
       </footer>

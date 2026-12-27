@@ -76,22 +76,49 @@ fn checked_path(path: PathBuf) -> Result<PathBuf, String> {
     }
 }
 
+#[cfg(windows)]
+fn win_io_path(path: &Path) -> PathBuf {
+    let clean = crate::process::display_windows_path(path);
+    let normalized = clean.replace('/', "\\");
+    if normalized.starts_with(r"\\?\") || normalized.starts_with(r"\\.\") {
+        return PathBuf::from(normalized);
+    }
+    if let Some(rest) = normalized.strip_prefix(r"\\") {
+        return PathBuf::from(format!(r"\\?\UNC\{rest}"));
+    }
+    if normalized.len() >= 3
+        && normalized.as_bytes()[0].is_ascii_alphabetic()
+        && normalized.as_bytes()[1] == b':'
+        && normalized.as_bytes()[2] == b'\\'
+    {
+        return PathBuf::from(format!(r"\\?\{normalized}"));
+    }
+    PathBuf::from(normalized)
+}
+
+#[cfg(not(windows))]
+fn win_io_path(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
 pub fn location() -> Result<Location, String> {
     if let Some(path) = std::env::var_os("FORMLOOM_DATA_ROOT").filter(|p| !p.to_string_lossy().trim().is_empty()) {
         return Ok(Location { path: checked_path(path.into())?, source: "environment", migration_available: false });
     }
     let config = locator()?;
-    match fs::symlink_metadata(&config) {
-        Ok(info) if !info.is_file() || crate::process::is_link_metadata(&config, &info) || info.len() > 4096 => {
+    let config_io = win_io_path(&config);
+    match fs::symlink_metadata(&config_io) {
+        Ok(info) if !info.is_file() || crate::process::is_link_metadata(&config_io, &info) || info.len() > 4096 => {
             return Err("织形数据目录指向文件无效".into());
         }
         Ok(_) => {
-            let raw = fs::read_to_string(&config).map_err(|_| "无法读取织形的数据目录设置")?;
-            if raw.trim().contains(['\r', '\n', '\0']) || raw.trim().is_empty() {
+            let raw = fs::read_to_string(&config_io).map_err(|_| "无法读取织形的数据目录设置")?;
+            let trimmed = raw.trim_start_matches('\u{feff}').trim();
+            if trimmed.contains(['\r', '\n', '\0']) || trimmed.is_empty() {
                 return Err("织形数据目录指向文件格式无效".into());
             }
-            let path = checked_path(PathBuf::from(raw.trim()))?;
-            if !path.is_dir() {
+            let path = checked_path(PathBuf::from(trimmed))?;
+            if !win_io_path(&path).is_dir() {
                 return Err(format!("已设置的数据目录不可用。请重新连接磁盘或还原原路径：{}", path.display()));
             }
             return Ok(Location { path,
@@ -114,47 +141,52 @@ pub fn reset_to_default() -> Result<PathBuf, String> {
     let host = local.join("FormloomHost");
     let default = local.join("Formloom");
     let unsafe_path = "无法检查织形的数据目录设置，请手动检查配置路径是否有链接或重定向。";
-    // Keep parent directories open without delete sharing until the pointer is removed.
+    // Allow OS-redirected user profile ancestors (e.g. Users / AppData junctions),
+    // but strictly require FormloomHost and data-root.txt themselves to be plain entries.
+    let local_io = win_io_path(&local);
+    let canonical_local = fs::canonicalize(&local_io).map_err(|_| unsafe_path)?;
+    if !canonical_local.is_dir() {
+        return Err(unsafe_path.into());
+    }
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
-    let mut parents = Vec::new();
-    for dir in host.ancestors().collect::<Vec<_>>().into_iter().rev() {
-        let meta = match fs::symlink_metadata(dir) {
-            Err(e) if dir == host && e.kind() == std::io::ErrorKind::NotFound => return Ok(default),
-            other => other.map_err(|_| unsafe_path)?,
-        };
-        if !meta.is_dir() || crate::process::is_link_metadata(dir, &meta) {
-            return Err(unsafe_path.into());
-        }
-        let handle = fs::OpenOptions::new().access_mode(0)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(dir).map_err(|_| unsafe_path)?;
-        if crate::process::is_link_metadata(dir, &handle.metadata().map_err(|_| unsafe_path)?) {
-            return Err(unsafe_path.into());
-        }
-        parents.push(handle);
-    }
-    let canonical_host = fs::canonicalize(&host).map_err(|_| unsafe_path)?;
-    if canonical_host != fs::canonicalize(&local).map_err(|_| unsafe_path)?.join("FormloomHost") {
-        return Err(unsafe_path.into());
-    }
-    let config = host.join("data-root.txt");
-    let meta = match fs::symlink_metadata(&config) {
+    let host_io = win_io_path(&host);
+    let host_meta = match fs::symlink_metadata(&host_io) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(default),
         other => other.map_err(|_| unsafe_path)?,
     };
-    if !meta.is_file() || crate::process::is_link_metadata(&config, &meta)
-        || fs::canonicalize(&config).map_err(|_| unsafe_path)? != canonical_host.join("data-root.txt")
+    if !host_meta.is_dir() || crate::process::is_link_metadata(&host_io, &host_meta) {
+        return Err(unsafe_path.into());
+    }
+    let _host_guard = fs::OpenOptions::new().access_mode(0)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&host_io).map_err(|_| unsafe_path)?;
+    let handle_meta = _host_guard.metadata().map_err(|_| unsafe_path)?;
+    if !handle_meta.is_dir() || crate::process::is_link_handle(&_host_guard, &handle_meta) {
+        return Err(unsafe_path.into());
+    }
+    let canonical_host = fs::canonicalize(&host_io).map_err(|_| unsafe_path)?;
+    if canonical_host != canonical_local.join("FormloomHost") {
+        return Err(unsafe_path.into());
+    }
+    let config = host.join("data-root.txt");
+    let config_io = win_io_path(&config);
+    let meta = match fs::symlink_metadata(&config_io) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(default),
+        other => other.map_err(|_| unsafe_path)?,
+    };
+    if !meta.is_file() || crate::process::is_link_metadata(&config_io, &meta)
+        || fs::canonicalize(&config_io).map_err(|_| unsafe_path)? != canonical_host.join("data-root.txt")
     {
         return Err(unsafe_path.into());
     }
     if location().is_ok() {
         return Err("当前数据目录正常可用，如需更换请在设置中使用迁移功能。".into());
     }
-    fs::remove_file(&config).map_err(|_| "无法清除失效的数据目录配置，请检查权限或安全软件拦截。")?;
+    fs::remove_file(&config_io).map_err(|_| "无法清除失效的数据目录配置，请检查权限或安全软件拦截。")?;
     Ok(default)
 }
 
@@ -162,7 +194,7 @@ pub fn reset_to_default() -> Result<PathBuf, String> {
 // verification. Read a small local marker before React chooses its first page.
 pub fn startup_install_mode() -> &'static str {
     let Ok(data) = location() else { return "full" };
-    let path = data.path.join("install-mode.txt");
+    let path = win_io_path(&data.path.join("install-mode.txt"));
     let Ok(info) = fs::symlink_metadata(&path) else { return "full" };
     if !info.is_file() || crate::process::is_link_metadata(&path, &info) || info.len() > 32 {
         return "full";

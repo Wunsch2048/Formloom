@@ -1,14 +1,32 @@
-type Work = () => Promise<void>
-const pending = new Map<string, Work>()
+type Work = (isCurrent: () => boolean) => Promise<void>
+const pending = new Map<string, { gen: number; task: Work }>()
 const running = new Map<string, Promise<void>>()
 const timers = new Map<string, ReturnType<typeof setTimeout>>()
 const failures = new Map<string, unknown>()
 const generations = new Map<string, number>()
+const cancelListeners = new Map<string, Set<() => void>>()
 
 function bumpGeneration(key: string) {
   const next = (generations.get(key) ?? 0) + 1
   generations.set(key, next)
   return next
+}
+
+export function effectGeneration(key: string) {
+  return generations.get(key) ?? 0
+}
+
+export function onFaceEffectsCancel(key: string, listener: () => void): () => void {
+  let set = cancelListeners.get(key)
+  if (!set) {
+    set = new Set()
+    cancelListeners.set(key, set)
+  }
+  set.add(listener)
+  return () => {
+    set?.delete(listener)
+    if (set && set.size === 0) cancelListeners.delete(key)
+  }
 }
 
 export function clearFaceEffects(key: string) {
@@ -17,6 +35,16 @@ export function clearFaceEffects(key: string) {
   timers.delete(key)
   pending.delete(key)
   failures.delete(key)
+  const listeners = cancelListeners.get(key)
+  if (listeners) {
+    for (const fn of [...listeners]) {
+      try {
+        fn()
+      } catch {
+        /* ignore listener errors */
+      }
+    }
+  }
 }
 
 export function clearProjectFaceEffects(project: string) {
@@ -26,6 +54,7 @@ export function clearProjectFaceEffects(project: string) {
   for (const key of pending.keys()) if (key.startsWith(prefix)) keys.add(key)
   for (const key of running.keys()) if (key.startsWith(prefix)) keys.add(key)
   for (const key of failures.keys()) if (key.startsWith(prefix)) keys.add(key)
+  for (const key of cancelListeners.keys()) if (key.startsWith(prefix)) keys.add(key)
   for (const key of keys) clearFaceEffects(key)
 }
 
@@ -36,7 +65,7 @@ export function draftFaceEffects(
 ) {
   const gen = bumpGeneration(key)
   failures.delete(key)
-  pending.set(key, task)
+  pending.set(key, { gen, task })
   clearTimeout(timers.get(key))
   timers.set(
     key,
@@ -46,6 +75,7 @@ export function draftFaceEffects(
       })
     }, 650),
   )
+  return gen
 }
 // A page switch or Generate click can drain a pending slider gesture before the service reserves layers.
 export async function flushFaceEffects(key: string): Promise<void> {
@@ -63,8 +93,8 @@ export async function flushFaceEffects(key: string): Promise<void> {
     }
     return flushFaceEffects(key)
   }
-  const task = pending.get(key)
-  if (!task) {
+  const entry = pending.get(key)
+  if (!entry) {
     if (failures.has(key)) {
       const err = failures.get(key)
       failures.delete(key)
@@ -73,14 +103,16 @@ export async function flushFaceEffects(key: string): Promise<void> {
     return
   }
   pending.delete(key)
-  const gen = generations.get(key) ?? 0
-  const p = task()
+  const { gen, task } = entry
+  const isCurrent = () => (generations.get(key) ?? 0) === gen
+  if (!isCurrent()) return
+  const p = task(isCurrent)
   running.set(key, p)
   try {
     await p
-    if ((generations.get(key) ?? 0) === gen) failures.delete(key)
+    if (isCurrent()) failures.delete(key)
   } catch (e) {
-    if ((generations.get(key) ?? 0) === gen && !pending.has(key)) failures.set(key, e)
+    if (isCurrent() && !pending.has(key)) failures.set(key, e)
     throw e
   } finally {
     if (running.get(key) === p) running.delete(key)
@@ -103,6 +135,9 @@ export async function finishFaceEffects(save: boolean, project?: string): Promis
     failures.delete(key)
   }
 }
+
+export const hasPendingFaceEffect = (key: string) =>
+  pending.has(key) || running.has(key) || failures.has(key)
 
 export const hasPendingFaceEffects = (project?: string) =>
   [...pending.keys(), ...running.keys(), ...failures.keys()].some((key) => !project || key.startsWith(project + '/'))

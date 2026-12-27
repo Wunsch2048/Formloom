@@ -22,6 +22,7 @@ import {
   bakeAmbientAsync,
   createSharedDecalUniforms,
   createShowroomMaterial,
+  resetContactShadow,
   type SharedDecalUniforms,
   type ShowroomMaterialEntry,
 } from './paintShader'
@@ -240,16 +241,41 @@ function buildUvGrid(decalMeshes: T.Mesh[], carCenter: T.Vector3): UvGridPair {
   return uvGridByPlane
 }
 
+const PBR_TEXTURE_KEYS = [
+  'map',
+  'normalMap',
+  'roughnessMap',
+  'metalnessMap',
+  'aoMap',
+  'emissiveMap',
+  'alphaMap',
+  'bumpMap',
+  'clearcoatMap',
+  'clearcoatNormalMap',
+  'clearcoatRoughnessMap',
+] as const
+
 function disposeModelObject(root: T.Object3D) {
+  const disposedTex = new Set<T.Texture>()
   root.traverse((o) => {
     if (o instanceof T.Mesh || o instanceof T.LineSegments || o instanceof T.Line) {
       o.geometry.dispose()
       const mats = Array.isArray(o.material) ? o.material : [o.material]
       for (const m of mats) {
-        if (m) {
-          ;(m as T.MeshStandardMaterial).map?.dispose()
-          m.dispose()
+        if (!m) continue
+        const rec = m as unknown as Record<string, unknown>
+        for (const key of PBR_TEXTURE_KEYS) {
+          const tex = rec[key]
+          if (tex instanceof T.Texture && !disposedTex.has(tex)) {
+            disposedTex.add(tex)
+            const data = (tex.source as { data?: { close?: unknown } } | undefined)?.data
+            if (data && typeof data.close === 'function') {
+              ;(data.close as () => void)()
+            }
+            tex.dispose()
+          }
         }
+        m.dispose()
       }
     }
   })
@@ -782,6 +808,7 @@ export const ShowroomCanvas = memo(
     const gizmoSvgRef = useRef<SVGSVGElement>(null)
     const hudRef = useRef<HTMLDivElement>(null)
     const hotspotElsRef = useRef<Map<string, HTMLDivElement>>(new Map())
+    const hotspotWidthCacheRef = useRef<Map<string, number>>(new Map())
     const preservedCamRef = useRef<{
       ordinal: number
       pos: [number, number, number]
@@ -903,6 +930,8 @@ export const ShowroomCanvas = memo(
       targetStallFrames: number
       dirty: boolean
       gizmoDirty: boolean
+      contextLost: boolean
+      wakeLoop: () => void
       setLoopActive: (on: boolean) => void
       pickSurfaceAt: (clientX: number, clientY: number) => SurfacePickHit | null
       focus: (preset: ShowroomCameraPreset, instant?: boolean) => void
@@ -924,7 +953,9 @@ export const ShowroomCanvas = memo(
         },
         captureThumb: () => {
           const eng = engineRef.current
-          if (!eng || !eng.modelRoot) return null
+          if (!eng || !eng.modelRoot || eng.contextLost || eng.renderer.getContext().isContextLost()) {
+            return null
+          }
           const curBaker = stateRef.current.baker
           if (curBaker) {
             curBaker.flushDirtyPlaneCanvas(0)
@@ -937,8 +968,13 @@ export const ShowroomCanvas = memo(
             if (curBaker.consumeDirtySubUploads(0).length > 0) curBaker.paintTexture.needsUpdate = true
             if (curBaker.consumeDirtySubUploads(1).length > 0) curBaker.glassTexture.needsUpdate = true
             if (curBaker.consumeDirtyDetailUploads().length > 0) curBaker.detailTexture.needsUpdate = true
-            curBaker.consumeMipmapRestores()
-            curBaker.consumeDetailMipmapRestore()
+            for (const plane of curBaker.consumeMipmapRestores()) {
+              if (plane === 0) curBaker.paintTexture.needsUpdate = true
+              else curBaker.glassTexture.needsUpdate = true
+            }
+            if (curBaker.consumeDetailMipmapRestore()) {
+              curBaker.detailTexture.needsUpdate = true
+            }
           }
           applyShowroomPaint(eng.entries, eng.shared, stateRef.current.paint)
           const bg = stateRef.current.theme === 'dark' ? '#090B0F' : '#E6EAF1'
@@ -946,16 +982,23 @@ export const ShowroomCanvas = memo(
           if (eng.uvOverlayGroup) eng.uvOverlayGroup.visible = false
           // The thumbnail uses a separate lens and resizes the canvas. Restore the live view next frame.
           eng.dirty = true
+          eng.wakeLoop()
           const captured = captureShowroomThumb(eng.renderer, eng.stage, eng.bounds, bg, eng.rig, eng.camera)
           if (eng.uvOverlayGroup) eng.uvOverlayGroup.visible = prevOverlayVis
           return captured
         },
         setLiveGizmoBox: (box) => {
           stateRef.current.gizmoBox = box
-          if (engineRef.current) engineRef.current.gizmoDirty = true
+          if (engineRef.current) {
+            engineRef.current.gizmoDirty = true
+            engineRef.current.wakeLoop()
+          }
         },
         refresh: () => {
-          if (engineRef.current) engineRef.current.dirty = true
+          if (engineRef.current) {
+            engineRef.current.dirty = true
+            engineRef.current.wakeLoop()
+          }
         },
       }),
       [],
@@ -967,6 +1010,7 @@ export const ShowroomCanvas = memo(
       if (!eng) return
       applyShowroomPaint(eng.entries, eng.shared, paint)
       eng.dirty = true
+      eng.wakeLoop()
     }, [paint])
 
     // Sync studio lighting theme without rebuilding GLB or shaders
@@ -980,6 +1024,7 @@ export const ShowroomCanvas = memo(
         eng.uvSeamMaterial.opacity = theme === 'light' ? 0.85 : 0.78
       }
       eng.dirty = true
+      eng.wakeLoop()
     }, [theme])
 
     // Lazily build and toggle UV distortion heatmap + UV seam lines (cached per loaded model, zero rebuild on toggle)
@@ -990,6 +1035,7 @@ export const ShowroomCanvas = memo(
         if (eng.uvOverlayGroup) {
           eng.uvOverlayGroup.visible = false
           eng.dirty = true
+          eng.wakeLoop()
         }
         return
       }
@@ -997,6 +1043,7 @@ export const ShowroomCanvas = memo(
       if (eng.uvOverlayGroup && eng.uvOverlayBuiltForRoot === eng.modelRoot) {
         eng.uvOverlayGroup.visible = true
         eng.dirty = true
+        eng.wakeLoop()
         return
       }
       if (eng.uvOverlayGroup) {
@@ -1013,6 +1060,7 @@ export const ShowroomCanvas = memo(
         eng.uvOverlayBuiltForRoot = eng.modelRoot
         eng.stage.add(built.group)
         eng.dirty = true
+        eng.wakeLoop()
       }
     }, [showUvHeatmap, engineReadySeq, layout?.model_url, layout?.model_sha256, loading])
 
@@ -1023,6 +1071,7 @@ export const ShowroomCanvas = memo(
       eng.rig.setPreset(preset)
       eng.rig.updateCamera(eng.camera)
       eng.dirty = true
+      eng.wakeLoop()
     }, [preset])
 
     // Sync live baker decal textures + active-section super-sharp detail channel
@@ -1046,6 +1095,7 @@ export const ShowroomCanvas = memo(
         eng.shared.uDetailPlane.value = 0
       }
       eng.dirty = true
+      eng.wakeLoop()
     }, [baker])
 
     // Pause/resume rAF loop when active toggles (e.g. 2D-only view or switching pages)
@@ -1056,12 +1106,30 @@ export const ShowroomCanvas = memo(
       if (active) {
         eng.dirty = true
         eng.gizmoDirty = true
+        eng.wakeLoop()
       }
     }, [active, engineReadySeq])
 
+    // Batch-measure kit hotspot widths when hotspot items or visibility change (eliminates per-frame layout thrashing)
+    useEffect(() => {
+      const cache = hotspotWidthCacheRef.current
+      cache.clear()
+      if (!kitHotspots.length || loading || errText) return
+      for (const item of kitHotspots) {
+        const el = hotspotElsRef.current.get(item.id)
+        if (el) {
+          const w = el.offsetWidth
+          if (w > 0) cache.set(item.id, w)
+        }
+      }
+    }, [kitHotspots, loading, errText])
+
     // Refresh 3D gizmo & kit hotspot overlays whenever selected box, active section, kit hotspots, or load state change
     useEffect(() => {
-      if (engineRef.current) engineRef.current.gizmoDirty = true
+      if (engineRef.current) {
+        engineRef.current.gizmoDirty = true
+        engineRef.current.wakeLoop()
+      }
     }, [gizmoBox, activeSection, kitHotspots, loading, errText])
 
     // Selection flash pulse on 3D on-car gizmo (mirrors 2D Editor selection locate flash).
@@ -1072,7 +1140,10 @@ export const ShowroomCanvas = memo(
       let raf1 = 0
       let raf2 = 0
       let timer = 0
-      if (engineRef.current) engineRef.current.gizmoDirty = true
+      if (engineRef.current) {
+        engineRef.current.gizmoDirty = true
+        engineRef.current.wakeLoop()
+      }
       raf1 = requestAnimationFrame(() => {
         raf2 = requestAnimationFrame(() => {
           const poly = gizmoElsRef.current.poly
@@ -1094,6 +1165,11 @@ export const ShowroomCanvas = memo(
 
     // Track Spacebar hold so Space + left-drag always orbits even over a selected decal
     useEffect(() => {
+      if (!active) {
+        spaceHeldRef.current = false
+        if (gizmoSvgRef.current) gizmoSvgRef.current.classList.remove('is-orbit-pass')
+        return
+      }
       const onDown = (e: KeyboardEvent) => {
         if (e.code === 'Space' && !spaceHeldRef.current) {
           const t = e.target as HTMLElement | null
@@ -1116,12 +1192,14 @@ export const ShowroomCanvas = memo(
       window.addEventListener('keyup', onUp)
       window.addEventListener('blur', onBlur)
       return () => {
+        spaceHeldRef.current = false
+        if (gizmoSvgRef.current) gizmoSvgRef.current.classList.remove('is-orbit-pass')
         window.removeEventListener('keydown', onDown)
         window.removeEventListener('keyup', onUp)
         window.removeEventListener('blur', onBlur)
         activeGizmoCleanupRef.current?.()
       }
-    }, [])
+    }, [active])
 
     // Sync active-section boundary highlight mask on 3D car curves
     useEffect(() => {
@@ -1130,12 +1208,14 @@ export const ShowroomCanvas = memo(
       if (!highlightSection || !layout) {
         eng.shared.uSectionHighlightAlpha.value = 0
         eng.dirty = true
+        eng.wakeLoop()
         return
       }
       const spec = layout.sections.find((s) => s.id === activeSection)
       if (!spec?.mask_url) {
         eng.shared.uSectionHighlightAlpha.value = 0
         eng.dirty = true
+        eng.wakeLoop()
         return
       }
       let alive = true
@@ -1160,6 +1240,7 @@ export const ShowroomCanvas = memo(
             engineRef.current.shared.uSectionHighlightPlane.value = spec.plane === 0 ? 1 : 2
             engineRef.current.shared.uSectionHighlightAlpha.value = 1
             engineRef.current.dirty = true
+            engineRef.current.wakeLoop()
             if (prev && prev !== tex) prev.dispose()
           }
           img.onerror = () => {
@@ -1268,6 +1349,8 @@ export const ShowroomCanvas = memo(
         targetStallFrames: 0,
         dirty: true,
         gizmoDirty: true,
+        contextLost: false,
+        wakeLoop: () => {},
         setLoopActive: () => {},
         pickSurfaceAt: () => null,
         focus: () => {},
@@ -1325,6 +1408,7 @@ export const ShowroomCanvas = memo(
           eng.lastTargetDistSq = Infinity
           eng.targetStallFrames = 0
           eng.dirty = true
+          eng.wakeLoop()
         } else {
           eng.targetCamPos = goalPos
           eng.targetLookAt = goalTarget
@@ -1332,6 +1416,7 @@ export const ShowroomCanvas = memo(
           eng.lastTargetDistSq = Infinity
           eng.targetStallFrames = 0
           eng.dirty = true
+          eng.wakeLoop()
         }
       }
 
@@ -1583,9 +1668,10 @@ export const ShowroomCanvas = memo(
         )
         raycaster.setFromCamera(ndc, viewCamera)
         // Always check occlusion against the entire car model (independent of theme/lighting preset)
-        // so opaque trim/body never gets pierced onto hidden panels while front-most glass remains pickable.
+        // so opaque trim/body never gets pierced onto hidden panels while transparent overlays
+        // (rear defrost heater grids, clear light lenses) pass through to the paint/glass beneath.
         const hits = raycaster.intersectObject(eng.modelRoot, true)
-        const first = hits[0]
+        const first = hits.find((h) => !(h.object as T.Object3D).userData?.pickPassThrough)
         if (!first || !first.face) return null
         const mesh = first.object as T.Mesh
         if (!eng.decalMeshSet.has(mesh)) return null
@@ -1875,6 +1961,7 @@ export const ShowroomCanvas = memo(
           eng.lastTargetDistSq = Infinity
           eng.targetStallFrames = 0
           eng.dirty = true
+          eng.wakeLoop()
         } else {
           eng.targetCamPos = goalPos
           eng.targetLookAt = goalTarget
@@ -1882,6 +1969,7 @@ export const ShowroomCanvas = memo(
           eng.lastTargetDistSq = Infinity
           eng.targetStallFrames = 0
           eng.dirty = true
+          eng.wakeLoop()
         }
         return true
       }
@@ -1957,8 +2045,11 @@ export const ShowroomCanvas = memo(
 
       const onContextLost = (e: Event) => {
         e.preventDefault()
+        eng.contextLost = true
+        eng.setLoopActive(false)
       }
       const onContextRestored = () => {
+        eng.contextLost = false
         eng.rig.onContextRestored()
         for (const entry of eng.entries) {
           if (entry.role === 'badge_textured' && entry.material.map) {
@@ -1978,6 +2069,7 @@ export const ShowroomCanvas = memo(
           eng.shared.uSectionMaskMap.value.needsUpdate = true
         }
         eng.dirty = true
+        eng.wakeLoop()
       }
 
       canvas.addEventListener('pointerdown', onPointerDown)
@@ -1988,23 +2080,40 @@ export const ShowroomCanvas = memo(
       canvas.addEventListener('webglcontextrestored', onContextRestored, false)
 
       const resize = () => {
-        const w = Math.max(1, host.clientWidth)
-        const h = Math.max(1, host.clientHeight)
+        if (host.clientWidth < 2 || host.clientHeight < 2) return
+        const w = host.clientWidth
+        const h = host.clientHeight
         camera.aspect = w / h
         camera.updateProjectionMatrix()
         renderer.setSize(w, h, false)
         eng.dirty = true
+        eng.wakeLoop()
       }
       resize()
       const observer = new ResizeObserver(resize)
       observer.observe(host)
 
+      let isControlsInteracting = false
+      const onControlsPointerEnd = () => {
+        isControlsInteracting = false
+      }
+      canvas.addEventListener('pointercancel', onControlsPointerEnd)
+      window.addEventListener('blur', onControlsPointerEnd)
+
+      controls.addEventListener('start', () => {
+        isControlsInteracting = true
+        eng.wakeLoop()
+      })
+
       controls.addEventListener('change', () => {
         eng.dirty = true
+        eng.wakeLoop()
       })
 
       // Notify dominant facing body section when user finishes orbiting (powers 3D <-> 2D split camera sync)
       controls.addEventListener('end', () => {
+        isControlsInteracting = false
+        eng.wakeLoop()
         const cb = stateRef.current.onCameraSectionHint
         if (!cb) return
         const dir = camera.position.clone().sub(controls.target).normalize()
@@ -2036,6 +2145,17 @@ export const ShowroomCanvas = memo(
         const w = host.clientWidth
         const h = host.clientHeight
         if (w <= 0 || h <= 0) return
+        // Read any uncached widths in a single read-only pass before mutating styles (0 layout thrashing)
+        const widthCache = hotspotWidthCacheRef.current
+        for (const item of list) {
+          if (!widthCache.has(item.id)) {
+            const el = hotspotElsRef.current.get(item.id)
+            if (el) {
+              const ew = el.offsetWidth
+              if (ew > 0) widthCache.set(item.id, ew)
+            }
+          }
+        }
         const c = eng.center
         tmpHotspotHalf.copy(eng.size).multiplyScalar(0.5)
         const camSide = viewCamera.position.x >= c.x ? 1 : -1
@@ -2056,7 +2176,8 @@ export const ShowroomCanvas = memo(
           }
           const sx = (tmpHotspotWorld.x * 0.5 + 0.5) * w
           const sy = (-tmpHotspotWorld.y * 0.5 + 0.5) * h
-          const halfW = Math.max(66, Math.ceil((el.offsetWidth || 132) * 0.5) + 8)
+          const cachedW = widthCache.get(item.id) ?? 132
+          const halfW = Math.max(66, Math.ceil(cachedW * 0.5) + 8)
           const clampedX = w <= halfW * 2 ? w * 0.5 : Math.max(halfW, Math.min(w - halfW, sx))
           const clampedY = Math.max(58, Math.min(h - 68, sy))
           el.style.opacity = '1'
@@ -2068,8 +2189,7 @@ export const ShowroomCanvas = memo(
       let lastTickAt = performance.now()
       const tick = () => {
         rafId = 0
-        if (!alive || !stateRef.current.active) return
-        rafId = requestAnimationFrame(tick)
+        if (!alive || !stateRef.current.active || document.hidden || eng.contextLost) return
         const now = performance.now()
         const dt = Math.min(0.08, Math.max(0.004, (now - lastTickAt) / 1000))
         lastTickAt = now
@@ -2287,22 +2407,54 @@ export const ShowroomCanvas = memo(
           updateGizmoOverlay()
           updateKitHotspots()
         }
+        // Demand-driven rAF: only schedule next frame while animating, damping, dragging, dirty, or awaiting sharp DPR restore
+        const wantNextFrame = Boolean(
+          eng.targetCamPos ||
+            moved ||
+            eng.dirty ||
+            eng.gizmoDirty ||
+            isControlsInteracting ||
+            Math.abs(activeDpr - baseDpr) > 0.01,
+        )
+        if (wantNextFrame && alive && stateRef.current.active && !document.hidden && !eng.contextLost && !rafId) {
+          rafId = requestAnimationFrame(tick)
+        }
+      }
+      const wakeLoop = () => {
+        if (!alive || !stateRef.current.active || document.hidden || eng.contextLost || rafId) return
+        lastTickAt = performance.now()
+        rafId = requestAnimationFrame(tick)
       }
       const setLoopActive = (on: boolean) => {
         if (!alive) return
         if (on) {
-          if (!rafId) {
-            lastTickAt = performance.now()
-            rafId = requestAnimationFrame(tick)
+          wakeLoop()
+        } else {
+          isControlsInteracting = false
+          if (rafId) {
+            cancelAnimationFrame(rafId)
+            rafId = 0
           }
-        } else if (rafId) {
-          cancelAnimationFrame(rafId)
-          rafId = 0
         }
       }
+      const onVisibilityChange = () => {
+        if (document.hidden) {
+          isControlsInteracting = false
+          if (rafId) {
+            cancelAnimationFrame(rafId)
+            rafId = 0
+          }
+        } else if (alive && stateRef.current.active) {
+          eng.dirty = true
+          eng.gizmoDirty = true
+          wakeLoop()
+        }
+      }
+      document.addEventListener('visibilitychange', onVisibilityChange)
+      eng.wakeLoop = wakeLoop
       eng.setLoopActive = setLoopActive
       if (stateRef.current.active) {
-        rafId = requestAnimationFrame(tick)
+        wakeLoop()
       }
 
       return () => {
@@ -2317,6 +2469,9 @@ export const ShowroomCanvas = memo(
           }
         }
         activeGizmoCleanupRef.current?.()
+        document.removeEventListener('visibilitychange', onVisibilityChange)
+        canvas.removeEventListener('pointercancel', onControlsPointerEnd)
+        window.removeEventListener('blur', onControlsPointerEnd)
         canvas.removeEventListener('pointerdown', onPointerDown)
         canvas.removeEventListener('pointerup', onPointerUp)
         host.removeEventListener('dblclick', onHostDoubleClick)
@@ -2378,8 +2533,10 @@ export const ShowroomCanvas = memo(
           eng.loadedOrdinal = null
           eng.loadedModelUrl = null
           eng.loadedModelSha = null
+          resetContactShadow(eng.rig.shadowPlane)
           eng.dirty = true
           eng.gizmoDirty = true
+          eng.wakeLoop()
         }
         setLoading(false)
         setErrText('')
@@ -2518,6 +2675,9 @@ export const ShowroomCanvas = memo(
             }
           }
 
+          if (!isHotSwap) {
+            resetContactShadow(eng.rig.shadowPlane)
+          }
           eng.rig.fitToVehicle(nextBounds)
           eng.rig.bakeShadow()
 
@@ -2545,12 +2705,16 @@ export const ShowroomCanvas = memo(
             eng.rig.shadowPlane,
             () => !ambientToken.cancelled && engineRef.current === eng,
             () => {
-              if (!ambientToken.cancelled && engineRef.current === eng) eng.dirty = true
+              if (!ambientToken.cancelled && engineRef.current === eng) {
+                eng.dirty = true
+                eng.wakeLoop()
+              }
             },
           )
 
           eng.dirty = true
           eng.gizmoDirty = true
+          eng.wakeLoop()
           setErrText('')
           setLoading(false)
           stateRef.current.onModelLoaded?.({
@@ -2602,8 +2766,29 @@ export const ShowroomCanvas = memo(
       const det2 = uxX * uyY - uxY * uyX
       // Screen-to-editor handedness sign: fixes inverted rotation drag so clockwise drag always rotates clockwise on screen
       const rotHandedness = det2 >= 0 ? 1 : -1
-      const startDist = Math.max(12, Math.hypot(e.clientX - rect.left - cx, e.clientY - rect.top - cy))
-      const startAngle = Math.atan2(e.clientY - rect.top - cy, e.clientX - rect.left - cx)
+      const startRelX = e.clientX - rect.left - cx
+      const startRelY = e.clientY - rect.top - cy
+      const startDist = Math.max(12, Math.hypot(startRelX, startRelY))
+      const startAngle = Math.atan2(startRelY, startRelX)
+      const rad0 = (origRot * Math.PI) / 180
+      const cosR0 = Math.cos(rad0)
+      const sinR0 = Math.sin(rad0)
+      const rawAxisXx = uxX * cosR0 + uyX * sinR0
+      const rawAxisXy = uxY * cosR0 + uyY * sinR0
+      const rawAxisYx = -uxX * sinR0 + uyX * cosR0
+      const rawAxisYy = -uxY * sinR0 + uyY * cosR0
+      const lenAxisX = Math.hypot(rawAxisXx, rawAxisXy)
+      const lenAxisY = Math.hypot(rawAxisYx, rawAxisYy)
+      const unitAxisXx = lenAxisX > 1e-4 ? rawAxisXx / lenAxisX : 1
+      const unitAxisXy = lenAxisX > 1e-4 ? rawAxisXy / lenAxisX : 0
+      const unitAxisYx = lenAxisY > 1e-4 ? rawAxisYx / lenAxisY : 0
+      const unitAxisYy = lenAxisY > 1e-4 ? rawAxisYy / lenAxisY : 1
+      const startProjXRaw = startRelX * unitAxisXx + startRelY * unitAxisXy
+      const startProjYRaw = startRelX * unitAxisYx + startRelY * unitAxisYy
+      const startProjXSign = startProjXRaw >= 0 ? 1 : -1
+      const startProjYSign = startProjYRaw >= 0 ? 1 : -1
+      const startProjX = Math.max(8, Math.abs(startProjXRaw))
+      const startProjY = Math.max(8, Math.abs(startProjYRaw))
       let movedAny = false
 
       const showHud = (clientX: number, clientY: number, text: string, snapped = false) => {
@@ -2687,23 +2872,29 @@ export const ShowroomCanvas = memo(
             )
           }
         } else if (mode === 'scale' || mode === 'scaleX' || mode === 'scaleY') {
-          const curDist = Math.max(4, Math.hypot(ev.clientX - rect.left - cx, ev.clientY - rect.top - cy))
-          const ratio = Math.max(0.05, Math.min(20, curDist / startDist))
-          const clampScale = (v: number) => {
+          const curRelX = ev.clientX - rect.left - cx
+          const curRelY = ev.clientY - rect.top - cy
+          const clampScaleWith = (v: number, r: number) => {
             const sgn = v < 0 ? -1 : 1
-            return Number((sgn * Math.max(0.04, Math.min(25, Math.abs(v) * ratio))).toFixed(3))
+            return Number((sgn * Math.max(0.04, Math.min(25, Math.abs(v) * r))).toFixed(3))
           }
           if (mode === 'scale') {
-            const sx = clampScale(origSx)
-            const sy = clampScale(origSy)
+            const curDist = Math.max(4, Math.hypot(curRelX, curRelY))
+            const ratio = Math.max(0.05, Math.min(20, curDist / startDist))
+            const sx = clampScaleWith(origSx, ratio)
+            const sy = clampScaleWith(origSy, ratio)
             stateRef.current.onGizmoPatch?.({ sx, sy })
             showHud(ev.clientX, ev.clientY, `${Math.abs(sx).toFixed(2)}× · ${Math.abs(sy).toFixed(2)}×`)
           } else if (mode === 'scaleX') {
-            const sx = clampScale(origSx)
+            const curProj = Math.max(4, (curRelX * unitAxisXx + curRelY * unitAxisXy) * startProjXSign)
+            const ratio = Math.max(0.05, Math.min(20, curProj / startProjX))
+            const sx = clampScaleWith(origSx, ratio)
             stateRef.current.onGizmoPatch?.({ sx })
             showHud(ev.clientX, ev.clientY, `宽 ${Math.abs(sx).toFixed(2)}×`)
           } else {
-            const sy = clampScale(origSy)
+            const curProj = Math.max(4, (curRelX * unitAxisYx + curRelY * unitAxisYy) * startProjYSign)
+            const ratio = Math.max(0.05, Math.min(20, curProj / startProjY))
+            const sy = clampScaleWith(origSy, ratio)
             stateRef.current.onGizmoPatch?.({ sy })
             showHud(ev.clientX, ev.clientY, `高 ${Math.abs(sy).toFixed(2)}×`)
           }

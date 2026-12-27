@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { api, blobUrl, bytes } from './api'
 import { Choice, SelectMenu } from './controls'
+import { LoadingIndicator } from './motion/MicroPrimitives'
 import { registerShapeCatalog, translateShapeName } from './shapeNamesZh'
 
 type Shape = { id: number; name: string; family: string; model: string }
@@ -112,6 +113,7 @@ export function ShapeBank({ disabled, add, replace, enabled, pins, pinnedPaths, 
 }) {
   const [catalog, setCatalog] = useState<Catalog>()
   const [error, setError] = useState('')
+  const [reloadTick, setReloadTick] = useState(0)
   const [query, setQuery] = useState('')
   const [category, setCategory] = useState('')
   const [limit, setLimit] = useState(pageSize)
@@ -123,14 +125,16 @@ export function ShapeBank({ disabled, add, replace, enabled, pins, pinnedPaths, 
   useEffect(() => {
     if (!enabled || catalog) return
     let active = true
+    setError('')
     void api<Catalog>('/editor/documents/shapes').then(value => {
       if (active) {
         registerShapeCatalog(value.items)
+        setError('')
         setCatalog(value)
       }
     }).catch(() => { if (active) setError('形状库载入失败') })
     return () => { active = false }
-  }, [enabled,catalog])
+  }, [enabled, catalog, reloadTick])
   const term = query.trim().toLowerCase()
   const families = new Set(catalog?.items.map(shape => shape.family))
   const choices = [...gameFamilies].filter(([family]) => families.has(family))
@@ -177,7 +181,19 @@ export function ShapeBank({ disabled, add, replace, enabled, pins, pinnedPaths, 
         {choices.map(([value, label]) => <Choice key={value} value={value}>{label}</Choice>)}
       </SelectMenu>
     </div>
-    {error && <p role="status">{error}</p>}
+    {error && (
+      <div className="ed-shape-status" role="status">
+        <span>{error}</span>
+        <button type="button" className="btn-secondary btn-compact" onClick={() => setReloadTick(t => t + 1)}>
+          重试
+        </button>
+      </div>
+    )}
+    {!catalog && !error && (
+      <div className="ed-shape-loading">
+        <LoadingIndicator label="正在载入形状库…" size={15} />
+      </div>
+    )}
     {catalog && <div ref={grid} onScroll={event=>{scroll.current=event.currentTarget.scrollTop}} className="shape-bank" aria-label="游戏形状结果">
       {matches.slice(0,limit).map((shape,index) => <div className="ed-shape-cell" key={shape.id}>
         <Tile shape={shape} priority={index<4} version={catalog.geometry_sha256} disabled={disabled} add={add}

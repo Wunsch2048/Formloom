@@ -3,17 +3,20 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { api, bytes, blobUrl, fileToBase64, openExportFolder, pickVinylImportSource, readExportBundle, saveFile, selectDeliveryDestination } from './api'
 import { pageAvailable, persist, recall, useApp } from './store'
-import { Seg, Switch } from './ui'
+import { Icon, Seg, Switch } from './ui'
 import { CountUp, onSpotlightMove, triggerClickSpark } from './motion/MotionPrimitives'
-import { asBase64, deriveGameGroupName, faceNames, fileName, fromBase64, prepareExport, trimUtf16Units } from './deliveryPack'
+import { LoadingIndicator } from './motion/MicroPrimitives'
+import { appearanceKey } from './Appearance'
+import { asBase64, deriveGameGroupName, faceNames, fromBase64, isUltraCard, prepareExport, trimUtf16Units } from './deliveryPack'
 import type { Card } from './deliveryPack'
-import { EXPORT_FORMAT_LABELS, saveFormattedBundle, useExportFormat } from './exportFormat'
+import { defaultExportFilename, EXPORT_FORMAT_LABELS, saveFormattedBundle, useExportFormat } from './exportFormat'
 import { openDocument, validName } from './editorModel'
 import { useModalFocus } from './useModalFocus'
 import type { Data, DeliveryItem, Side } from './types'
 import './editorDelivery.css'
 import { deliveryReason } from './errorMessages'
 import {
+  LIVERY_LIBRARY_REFRESH_EVENT,
   dispatchLivery3DTransfer,
   dispatchLiveryLibraryRefresh,
   fetchLiveryAccounts,
@@ -69,14 +72,17 @@ async function fitVisiblePreview(data: Uint8Array) {
 function Thumbnail({ card, active }: { card: Card; active: boolean }) {
   const [url, setUrl] = useState(''),
     [issue, setIssue] = useState(''),
+    [loadingPreview, setLoadingPreview] = useState(false),
     [surfaceWarning, setSurfaceWarning] = useState(''),
     [fitted, setFitted] = useState(''),
     [fullFrame, setFullFrame] = useState(false),
     src = previewSource(card)
   const isCrop = !!card.meta?.splitId
+  const sourceKey = card.source ? JSON.stringify(card.source) : ''
   useEffect(() => {
     setUrl('')
     setIssue('')
+    setLoadingPreview(false)
     setSurfaceWarning('')
     setFitted('')
     setFullFrame(false)
@@ -84,8 +90,9 @@ function Thumbnail({ card, active }: { card: Card; active: boolean }) {
     let alive = true,
       own = '', fitUrl = ''
     if (!src) {
-      if (card.meta?.document || card.source)
-        (card.meta?.document
+      if (card.meta?.document || card.source) {
+        setLoadingPreview(true)
+        ;(card.meta?.document
           ? openDocument(card.meta.document).then((d) => {
             const scale = 320 / Math.max(d.canvas.width, d.canvas.height)
             return bytes('/editor/documents/' + d.id + '/preview', {
@@ -108,6 +115,10 @@ function Thumbnail({ card, active }: { card: Card; active: boolean }) {
           .catch((e) => {
             if (alive) setIssue(msg(e))
           })
+          .finally(() => {
+            if (alive) setLoadingPreview(false)
+          })
+      }
       return () => {
         alive = false
         if (own) URL.revokeObjectURL(own)
@@ -121,6 +132,7 @@ function Thumbnail({ card, active }: { card: Card; active: boolean }) {
       setIssue('预览尚未发布')
       return
     }
+    setLoadingPreview(true)
     const image = card.faceExport && card.meta?.vehicleSurface
       ? api(src + '&details=true').then(result => {
           if (alive && result.status === 'manual') setSurfaceWarning(result.note)
@@ -142,6 +154,9 @@ function Thumbnail({ card, active }: { card: Card; active: boolean }) {
       .catch((e) => {
         if (alive) setIssue(msg(e))
       })
+      .finally(() => {
+        if (alive) setLoadingPreview(false)
+      })
     return () => {
       alive = false
       if (own) URL.revokeObjectURL(own)
@@ -155,6 +170,8 @@ function Thumbnail({ card, active }: { card: Card; active: boolean }) {
     card.meta?.document,
     card.meta?.revision,
     card.meta?.version,
+    card.meta?.patchVersion,
+    sourceKey,
   ])
   return (
     <div className="exp-thumb">
@@ -167,9 +184,11 @@ function Thumbnail({ card, active }: { card: Card; active: boolean }) {
             setIssue('预览已过期')
           }}
         />
+      ) : loadingPreview ? (
+        <LoadingIndicator label="载入预览…" size={15} />
       ) : (
-        <span className="section-meta" data-tooltip={issue}>
-          {issue ? '预览不可用' : src ? '正在载入' : '暂无预览'}
+        <span className="section-meta" data-tooltip={issue || undefined}>
+          {issue ? '预览不可用' : '暂无预览'}
         </span>
       )}
       {fitted && <button type="button" className="btn-secondary fl-exp-frame-toggle" aria-pressed={fullFrame}
@@ -186,6 +205,14 @@ function faceCards(project: Data | null, pre: Data | null): Card[] {
       face = project.faces[side]
     if (!f || f.status === 'empty' || f.delivery_removed) return []
     const markOnly = !f.asset_id && Boolean(face.marks?.length)
+    const editableGroupLayers = Number(f.editable_group_layers ?? 0)
+    const markLayers = Number(f.mark_layers ?? 0)
+    const blocked =
+      f.status !== 'ready'
+        ? (f.reasons ?? []).map(deliveryReason).join('、') || '等待检查'
+        : editableGroupLayers > 3000 && markLayers > 0
+          ? '高层数立绘不支持与挂载车标同面导出，请先移出挂载车标'
+          : undefined
     return [
       {
         id: 'face:' + project.id + ':' + side,
@@ -193,13 +220,8 @@ function faceCards(project: Data | null, pre: Data | null): Card[] {
         project: project.id,
         side,
         label: faceNames[side],
-        layers: (f.editable_group_layers ?? 0) + (f.mark_layers ?? 0),
-        blocked:
-          f.status === 'ready'
-            ? undefined
-            : (f.reasons ?? [])
-                .map(deliveryReason)
-                .join('、') || '等待检查',
+        layers: editableGroupLayers + markLayers,
+        blocked,
         source:
           f.status === 'ready' && !markOnly
             ? { kind: 'project_face', project: project.id, side }
@@ -207,7 +229,14 @@ function faceCards(project: Data | null, pre: Data | null): Card[] {
         preview: (modified || markOnly) && f.status === 'ready'
           ? projectUrl(project) + '/faces/' + side + '/delivery-preview?revision=' + project.revision
           : '',
-        meta: { revision: project.revision, vehicleSurface: modified, delivery: f.delivery_identity, markOnly },
+        meta: {
+          revision: project.revision,
+          vehicleSurface: modified,
+          delivery: f.delivery_identity,
+          markOnly,
+          editableGroupLayers,
+          markLayers,
+        },
         faceExport: true,
       } as Card,
     ]
@@ -308,11 +337,15 @@ export function Delivery() {
   const ultraCap = Number(caps?.ultra_layers?.max_capacity) || 30000
   const effectiveSafeLimit = ultraActive ? 3000 : settings.safeLimit
   const [importTrack, setImportTrack] = useState<'vinyl' | 'livery'>('vinyl')
+  const liveTrackRef = useRef({ page, importTrack })
+  liveTrackRef.current = { page, importTrack }
   const [liveryAccounts, setLiveryAccounts] = useState<LiveryAccountInfo[]>([])
   const [liveryAccount, setLiveryAccount] = useState('')
   const [liveryMode, setLiveryMode] = useState<'draft' | 'archive'>('draft')
   const [liveryVaultOk, setLiveryVaultOk] = useState(true)
   const [liveryDrafts, setLiveryDrafts] = useState<LiveryDocument[]>([])
+  const [liveryLoading, setLiveryLoading] = useState(false)
+  const [liveryRefreshing, setLiveryRefreshing] = useState(false)
   const [liveryImporting, setLiveryImporting] = useState(false)
   const liveryImportingRef = useRef(false)
   const [liveryDropOver, setLiveryDropOver] = useState(false)
@@ -321,6 +354,7 @@ export function Delivery() {
   const [droppedCards, setDroppedCards] = useState<Card[]>(() => sessionDroppedCards)
   const [dragOver, setDragOver] = useState(false)
   const [importingFile, setImportingFile] = useState(false)
+  const importingRef = useRef(false)
   const removalDialog = useRef<HTMLDivElement>(null)
   const [merge, setMerge] = useState(false),
     [name, setName] = useState('Formloom'),
@@ -328,14 +362,16 @@ export function Delivery() {
     [excluded, setExcluded] = useState<Set<string>>(new Set())
   const [exportFormat, setExportFormat] = useExportFormat()
   const [pre, setPre] = useState<Data | null>(null),
+    [preflightError, setPreflightError] = useState(''),
     [recipe, setRecipe] = useState<Data | null>(null),
     [history, setHistory] = useState<Data[]>([]),
     [stamp, refresh] = useState(0)
-  const [busy, setBusy] = useState(false),
+  const [busyAction, setBusyAction] = useState<'write' | 'export' | 'adopt' | 'remove' | 'history' | null>(null),
     [loading, setLoading] = useState(false),
     [error, setError] = useState(''),
     [recent, setRecent] = useState(''),
     [surfaceNote, setSurfaceNote] = useState('')
+  const busy = busyAction !== null
   const showing = useRef<string | undefined>(undefined)
   const working = useRef(false)
   const [options, setOptions] = useState<WriteOptions>()
@@ -343,7 +379,7 @@ export function Delivery() {
   const [accountCheckFailed, setAccountCheckFailed] = useState(false)
   const [account, setAccount] = useState(() => recall<string>('deliveryAccount', ''))
   const accountUnavailable = !!account && !!options && !options.accounts.some(row => row.account === account)
-  const targetAccount = account || (options?.accounts.length === 1 ? options.accounts[0].account : '')
+  const targetAccount = (!accountUnavailable && account) || (options?.accounts.length === 1 ? options.accounts[0].account : '')
   const target = options?.accounts.find(row => row.account === targetAccount)
   const [garageAccount, setGarageAccount] = useState('')
   const [approvedPair, setApprovedPair] = useState('')
@@ -358,9 +394,9 @@ export function Delivery() {
   }>()
   const [duplicateWriteAlert, setDuplicateWriteAlert] = useState<WrittenGroup[] | null>(null)
   const duplicateWriteAlertRef = useRef<HTMLDivElement>(null)
-  useModalFocus(removalDialog, page === '05' && pendingRemoval !== null, () => { if (!busy) setPendingRemoval(null) })
+  useModalFocus(removalDialog, page === '05' && pendingRemoval !== null, () => { if (!busy && !importingFile) setPendingRemoval(null) })
   useModalFocus(duplicateWriteAlertRef, page === '05' && !!duplicateWriteAlert, () => setDuplicateWriteAlert(null))
-  const receipt = !accountUnavailable && lastWrite?.context === context ? lastWrite : undefined
+  const receipt = !(accountUnavailable && (options?.accounts.length ?? 0) !== 1) && lastWrite?.context === context ? lastWrite : undefined
   const writeReceipt = receipt?.dismissed ? undefined : receipt
   const written = receipt?.groups ?? []
   function chooseAccount(value: string) {
@@ -403,7 +439,7 @@ export function Delivery() {
     if (page !== '05') return
     void refreshWriteOptions(false)
     const onFocus = () => {
-      if (!document.hidden) void refreshWriteOptions(true)
+      if (!document.hidden && liveTrackRef.current.importTrack === 'vinyl') void refreshWriteOptions(true)
     }
     window.addEventListener('focus', onFocus)
     document.addEventListener('visibilitychange', onFocus)
@@ -414,12 +450,12 @@ export function Delivery() {
     }
   }, [page, refreshWriteOptions])
   useEffect(() => {
-    if (page !== '05' || !options?.close_game) return
+    if (page !== '05' || importTrack !== 'vinyl' || !options?.close_game) return
     const timer = window.setInterval(() => {
       if (!document.hidden && !working.current) void refreshWriteOptions(true)
     }, 6000)
     return () => window.clearInterval(timer)
-  }, [page, options?.close_game, refreshWriteOptions])
+  }, [page, importTrack, options?.close_game, refreshWriteOptions])
 
   useEffect(() => {
     if (page !== '05') return
@@ -427,6 +463,7 @@ export function Delivery() {
     if (showing.current !== project?.id) {
       showing.current = project?.id
       setPre(null)
+      setPreflightError('')
       setRecipe(null)
       setHistory([])
       setError('')
@@ -437,27 +474,35 @@ export function Delivery() {
     }
     const root = projectUrl(project)
     setLoading(true)
-    Promise.all([
+    setPreflightError('')
+    Promise.allSettled([
       api(root + '/export-preflight?revision=' + project.revision),
       api(root + '/paint-recipe'),
       api(root + '/exports'),
     ])
-      .then(([p, c, h]) => {
-        if (live) {
-          setPre(p)
-          setRecipe(c)
-          setHistory(h.items ?? [])
-        }
-      })
-      .catch((e) => {
-        if (live) {
-          setError(msg(e))
-          if ((e as Data)?.status === 409)
+      .then(([preRes, recRes, histRes]) => {
+        if (!live) return
+        if (preRes.status === 'fulfilled') {
+          setPre(preRes.value)
+          setPreflightError('')
+        } else {
+          const err = preRes.reason
+          const detail = msg(err)
+          setPreflightError(detail)
+          setError(detail)
+          if ((err as Data)?.status === 409) {
             void api(root)
               .then((fresh) => {
                 if (live) setProject(fresh)
               })
               .catch(() => {})
+          }
+        }
+        if (recRes.status === 'fulfilled') {
+          setRecipe(recRes.value)
+        }
+        if (histRes.status === 'fulfilled') {
+          setHistory(histRes.value.items ?? [])
         }
       })
       .finally(() => {
@@ -468,8 +513,10 @@ export function Delivery() {
     }
   }, [project?.id, project?.revision, page, stamp])
   useEffect(() => {
-    setExcluded(new Set())
-    setCardNames({})
+    setExcluded((prev) => new Set([...prev].filter((id) => id.startsWith('ext-'))))
+    setCardNames((prev) =>
+      Object.fromEntries(Object.entries(prev).filter(([id]) => id.startsWith('ext-'))),
+    )
     setName(trimUtf16Units(project?.name || '', 11) || 'Formloom')
     setPendingRemoval(null)
     setRecent('')
@@ -477,10 +524,22 @@ export function Delivery() {
     setLastWrite(undefined)
   }, [project?.id])
   const cards = useMemo<Card[]>(() => {
+    const splitMatchesVehicle = (item: DeliveryItem) => {
+      if (!item.meta?.splitId) return true
+      if (!project?.vehicle?.ordinal) return false
+      const manifest = item.meta.manifest
+      if (!manifest) return false
+      return (
+        manifest.vehicle_ordinal === project.vehicle.ordinal &&
+        (manifest.kit ?? 'stock') === (project.vehicle.kit ?? 'stock') &&
+        appearanceKey(manifest.appearance) === appearanceKey(project.vehicle.appearance)
+      )
+    }
     const others = (items as DeliveryItem[]).filter(
         (item) =>
           !removedItems.has(item.id) &&
           (!item.project || item.project === project?.id) &&
+          splitMatchesVehicle(item) &&
           (!item.meta?.splitId || project?.removed_split_deliveries?.[item.meta.splitId]?.[item.meta.section] !== item.source?.job) &&
           (item.kind !== 'face' || !!item.meta?.splitId),
       ),
@@ -490,16 +549,28 @@ export function Delivery() {
       faces = faceCards(project, pre).filter(
         (card) => !card.blocked || !splitSides.has(card.side),
       )
-    return [...faces, ...others, ...droppedCards].map((item: Card) =>
-      item.layers > effectiveSafeLimit && !((ultraActive || effectiveSafeLimit === 3000) && item.layers > 3000 && (item.faceExport || item.meta?.splitId))
+    return [...faces, ...others, ...droppedCards].map((item: Card) => {
+      if (item.blocked) return item
+      const ultra = isUltraCard(item)
+      if (ultra) {
+        if (effectiveSafeLimit === 3000) return item
+        return {
+          ...item,
+          blocked: item.layers + ' / ' + effectiveSafeLimit + ' 层，超过安全上限',
+        }
+      }
+      const checkLayers =
+        item.faceExport && typeof item.meta?.editableGroupLayers === 'number'
+          ? item.meta.editableGroupLayers
+          : item.layers
+      return checkLayers > effectiveSafeLimit
         ? {
             ...item,
-            blocked:
-              item.layers + ' / ' + effectiveSafeLimit + ' 层，超过安全上限',
+            blocked: checkLayers + ' / ' + effectiveSafeLimit + ' 层，超过安全上限',
           }
-        : item,
-    )
-  }, [project, pre, items, removedItems, droppedCards, effectiveSafeLimit, ultraActive])
+        : item
+    })
+  }, [project, pre, items, removedItems, droppedCards, effectiveSafeLimit])
   const updateDroppedCards = useCallback((updater: (prev: Card[]) => Card[]) => {
     setDroppedCards((prev) => {
       const next = updater(prev)
@@ -540,7 +611,9 @@ export function Delivery() {
     )
   }, [cards.length, notify, updateDroppedCards])
   const pickExternalPackage = useCallback(async () => {
-    if (working.current || busy || importingFile) return
+    if (working.current || importingRef.current || busy || importingFile) return
+    working.current = true
+    importingRef.current = true
     setImportingFile(true)
     setError('')
     try {
@@ -552,12 +625,16 @@ export function Delivery() {
       setError(detail)
       notify('载入贴图包失败 · ' + detail)
     } finally {
+      working.current = false
+      importingRef.current = false
       setImportingFile(false)
     }
   }, [busy, importingFile, notify, unpackExternalPayload])
   const handleDroppedFiles = useCallback(async (fileList: FileList | null) => {
     const files = Array.from(fileList || [])
-    if (!files.length || working.current || busy || importingFile) return
+    if (!files.length || working.current || importingRef.current || busy || importingFile) return
+    working.current = true
+    importingRef.current = true
     setImportingFile(true)
     setError('')
     try {
@@ -573,14 +650,49 @@ export function Delivery() {
       setError(detail)
       notify('载入贴图包失败 · ' + detail)
     } finally {
+      working.current = false
+      importingRef.current = false
       setImportingFile(false)
     }
   }, [busy, importingFile, notify, unpackExternalPayload])
-  async function confirmRemoval(card: Card) {
-    if (working.current || busy) return
+  const run = async (
+    action: 'write' | 'export' | 'adopt' | 'remove' | 'history',
+    fn: () => Promise<boolean | void>,
+  ) => {
+    if (working.current || importingRef.current) return
     working.current = true
-    setBusy(true)
+    setBusyAction(action)
+    setError('')
+    let shouldRefresh = false
     try {
+      shouldRefresh = (await fn()) === true
+    } catch (e) {
+      if (activeContext.current !== context) return
+      setError(msg(e))
+      if ((e as Data)?.status === 409 && project) {
+        try {
+          const fresh = await api(projectUrl(project))
+          if (activeContext.current === context) setProject(fresh)
+        } catch {}
+      }
+    } finally {
+      working.current = false
+      setBusyAction(null)
+      if (shouldRefresh) refresh((x) => x + 1)
+    }
+  }
+  const adoptFace = (card: Card) =>
+    void run('adopt', async () => {
+      const currentProject = project
+      if (!currentProject || !card.side) throw Error('工程尚未就绪，请稍后重试')
+      const job = pre?.faces?.[card.side]?.adoptable_job
+      if (!job) throw Error('当前车面暂无可采用的成品')
+      await mutateProject(projectUrl(currentProject) + '/faces/' + card.side + '/adopt', { job_id: job })
+      if (activeContext.current === context) notify('已采用成品')
+      return true
+    })
+  const confirmRemoval = (card: Card) =>
+    void run('remove', async () => {
       if (card.meta?.externalZipBase64) {
         updateDroppedCards((prev) => prev.filter((item) => item.id !== card.id))
       } else if (card.faceExport) {
@@ -591,22 +703,36 @@ export function Delivery() {
         })
       } else if (card.meta?.splitId) {
         if (!project || project.id !== card.project) throw Error('工程已切换，请重新选择')
-        await mutateProject(projectUrl(project) + '/remove-split-delivery', {
-          split: card.meta.splitId, section: card.meta.section, job: card.source?.job,
-        })
+        try {
+          await mutateProject(projectUrl(project) + '/remove-split-delivery', {
+            split: card.meta.splitId, section: card.meta.section, job: card.source?.job,
+          })
+        } catch (err) {
+          const status = (err as Data)?.status
+          if (status === 404 || status === 409) {
+            removeItem(card.id)
+          } else {
+            throw err
+          }
+        }
       } else removeItem(card.id)
       setPendingRemoval(null)
       notify('已从导入清单移除「' + card.label + '」')
-    } catch (error) {
-      notify(msg(error))
-    } finally {
-      working.current = false
-      setBusy(false)
-    }
-  }
+    })
   const selected = cards.filter((c) => !excluded.has(c.id) && !c.blocked),
     layers = selected.reduce((a, c) => a + c.layers, 0),
-    tooMany = merge && layers > effectiveSafeLimit
+    tooMany = merge && layers > effectiveSafeLimit,
+    mergeTooFew = merge && selected.length > 0 && layers < 1,
+    hasUltra = selected.some(isUltraCard),
+    ultraConflictReason = hasUltra
+      ? merge
+        ? '高层数立绘须按对齐图组单独导出，请关闭「合并为单组导入」'
+        : selected.length !== 1
+          ? '高层数立绘不支持与其他内容同时导出，请仅勾选这一项'
+          : effectiveSafeLimit !== 3000
+            ? '高层数立绘导出要求单组上限为 3000 层（或开启超限模式）'
+            : ''
+      : ''
   const surfaceOverLimitWarnings = useMemo(() => {
     if (!project?.vehicle?.ordinal || selected.length === 0) return []
     const buckets = new Map<string, { cards: Card[]; layers: number; includesFaceMarks: boolean }>()
@@ -654,7 +780,7 @@ export function Delivery() {
         let n = 2
         while (n < 100) {
           const tag = '-' + String(n)
-          const head = trimUtf16Units(candidate, Math.max(1, 11 - tag.length))
+          const head = trimUtf16Units(candidate, Math.max(1, 11 - tag.length)) || '作品'
           const next = head + tag
           if (!used.has(next.toLowerCase())) {
             candidate = next
@@ -668,11 +794,17 @@ export function Delivery() {
     })
     return out
   }, [selected, name])
+  const singleCard = !merge && selected.length === 1 ? selected[0] : null
+  const singleCardHasCustom = Boolean(
+    singleCard && Object.prototype.hasOwnProperty.call(cardNames, singleCard.id),
+  )
+  const primaryNameValue =
+    singleCard && singleCardHasCustom ? cardNames[singleCard.id] : name
   const resolvedGameNames = useMemo(() => {
     const out: Record<string, string> = {}
     if (merge) return out
-    if (selected.length === 1) {
-      out[selected[0].id] = name.trim()
+    if (singleCard) {
+      out[singleCard.id] = primaryNameValue.trim()
       return out
     }
     for (const card of selected) {
@@ -680,7 +812,7 @@ export function Delivery() {
       out[card.id] = (hasCustom ? cardNames[card.id] : autoCardNames[card.id] ?? '').trim()
     }
     return out
-  }, [merge, selected, name, cardNames, autoCardNames])
+  }, [merge, singleCard, primaryNameValue, selected, cardNames, autoCardNames])
   const { duplicateGameNames, gameNameProblem } = useMemo(() => {
     const dups = new Set<string>()
     if (merge) {
@@ -713,56 +845,40 @@ export function Delivery() {
   }, [merge, name, selected, resolvedGameNames])
   const nameOK =
     !merge
-      ? !gameNameProblem && !/[\x00-\x1F]/.test(name)
+      ? !gameNameProblem && !/[\x00-\x1F\x7F-\x9F]/.test(primaryNameValue)
       : validName(name.trim())
   const enabled =
     !loading &&
     !busy &&
+    !importingFile &&
     selected.length > 0 &&
     !tooMany &&
-    nameOK &&
-    (!merge || layers >= 3)
+    !mergeTooFew &&
+    !ultraConflictReason &&
+    nameOK
   const writeEnabled =
     !loading &&
     !busy &&
+    !importingFile &&
     selected.length > 0 &&
     !tooMany &&
-    !gameNameProblem &&
-    (!merge || layers >= 3)
-  const run = async (fn: () => Promise<void>, refreshHistory = false) => {
-    if (working.current) return
-    working.current = true
-    setBusy(true)
-    setError('')
-    try {
-      await fn()
-    } catch (e) {
-      if (activeContext.current !== context) return
-      setError(msg(e))
-      if ((e as Data)?.status === 409 && project) {
-        try {
-          const fresh = await api(projectUrl(project))
-          if (activeContext.current === context) setProject(fresh)
-        } catch {}
-      }
-    } finally {
-      working.current = false
-      setBusy(false)
-      if (refreshHistory) refresh((x) => x + 1)
-    }
-  }
+    !mergeTooFew &&
+    !ultraConflictReason &&
+    !gameNameProblem
   const exportNow = () =>
-    void run(async () => {
-      if (!enabled) return
+    void run('export', async () => {
+      if (!enabled) return false
       const exportStem = !merge && selected.length === 1 && resolvedGameNames[selected[0].id]
         ? resolvedGameNames[selected[0].id]
         : (name.trim() || 'Formloom')
-      let ticket: number | undefined
-      if (exportFormat === 'zip') {
-        const picked = await selectDeliveryDestination(fileName(exportStem) + '.zip')
-        if (picked == null) return
-        ticket = picked
-      }
+      const expectMultiZip =
+        hasUltra ||
+        (!merge && (selected.length > 1 || selected.some((c) => Boolean(c.meta?.markOnly))))
+      const picked = await selectDeliveryDestination(
+        defaultExportFilename(exportStem, exportFormat, expectMultiZip),
+      )
+      if (activeContext.current !== context) return false
+      if (picked == null) return false
       const output = await prepareExport(
         selected,
         project,
@@ -772,31 +888,36 @@ export function Delivery() {
         next => { if (activeContext.current === context) setProject(next) },
         resolvedGameNames,
       )
+      if (activeContext.current !== context) return true
       let bundleZip = output.zip
-      if (!merge && Object.keys(output.nameOverrides).length > 0) {
+      if (exportFormat === 'zip' && !merge && Object.keys(output.nameOverrides).length > 0) {
         const renamed = await api<{ zip_base64: string }>('/editor/documents/rename-bundle', {
           zip_base64: asBase64(output.zip),
           name_overrides: output.nameOverrides,
         })
+        if (activeContext.current !== context) return true
         bundleZip = fromBase64(renamed.zip_base64)
       }
-      const saved = await saveFormattedBundle(output.name, bundleZip, exportFormat, false, ticket)
-      if (saved.path && activeContext.current === context) {
+      const saved = await saveFormattedBundle(output.name, bundleZip, exportFormat, false, picked)
+      if (activeContext.current !== context) return true
+      if (saved.path) {
         setRecent(saved.path)
         setSurfaceNote(output.notes.join(' '))
         const extraNote = exportFormat !== 'zip' && saved.count > 1 ? `（${saved.count} 组已打包为 ZIP）` : ''
         const rasterNote = saved.rasterized > 0 ? `，${saved.rasterized} 组 SVG 内嵌原生位图` : ''
         notify(`已导出 ${selected.length} 项，${layers} 层${extraNote}${rasterNote}`)
       }
-    }, true)
-  const writeNow = () => void run(async () => {
-    if (!writeEnabled) return
+      return true
+    })
+  const writeNow = () => void run('write', async () => {
+    if (!writeEnabled) return false
     setLastWrite(undefined)
     setDuplicateWriteAlert(null)
     const selectedAccount = targetAccount
     const [targets, garage] = await Promise.all([
       api<WriteOptions>('/vinyl-library/write-options'), api('/vehicles/player-garage'),
     ])
+    if (activeContext.current !== context) throw Error('目标已变化，请重新核对')
     setGarageAccount(garage.selected || '')
     setOptions(targets)
     if (targets.message) throw Error(targets.message)
@@ -805,8 +926,7 @@ export function Delivery() {
     if (!selectedAccount) throw Error('请核对要写入的游戏账号后重试')
     if (garage.selected && garage.selected !== selectedAccount && approvedPair !== garage.selected + '/' + selectedAccount)
       throw Error('写入账号与车库读取的账号不同，请核对后确认')
-    if (activeContext.current !== context) throw Error('目标已变化，请重新核对')
-    const writeBaseName = merge ? name.trim() : (name.trim() || 'Formloom')
+    const writeBaseName = merge ? name.trim() : (primaryNameValue.trim() || 'Formloom')
     const output = await prepareExport(
       selected,
       project,
@@ -826,9 +946,9 @@ export function Delivery() {
       payload.name_overrides = output.nameOverrides
     }
     const result = await api<{ groups: WrittenGroup[] }>('/vinyl-library/write-selected', payload)
-    if (activeContext.current !== context) return
+    if (activeContext.current !== context) return true
     if (!result.groups?.length) throw Error('写入未返回任何图组，请核对游戏存档')
-    if (selected.some(c => c.layers > 3000)) notify('请按编号从小到大，在相同位置与缩放下依次叠放。')
+    if (selected.some(isUltraCard)) notify('请按编号从小到大，在相同位置与缩放下依次叠放。')
     const added = result.groups.filter(group => group.status === 'written').length
     const failed = result.groups.filter(group => group.status === 'failed').length
     const existingGroups = result.groups.filter(group => group.status === 'existing')
@@ -840,10 +960,11 @@ export function Delivery() {
         .filter((s): s is string => Boolean(s))
         .map((s) => targetSectionLabels[s] ?? s),
     )]
+    const latestTarget = targets.accounts.find(row => row.account === selectedAccount)
     setLastWrite({
       context, groups: result.groups,
       time: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
-      summary: (target?.label || target?.profile || '') + '　' + (summaryText || '写入完成'),
+      summary: (latestTarget?.label || latestTarget?.profile || target?.label || target?.profile || '') + '　' + (summaryText || '写入完成'),
       detail: result.groups.map(g => `${g.name} (${g.layers} 层)`).slice(0, 4).join('、'),
       tone: failed > 0 || (existing > 0 && added === 0) ? 'warn' : 'ok',
       merged: merge,
@@ -854,54 +975,85 @@ export function Delivery() {
     if (existingGroups.length > 0) {
       setDuplicateWriteAlert(existingGroups)
     }
-  }, true)
+    return true
+  })
   const openHistory = (row: Data, action: 'folder' | 'download') =>
-    void run(async () => {
-      if (!project) return
+    void run('history', async () => {
+      if (!project) return false
       // The detail endpoint verifies original hashes and registers this exact directory with the host.
       const h = await api(projectUrl(project) + '/exports/' + row.id)
+      if (activeContext.current !== context) return false
       if (action === 'folder') {
         await openExportFolder(h.folder)
-        return
+        return false
       }
+      const bundle = await readExportBundle(h.folder)
+      if (activeContext.current !== context) return false
       const saved = await saveFile(
         'Formloom-r' + h.project_revision + '-' + row.id.slice(0, 8) + '.zip',
-        await readExportBundle(h.folder),
+        bundle,
       )
+      if (activeContext.current !== context) return false
       if (saved) {
         setRecent(saved)
         setSurfaceNote(h.vehicle_surface?.note || (h.appearance ? '请按包内各车面的摆位说明在游戏中核对。' : ''))
         notify('历史导出包已下载')
       }
+      return false
     })
-  useEffect(() => {
-    if (page !== '05' || importTrack !== 'livery') return
-    let live = true
-    void Promise.all([
-      fetchLiveryAccounts().catch(() => ({ accounts: [] as LiveryAccountInfo[], active: '' })),
-      fetchLiveryVaultHealth().catch(() => ({ vault_available: true })),
-      listLiveryDocuments().catch(() => ({ documents: [] as LiveryDocument[] })),
-    ]).then(([accRes, healthRes, docsRes]) => {
-      if (!live) return
+  const liverySeqRef = useRef(0)
+  const refreshLiveryTrack = useCallback(async (silent = false) => {
+    const seq = ++liverySeqRef.current
+    if (silent) {
+      setLiveryRefreshing(true)
+    } else {
+      setLiveryLoading(true)
+    }
+    try {
+      const [accRes, healthRes, docsRes] = await Promise.all([
+        fetchLiveryAccounts().catch(() => ({ accounts: [] as LiveryAccountInfo[], active: '' })),
+        fetchLiveryVaultHealth().catch(() => ({ vault_available: true })),
+        listLiveryDocuments().catch(() => ({ documents: [] as LiveryDocument[] })),
+      ])
+      if (seq !== liverySeqRef.current) return
       const accs = accRes.accounts || []
       setLiveryAccounts(accs)
-      setLiveryAccount((prev) => (prev && accs.some((a) => a.key === prev) ? prev : accRes.active || accs[0]?.key || ''))
+      setLiveryAccount((prev) => {
+        if (prev && accs.some((a) => a.key === prev)) return prev
+        if (accRes.active && accs.some((a) => a.key === accRes.active)) return accRes.active
+        return accs.length === 1 ? accs[0].key : ''
+      })
       setLiveryVaultOk(Boolean(healthRes.vault_available))
       if (!healthRes.vault_available) setLiveryMode('draft')
       setLiveryDrafts(docsRes.documents || [])
-    })
-    return () => {
-      live = false
+    } finally {
+      if (seq === liverySeqRef.current) {
+        setLiveryLoading(false)
+        setLiveryRefreshing(false)
+      }
     }
-  }, [page, importTrack])
+  }, [])
+  useEffect(() => {
+    if (page !== '05' || importTrack !== 'livery') return
+    void refreshLiveryTrack(false)
+    const onRefresh = () => {
+      void refreshLiveryTrack(true)
+    }
+    window.addEventListener(LIVERY_LIBRARY_REFRESH_EVENT, onRefresh)
+    return () => {
+      liverySeqRef.current += 1
+      window.removeEventListener(LIVERY_LIBRARY_REFRESH_EVENT, onRefresh)
+    }
+  }, [page, importTrack, refreshLiveryTrack])
 
   const handleImportLiveryFiles = async (files: FileList | null) => {
     if (!files?.length || liveryImportingRef.current) return
-    const acc = liveryAccount || liveryAccounts[0]?.key
+    const acc = liveryAccount || (liveryAccounts.length === 1 ? liveryAccounts[0].key : '')
     if (!acc) {
-      notify('未检测到可用的 FH6 游戏存档账号')
+      notify(liveryAccounts.length > 1 ? '请先在右侧选择目标游戏账号' : '未检测到可用的 FH6 游戏存档账号')
       return
     }
+    const MAX_LIVERY_BYTES = 32 * 1024 * 1024
     const list = Array.from(files)
     const ultra = ultraActive
     liveryImportingRef.current = true
@@ -914,27 +1066,41 @@ export function Delivery() {
       const zipFiles = list.filter((f) => f.name.toLowerCase().endsWith('.zip'))
       const rawLivery = list.find((f) => f.name === 'C_livery' || f.name.toLowerCase().endsWith('c_livery'))
       const rawHeader = list.find((f) => f.name === 'header' || f.name.toLowerCase().endsWith('.header'))
+      const hasRawPair = Boolean(rawLivery && rawHeader)
 
+      if (!hasRawPair && zipFiles.length === 0) {
+        notify('请拖入整车涂装包（.zip），或同时拖入 C_livery 与 header 两个原件文件')
+        return
+      }
       if (rawLivery && rawHeader) {
-        try {
-          const [clBuf, hdBuf] = await Promise.all([rawLivery.arrayBuffer(), rawHeader.arrayBuffer()])
-          const res = await importLiveryPack(acc, {
-            c_livery_base64: fileToBase64(new Uint8Array(clBuf)),
-            header_base64: fileToBase64(new Uint8Array(hdBuf)),
-            mode: liveryMode,
-            allow_ultra_layers: ultra,
-          })
-          if (liveryMode === 'draft' && (res?.id || res?.document?.id)) {
-            openedDocId = res.id || res.document.id
-            draftCount += 1
-          } else {
-            archivedCount += 1
+        if (rawLivery.size > MAX_LIVERY_BYTES || rawHeader.size > MAX_LIVERY_BYTES) {
+          failedErrors.push('原件文件超过 32 MB 上限')
+        } else {
+          try {
+            const [clBuf, hdBuf] = await Promise.all([rawLivery.arrayBuffer(), rawHeader.arrayBuffer()])
+            const res = await importLiveryPack(acc, {
+              c_livery_base64: fileToBase64(new Uint8Array(clBuf)),
+              header_base64: fileToBase64(new Uint8Array(hdBuf)),
+              mode: liveryMode,
+              allow_ultra_layers: ultra,
+            })
+            if (liveryMode === 'draft' && (res?.id || res?.document?.id)) {
+              openedDocId = res.id || res.document.id
+              draftCount += 1
+            } else {
+              archivedCount += 1
+            }
+          } catch (err) {
+            failedErrors.push(err instanceof Error ? err.message : '导入原件失败')
           }
-        } catch (err) {
-          failedErrors.push(err instanceof Error ? err.message : '导入原件失败')
         }
-      } else if (zipFiles.length > 0) {
+      }
+      if (zipFiles.length > 0) {
         for (const zf of zipFiles) {
+          if (zf.size > MAX_LIVERY_BYTES) {
+            failedErrors.push(`${zf.name}：超过 32 MB 上限`)
+            continue
+          }
           try {
             const buf = new Uint8Array(await zf.arrayBuffer())
             const res = await importLiveryPack(acc, {
@@ -952,9 +1118,6 @@ export function Delivery() {
             failedErrors.push(`${zf.name}：${err instanceof Error ? err.message : '导入失败'}`)
           }
         }
-      } else {
-        notify('请拖入整车涂装包（.zip），或同时拖入 C_livery 与 header 两个原件文件')
-        return
       }
     } catch (err) {
       failedErrors.push(err instanceof Error ? err.message : '导入整车涂装包失败')
@@ -963,17 +1126,23 @@ export function Delivery() {
       try {
         if (okCount > 0 || openedDocId) {
           dispatchLiveryLibraryRefresh()
+          const stillOnLiveryTrack =
+            liveTrackRef.current.page === '05' && liveTrackRef.current.importTrack === 'livery'
           if (failedErrors.length > 0) {
             const docsRes = await listLiveryDocuments().catch(() => ({ documents: [] as LiveryDocument[] }))
             setLiveryDrafts(docsRes.documents || [])
             notify(`已成功导入 ${okCount} 份，另有 ${failedErrors.length} 份失败：${failedErrors[0]}`)
           } else if (openedDocId) {
-            if (pageAvailable('livery3d', settings)) {
+            if (stillOnLiveryTrack && pageAvailable('livery3d', settings)) {
               notify('整车涂装已导入为 3D 草稿，正在打开涂装编辑器…')
               dispatchLivery3DTransfer({ kind: 'open_document', documentId: openedDocId })
               go('livery3d')
             } else {
-              notify('整车涂装已导入为本地 3D 草稿（当前工作区未开启涂装编辑器）')
+              notify(
+                pageAvailable('livery3d', settings)
+                  ? '整车涂装已导入为本地 3D 草稿，可在涂装编辑器中打开'
+                  : '整车涂装已导入为本地 3D 草稿（当前工作区未开启涂装编辑器）',
+              )
               const docsRes = await listLiveryDocuments().catch(() => ({ documents: [] as LiveryDocument[] }))
               setLiveryDrafts(docsRes.documents || [])
             }
@@ -993,7 +1162,7 @@ export function Delivery() {
   }
 
   function toggle(card: Card) {
-    if (busy || card.blocked) return
+    if (busy || importingFile || card.blocked) return
     setExcluded((v) => {
       const copy = new Set(v)
       if (copy.has(card.id)) copy.delete(card.id)
@@ -1094,50 +1263,70 @@ export function Delivery() {
             <div className="divider" />
             <div className="section-head">
               <span className="section-title">本地 3D 整车涂装草稿（去涂装编辑器发布到游戏）</span>
-              {canLiveries && (
-                <button type="button" className="btn-secondary btn-compact" onClick={() => go('liveries')}>
-                  打开涂装库 →
+              <div className="fl-inline">
+                <button
+                  type="button"
+                  className={'sys-icon-btn fl-exp-refresh-btn' + (liveryLoading || liveryRefreshing ? ' is-spinning' : '')}
+                  disabled={liveryLoading || liveryRefreshing || liveryImporting}
+                  aria-label="刷新本地 3D 整车涂装草稿"
+                  data-tooltip="刷新涂装草稿与账号"
+                  onClick={() => void refreshLiveryTrack(true)}
+                >
+                  <Icon name="refresh" size={14} />
                 </button>
-              )}
+                {canLiveries && (
+                  <button type="button" className="btn-secondary btn-compact" onClick={() => go('liveries')}>
+                    打开涂装库 →
+                  </button>
+                )}
+              </div>
             </div>
-            {liveryDrafts.length === 0 ? (
+            {liveryLoading ? (
+              <div className="fl-exp-empty" style={{ minHeight: 140 }}>
+                <LoadingIndicator label="正在读取本地 3D 整车草稿…" size={16} />
+              </div>
+            ) : liveryDrafts.length === 0 ? (
               <div className="fl-exp-empty" style={{ minHeight: 140 }}>
                 <span>暂无本地 3D 涂装草稿</span>
                 <span className="section-meta">可拖入整车包生成草稿，或前往「涂装库」打开你游戏内的原创涂装。</span>
               </div>
             ) : (
               <div className="fl-exp-livery-grid">
-                {liveryDrafts.slice(0, 12).map((doc) => (
-                  <div
-                    key={doc.id}
-                    className={'fl-exp-livery-card' + (canLivery3D ? '' : ' is-disabled')}
-                    role={canLivery3D ? 'button' : undefined}
-                    tabIndex={canLivery3D ? 0 : undefined}
-                    aria-disabled={!canLivery3D || undefined}
-                    data-tooltip={!canLivery3D ? '当前工作区未开启「涂装编辑器」，请在「设置」中开启' : undefined}
-                    onClick={canLivery3D ? () => {
-                      if (!pageAvailable('livery3d', settings)) return
-                      dispatchLivery3DTransfer({ kind: 'open_document', documentId: doc.id })
-                      go('livery3d')
-                    } : undefined}
-                    onKeyDown={canLivery3D ? (e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault()
+                {liveryDrafts.slice(0, 12).map((doc) => {
+                  const docTitle = doc.name || '未命名整车涂装'
+                  const docMeta = `${doc.vehicle?.display_name || '整车涂装'} · ${doc.total_layers ?? 0} 层`
+                  return (
+                    <div
+                      key={doc.id}
+                      className={'fl-exp-livery-card' + (canLivery3D ? '' : ' is-disabled')}
+                      role={canLivery3D ? 'button' : undefined}
+                      tabIndex={canLivery3D ? 0 : undefined}
+                      aria-disabled={!canLivery3D || undefined}
+                      data-tooltip={!canLivery3D ? '当前工作区未开启「涂装编辑器」，请在「设置」中开启' : undefined}
+                      onClick={canLivery3D ? () => {
                         if (!pageAvailable('livery3d', settings)) return
                         dispatchLivery3DTransfer({ kind: 'open_document', documentId: doc.id })
                         go('livery3d')
-                      }
-                    } : undefined}
-                  >
-                    <strong>{doc.name || '未命名整车涂装'}</strong>
-                    <span className="section-meta">
-                      {doc.vehicle?.display_name || '整车涂装'} · {doc.total_layers ?? 0} 层
-                    </span>
-                    <span className="fl-exp-livery-cta">
-                      {canLivery3D ? '打开 3D 编辑器并发布 →' : '请先在设置开启涂装编辑器'}
-                    </span>
-                  </div>
-                ))}
+                      } : undefined}
+                      onKeyDown={canLivery3D ? (e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault()
+                          if (!pageAvailable('livery3d', settings)) return
+                          dispatchLivery3DTransfer({ kind: 'open_document', documentId: doc.id })
+                          go('livery3d')
+                        }
+                      } : undefined}
+                    >
+                      <strong data-tooltip={docTitle}>{docTitle}</strong>
+                      <span className="section-meta fl-exp-livery-meta" data-tooltip={docMeta}>
+                        {docMeta}
+                      </span>
+                      <span className="fl-exp-livery-cta">
+                        {canLivery3D ? '打开 3D 编辑器并发布 →' : '请先在设置开启涂装编辑器'}
+                      </span>
+                    </div>
+                  )
+                })}
               </div>
             )}
           </section>
@@ -1148,19 +1337,47 @@ export function Delivery() {
                 <span className="section-title">整车导入设置</span>
               </div>
               <div className="ctrl-card">
-                <span className="ctrl-label">目标游戏账号</span>
-                {liveryAccounts.length > 0 ? (
-                  <SelectMenu
-                    aria-label="选择整车导入账号"
-                    value={liveryAccount}
-                    onValueChange={setLiveryAccount}
+                <div className="ctrl-head">
+                  <span className="ctrl-label">目标游戏账号</span>
+                  <button
+                    type="button"
+                    className={'sys-icon-btn fl-exp-refresh-btn' + (liveryLoading || liveryRefreshing ? ' is-spinning' : '')}
+                    disabled={liveryLoading || liveryRefreshing || liveryImporting}
+                    aria-label="重新检测游戏账号"
+                    data-tooltip="重新检测游戏账号"
+                    onClick={() => void refreshLiveryTrack(true)}
                   >
-                    {liveryAccounts.map((a) => (
-                      <Choice key={a.key} value={a.key}>
-                        {a.gamertag || a.label}
-                      </Choice>
-                    ))}
-                  </SelectMenu>
+                    <Icon name="refresh" size={14} />
+                  </button>
+                </div>
+                {liveryLoading ? (
+                  <LoadingIndicator label="检测游戏账号中…" size={15} inline />
+                ) : liveryAccounts.length > 0 ? (
+                  <>
+                    <SelectMenu
+                      aria-label="选择整车导入账号"
+                      disabled={liveryImporting}
+                      value={liveryAccount}
+                      onValueChange={setLiveryAccount}
+                    >
+                      {liveryAccounts.length > 1 && (
+                        <Choice value="" disabled>请选择目标游戏账号</Choice>
+                      )}
+                      {liveryAccounts.map((a) => {
+                        const accLabel = a.gamertag || a.label
+                        return (
+                          <Choice key={a.key} value={a.key} title={accLabel}>
+                            {accLabel}
+                          </Choice>
+                        )
+                      })}
+                    </SelectMenu>
+                    {liveryAccounts.length > 1 && !liveryAccount && (
+                      <span className="section-meta fl-exp-livery-warn">
+                        检测到多个游戏存档，请先选择目标账号后再导入。
+                      </span>
+                    )}
+                  </>
                 ) : (
                   <span className="section-meta">未检测到 FH6 存档账号</span>
                 )}
@@ -1168,6 +1385,7 @@ export function Delivery() {
               <div className="ctrl-card">
                 <span className="ctrl-label">导入去向</span>
                 <Seg<'draft' | 'archive'>
+                  className="full"
                   label="整车导入去向"
                   value={liveryMode}
                   onChange={setLiveryMode}
@@ -1177,7 +1395,7 @@ export function Delivery() {
                   ]}
                 />
                 {!liveryVaultOk && (
-                  <span className="section-meta fl-warn">
+                  <span className="section-meta fl-exp-livery-warn">
                     本地备份库暂不可用，已自动切换为导入 3D 草稿。
                   </span>
                 )}
@@ -1213,6 +1431,7 @@ export function Delivery() {
         className={'panel export-stage fl-file-drop' + (dragOver ? ' fl-file-over' : '')}
         data-drop-label="拖放贴图包（.zip / .json / 原版游戏贴图文件）准备写入游戏"
         onDragOver={(e) => {
+          if (working.current || importingRef.current || busy || importingFile) return
           if (e.dataTransfer.types.includes('Files')) {
             e.preventDefault()
             e.dataTransfer.dropEffect = 'copy'
@@ -1226,6 +1445,7 @@ export function Delivery() {
           if (!e.dataTransfer.types.includes('Files')) return
           e.preventDefault()
           setDragOver(false)
+          if (working.current || importingRef.current || busy || importingFile) return
           void handleDroppedFiles(e.dataTransfer.files)
         }}
       >
@@ -1277,119 +1497,163 @@ export function Delivery() {
           </div>
         )}
         <div className="export-cards">
-          {cards.map((card) => (
-            <div
-              className={
-                'exp-card' +
-                (card.meta?.splitId ? ' is-vehicle-crop' : '') +
-                (!card.blocked ? ' rb-spotlight-card' : '') +
-                (!excluded.has(card.id) && !card.blocked ? ' checked' : '')
-              }
-              key={card.id}
-              onPointerMove={card.blocked ? undefined : onSpotlightMove}
-            >
-              <Thumbnail card={card} active={page === '05' && !card.blocked} />
-              <div className="fl-exp-foot">
-                <div className="fl-exp-label" tabIndex={0} data-tooltip={card.label}>
-                  <strong>{card.label}</strong>
-                  <span className="dot-num section-meta">
-                    {card.blocked || card.layers + ' 层' + (card.layers > 3000 ? ' · ' + Math.ceil(card.layers/3000) + ' 组对齐切片' : '')}
-                  </span>
+          {cards.map((card) => {
+            const cardUltra = isUltraCard(card)
+            const ultraLayers = card.faceExport
+              ? Number(card.meta?.editableGroupLayers ?? card.layers)
+              : card.layers
+            const canAdopt = Boolean(card.faceExport && card.side && pre?.faces[card.side]?.adoptable_job)
+            return (
+              <div
+                className={
+                  'exp-card' +
+                  (card.meta?.splitId ? ' is-vehicle-crop' : '') +
+                  (!card.blocked ? ' rb-spotlight-card' : '') +
+                  (!excluded.has(card.id) && !card.blocked ? ' checked' : '')
+                }
+                key={card.id}
+                onPointerMove={card.blocked ? undefined : onSpotlightMove}
+              >
+                <Thumbnail card={card} active={page === '05' && !card.blocked} />
+                <div className="fl-exp-foot">
+                  <div className="fl-exp-label" data-tooltip={card.label}>
+                    <strong>{card.label}</strong>
+                    <span className="dot-num section-meta">
+                      {card.blocked || card.layers + ' 层' + (cardUltra ? ' · ' + Math.ceil(ultraLayers / 3000) + ' 组对齐切片' : '')}
+                    </span>
+                  </div>
+                  <div className="fl-exp-card-actions">
+                    {canLivery3D && (() => {
+                      const src = cardToLiverySource(card)
+                      if (!src) return null
+                      const targetSec = sideToSectionId(cardTargetSurface(card) || card.side)
+                      return (
+                        <button
+                          type="button"
+                          className="sys-icon-btn"
+                          disabled={busy || importingFile}
+                          aria-label={'贴到涂装编辑器：' + card.label}
+                          data-tooltip={
+                            targetSec
+                              ? `贴到 3D 涂装编辑器（自动对准${targetSectionLabels[targetSec] || targetSec}）`
+                              : '直接贴到 3D 涂装编辑器'
+                          }
+                          onClick={() => {
+                            if (!pageAvailable('livery3d', settings)) return
+                            dispatchLivery3DTransfer({
+                              kind: 'insert_vinyl',
+                              vinylSource: src,
+                              vinylName: resolvedGameNames[card.id] || cardNames[card.id]?.trim() || card.label,
+                              targetSection: targetSec,
+                            })
+                            go('livery3d')
+                          }}
+                        >
+                          <svg aria-hidden="true" viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M3.2 12.2 4.8 7.8A2 2 0 0 1 6.7 6.5h6.6a2 2 0 0 1 1.9 1.3l1.6 4.4" />
+                            <rect x="2.6" y="11.6" width="14.8" height="4.2" rx="1.4" />
+                            <circle cx="5.8" cy="13.7" r="0.9" fill="currentColor" stroke="none" />
+                            <circle cx="14.2" cy="13.7" r="0.9" fill="currentColor" stroke="none" />
+                          </svg>
+                        </button>
+                      )
+                    })()}
+                    <Switch
+                      label={'选择' + card.label}
+                      checked={!excluded.has(card.id) && !card.blocked}
+                      disabled={!!card.blocked || busy || importingFile}
+                      onChange={() => toggle(card)}
+                    />
+                    {(!card.blocked || !card.faceExport || !!card.source) && <button
+                      type="button" className="sys-icon-btn fl-exp-remove-btn" disabled={busy || importingFile}
+                      aria-label={'移除' + card.label} data-tooltip="从导入清单移除"
+                      onClick={() => setPendingRemoval(card)}>
+                      <Icon name="trash" size={14} />
+                    </button>}
+                  </div>
                 </div>
-                {card.faceExport && card.side && pre?.faces[card.side]?.adoptable_job && (
-                  <button type="button" className="btn-primary" disabled={busy}
-                    onClick={async () => {
-                      setBusy(true)
-                      try {
-                        const job = pre.faces[card.side!].adoptable_job
-                        await mutateProject(projectUrl(project!) + '/faces/' + card.side + '/adopt', {job_id:job})
-                        notify('已采用成品')
-                      } catch (error) { notify(msg(error)) }
-                      finally { setBusy(false) }
-                    }}>立即采用</button>
+                {canAdopt && (
+                  <div className="fl-exp-adopt-bar">
+                    <span className="section-meta">有新的立绘成品待确认</span>
+                    <button
+                      type="button"
+                      className="btn-primary btn-compact"
+                      disabled={busy || importingFile}
+                      onClick={() => adoptFace(card)}
+                    >
+                      {busyAction === 'adopt' ? '正在采用…' : '立即采用'}
+                    </button>
+                  </div>
                 )}
-                <div className="fl-exp-card-actions">
-                  {canLivery3D && (() => {
-                    const src = cardToLiverySource(card)
-                    if (!src) return null
-                    const targetSec = sideToSectionId(cardTargetSurface(card) || card.side)
-                    return (
-                      <button
-                        type="button"
-                        className="sys-icon-btn"
-                        disabled={busy}
-                        aria-label={'贴到涂装编辑器：' + card.label}
-                        data-tooltip={
-                          targetSec
-                            ? `贴到 3D 涂装编辑器（自动对准${targetSectionLabels[targetSec] || targetSec}）`
-                            : '直接贴到 3D 涂装编辑器'
-                        }
-                        onClick={() => {
-                          if (!pageAvailable('livery3d', settings)) return
-                          dispatchLivery3DTransfer({
-                            kind: 'insert_vinyl',
-                            vinylSource: src,
-                            vinylName: cardNames[card.id]?.trim() || card.label,
-                            targetSection: targetSec,
-                          })
-                          go('livery3d')
-                        }}
-                      >
-                        <svg aria-hidden="true" viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-                          <path d="M3.2 12.2 4.8 7.8A2 2 0 0 1 6.7 6.5h6.6a2 2 0 0 1 1.9 1.3l1.6 4.4" />
-                          <rect x="2.6" y="11.6" width="14.8" height="4.2" rx="1.4" />
-                          <circle cx="5.8" cy="13.7" r="0.9" fill="currentColor" stroke="none" />
-                          <circle cx="14.2" cy="13.7" r="0.9" fill="currentColor" stroke="none" />
-                        </svg>
-                      </button>
-                    )
-                  })()}
-                  <Switch
-                    label={'选择' + card.label}
-                    checked={!excluded.has(card.id) && !card.blocked}
-                    disabled={!!card.blocked || busy}
-                    onChange={() => toggle(card)}
-                  />
-                  {(!card.blocked || !card.faceExport || !!card.source) && <button
-                    type="button" className="sys-icon-btn" disabled={busy}
-                    aria-label={'移除' + card.label} data-tooltip="从导入清单移除"
-                    onClick={() => setPendingRemoval(card)}>
-                    <svg aria-hidden="true" viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.5">
-                      <path d="M4 5.5h12M8 5.5V3.7h4v1.8M6 5.5l.6 10h6.8l.6-10M9 8.5v4.5m2-4.5v4.5" />
-                    </svg>
-                  </button>}
-                </div>
+              </div>
+            )
+          })}
+        </div>
+        {page === '05' && pendingRemoval && createPortal(
+          <div
+            className="fl-hard-alert-backdrop"
+            role="alertdialog"
+            aria-modal="true"
+            aria-label="从导入清单移除"
+            onClick={() => { if (!busy && !importingFile) setPendingRemoval(null) }}
+          >
+            <div ref={removalDialog} className="fl-hard-alert-card" onClick={(event) => event.stopPropagation()}>
+              <div className="fl-hard-alert-head">
+                <span className="fl-hard-alert-icon" aria-hidden="true">
+                  <Icon name="trash" size={16} />
+                </span>
+                <strong className="fl-hard-alert-title">移除「{pendingRemoval.label}」？</strong>
+              </div>
+              <p className="fl-hard-alert-body">
+                {pendingRemoval.project ? '会从当前工程的导入清单移除此项。' : '会从本次导入清单移除此项。'}
+                已另存的 ZIP、游戏槽位和图库归档将保留。
+              </p>
+              <div className="fl-hard-alert-actions">
+                <button type="button" className="btn-secondary" disabled={busy} onClick={() => setPendingRemoval(null)}>取消</button>
+                <button
+                  type="button"
+                  className="btn-primary fl-btn-danger"
+                  disabled={busy}
+                  onClick={() => confirmRemoval(pendingRemoval)}
+                >
+                  {busyAction === 'remove' ? '正在移除…' : '移除'}
+                </button>
               </div>
             </div>
-          ))}
-        </div>
-        {pendingRemoval && <div className="fl-scrim" onClick={() => { if (!busy) setPendingRemoval(null) }}>
-          <div ref={removalDialog} className="panel fl-confirm" role="alertdialog" aria-modal="true"
-            aria-label="从导入清单移除" onClick={event => event.stopPropagation()}>
-            <strong>移除「{pendingRemoval.label}」？</strong>
-            <span className="section-meta">{pendingRemoval.project ? '会从当前工程的导入清单移除此项。' : '会从本次导入清单移除此项。'}
-              已另存的 ZIP、游戏槽位和图库归档将保留。</span>
-            <div className="fl-exp-card-actions">
-              <button type="button" className="btn-secondary" disabled={busy} onClick={() => setPendingRemoval(null)}>取消</button>
-              <button type="button" className="btn-primary fl-btn-danger" disabled={busy}
-                onClick={() => void confirmRemoval(pendingRemoval)}>移除</button>
-            </div>
-          </div>
-        </div>}
+          </div>,
+          document.body,
+        )}
         {!cards.length && (
           <div className="fl-exp-empty">
-            {loading ? '正在预检工程' : <>
-              <span>暂无待导入内容</span>
-              <span className="section-meta">可直接将外部 .zip / .json / 原版游戏贴图文件拖入此处，或在立绘生图、车标字标生成成品后汇总写入游戏。</span>
-              <button
-                type="button"
-                className="btn-secondary"
-                disabled={busy || importingFile}
-                onClick={() => void pickExternalPackage()}
-              >
-                {importingFile ? '正在解析…' : '选择或拖入本地贴图包'}
-              </button>
-            </>}
+            {loading ? (
+              <LoadingIndicator label="正在预检工程…" size={16} />
+            ) : preflightError ? (
+              <>
+                <span>工程预检失败</span>
+                <span className="section-meta">{preflightError}</span>
+                <button
+                  type="button"
+                  className="btn-secondary btn-compact"
+                  disabled={loading || busy || importingFile}
+                  onClick={() => refresh((x) => x + 1)}
+                >
+                  重新检查
+                </button>
+              </>
+            ) : (
+              <>
+                <span>暂无待导入内容</span>
+                <span className="section-meta">可直接将外部 .zip / .json / 原版游戏贴图文件拖入此处，或在立绘生图、车标字标生成成品后汇总写入游戏。</span>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={busy || importingFile}
+                  onClick={() => void pickExternalPackage()}
+                >
+                  {importingFile ? '正在解析…' : '选择或拖入本地贴图包'}
+                </button>
+              </>
+            )}
           </div>
         )}
         <div className="divider fl-ed-last" />
@@ -1419,7 +1683,7 @@ export function Delivery() {
           <div className="fl-ed-actions">
             <span className="section-meta">尚未绑定工程五色卡</span>
             {project && canArtwork && (
-              <button className="btn-secondary" onClick={() => go('02')}>
+              <button type="button" className="btn-secondary" onClick={() => go('02')}>
                 去抠图配色
               </button>
             )}
@@ -1430,6 +1694,16 @@ export function Delivery() {
         <div className="fl-exp-settings">
         <div className="section-head">
           <span className="section-title">导入与导出设置</span>
+          {project && preflightError && (
+            <button
+              type="button"
+              className="btn-secondary btn-compact"
+              disabled={loading || busy || importingFile}
+              onClick={() => refresh((x) => x + 1)}
+            >
+              重新检查
+            </button>
+          )}
         </div>
         <div className="ctrl-card">
           <span className="ctrl-label fl-help-label">图组打包 <Info text="图组包包含可编辑图组和摆位清单。" /></span>
@@ -1438,6 +1712,7 @@ export function Delivery() {
                 <Switch
                   label="合并为单组导入"
                   checked={merge}
+                  disabled={busy || importingFile}
                   onChange={setMerge}
                 />
               </div>
@@ -1462,9 +1737,19 @@ export function Delivery() {
                         合并后超出单组上限，请取消部分勾选项或关闭「合并为单组导入」。
                       </span>
                     )}
+                    {mergeTooFew && (
+                      <span className="section-meta fl-ed-danger" role="alert">
+                        合并为单组导入至少需要 3 层（当前 {layers} 层），请增加勾选项或关闭「合并为单组导入」。
+                      </span>
+                    )}
                   </div>
                 )
               })()}
+              {ultraConflictReason && (
+                <span className="section-meta fl-ed-danger" role="alert">
+                  {ultraConflictReason}
+                </span>
+              )}
         </div>
         <div className="ctrl-card">
           <div className="fl-exp-name-head">
@@ -1472,18 +1757,24 @@ export function Delivery() {
               {merge || selected.length <= 1 ? '游戏内图组名称' : '游戏内名称前缀'}
             </label>
             {(merge || selected.length <= 1) && (
-              <span className={'dot-num section-meta' + (!validName(name.trim()) ? ' fl-ed-danger' : '')}>
-                {name.trim().length} / 11
+              <span className={'dot-num section-meta' + (!validName(primaryNameValue.trim()) ? ' fl-ed-danger' : '')}>
+                {primaryNameValue.trim().length} / 11
               </span>
             )}
           </div>
           <input
             className="text-input"
             id="flExportName"
-            value={name}
+            value={primaryNameValue}
             placeholder={merge || selected.length <= 1 ? '输入游戏内显示的图组名称（1–11 字符）' : '输入统一前缀，自动派生各面不重名'}
-            onChange={(e) => setName(e.target.value)}
-            aria-invalid={merge || selected.length <= 1 ? !validName(name.trim()) : !nameOK}
+            onChange={(e) => {
+              const val = e.target.value
+              setName(val)
+              if (singleCard && singleCardHasCustom) {
+                setCardNames((prev) => ({ ...prev, [singleCard.id]: val }))
+              }
+            }}
+            aria-invalid={merge || selected.length <= 1 ? !validName(primaryNameValue.trim()) : !nameOK}
           />
           <span className="section-meta">
             {merge || selected.length <= 1
@@ -1531,7 +1822,7 @@ export function Delivery() {
                           return next
                         })}
                       >
-                        ↺
+                        <Icon name="undo" size={13} />
                       </button>
                     )}
                   </div>
@@ -1547,23 +1838,41 @@ export function Delivery() {
         </div>
         {!!options?.accounts.length && (
           <div className="ctrl-card">
-            <span className="ctrl-label">写入游戏账号</span>
+            <div className="ctrl-head">
+              <span className="ctrl-label">写入游戏账号</span>
+              <button
+                type="button"
+                className={'sys-icon-btn fl-exp-refresh-btn' + (checkingAccounts ? ' is-spinning' : '')}
+                disabled={busy || importingFile || checkingAccounts}
+                aria-label="重新检测游戏账号"
+                data-tooltip="重新检测游戏账号"
+                onClick={() => void refreshWriteOptions(false)}
+              >
+                <Icon name="refresh" size={14} />
+              </button>
+            </div>
             {options.accounts.length === 1 && target
               ? <>
                   <strong className="fl-ed-wrap">{target.label || target.profile}</strong>
                   {formatAccountHint(target) && (
                     <span className="section-meta">{formatAccountHint(target)}</span>
                   )}
+                  {accountUnavailable && (
+                    <span className="section-meta fl-exp-livery-warn">
+                      上次记录的存档已变更，当前将使用此唯一可用存档。
+                    </span>
+                  )}
                 </>
               : <>
-                  <SelectMenu aria-label="游戏账号" disabled={busy || checkingAccounts}
+                  <SelectMenu aria-label="游戏账号" disabled={busy || importingFile || checkingAccounts}
                     value={accountUnavailable ? '' : account} onValueChange={chooseAccount}>
                     <Choice value="" disabled>{accountUnavailable ? '上次账号不可用，请选择' : '请选择游戏账号'}</Choice>
                     {options.accounts.map(row => {
                       const hint = formatAccountHint(row)
+                      const label = (row.label || row.profile) + (hint ? `（${hint}）` : '')
                       return (
-                        <Choice key={row.account} value={row.account}>
-                          {(row.label || row.profile) + (hint ? `（${hint}）` : '')}
+                        <Choice key={row.account} value={row.account} title={label}>
+                          {label}
                         </Choice>
                       )
                     })}
@@ -1573,7 +1882,7 @@ export function Delivery() {
             {pair && <label className="fl-inline">
               <Check
                 aria-label="与车库账号不同，确认写入此账号"
-                disabled={busy || checkingAccounts}
+                disabled={busy || importingFile || checkingAccounts}
                 checked={approvedPair === pair}
                 onChange={(checked) => setApprovedPair(checked ? pair : '')}
               />
@@ -1600,8 +1909,8 @@ export function Delivery() {
             <div className="fl-inline">
               {!options.accounts.length && <span className="section-meta">仍可直接导出 JSON / SVG / ZIP 文件</span>}
               {options.close_game || accountCheckFailed
-                ? <button type="button" className="btn-secondary btn-compact" disabled={busy || checkingAccounts} onClick={() => void refreshWriteOptions(false)}>重新检测</button>
-                : <button type="button" className="btn-secondary" onClick={() => go('settings')}>打开设置</button>}
+                ? <button type="button" className="btn-secondary btn-compact" disabled={busy || importingFile || checkingAccounts} onClick={() => void refreshWriteOptions(false)}>重新检测</button>
+                : <button type="button" className="btn-secondary btn-compact" onClick={() => go('settings')}>打开设置</button>}
             </div>
           </div>
         )}
@@ -1627,7 +1936,11 @@ export function Delivery() {
         )}
         <div className="ctrl-card">
           <span className="ctrl-label">导出归档</span>
-          {recent && <div className="section-meta fl-ed-wrap">{recent}</div>}
+          {recent && (
+            <div className="section-meta fl-exp-recent-path" data-tooltip={recent}>
+              {recent}
+            </div>
+          )}
           {recent && surfaceNote && <p className="section-meta" role="status">{surfaceNote}</p>}
           {history.length > 0 && (
             <ul className="fl-exp-history-list" aria-label="最近导出记录">
@@ -1638,11 +1951,11 @@ export function Delivery() {
                     <strong>{historyLabel(row)}</strong>
                     <span className="fl-exp-history-meta">
                       {row.manifest_present ? '已归档' : '清单缺失'}，{row.kind === 'face' ? '单面' : '工程'}
-                      {date && <><span aria-hidden="true">，</span><time dateTime={date.toISOString()} data-tooltip="交付清单的本机文件时间">{historyClock.format(date)}</time></>}
+                      {date && <><span aria-hidden="true">，</span><time dateTime={date.toISOString()}>{historyClock.format(date)}</time></>}
                     </span>
                     <div className="fl-exp-history-actions">
-                      <button type="button" disabled={busy || !row.manifest_present} onClick={() => openHistory(row, 'folder')}>打开目录</button>
-                      <button type="button" disabled={busy || !row.manifest_present} onClick={() => openHistory(row, 'download')}>下载</button>
+                      <button type="button" disabled={busy || importingFile || !row.manifest_present} onClick={() => openHistory(row, 'folder')}>打开目录</button>
+                      <button type="button" disabled={busy || importingFile || !row.manifest_present} onClick={() => openHistory(row, 'download')}>下载</button>
                     </div>
                   </li>
                 )
@@ -1670,17 +1983,23 @@ export function Delivery() {
             }}
           >
             <span className="rec-dot" />
-            {busy ? '正在检查成品' : options?.game_running ? '请先退出游戏' : '直接写入游戏'}
+            {busyAction === 'write'
+              ? '正在写入游戏…'
+              : busy
+                ? '正在处理…'
+                : options?.game_running
+                  ? '请先退出游戏'
+                  : '直接写入游戏'}
           </button>
           <div className="fl-exp-file-row">
-            <SelectMenu aria-label="导出文件格式" value={exportFormat} disabled={busy} onValueChange={setExportFormat}>
+            <SelectMenu aria-label="导出文件格式" value={exportFormat} disabled={busy || importingFile} onValueChange={setExportFormat}>
               <Choice value="json">{EXPORT_FORMAT_LABELS.json.menu}</Choice>
               <Choice value="fp_json">{EXPORT_FORMAT_LABELS.fp_json.menu}</Choice>
               <Choice value="svg">{EXPORT_FORMAT_LABELS.svg.menu}</Choice>
               <Choice value="zip">{EXPORT_FORMAT_LABELS.zip.menu}</Choice>
             </SelectMenu>
             <button type="button" className="btn-secondary" disabled={!enabled} onClick={exportNow}>
-              {EXPORT_FORMAT_LABELS[exportFormat].button}
+              {busyAction === 'export' ? '正在导出…' : EXPORT_FORMAT_LABELS[exportFormat].button}
             </button>
           </div>
           {exportFormat === 'fp_json' && (
@@ -1693,7 +2012,14 @@ export function Delivery() {
       </>
       )}
       {page === '05' && duplicateWriteAlert && createPortal(
-        <div ref={duplicateWriteAlertRef} className="fl-hard-alert-backdrop" role="alertdialog" aria-modal="true" aria-label="游戏存档重复导入提醒">
+        <div
+          ref={duplicateWriteAlertRef}
+          className="fl-hard-alert-backdrop"
+          role="alertdialog"
+          aria-modal="true"
+          aria-label="游戏存档重复导入提醒"
+          onClick={() => setDuplicateWriteAlert(null)}
+        >
           <div className="fl-hard-alert-card" onClick={(e) => e.stopPropagation()}>
             <div className="fl-hard-alert-head">
               <span className="fl-hard-alert-icon" aria-hidden="true">

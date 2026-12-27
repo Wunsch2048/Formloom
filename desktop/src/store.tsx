@@ -3,7 +3,7 @@ import {
   useCallback,
   useContext,
   useEffect,
-  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -420,14 +420,35 @@ export function jobState(row: Data) {
   return String(row.status ?? row.state ?? row.queue_status ?? '')
 }
 export const finishedJob = (row: Data) =>
-  ['complete', 'completed', 'succeeded', 'finished', 'done', 'failed', 'cancelled', 'canceled', 'interrupted']
+  ['complete', 'completed', 'succeeded', 'finished', 'done', 'failed', 'cancelled', 'canceled', 'interrupted', 'unreachable']
     .includes(jobState(row))
 const queueKey = (kind: JobKind, id: string) => kind + ':' + id
 export type WorkspaceName = { id: string; revision: number; name: string }
 export type EditorSaveOptions = { project?: WorkspaceName; name?: string; exiting?: boolean; combined?: boolean }
 type WorkspaceSlot = { project: string; lease: string; name: string; page: Page; side: Side; document?: string; document_revision?: number }
 type EditorWorkspace = { id: string; revision: number; project?: string; name?: string; dirty: boolean; recoverable: boolean }
-function useAppState() {
+export type ToastState = { id: number; text: string }
+const ToastContext = createContext<ToastState>({ id: 0, text: '' })
+const ToastDispatchContext = createContext<(message: string) => void>(() => {})
+
+function ToastProvider({ children }: { children: ReactNode }) {
+  const [toast, setToast] = useState<ToastState>({ id: 0, text: '' })
+  const notify = useCallback(
+    (message: string) => setToast((t) => ({ id: t.id + 1, text: message })),
+    [],
+  )
+  return (
+    <ToastDispatchContext.Provider value={notify}>
+      <ToastContext.Provider value={toast}>{children}</ToastContext.Provider>
+    </ToastDispatchContext.Provider>
+  )
+}
+
+export function useToast() {
+  return useContext(ToastContext)
+}
+
+function useAppState(notify: (message: string) => void) {
   const recoverySession = recovery.workspaceSession ??= crypto.randomUUID().replaceAll('-', '')
   const recoveryLease = useRef<WorkspaceSlot | null>(null)
   const [workspaceRecovery, setWorkspaceRecovery] = useState<WorkspaceSlot | null>(null)
@@ -479,9 +500,7 @@ function useAppState() {
       return resolved
     })
   }, [])
-  // Make the native decision available before legacy child effects can query
-  // model readiness and change the first visible route.
-  useLayoutEffect(() => persist('settings', settings), [settings])
+  useEffect(() => persist('settings', settings), [settings])
   const [page, setPage] = useState<Page>(() => {
     const restored = recovery.page ?? restoreWorkspace.current?.page
     if (restored && pageAvailable(restored, settings)) return restored
@@ -502,40 +521,48 @@ function useAppState() {
     setPage(next)
     return true
   }, [page, settings.simpleMode, settings.workspaceMode, settings.customPages])
+  const goRef = useRef(go)
+  goRef.current = go
   const visibleMark = useRef('')
   const [upgradeDataTarget, setUpgradeDataTarget] = useState<string | null>(null)
   const upgradeTargetOffered = useRef(false)
-  const dismissUpgradeDataTarget = () => {
+  const dismissUpgradeDataTarget = useCallback(() => {
     if (upgradeDataTarget) {
       try { sessionStorage.setItem('formloom.dismissedUpgradeTarget', upgradeDataTarget) } catch {}
       setUpgradeDataTarget(null)
     }
-  }
+  }, [upgradeDataTarget])
   const [project, assign] = useState<Data | null>(null),
     proj = useRef<Data | null>(null)
   const [projectEpoch, epoch] = useState(0),
     [side, assignSide] = useState<Side>(() => restoreWorkspace.current?.side ?? 'left')
+  const sideRef = useRef<Side>(side)
+  sideRef.current = side
+  const applySide = useCallback((next: Side) => {
+    sideRef.current = next
+    assignSide(next)
+  }, [])
+  const standaloneFaceFor = useCallback((p: Data | null): Side => {
+    if (!p || p.vehicle?.ordinal) return 'left'
+    const facesMap = p.faces as Record<string, Data> | undefined
+    if (!facesMap || facesMap.left?.asset_id) return 'left'
+    const order: Side[] = ['left', 'right', 'top_rear', 'rear', 'front']
+    const populated = order.filter((s) => Boolean(facesMap[s]?.asset_id))
+    return populated.length === 1 ? populated[0] : 'left'
+  }, [])
   const [caps, setCaps] = useState<Data | null>(null),
     [models, setModels] = useState<Data | null>(null),
     [bootError, setBootError] = useState('')
   const capsRef = useRef<Data | null>(null)
   capsRef.current = caps
-  const [toast, setToast] = useState<{ id: number; text: string }>({
-    id: 0,
-    text: '',
-  })
-  const notify = useCallback(
-    (message: string) => setToast((t) => ({ id: t.id + 1, text: message })),
-    [],
-  )
   const setSide = useCallback((next: Side) => {
-    if (next !== side && (window as Data).__FORMLOOM_ARTWORK_DIRTY__) {
+    if (next !== sideRef.current && (window as Data).__FORMLOOM_ARTWORK_DIRTY__) {
       notify('请先到「抠图配色」应用或清空当前车面的修改')
       return false
     }
-    assignSide(next)
+    applySide(next)
     return true
-  }, [side, notify])
+  }, [applySide, notify])
   const [jobs, setJobs] = useState<JobRef[]>([]),
     jobsRef = useRef(jobs),
     queueCutoff = useRef(recovery.cutoff ?? Date.now() / 1000)
@@ -549,7 +576,10 @@ function useAppState() {
     void savePortraitRecovery()
     setClearedJobKeys(cleared)
   }, [clearedJobKeys])
-  const queueJobs = jobs.filter(j => !(finishedJob(j.row) && clearedJobKeys.has(queueKey(j.kind, j.id))))
+  const queueJobs = useMemo(
+    () => jobs.filter(j => !(finishedJob(j.row) && clearedJobKeys.has(queueKey(j.kind, j.id)))),
+    [jobs, clearedJobKeys],
+  )
   const removeJob = useCallback((kind: JobRef['kind'], id: string) => {
     const key = queueKey(kind, id)
     setClearedJobKeys((prev) => {
@@ -588,6 +618,7 @@ function useAppState() {
     recall<string>('last', ''),
   )
   const openSequence = useRef(0)
+  const projectSwitchQueue = useRef<Promise<unknown>>(Promise.resolve())
   const cancelProjectRestore = useCallback(() => {
     if (!restoreWorkspace.current) return
     restoreWorkspace.current = undefined
@@ -603,26 +634,47 @@ function useAppState() {
       return
     cancelProjectRestore()
     const prevId = proj.current?.id
-    if (prevId !== p?.id) {
+    const wasShell = Boolean(proj.current?.vehicle?.ordinal)
+    const projectChanged = prevId !== p?.id
+    if (projectChanged) {
       if (prevId) clearProjectFaceEffects(prevId)
       openSequence.current += 1
       epoch((n) => n + 1)
     }
     proj.current = p
+    if (!p) {
+      applySide('left')
+    } else if (!p.vehicle?.ordinal && (projectChanged || wasShell)) {
+      applySide(standaloneFaceFor(p))
+    }
     assign(p)
     if (p?.id) {
       persist('last', p.id)
       setLastProject(p.id)
+    } else if (!p) {
+      persist('last', '')
+      setLastProject('')
     }
-  }, [cancelProjectRestore])
-  const createProject = useCallback(async (selection: Data) => {
+  }, [applySide, cancelProjectRestore, standaloneFaceFor])
+  const enqueueProjectSwitch = useCallback(<T,>(task: () => Promise<T>): Promise<T> => {
+    const run = projectSwitchQueue.current.then(task, task)
+    projectSwitchQueue.current = run.catch(() => {})
+    return run
+  }, [])
+  const createProject = useCallback((selection: Data) => {
     if (proj.current && (window as Data).__FORMLOOM_ARTWORK_DIRTY__)
-      throw Error('请先到「抠图配色」应用或清空修改，再新建工程')
-    const fresh = await api('/projects', { ...selection, temporary: true, workspace_session: recoverySession })
-    recoveryLease.current = fresh.recovery
-    setProject(fresh)
-    return fresh
-  }, [recoverySession, setProject])
+      return Promise.reject(Error('请先到「抠图配色」应用或清空修改，再新建工程'))
+    const ticket = ++openSequence.current
+    cancelProjectRestore()
+    return enqueueProjectSwitch(async () => {
+      if (ticket !== openSequence.current && proj.current) return proj.current
+      const fresh = await api('/projects', { ...selection, temporary: true, workspace_session: recoverySession })
+      if (ticket !== openSequence.current) return fresh
+      recoveryLease.current = fresh.recovery
+      setProject(fresh)
+      return fresh
+    })
+  }, [cancelProjectRestore, enqueueProjectSwitch, recoverySession, setProject])
   const standalone = useRef<Promise<Data> | null>(null)
   const ensureProject = useCallback(() => {
     if (proj.current) return Promise.resolve(proj.current)
@@ -634,33 +686,40 @@ function useAppState() {
     return standalone.current
   }, [createProject])
   const openProject = useCallback(
-    async (id: string) => {
+    (id: string) => {
       if (proj.current?.id !== id && (window as Data).__FORMLOOM_ARTWORK_DIRTY__)
-        throw Error('请先到「抠图配色」应用或清空修改，再切换工程')
+        return Promise.reject(Error('请先到「抠图配色」应用或清空修改，再切换工程'))
       const ticket = ++openSequence.current
       cancelProjectRestore()
-      const claim = await api<WorkspaceSlot>('/workspace-recovery/claim', { project: id, session: recoverySession })
-      const p = await api('/projects/' + encodeURIComponent(id))
-      if (ticket !== openSequence.current) return p
-      recoveryLease.current = claim
-      setRestoringPortrait(false)
-      if (proj.current?.id !== id) {
-        const saved = recall<{ side?: Side }>('workspace.' + id, {})
-        assignSide(saved.side ?? 'left')
-      }
-      setProject(p)
-      return p
+      return enqueueProjectSwitch(async () => {
+        if (ticket !== openSequence.current) return proj.current ?? ({ id } as Data)
+        const claim = await api<WorkspaceSlot>('/workspace-recovery/claim', { project: id, session: recoverySession })
+        const p = await api('/projects/' + encodeURIComponent(id))
+        if (ticket !== openSequence.current) return p
+        recoveryLease.current = claim
+        setRestoringPortrait(false)
+        if (proj.current?.id !== id) {
+          const saved = recall<{ side?: Side }>('workspace.' + id, {})
+          applySide(p.vehicle?.ordinal ? (saved.side ?? 'left') : standaloneFaceFor(p))
+        }
+        setProject(p)
+        return p
+      })
     },
-    [cancelProjectRestore, recoverySession, setProject],
+    [applySide, cancelProjectRestore, enqueueProjectSwitch, recoverySession, setProject, standaloneFaceFor],
   )
   const editorSave = useRef<((options: EditorSaveOptions) => Promise<Data | null>) | null>(null)
   const editorReload = useRef<((removed: boolean) => Promise<void>) | null>(null)
+  const studioFlush = useRef<(() => Promise<void>) | null>(null)
   const registerEditorSave = useCallback((save: ((options: EditorSaveOptions) => Promise<Data | null>) | null) => {
     editorSave.current = save
   }, [])
   const saveEditor = useCallback((options: EditorSaveOptions = {}) => editorSave.current?.(options) ?? Promise.resolve(null), [])
   const registerEditorReload = useCallback((reload: ((removed: boolean) => Promise<void>) | null) => {
     editorReload.current = reload
+  }, [])
+  const registerStudioFlush = useCallback((flush: (() => Promise<void>) | null) => {
+    studioFlush.current = flush
   }, [])
   const checkWorkspaceSave = useCallback((expected: { id: string; revision: number }) => {
     const current = proj.current
@@ -670,6 +729,7 @@ function useAppState() {
   }, [])
   const prepareProjectSave = useCallback(async (expected: WorkspaceName) => {
     const current = checkWorkspaceSave(expected)
+    await studioFlush.current?.()
     for (const face of Object.keys(current.faces)) {
       await flushFaceEffects(current.id + '/' + face)
     }
@@ -713,7 +773,13 @@ function useAppState() {
     })
     if (recoveryLease.current?.project === key) recoveryLease.current = null
     clearProjectOptions(key)
-    if (editor) await editorReload.current?.(result.document_removed)
+    if (editor) {
+      try {
+        const draft = JSON.parse(localStorage.getItem(editorDraftKey) ?? 'null')
+        if (draft?.doc === editor.id) localStorage.removeItem(editorDraftKey)
+      } catch {}
+      await editorReload.current?.(result.document_removed)
+    }
     if (result.deleted) {
       persist('last', '')
       setProject(null)
@@ -724,6 +790,10 @@ function useAppState() {
   }, [setProject, clearProjectOptions])
   const discardStandaloneEditor = useCallback(async (editor: EditorWorkspace) => {
     const result = await api('/editor/documents/' + editor.id + '/discard-work', { revision: editor.revision })
+    try {
+      const draft = JSON.parse(localStorage.getItem(editorDraftKey) ?? 'null')
+      if (draft?.doc === editor.id) localStorage.removeItem(editorDraftKey)
+    } catch {}
     await editorReload.current?.(result.document_removed)
   }, [])
   const getExitWork = useCallback(async () => {
@@ -741,6 +811,7 @@ function useAppState() {
     editor?: { name?: string; project?: WorkspaceName },
   ) => {
     if (expected) checkWorkspaceSave(expected)
+    if (save) await studioFlush.current?.()
     await finishFaceEffects(save)
     await chain.current
     const live = proj.current
@@ -839,7 +910,13 @@ function useAppState() {
   const faceOptions = options[faceKey] ?? {}
   const setFaceOptions = useCallback(
     (patch: Data, target = faceKey) =>
-      writeOptions((o) => ({ ...o, [target]: { ...o[target], ...patch } })),
+      writeOptions((o) => {
+        const nextFace = { ...o[target], ...patch }
+        for (const [k, v] of Object.entries(patch)) {
+          if (v === undefined) delete nextFace[k]
+        }
+        return { ...o, [target]: nextFace }
+      }),
     [faceKey],
   )
   useEffect(() => persist('faces', options), [options])
@@ -855,10 +932,10 @@ function useAppState() {
     },
     [],
   )
-  const removeItem = useCallback(
-    (id: string) => setRemovedItems((old) => new Set(old).add(id)),
-    [],
-  )
+  const removeItem = useCallback((id: string) => {
+    setRemovedItems((old) => new Set(old).add(id))
+    setItems((old) => old.filter((i) => i.id !== id))
+  }, [])
   useEffect(
     () =>
       persist(
@@ -872,16 +949,15 @@ function useAppState() {
   )
   const openEditor = useCallback((source: Data) => {
     if (!go('06')) {
-      notify('当前工作区模式未开启贴图编辑器，请在「设置」切换为完整工作站或纯手绘模式')
+      notify('当前工作区模式未开启「贴图编辑器」，请在「设置」切换工作区模式或在自定义模式中勾选开启')
       return
     }
     requestEditor((r) => ({ source, key: (r?.key ?? 0) + 1 }))
   }, [go, notify])
   const [libraryPicker, setLibraryPicker] = useState<'load'|'insert'|null>(null)
-  const [librarySavedRequest, setLibrarySavedRequest] = useState(0)
   const openLibrarySaves = useCallback(() => {
     if (!pageAvailable('projects', settingsRef.current)) {
-      notify('当前工作区模式未开启「工程列表」，请在「设置」中开启后再管理草稿')
+      notify('当前工作区模式未开启「工程列表」，请在「设置」切换工作区模式或在自定义模式中勾选开启')
       return
     }
     setLibraryPicker(null)
@@ -890,7 +966,7 @@ function useAppState() {
   }, [go, notify])
   const pickLibraryGroups = useCallback((insert=false) => {
     if (!pageAvailable('library', settingsRef.current)) {
-      notify('当前工作区模式未开启「贴图库」，请在「设置」中开启后再挑选图组')
+      notify('当前工作区模式未开启「贴图库」，请在「设置」切换工作区模式或在自定义模式中勾选开启')
       return
     }
     setLibraryPicker(insert?'insert':'load')
@@ -1050,7 +1126,7 @@ function useAppState() {
         try { dismissed = sessionStorage.getItem('formloom.dismissedUpgradeTarget') } catch {}
         if (dismissed !== info.upgrade_data_target) {
           setUpgradeDataTarget(info.upgrade_data_target)
-          setPage('settings')
+          goRef.current('settings')
         }
       }
       performance.mark('formloom.startup.ready')
@@ -1079,17 +1155,31 @@ function useAppState() {
       cancelProjectRestore()
       notify(message)
     }
+    const releaseStaleLease = (slot?: WorkspaceSlot | null) => {
+      if (!slot || slot.project !== ws.project || proj.current || recoveryLease.current) return
+      void api<{ dirty: boolean; revision: number }>('/projects/' + encodeURIComponent(ws.project) + '/workspace-status')
+        .then((status) => {
+          if (proj.current || recoveryLease.current || status.dirty) return
+          return api('/projects/' + encodeURIComponent(ws.project) + '/discard-workspace', { revision: status.revision })
+        })
+        .catch(() => {})
+    }
     const timeout = window.setTimeout(() => fallback('恢复工程超时，可从工程列表重新打开。'), 6000)
     const url = '/projects/' + encodeURIComponent(ws.project)
     void api<WorkspaceSlot>('/workspace-recovery/claim', { project: ws.project, session: recoverySession }).then(async slot => {
-      if (!current()) return
+      if (!current()) {
+        releaseStaleLease(slot)
+        return
+      }
       const project = await api(url)
       if (current()) {
         recoveryLease.current = slot
         restoreWorkspace.current = undefined
-        assignSide(ws.side)
+        applySide(project.vehicle?.ordinal ? ws.side : standaloneFaceFor(project))
         setProject(project)
         setProjectRestoring(false)
+      } else {
+        releaseStaleLease(slot)
       }
     }).catch(() => fallback('未能恢复工程，可从工程列表重新打开。'))
       .finally(() => window.clearTimeout(timeout))
@@ -1097,7 +1187,7 @@ function useAppState() {
       live = false
       window.clearTimeout(timeout)
     }
-  }, [cancelProjectRestore, capabilityReady, notify, recoverySession, setProject])
+  }, [applySide, cancelProjectRestore, capabilityReady, notify, recoverySession, setProject, standaloneFaceFor])
   useEffect(() => {
     if (!capabilityReady) return
     let live = true
@@ -1113,7 +1203,7 @@ function useAppState() {
     if (action === 'recover') {
       const candidate = await api('/projects/' + old.project)
       recoveryLease.current = next as WorkspaceSlot
-      assignSide(old.side)
+      applySide(candidate.vehicle?.ordinal ? old.side : standaloneFaceFor(candidate))
       setProject(candidate)
       if (old.document && go('06')) {
         requestEditor(previous => ({
@@ -1134,7 +1224,7 @@ function useAppState() {
       clearProjectOptions(old.project)
     }
     setWorkspaceRecovery(null)
-  }, [workspaceRecovery, recoverySession, setProject, go, clearProjectOptions])
+  }, [applySide, workspaceRecovery, recoverySession, setProject, go, clearProjectOptions, standaloneFaceFor])
   const contextQueue = useRef<Promise<unknown>>(Promise.resolve())
   useEffect(() => {
     const slot = recoveryLease.current
@@ -1224,7 +1314,7 @@ function useAppState() {
       const current = jobsRef.current.find(isTarget)
       if (!current) return
       const alreadyDone = ['complete', 'completed', 'succeeded', 'finished', 'done'].includes(jobState(current.row))
-      if (settings.notifications && !alreadyDone && !(visibleMark.current === id && document.hasFocus()) &&
+      if (settingsRef.current.notifications && !alreadyDone && !(visibleMark.current === id && document.hasFocus()) &&
           ['complete', 'completed', 'succeeded', 'finished', 'done'].includes(nextState))
         notify('图标已生成')
       setJobs(rows => rows.map(j => !isTarget(j) ? j : { ...j, row: {
@@ -1248,7 +1338,7 @@ function useAppState() {
       clearTimeout(timeout)
       markRequests.current.delete(id)
     }
-  }, [notify, settings.notifications])
+  }, [notify])
   const wakeQueuePoll = useRef<(() => void) | null>(null)
   useEffect(() => {
     if (!caps) return
@@ -1305,7 +1395,7 @@ function useAppState() {
         for (const j of entries) {
           const st = jobState(j.row)
           if (activeJob(st)) hasActive = true
-          if (settings.notifications) {
+          if (settingsRef.current.notifications) {
             const before = priorByKey.get(j.kind + ':' + j.id)
             if (
               before &&
@@ -1348,7 +1438,7 @@ function useAppState() {
           const nextDelay = transportFailures > 0
             ? 2500
             : hasActive
-              ? 2000
+              ? (document.hidden ? 6000 : 2000)
               : document.hidden
                 ? 20000
                 : 8000
@@ -1372,19 +1462,21 @@ function useAppState() {
       window.removeEventListener('focus', wake)
       document.removeEventListener('visibilitychange', wake)
     }
-  }, [caps, settings.notifications, notify, retryMark])
-  const freshPortraits = restorePortraitView && page === '03' && project?.id
-    ? jobs.filter(j => j.kind === 'portrait' && j.row.studio?.project === project.id && j.row.studio.side === side &&
-        recovery.portraits[j.row.request_key])
-      .sort((a, b) => Number(b.row.created) - Number(a.row.created))
-    : []
-  const newest = freshPortraits[0]
-  const splitId = newest?.row.studio?.split
-  const recoveredSection = splitId ? recovery.selectedSections?.[splitId] ?? newest.row.studio.primarySection : undefined
-  const restoringPortrait = (splitId
-    ? freshPortraits.find(j => j.row.studio.split === splitId && j.row.studio.section === recoveredSection) ?? newest
-    : newest)?.id ?? null
-  return {
+  }, [caps, notify, retryMark])
+  const restoringPortrait = useMemo(() => {
+    const freshPortraits = restorePortraitView && page === '03' && project?.id
+      ? jobs.filter(j => j.kind === 'portrait' && j.row.studio?.project === project.id && j.row.studio.side === side &&
+          recovery.portraits[j.row.request_key])
+        .sort((a, b) => Number(b.row.created) - Number(a.row.created))
+      : []
+    const newest = freshPortraits[0]
+    const splitId = newest?.row.studio?.split
+    const recoveredSection = splitId ? recovery.selectedSections?.[splitId] ?? newest.row.studio.primarySection : undefined
+    return (splitId
+      ? freshPortraits.find(j => j.row.studio.split === splitId && j.row.studio.section === recoveredSection) ?? newest
+      : newest)?.id ?? null
+  }, [restorePortraitView, page, project?.id, jobs, side])
+  return useMemo(() => ({
     page,
     upgradeDataTarget,
     dismissUpgradeDataTarget,
@@ -1409,6 +1501,7 @@ function useAppState() {
     finishExitWork,
     registerEditorSave,
     registerEditorReload,
+    registerStudioFlush,
     projectSwitchStatus,
     discardCurrentWorkspace,
     saveEditor,
@@ -1421,7 +1514,6 @@ function useAppState() {
     settings,
     setSettings,
     applyInstallMode,
-    toast,
     notify,
     jobs,
     trackJob,
@@ -1440,7 +1532,6 @@ function useAppState() {
     openEditor,
     libraryPicker,
     pickLibraryGroups,
-    librarySavedRequest,
     openLibrarySaves,
     closeLibraryPicker,
     editorRequest,
@@ -1456,12 +1547,88 @@ function useAppState() {
     boot,
     refreshModels,
     retryModels,
-  }
+  }), [
+    page,
+    upgradeDataTarget,
+    dismissUpgradeDataTarget,
+    go,
+    project,
+    projectRestoring,
+    setProject,
+    createProject,
+    discardStandaloneEditor,
+    workspaceRecovery,
+    resolveWorkspaceRecovery,
+    editorWorkspace,
+    ensureProject,
+    artworkCue,
+    cueArtwork,
+    openProject,
+    saveWorkspace,
+    getExitWork,
+    finishExitWork,
+    registerEditorSave,
+    registerEditorReload,
+    registerStudioFlush,
+    projectSwitchStatus,
+    discardCurrentWorkspace,
+    saveEditor,
+    isActiveProject,
+    mutateProject,
+    side,
+    setSide,
+    caps,
+    models,
+    settings,
+    setSettings,
+    applyInstallMode,
+    notify,
+    jobs,
+    trackJob,
+    submitStudioSplit,
+    rememberPortraitSection,
+    restoringPortrait,
+    clearQueue,
+    queueJobs,
+    retryMark,
+    refreshCapabilities,
+    removeJob,
+    items,
+    removedItems,
+    addItem,
+    removeItem,
+    openEditor,
+    libraryPicker,
+    pickLibraryGroups,
+    openLibrarySaves,
+    closeLibraryPicker,
+    editorRequest,
+    recoverySession,
+    faceOptions,
+    setFaceOptions,
+    projectEpoch,
+    lastProject,
+    bootError,
+    connectionLost,
+    bootAttempt,
+    capabilityReady,
+    boot,
+    refreshModels,
+    retryModels,
+  ])
 }
 const Context = createContext<ReturnType<typeof useAppState> | null>(null)
-export function AppProvider({ children }: { children: ReactNode }) {
-  const value = useAppState()
+function AppStateProvider({ children }: { children: ReactNode }) {
+  const notify = useContext(ToastDispatchContext)
+  const value = useAppState(notify)
   return <Context.Provider value={value}>{children}</Context.Provider>
+}
+export function AppProvider({ children }: { children: ReactNode }) {
+  return (
+    <ToastProvider>
+      <AppStateProvider>{children}</AppStateProvider>
+    </ToastProvider>
+  )
 }
 export function useApp() {
   const value = useContext(Context)

@@ -3,27 +3,72 @@ import { useEffect, useRef, useState } from 'react'
 const fitted = { scale: 1, x: 0, y: 0 }
 const clampOffset = (offset: number, scale: number) => Math.min(0, Math.max(1 - scale, offset))
 
-export function useMatteZoom(enabled: boolean, source: string, freeLeftPan = false) {
+export function useMatteZoom(
+  enabled: boolean,
+  source: string,
+  freeLeftPan = false,
+  options?: { allowInModal?: boolean },
+) {
+  const allowInModal = options?.allowInModal === true
   const frame = useRef<HTMLDivElement>(null)
   const [view, setView] = useState(fitted)
   const [panning, setPanning] = useState(false)
   const [spaceDown, setSpaceDown] = useState(false)
   const spaceRef = useRef(false)
-  const pan = useRef<{ pointer: number; x: number; y: number } | null>(null)
-  const reset = () => { pan.current = null; setPanning(false); setView(fitted) }
+  const scaleRef = useRef(1)
+  scaleRef.current = view.scale
+  const pan = useRef<{ pointer: number; x: number; y: number; rect: DOMRect | null } | null>(null)
+  const panRaf = useRef(0)
+  const pendingPan = useRef<{ x: number; y: number } | null>(null)
+  const cancelPanRaf = () => {
+    if (panRaf.current) {
+      cancelAnimationFrame(panRaf.current)
+      panRaf.current = 0
+    }
+    pendingPan.current = null
+  }
+  const flushPanPoint = (pt: { x: number; y: number }) => {
+    const drag = pan.current
+    if (!drag) return
+    const r = drag.rect
+    if (!r || !r.width || !r.height) return
+    const dx = (pt.x - drag.x) / r.width
+    const dy = (pt.y - drag.y) / r.height
+    drag.x = pt.x
+    drag.y = pt.y
+    if (dx === 0 && dy === 0) return
+    setView(old => ({
+      scale: old.scale,
+      x: clampOffset(old.x + dx * old.scale, old.scale),
+      y: clampOffset(old.y + dy * old.scale, old.scale),
+    }))
+  }
+  const reset = () => { cancelPanRaf(); pan.current = null; setPanning(false); setView(fitted) }
   useEffect(reset, [source, enabled])
+  useEffect(() => cancelPanRaf, [])
 
   useEffect(() => {
     if (!enabled) return
+    const isEditable = (target: EventTarget | null) => {
+      const el = target as HTMLElement | null
+      if (!el) return false
+      const tag = el.tagName
+      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable
+    }
     const onDown = (e: KeyboardEvent) => {
-      if (e.code !== 'Space' || e.repeat) return
-      const tag = (e.target as HTMLElement | null)?.tagName
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || (e.target as HTMLElement | null)?.isContentEditable) return
+      if (e.code !== 'Space') return
+      if (isEditable(e.target)) return
+      if (!allowInModal && document.querySelector('dialog[open], [aria-modal="true"]')) return
+      if (scaleRef.current > 1) e.preventDefault()
+      if (e.repeat) return
       spaceRef.current = true
       setSpaceDown(true)
     }
     const onUp = (e: KeyboardEvent) => {
       if (e.code !== 'Space') return
+      if (spaceRef.current && scaleRef.current > 1 && !isEditable(e.target)) {
+        e.preventDefault()
+      }
       spaceRef.current = false
       setSpaceDown(false)
     }
@@ -41,7 +86,7 @@ export function useMatteZoom(enabled: boolean, source: string, freeLeftPan = fal
       spaceRef.current = false
       setSpaceDown(false)
     }
-  }, [enabled])
+  }, [enabled, allowInModal])
 
   useEffect(() => {
     const host = frame.current
@@ -71,7 +116,9 @@ export function useMatteZoom(enabled: boolean, source: string, freeLeftPan = fal
       ((e.altKey || spaceRef.current || freeLeftPan) && e.button === 0)
     if (!enabled || view.scale === 1 || !allowPan) return false
     e.preventDefault()
-    pan.current = {pointer:e.pointerId, x:e.clientX, y:e.clientY}
+    cancelPanRaf()
+    const rect = e.currentTarget.getBoundingClientRect()
+    pan.current = { pointer: e.pointerId, x: e.clientX, y: e.clientY, rect }
     setPanning(true)
     try { e.currentTarget.setPointerCapture(e.pointerId) } catch { /* ignore */ }
     return true
@@ -79,16 +126,22 @@ export function useMatteZoom(enabled: boolean, source: string, freeLeftPan = fal
   function movePan(e: React.PointerEvent) {
     const drag = pan.current
     if (!drag || drag.pointer !== e.pointerId) return false
-    const r = e.currentTarget.getBoundingClientRect()
-    const dx = (e.clientX-drag.x)/r.width, dy = (e.clientY-drag.y)/r.height
-    drag.x = e.clientX
-    drag.y = e.clientY
-    setView(old => ({scale:old.scale, x:clampOffset(old.x+dx*old.scale,old.scale),
-      y:clampOffset(old.y+dy*old.scale,old.scale)}))
+    pendingPan.current = { x: e.clientX, y: e.clientY }
+    if (!panRaf.current) {
+      panRaf.current = requestAnimationFrame(() => {
+        panRaf.current = 0
+        const next = pendingPan.current
+        pendingPan.current = null
+        if (next) flushPanPoint(next)
+      })
+    }
     return true
   }
   function endPan(e: React.PointerEvent) {
     if (pan.current?.pointer === e.pointerId) {
+      const next = pendingPan.current
+      cancelPanRaf()
+      if (next) flushPanPoint(next)
       pan.current = null
       setPanning(false)
     }

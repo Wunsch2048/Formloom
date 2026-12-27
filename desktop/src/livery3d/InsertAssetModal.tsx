@@ -10,6 +10,7 @@ import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } f
 import { createPortal } from 'react-dom'
 import { api, blobUrl, bytes, fileToBase64 } from '../api'
 import { Choice, SelectMenu } from '../controls'
+import { LoadingIndicator } from '../motion/MicroPrimitives'
 import { useApp } from '../store'
 import type { Data } from '../types'
 import { Icon, Seg } from '../ui'
@@ -69,7 +70,6 @@ async function resolvePortraitReplayThumbUrl(jobId: string): Promise<string | nu
     portraitReplayUrlCache.set(jobId, resolved)
     return resolved
   } catch {
-    portraitReplayUrlCache.set(jobId, null)
     return null
   }
 }
@@ -155,13 +155,18 @@ export function InsertAssetModal({
   const { project, items, notify } = useApp()
   const modalRef = useRef<HTMLDivElement>(null)
   const fileRef = useRef<HTMLInputElement>(null)
-  useModalFocus(modalRef, open, onClose)
 
   const [tab, setTab] = useState<InsertTab>('vinyl')
   const [targetSection, setTargetSection] = useState<SectionId>(activeSection)
   const [insertedCount, setInsertedCount] = useState(0)
   const [insertingKey, setInsertingKey] = useState<string | null>(null)
   const [dragOver, setDragOver] = useState(false)
+
+  const closeLocked = Boolean(busy || insertingKey)
+  const handleClose = useCallback(() => {
+    if (!closeLocked) onClose()
+  }, [closeLocked, onClose])
+  useModalFocus(modalRef, open, handleClose)
 
   // Tab 1: Vinyl Library
   const [vinylAccounts, setVinylAccounts] = useState<Data[]>([])
@@ -179,11 +184,13 @@ export function InsertAssetModal({
   const [editorDocs, setEditorDocs] = useState<Data[]>([])
   const [docsLoading, setDocsLoading] = useState(false)
 
+  const wasOpenRef = useRef(false)
   useEffect(() => {
-    if (open) {
+    if (open && !wasOpenRef.current) {
       setTargetSection(activeSection)
       setInsertedCount(0)
     }
+    wasOpenRef.current = open
   }, [open, activeSection])
 
   // Load Tab 1 accounts once when opening the vinyl tab
@@ -413,7 +420,7 @@ export function InsertAssetModal({
   if (!open) return null
 
   return createPortal(
-    <div className="fl-hard-alert-backdrop" onClick={onClose}>
+    <div className="fl-hard-alert-backdrop" onClick={handleClose}>
       <div
         ref={modalRef}
         className="fl-ins-modal"
@@ -443,7 +450,7 @@ export function InsertAssetModal({
                 </Choice>
               ))}
             </SelectMenu>
-            <button type="button" className="fl-ed3d-row-act" aria-label="关闭" onClick={onClose}>
+            <button type="button" className="fl-ed3d-row-act" aria-label="关闭" disabled={closeLocked} onClick={handleClose}>
               <Icon name="close" size={14} />
             </button>
           </div>
@@ -494,7 +501,9 @@ export function InsertAssetModal({
             </div>
             <div className="fl-ins-grid">
               {vinylLoading ? (
-                <div className="fl-ins-empty">正在加载游戏贴图库…</div>
+                <div className="fl-ins-empty">
+                  <LoadingIndicator label="正在加载游戏贴图库…" size={16} />
+                </div>
               ) : filteredVinyls.length === 0 ? (
                 <div className="fl-ins-empty">未找到可编辑的原创贴图，可切到「立绘与车标」或「本地压缩包」。</div>
               ) : (
@@ -552,7 +561,9 @@ export function InsertAssetModal({
           <div className="fl-ins-panel">
             <div className="fl-ins-grid">
               {jobsLoading && finishedItems.length === 0 ? (
-                <div className="fl-ins-empty">正在读取已完成的立绘与车标…</div>
+                <div className="fl-ins-empty">
+                  <LoadingIndicator label="正在读取已完成的立绘与车标…" size={16} />
+                </div>
               ) : finishedItems.length === 0 ? (
                 <div className="fl-ins-empty">暂无已完成的立绘或车标成品，可在「立绘生图」或「车标字标」生成后直接点此贴入。</div>
               ) : (
@@ -590,7 +601,9 @@ export function InsertAssetModal({
           <div className="fl-ins-panel">
             <div className="fl-ins-grid">
               {docsLoading ? (
-                <div className="fl-ins-empty">正在读取贴图编辑器草稿…</div>
+                <div className="fl-ins-empty">
+                  <LoadingIndicator label="正在读取贴图编辑器草稿…" size={16} />
+                </div>
               ) : editorDocs.length === 0 ? (
                 <div className="fl-ins-empty">暂无已保存的贴图编辑器草稿。</div>
               ) : (
@@ -671,8 +684,14 @@ export function InsertAssetModal({
           <span style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
             提示：可连续点击多张贴图依次上车，贴完点右侧「完成」回到展厅调摆位。
           </span>
-          <button type="button" className="btn-primary" style={{ height: 30, minHeight: 30, padding: '0 14px', lineHeight: 1, fontSize: 12 }} onClick={onClose}>
-            完成
+          <button
+            type="button"
+            className="btn-primary"
+            style={{ height: 30, minHeight: 30, padding: '0 14px', lineHeight: 1, fontSize: 12 }}
+            disabled={closeLocked}
+            onClick={handleClose}
+          >
+            {closeLocked ? '正在贴入…' : '完成'}
           </button>
         </div>
       </div>

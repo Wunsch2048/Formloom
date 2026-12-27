@@ -875,6 +875,7 @@ export function createShowroomMaterial(
     if (prev && prev !== mat) prev.dispose()
   }
   mesh.material = mat
+  mesh.userData.pickPassThrough = Boolean(heater || isClearLens)
   if (isGlass) mesh.renderOrder = 4
   else if (isTransparent) mesh.renderOrder = (defaults.opacity ?? 1) < 0.75 ? 3 : 2
 
@@ -1066,6 +1067,50 @@ function softenFootprint(low: Float32Array, scale: number, height: number, plane
     ctx.drawImage(src, (canvas.width - w) / 2, (canvas.height - h) / 2, w, h)
   }
   ctx.filter = 'none'
+  texture.needsUpdate = true
+}
+
+/**
+ * Reset the contact shadow plane back to a clean, generic soft underbody gradient
+ * so switching or unloading vehicles never leaves the previous car's tire footprint behind.
+ */
+export function resetContactShadow(plane: T.Mesh): void {
+  const texture = (plane.material as T.MeshBasicMaterial | undefined)?.map
+  if (!texture?.image) return
+  const canvas = texture.image as HTMLCanvasElement
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return
+  const w = canvas.width
+  const h = canvas.height
+  if (w <= 0 || h <= 0) return
+  const size = Math.min(w, h)
+  const cx = w * 0.5
+  const cy = h * 0.5
+
+  ctx.save()
+  ctx.filter = 'none'
+  ctx.clearRect(0, 0, w, h)
+
+  const outer = ctx.createRadialGradient(cx, cy, size * 0.06, cx, cy, size * 0.49)
+  outer.addColorStop(0.0, 'rgba(0, 0, 0, 0.72)')
+  outer.addColorStop(0.44, 'rgba(0, 0, 0, 0.38)')
+  outer.addColorStop(0.76, 'rgba(0, 0, 0, 0.08)')
+  outer.addColorStop(1.0, 'rgba(0, 0, 0, 0.0)')
+  ctx.fillStyle = outer
+  ctx.fillRect(0, 0, w, h)
+
+  ctx.translate(cx, cy)
+  ctx.scale(0.64, 0.9)
+  const core = ctx.createRadialGradient(0, 0, size * 0.04, 0, 0, size * 0.36)
+  core.addColorStop(0.0, 'rgba(0, 0, 0, 0.56)')
+  core.addColorStop(0.64, 'rgba(0, 0, 0, 0.22)')
+  core.addColorStop(1.0, 'rgba(0, 0, 0, 0.0)')
+  ctx.fillStyle = core
+  ctx.beginPath()
+  ctx.arc(0, 0, size * 0.36, 0, Math.PI * 2)
+  ctx.fill()
+  ctx.restore()
+
   texture.needsUpdate = true
 }
 

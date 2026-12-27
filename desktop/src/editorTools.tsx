@@ -243,6 +243,20 @@ export function VectorLayers({rows,shapes,prefix,scope,area,registered,stationar
 }
 export function VectorHover({rows,prefix,area,className='ed-hover-outline',maskSuffix='-hover-mask'}:{rows:DrawRow[];prefix:string;area:WorldBox;className?:string;maskSuffix?:string}) {
   if(!rows.length)return null
+  if(rows.length>64){
+    let minX=Infinity, minY=Infinity, maxX=-Infinity, maxY=-Infinity
+    for(const row of rows){
+      const [l,b,r,t]=row.box
+      if(!Number.isFinite(l)||!Number.isFinite(b)||!Number.isFinite(r)||!Number.isFinite(t))continue
+      if(l<minX)minX=l
+      if(b<minY)minY=b
+      if(r>maxX)maxX=r
+      if(t>maxY)maxY=t
+    }
+    if(!Number.isFinite(minX)||!Number.isFinite(minY)||!Number.isFinite(maxX)||!Number.isFinite(maxY))return null
+    return <rect x={minX} y={minY} width={Math.max(0,maxX-minX)} height={Math.max(0,maxY-minY)}
+      fill="none" className={className} vectorEffect="non-scaling-stroke"/>
+  }
   const id=prefix+maskSuffix
   const silhouette=(row:DrawRow,outline=false)=><use key={row.path.join('.')} href={'#'+prefix+'-path-'+row.node.type}
     transform={row.pose.toString()} fill={outline?'none':'black'}
@@ -819,8 +833,8 @@ export function HsvControls({value,apply,onPreview,disabled}:{value:RGB;apply:(v
       </div>
     })}
     <div className="fl-ed-actions">
-      <button className="btn-secondary" onClick={()=>setValue(2,clamp(hsv[2]+.05))}>变亮 5%</button>
-      <button className="btn-secondary" onClick={()=>setValue(2,clamp(hsv[2]-.05))}>变暗 5%</button>
+      <button type="button" className="btn-secondary" onClick={()=>setValue(2,clamp(hsv[2]+.05))}>变亮 5%</button>
+      <button type="button" className="btn-secondary" onClick={()=>setValue(2,clamp(hsv[2]-.05))}>变暗 5%</button>
     </div>
   </fieldset>
 }
@@ -890,7 +904,11 @@ export function ColorPanel({value,apply,palettes,replace,setReplace,screen,opaci
         <input className="text-input ed-hex-input" aria-label="Hex 色号" value={hexDraft??hex}
           autoComplete="off" spellCheck={false} aria-invalid={invalidHex}
           onChange={e=>{setHexDraft(e.target.value);setInvalidHex(false)}}
-          onBlur={()=>{setHexDraft(null);setInvalidHex(false)}}
+          onBlur={()=>{
+            const raw=hexDraft?.trim().replace(/^#/,'')
+            if(raw!==undefined && /^(?:[\da-f]{3}|[\da-f]{6})$/i.test(raw)) applyHex()
+            else { setHexDraft(null); setInvalidHex(false) }
+          }}
           onKeyDown={e=>{
             if(e.key==='Enter'){e.preventDefault();applyHex()}
             if(e.key==='Escape'){setHexDraft(null);setInvalidHex(false)}

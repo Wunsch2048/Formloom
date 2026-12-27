@@ -2,9 +2,9 @@ import { Choice, Info, Range, SelectMenu, SliderReset } from './controls'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, pickDirectory } from './api'
 import { useApp } from './store'
-import { Seg } from './ui'
+import { Icon, Seg } from './ui'
 import { onSpotlightMove, triggerClickSpark } from './motion/MotionPrimitives'
-import { LoadingIndicator } from './motion/MicroPrimitives'
+import { LatticeLoader } from './motion/MicroPrimitives'
 import { Scene, useScene } from './Scene'
 import type { Look, RiskFocus } from './Scene'
 import type { Data } from './types'
@@ -13,6 +13,7 @@ import { AppearancePanel, appearanceKey } from './Appearance'
 import {
   clearLiveryVehiclePick,
   createLiveryDocument,
+  deleteLiveryDocument,
   dispatchLivery3DTransfer,
   dispatchLiveryLibraryRefresh,
   getLiveryVehiclePick,
@@ -25,7 +26,75 @@ const opts = (entries: string[][]) =>
 const carName = (v: Data) =>
   v.short_zh || v.short_en || v.full_name || v.model || '车型 ' + v.ordinal
 const carPageSize = 48
-const localityKey = (path?: string) => (path ?? '').replace(/\\/g,'/').replace(/\/+$/,'').toLowerCase()
+const localityKey = (path?: string) => (path ?? '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+const hasDirtyArtwork = () =>
+  Boolean((window as unknown as { __FORMLOOM_ARTWORK_DIRTY__?: boolean }).__FORMLOOM_ARTWORK_DIRTY__)
+const sanitizeUdpPort = (raw: unknown): number => {
+  const n = Math.trunc(Number(raw))
+  return Number.isFinite(n) && n >= 1 && n <= 65535 ? n : 5500
+}
+const isValidUdpPort = (raw: unknown): boolean => {
+  const n = Number(raw)
+  return Number.isInteger(n) && n >= 1 && n <= 65535
+}
+function inventoryFingerprint(v: Data | null): string {
+  if (!v) return ''
+  const brands = v.brands && typeof v.brands === 'object'
+    ? Object.entries(v.brands as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b))
+    : []
+  return JSON.stringify([
+    v.version ?? null,
+    localityKey(v.media_dir),
+    v.count ?? null,
+    v.media_available ?? null,
+    v.media_error ?? null,
+    v.rescan_required ?? null,
+    brands,
+  ])
+}
+function telemetryEqual(a: Data, b: Data): boolean {
+  if (a === b) return true
+  const aIps = Array.isArray(a.lan_ips) ? a.lan_ips : []
+  const bIps = Array.isArray(b.lan_ips) ? b.lan_ips : []
+  if (aIps.length !== bIps.length || aIps.some((ip, i) => String(ip) !== String(bIps[i]))) return false
+  return (
+    a.state === b.state &&
+    Number(a.port || 0) === Number(b.port || 0) &&
+    Number(a.ordinal || 0) === Number(b.ordinal || 0) &&
+    Number(a.packets || 0) === Number(b.packets || 0) &&
+    Number(a.last_packet_len || 0) === Number(b.last_packet_len || 0) &&
+    Boolean(a.port_conflict_risk) === Boolean(b.port_conflict_risk) &&
+    Number(a.vehicle?.ordinal || 0) === Number(b.vehicle?.ordinal || 0) &&
+    (a.vehicle?.short_zh ?? '') === (b.vehicle?.short_zh ?? '') &&
+    (a.vehicle?.short_en ?? '') === (b.vehicle?.short_en ?? '') &&
+    (a.vehicle?.full_name ?? '') === (b.vehicle?.full_name ?? '') &&
+    (a.vehicle?.model ?? '') === (b.vehicle?.model ?? '')
+  )
+}
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    /* Fallback to legacy execCommand below. */
+  }
+  try {
+    const area = document.createElement('textarea')
+    area.value = text
+    area.style.position = 'fixed'
+    area.style.opacity = '0'
+    area.style.pointerEvents = 'none'
+    document.body.appendChild(area)
+    area.select()
+    const ok = document.execCommand('copy')
+    area.remove()
+    return ok
+  } catch {
+    return false
+  }
+}
 const status: Record<string, string> = {
   waiting: '等待 FH6 Data Out',
   driving: '行驶中',
@@ -51,12 +120,13 @@ const riskCopy: Record<RiskFocus['kind'], [string, string]> = {
   side_top: ['侧身借顶（跨顶拼接）', '车窗下方或车肩一带有部分车漆原生归属「车顶（Top）」，需要在立绘生图开启「跨车身裁切」（自动包含共享顶部），否则这块会被裁空。'],
 }
 
-function HazardView({ project }: { project: Data | null }) {
-  const { mutateProject } = useApp()
+function HazardView({ project, active }: { project: Data | null; active: boolean }) {
+  const { mutateProject, notify } = useApp()
   const vehicle = project?.vehicle
   const config = appearanceKey(vehicle?.appearance)
-  const info = useScene(vehicle?.ordinal ? project?.id : undefined, 'right', vehicle?.ordinal, config)
-  const vehicleKey = project?.id + '/' + vehicle?.ordinal
+  const info = useScene(vehicle?.ordinal ? project?.id : undefined, 'right', vehicle?.ordinal, config, active)
+  const vehicleKey = (project?.id || '') + '/' + (vehicle?.ordinal || '')
+  const vehicleConfigKey = vehicleKey + '/' + config
   const lastSupportedVehicle = useRef<string | undefined>(undefined)
   useEffect(() => {
     if (info.scene) lastSupportedVehicle.current = info.scene.appearance_available ? vehicleKey : undefined
@@ -67,7 +137,7 @@ function HazardView({ project }: { project: Data | null }) {
   const [haz, setHaz] = useState(true),
     [uv, setUv] = useState(false),
     [grid, setGrid] = useState(false)
-  const [riskReport, setRiskReport] = useState<{model: string; cards: RiskFocus[]} | null>(null)
+  const [riskReport, setRiskReport] = useState<{ model: string; cards: RiskFocus[] } | null>(null)
   const [riskFailed, setRiskFailed] = useState(false)
   const [riskAttempt, setRiskAttempt] = useState(0)
   const [selectedRisk, setSelectedRisk] = useState<RiskFocus | null>(null)
@@ -79,27 +149,71 @@ function HazardView({ project }: { project: Data | null }) {
   const model = info.scene?.model_sha256 as string | undefined
   const cards = riskReport?.model === model ? riskReport?.cards || [] : []
   const focused = cards.find(card => card === selectedRisk) || null
+  const riskLoadedKeyRef = useRef('')
   useEffect(() => {
+    setTrySquare(false)
+    setSquareStatus(null)
+    setSelectedRisk(null)
+  }, [vehicleConfigKey])
+  useEffect(() => {
+    if (info.scene && !regionColors.length) setRegions(false)
+  }, [info.scene, regionColors.length])
+  useEffect(() => {
+    if (trySquare && info.scene && !info.scene.model_url) {
+      setTrySquare(false)
+      setSquareStatus(null)
+    }
+  }, [trySquare, info.scene])
+  useEffect(() => {
+    const requestKey = (project?.id || '') + ':' + (model || '') + ':' + riskAttempt
+    if (!model || !project?.id) {
+      riskLoadedKeyRef.current = ''
+      setRiskReport(null)
+      setRiskFailed(false)
+      setSelectedRisk(null)
+      setSquareStatus(null)
+      return
+    }
+    if (riskLoadedKeyRef.current === requestKey) return
+    if (!active) return
     let alive = true
-    setRiskReport(null)
+    setRiskReport(prev => (prev?.model === model ? prev : null))
     setRiskFailed(false)
     setSelectedRisk(null)
     setSquareStatus(null)
-    if (!model || !project?.id) return
     void api('/projects/' + project.id + '/vehicle-scene/player-risks?model=' + model)
-      .then(result => { if (alive && result.model_sha256 === model) setRiskReport({model, cards:result.cards}) })
+      .then(result => {
+        if (!alive) return
+        if (result?.model_sha256 === model && Array.isArray(result.cards)) {
+          riskLoadedKeyRef.current = requestKey
+          setRiskReport({ model, cards: result.cards })
+        } else {
+          setRiskFailed(true)
+        }
+      })
       .catch(() => { if (alive) setRiskFailed(true) })
     return () => { alive = false }
-  }, [model, project?.id, riskAttempt])
+  }, [model, project?.id, riskAttempt, active])
   const selectLook = (view: Look) => {
     setSelectedRisk(null)
     setLook(view)
     setReset(n => n + 1)
   }
+  const toggleOverlayLayer = (isOn: boolean, setter: (value: boolean) => void) => {
+    if (selectedRisk && isOn) {
+      setSelectedRisk(null)
+      return
+    }
+    setSelectedRisk(null)
+    setter(!isOn)
+  }
+  const vehicleLabel = vehicle?.ordinal ? carName(vehicle) : '未选择车辆'
+  const riskReady = Boolean(riskReport?.model === model && riskReport)
+  const riskLoading = !riskReady && !riskFailed && (Boolean(model) || (Boolean(vehicle?.ordinal) && !info.error))
   return (
     <div className="m01-3d-grid">
       <div className="panel viewport-3d-panel">
-        <div className="stage-toolbar studio-hazard-toolbar">
+        <div className="stage-toolbar m01-3d-toolbar">
           <Seg
             value={look}
             onChange={(v) => selectLook(v as Look)}
@@ -112,12 +226,19 @@ function HazardView({ project }: { project: Data | null }) {
               ['rear', '车尾'],
             ])}
           />
-          <label className={'studio-inline studio-square-tools' + (trySquare ? '' : ' is-hidden')}>
-            试贴大小
-            <Range min={3} max={22} value={squareSize} aria-label="试贴大小"
-              disabled={!trySquare} onChange={event => setSquareSize(event.target.valueAsNumber)} />
-            <SliderReset dirty={squareSize !== 10} disabled={!trySquare} onReset={() => setSquareSize(10)} />
-          </label>
+          {trySquare && (
+            <label className="studio-inline studio-square-tools">
+              试贴大小
+              <Range
+                min={3}
+                max={22}
+                value={squareSize}
+                aria-label="试贴大小"
+                onChange={event => setSquareSize(event.target.valueAsNumber)}
+              />
+              <SliderReset dirty={squareSize !== 10} onReset={() => setSquareSize(10)} />
+            </label>
+          )}
           <div className="studio-inline">
             {[
               [haz, setHaz, '禁区红斜纹'],
@@ -126,22 +247,27 @@ function HazardView({ project }: { project: Data | null }) {
             ].map(([on, set, label]) => (
               <button
                 key={String(label)}
-                className={'btn-secondary ' + (on ? 'on' : '')}
+                type="button"
+                className={'btn-secondary btn-compact' + (on ? ' active' : '')}
                 aria-pressed={Boolean(on)}
-                onClick={() => { setSelectedRisk(null); (set as (a: boolean) => void)(!on) }}
+                onClick={() => toggleOverlayLayer(Boolean(on), set as (a: boolean) => void)}
                 disabled={!info.catalog && !info.scene?.model_url}
               >
                 {String(label)}
               </button>
             ))}
-            <button type="button" className={'btn-secondary ' + (regions ? 'on' : '')}
-              aria-pressed={regions} disabled={!regionColors.length}
-              onClick={() => { setSelectedRisk(null); setRegions(!regions) }}>
+            <button
+              type="button"
+              className={'btn-secondary btn-compact' + (regions ? ' active' : '')}
+              aria-pressed={regions}
+              disabled={!regionColors.length}
+              onClick={() => toggleOverlayLayer(regions, setRegions)}
+            >
               游戏部位
             </button>
             <button
               type="button"
-              className={'btn-secondary ' + (trySquare ? 'on' : '')}
+              className={'btn-secondary btn-compact' + (trySquare ? ' active' : '')}
               aria-pressed={trySquare}
               disabled={!info.scene?.model_url}
               onClick={() => {
@@ -157,25 +283,28 @@ function HazardView({ project }: { project: Data | null }) {
         </div>
         <div className={'viewport-3d-stage' + (trySquare ? ' studio-square-active' : '')}>
           <div className="floor-grid" />
-          <Scene
-            info={info}
-            look={look}
-            reset={reset}
-            hazards={haz}
-            stretch={uv}
-            checker={grid}
-            liveryRegions={regions}
-            riskFocus={focused}
-            smoothLook
-            squareSize={trySquare ? squareSize : 0}
-            onSquare={setSquareStatus}
-          />
-          <div className="stage-corner tl">
-            {project?.vehicle?.model || '未选择车辆'}
+          {active && (
+            <Scene
+              info={info}
+              look={look}
+              reset={reset}
+              hazards={haz}
+              stretch={uv}
+              checker={grid}
+              liveryRegions={regions}
+              riskFocus={focused}
+              smoothLook
+              squareSize={trySquare ? squareSize : 0}
+              onSquare={setSquareStatus}
+            />
+          )}
+          <div className="stage-corner tl" data-tooltip={vehicleLabel}>
+            {vehicleLabel}
           </div>
           <div className="orbit-hud">
             <button
-              className="btn-secondary"
+              type="button"
+              className="btn-secondary btn-compact"
               onClick={() => setReset((v) => v + 1)}
             >
               重置镜头
@@ -188,46 +317,84 @@ function HazardView({ project }: { project: Data | null }) {
           <strong className="section-title">避坑清单</strong>
           <Info text="比例按该视角看得见的车漆、玻璃和相关禁区计算。每类标出比例最高的一侧，点击查看。" />
         </div>
-        <strong className="studio-risk-summary" role="status">
-          {riskReport?.model === model && riskReport
-            ? cards.length ? '建议避开标记区 · ' + cards.length + ' 项提示' : '未发现明显风险'
-            : riskFailed ? '避坑清单未加载，暂时无法判断哪些位置不适合贴图'
-              : model ? '正在检查车壳…' : vehicle?.ordinal && !info.error ? '正在载入车壳…' : '车壳未就绪'}
-        </strong>
-        {riskFailed && <button type="button" className="btn-secondary btn-compact"
-          onClick={() => setRiskAttempt(n => n + 1)}>重新检查车壳</button>}
-        {trySquare && squareStatus === 'unavailable' && <span role="status">此处无法试贴</span>}
+        {riskLoading ? (
+          <div className="studio-risk-summary" role="status">
+            <LatticeLoader size={15} inline label={model ? '正在检查车壳…' : '正在载入车壳…'} />
+          </div>
+        ) : (
+          <strong className="studio-risk-summary" role="status">
+            {riskReady
+              ? cards.length ? '建议避开标记区 · ' + cards.length + ' 项提示' : '未发现明显风险'
+              : riskFailed
+                ? '避坑清单未加载，暂时无法判断哪些位置不适合贴图'
+                : '车壳未就绪'}
+          </strong>
+        )}
+        {riskFailed && (
+          <button
+            type="button"
+            className="btn-secondary btn-compact"
+            onClick={() => setRiskAttempt(n => n + 1)}
+          >
+            重新检查车壳
+          </button>
+        )}
+        {trySquare && squareStatus === 'unavailable' && (
+          <span role="status" className="appearance-note">此处无法试贴</span>
+        )}
         <div className="defect-list">
-          {cards.map(card => <div className="studio-risk-row" key={card.kind} data-kind={card.kind}>
-            <button type="button" className="studio-defect" aria-pressed={card === focused} onClick={() => {
-              setSelectedRisk(card === focused ? null : card)
-              setLook(card.view)
-              setReset(n => n + 1)
-              setTrySquare(false)
-            }}>
-              <strong>{riskCopy[card.kind]?.[0] || card.kind}</strong>
-              <span className="section-meta">{riskSides[card.view]} · {card.share < 1 ? '<1' : Math.round(card.share)}%</span>
-            </button>
-            <Info text={riskCopy[card.kind]?.[1] || ''} />
-          </div>)}
-          {regions && !!regionColors.length && <div className="studio-region-legend">
-            <strong>原厂贴花部位</strong>
-            <ul className="studio-region-key">
-              {regionColors.map(([key, color]) => <li key={key}>
-                <button type="button" onClick={() => selectLook(regionLooks[key] || 'front45')}>
-                  <span style={{backgroundColor: color}} />{regionNames[key] || key}
-                </button>
-              </li>)}
-            </ul>
-          </div>}
+          {cards.map(card => (
+            <div className="studio-risk-row" key={card.kind} data-kind={card.kind}>
+              <button
+                type="button"
+                className="studio-defect"
+                aria-pressed={card === focused}
+                onClick={() => {
+                  setSelectedRisk(card === focused ? null : card)
+                  setLook(card.view)
+                  setReset(n => n + 1)
+                  setTrySquare(false)
+                }}
+              >
+                <strong>{riskCopy[card.kind]?.[0] || card.kind}</strong>
+                <span className="section-meta">{riskSides[card.view]} · {card.share < 1 ? '<1' : Math.round(card.share)}%</span>
+              </button>
+              <Info text={riskCopy[card.kind]?.[1] || ''} />
+            </div>
+          ))}
+          {regions && !!regionColors.length && (
+            <div className="studio-region-legend">
+              <strong>原厂贴花部位</strong>
+              <ul className="studio-region-key">
+                {regionColors.map(([key, color]) => (
+                  <li key={key}>
+                    <button type="button" onClick={() => selectLook(regionLooks[key] || 'front45')}>
+                      <span style={{ backgroundColor: color }} />{regionNames[key] || key}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
         </div>
-        {info.scene?.appearance_warnings?.map((message: string) =>
-          <span key={message} role="status" className="appearance-note">{message}</span>)}
-        {!!project && !!vehicle?.ordinal && (showAppearance || !!config) && <AppearancePanel
-          key={vehicleKey}
-          ordinal={vehicle.ordinal} value={vehicle.appearance}
-          onSave={appearance => mutateProject('/projects/' + project.id + '/appearance', { appearance }, vehicle.ordinal)}
-        />}
+        {info.scene?.appearance_warnings?.map((message: string) => (
+          <span key={message} role="status" className="appearance-note">{message}</span>
+        ))}
+        {!!project && !!vehicle?.ordinal && (showAppearance || !!config) && (
+          <AppearancePanel
+            key={vehicleKey}
+            ordinal={vehicle.ordinal}
+            value={vehicle.appearance}
+            onSave={async (appearance) => {
+              try {
+                return await mutateProject('/projects/' + project.id + '/appearance', { appearance }, vehicle.ordinal)
+              } catch (err) {
+                notify(err instanceof Error ? err.message : String(err))
+                throw err
+              }
+            }}
+          />
+        )}
       </aside>
     </div>
   )
@@ -238,6 +405,7 @@ function useVehicleInventory(ready: boolean, active: boolean, mediaPath: string,
   const [inventory, setInventory] = useState<Data | null>(null)
   const [syncing, setSyncing] = useState(false)
   const [needsLocation, setNeedsLocation] = useState(false)
+  const [indexError, setIndexError] = useState('')
   const [signal, setSignal] = useState(0)
   const work = useRef({
     generation: 0,
@@ -249,10 +417,16 @@ function useVehicleInventory(ready: boolean, active: boolean, mediaPath: string,
   })
   const commit = useCallback((value: Data) => {
     const previous = work.current.inventory
+    const changed = Boolean(value.changed) || (Boolean(previous) && (
+      previous!.version !== value.version ||
+      localityKey(previous!.media_dir) !== localityKey(value.media_dir)
+    ))
+    if (previous && !changed && inventoryFingerprint(previous) === inventoryFingerprint(value)) {
+      return
+    }
     work.current.inventory = value
     setInventory(value)
-    if (value.changed || (previous && (previous.version !== value.version ||
-        localityKey(previous.media_dir) !== localityKey(value.media_dir)))) {
+    if (changed) {
       window.dispatchEvent(new CustomEvent('formloom:vehicle-index', { detail: 'garage' }))
     }
   }, [])
@@ -264,6 +438,7 @@ function useVehicleInventory(ready: boolean, active: boolean, mediaPath: string,
     state.read = 0
     performance.mark('formloom.vehicle.rebuild')
     setSyncing(true)
+    setIndexError('')
     try {
       const result = await api('/vehicles/index', { media_dir: path })
       if (run !== state.generation) return
@@ -271,18 +446,27 @@ function useVehicleInventory(ready: boolean, active: boolean, mediaPath: string,
       state.checked = true
       setSettings({ mediaPath: result.media_dir })
       setNeedsLocation(false)
+      setIndexError('')
       commit(result)
       if (!fallback) notify('已同步 ' + result.count + ' 台车辆')
     } catch (error) {
       if (run !== state.generation) return
+      const detail = error instanceof Error ? error.message : String(error)
       if (fallback && !state.inventory) commit(fallback)
-      if (!fallback || !fallback.version) notify(String(error))
+      if (!state.inventory?.version) setIndexError(detail)
+      if (!fallback || !fallback.version) notify(detail)
     } finally {
       state.scan = 0
       setSyncing(false)
       if (run !== state.generation) setSignal(value => value + 1)
     }
   }, [commit, notify, setSettings])
+  const retryIndex = useCallback(() => {
+    const state = work.current
+    state.checked = false
+    setIndexError('')
+    setSignal(value => value + 1)
+  }, [])
   useEffect(() => {
     const state = work.current
     const invalidate = (event: Event) => {
@@ -310,16 +494,25 @@ function useVehicleInventory(ready: boolean, active: boolean, mediaPath: string,
       state.checked = false
     }
     if (!ready) return
+    let lastCheckAt = 0
     const check = async (quiet: boolean) => {
       if (state.read || state.scan) return
+      lastCheckAt = Date.now()
       const run = ++state.generation
       state.read = run
-      state.checked = true
       try {
         const index = await api('/vehicles/index')
         if (run !== state.generation) return
+        setIndexError('')
+        if (index.media_available === false) {
+          state.checked = true
+          setNeedsLocation(false)
+          commit(index)
+          return
+        }
         let path = mediaPath || index.media_dir
         if (index.version && !index.rescan_required && localityKey(index.media_dir) === localityKey(path)) {
+          state.checked = true
           if (!quiet) performance.mark('formloom.vehicle.cached-index')
           setNeedsLocation(false)
           commit(index)
@@ -332,12 +525,16 @@ function useVehicleInventory(ready: boolean, active: boolean, mediaPath: string,
           if (detected.sources.length === 1) path = detected.sources[0].media_dir
           setNeedsLocation(detected.sources.length !== 1)
         }
+        state.checked = true
         if (path) await sync(path, index)
         else commit(index)
       } catch (error) {
-        if (run === state.generation && !quiet) {
-          if (!state.inventory) commit({})
-          notify(String(error))
+        if (run === state.generation) {
+          if (!state.inventory) {
+            state.checked = false
+            setIndexError(error instanceof Error ? error.message : String(error))
+          }
+          if (!quiet) notify(error instanceof Error ? error.message : String(error))
         }
       } finally {
         if (state.read === run) state.read = 0
@@ -345,15 +542,22 @@ function useVehicleInventory(ready: boolean, active: boolean, mediaPath: string,
     }
     if (!state.checked) void check(false)
     if (!active) return
-    const refresh = () => { if (!document.hidden) void check(true) }
+    const refresh = () => {
+      if (document.hidden || state.inventory?.media_available === false) return
+      void check(true)
+    }
+    const focusRefresh = () => {
+      if (document.hidden || state.inventory?.media_available === false || Date.now() - lastCheckAt < 10_000) return
+      void check(true)
+    }
     const timer = window.setInterval(refresh, 30000)
-    window.addEventListener('focus', refresh)
+    window.addEventListener('focus', focusRefresh)
     return () => {
       window.clearInterval(timer)
-      window.removeEventListener('focus', refresh)
+      window.removeEventListener('focus', focusRefresh)
     }
   }, [ready, active, mediaPath, signal, commit, notify, sync])
-  return { inventory, needsLocation, syncing, sync }
+  return { inventory, needsLocation, syncing, sync, indexError, retryIndex }
 }
 
 const garageCollator = new Intl.Collator(['zh-CN', 'en'], {
@@ -367,6 +571,7 @@ export function Garage() {
     go,
     createProject,
     mutateProject,
+    setSide,
     settings,
     setSettings,
     notify,
@@ -375,6 +580,7 @@ export function Garage() {
     lastProject,
     page,
     cueArtwork,
+    editorWorkspace,
   } = useApp()
   const [mode, setMode] = useState('wall'),
     [access, setAccess] = useState('manual'),
@@ -391,8 +597,14 @@ export function Garage() {
     [message, setMessage] = useState(''),
     [recent, setRecent] = useState<Data | null>(null)
   const [tele, setTele] = useState<Data>({})
+  const [teleError, setTeleError] = useState('')
+  const [teleBusy, setTeleBusy] = useState(false)
   const [autoFollowTele, setAutoFollowTele] = useState(true)
+  const configuredUdpPort = sanitizeUdpPort(settings.udpPort)
+  const [portDraft, setPortDraft] = useState(() => String(configuredUdpPort))
   const lastTeleOrdinal = useRef<number | null>(null)
+  const failedTeleOrdinal = useRef<number | null>(null)
+  const teleFreshRef = useRef(false)
   const [guideDismissed, dismissGuide] = useState(false)
   const [player, setPlayer] = useState<Data | null>(null),
     [playerSyncing, setPlayerSyncing] = useState(false),
@@ -411,27 +623,53 @@ export function Garage() {
       : playerScope && player?.stale ? '游戏存档已变动或不可读，当前显示上次同步的车库' : '')
   const needsPlayerSave = scope === 'owned' && !player?.synced
   const ready = !!caps && Object.keys(caps).length > 0
-  const { inventory, needsLocation, syncing, sync } = useVehicleInventory(ready, page === '01', settings.mediaPath,
-    setSettings, notify)
+  const { inventory, needsLocation, syncing, sync, indexError, retryIndex } = useVehicleInventory(
+    ready,
+    page === '01',
+    settings.mediaPath,
+    setSettings,
+    notify,
+  )
   const indexVersion = inventory?.version
   const indexMedia = inventory?.media_dir
   const indexReady = inventory !== null
+  const mediaUnavailable = inventory?.media_available === false
+  const brandsRef = useRef<Record<string, string> | undefined>(undefined)
+  brandsRef.current = inventory?.brands as Record<string, string> | undefined
   const activeBrand = inventory?.brands?.[brand] ? brand : ''
   const selecting = useRef(false)
+  const favInFlightRef = useRef<Set<number>>(new Set())
+  const favRemovedRef = useRef<Set<number>>(new Set())
+  const offsetRef = useRef(0)
+  const pickSeqRef = useRef(0)
+  const pageRef = useRef(page)
+  pageRef.current = page
   const garageGrid = useRef<HTMLDivElement>(null)
   const garageTail = useRef<HTMLDivElement>(null)
   const loadGaragePage = useRef<() => void>(() => {})
+  const allPagesCacheRef = useRef<Map<string, Data[]>>(new Map())
+  useEffect(() => {
+    setPortDraft(String(configuredUdpPort))
+  }, [configuredUdpPort])
   useEffect(() => {
     if (inventory) setBrand(previous => previous && !inventory.brands?.[previous] ? '' : previous)
   }, [inventory])
   useEffect(() => {
     setChosen(null)
+  }, [project?.id, project?.vehicle?.ordinal])
+  useEffect(() => {
+    lastTeleOrdinal.current = null
+    failedTeleOrdinal.current = null
   }, [project?.id])
   useEffect(() => {
+    if (mode === '3d' && !project?.vehicle?.ordinal) setMode('wall')
+  }, [mode, project?.vehicle?.ordinal])
+  useEffect(() => {
     if (!ready || page !== '01') return
-    let live = true, pending = false, attempted = ''
+    let live = true, pending = false, attempted = '', lastCheckAt = 0
     const check = async () => {
       if (!live || pending || syncingGarage.current || document.hidden) return
+      lastCheckAt = Date.now()
       pending = true
       const ticket = ++garageRequest.current
       try {
@@ -439,6 +677,10 @@ export function Garage() {
         if (!live || ticket !== garageRequest.current) return
         setPlayerStatusError(false)
         setPlayer(result)
+        if (result.synced && !result.stale) {
+          setPlayerError('')
+          failedAccount.current = ''
+        }
         const version = result.selected + ':' + result.source_version
         if (result.available && result.selected && (!result.synced || result.stale) && result.source_version && version !== attempted) {
           attempted = version
@@ -450,15 +692,19 @@ export function Garage() {
         pending = false
       }
     }
+    const focusCheck = () => {
+      if (document.hidden || Date.now() - lastCheckAt < 10_000) return
+      void check()
+    }
     void check()
     const timer = window.setInterval(check, 15000)
-    window.addEventListener('focus', check)
-    document.addEventListener('visibilitychange', check)
+    window.addEventListener('focus', focusCheck)
+    document.addEventListener('visibilitychange', focusCheck)
     return () => {
       live = false
       window.clearInterval(timer)
-      window.removeEventListener('focus', check)
-      document.removeEventListener('visibilitychange', check)
+      window.removeEventListener('focus', focusCheck)
+      document.removeEventListener('visibilitychange', focusCheck)
     }
   }, [ready, page])
   useEffect(() => {
@@ -490,13 +736,22 @@ export function Garage() {
       prevPlayerAccountRef.current !== playerAccount,
     )
     let live = true
-    let offset = 0, limit = Infinity, pending = false
+    let limit = Infinity, pending = false
     let yearMatches: Data[] | undefined
+    offsetRef.current = 0
+    favRemovedRef.current.clear()
     setMessage('')
-    if (needsPlayerSave || (scope === 'fav' && !player && !playerStatusError)) {
+    if (needsPlayerSave) {
       setCars([])
       setTotal(0)
       setCarsLoading(false)
+      loadGaragePage.current = () => {}
+      return
+    }
+    if (scope === 'fav' && !player && !playerStatusError) {
+      setCars([])
+      setTotal(0)
+      setCarsLoading(true)
       loadGaragePage.current = () => {}
       return
     }
@@ -506,25 +761,44 @@ export function Garage() {
       setTotal(0)
     }
     async function fetchCars() {
+      const reqOffset = offsetRef.current
       const filters = (query: string) => new URLSearchParams({q: query, brand: activeBrand,
         player_scope: scope === 'owned' ? 'owned' : scope === 'fav' ? 'combined_favorites' : 'all',
         ...(playerScope ? {player_account: listAccount} : {}),
         recent: String(scope === 'recent'), wall_order:'true'})
       async function allPages(query: string) {
+        const cacheKey = [
+          String(indexVersion ?? ''),
+          String(indexMedia ?? ''),
+          scope,
+          listAccount,
+          activeBrand,
+          String(refresh),
+          query,
+        ].join('|')
+        const cached = allPagesCacheRef.current.get(cacheKey)
+        if (cached) return cached
         const url = '/vehicles?' + filters(query) + '&limit=200'
         const first = await api(url)
         const pages = await Promise.all(
           Array.from({length: Math.max(0, Math.ceil(first.total / 200) - 1)},
                      (_, i) => api(url + '&offset=' + (i + 1) * 200)),
         )
-        return [...first.items, ...pages.flatMap(page => page.items)] as Data[]
+        const combined = [...first.items, ...pages.flatMap(page => page.items)] as Data[]
+        const cache = allPagesCacheRef.current
+        if (cache.size >= 24) {
+          const oldest = cache.keys().next().value
+          if (oldest !== undefined) cache.delete(oldest)
+        }
+        cache.set(cacheKey, combined)
+        return combined
       }
-      let rows:Data[], totalCount:number
+      let rows: Data[], totalCount: number
       const cmpText = (a: string, b: string) => garageCollator.compare(a, b)
       const brandLabel = (car: Data, brandsMap?: Record<string, string>) =>
         String(car.brand_name || brandsMap?.[car.brand_id] || car.brand_id || car.brand || '')
       const applySort = (list: Data[]) => {
-        const brandsMap = inventory?.brands as Record<string, string> | undefined
+        const brandsMap = brandsRef.current
         const copy = [...list]
         if (sortBy === 'name_asc') {
           copy.sort((a, b) => cmpText(carName(a), carName(b)) || a.ordinal - b.ordinal)
@@ -558,19 +832,22 @@ export function Garage() {
             yearMatches = applySort(await allPages(q))
           }
         }
-        totalCount = yearMatches.length
-        rows = yearMatches.slice(offset, offset + carPageSize)
+        const effectiveMatches = favRemovedRef.current.size
+          ? yearMatches.filter(car => !favRemovedRef.current.has(car.ordinal))
+          : yearMatches
+        totalCount = effectiveMatches.length
+        rows = effectiveMatches.slice(reqOffset, reqOffset + carPageSize)
       } else {
         const start = performance.now()
-        const page=await api('/vehicles?'+filters(q)+'&limit='+carPageSize+'&offset='+offset)
-        rows=page.items
-        totalCount=page.total
+        const page = await api('/vehicles?' + filters(q) + '&limit=' + carPageSize + '&offset=' + reqOffset)
+        rows = page.items
+        totalCount = page.total
         if (live) performance.measure('formloom.vehicle.page', {
-          start, end: performance.now(), detail: {offset, limit:carPageSize, delivered:rows.length},
+          start, end: performance.now(), detail: { offset: reqOffset, limit: carPageSize, delivered: rows.length },
         })
       }
       if (live) {
-        if (offset === 0) {
+        if (reqOffset === 0) {
           setCars(rows)
           if (garageGrid.current) garageGrid.current.scrollTop = 0
         } else setCars(previous => {
@@ -580,12 +857,12 @@ export function Garage() {
         setTotal(totalCount)
         setCarsLoading(false)
         limit = totalCount
-        offset = rows.length ? offset + rows.length : limit
+        offsetRef.current = rows.length ? reqOffset + rows.length : limit
         setMessage('')
       }
     }
     const requestNext = () => {
-      if (!live || pending || offset >= limit) return
+      if (!live || pending || offsetRef.current >= limit) return
       pending = true
       void fetchCars().catch((e) => {
         if (live) {
@@ -600,7 +877,7 @@ export function Garage() {
       live = false
     }
   }, [ready, indexReady, q, activeBrand, scope, sortBy, refresh, indexVersion, indexMedia, needsPlayerSave,
-    inventory?.brands, listAccount, playerScope, !!player, playerStatusError])
+    listAccount, playerScope, !!player, playerStatusError])
   useEffect(() => {
     if (playerAccount) prevPlayerAccountRef.current = playerAccount
   }, [playerAccount])
@@ -609,7 +886,7 @@ export function Garage() {
     if (!root || !tail || cars.length >= total || message) return
     const observer = new IntersectionObserver(entries => {
       if (entries.some(entry => entry.isIntersecting)) loadGaragePage.current()
-    }, {root, rootMargin:'0px 0px 360px'})
+    }, { root, rootMargin: '0px 0px 360px' })
     observer.observe(tail)
     return () => observer.disconnect()
   }, [mode, cars, total, message])
@@ -627,31 +904,73 @@ export function Garage() {
     }
   }, [project, ready, lastProject])
   useEffect(() => {
-    if (!ready || page !== '01' || access !== 'udp') return
+    if (!ready || page !== '01' || access !== 'udp') {
+      teleFreshRef.current = false
+      return
+    }
+    teleFreshRef.current = false
+    setTeleError('')
     let live = true,
-      timer: ReturnType<typeof setTimeout>
+      pollInFlight = false,
+      timer: ReturnType<typeof setTimeout> | undefined
+    const schedule = () => {
+      if (!live || document.hidden) return
+      if (timer !== undefined) clearTimeout(timer)
+      timer = setTimeout(() => { void poll() }, 1000)
+    }
     async function poll() {
+      if (!live || document.hidden || pollInFlight) return
+      pollInFlight = true
       try {
         const t = await api('/vehicles/telemetry')
-        if (live) setTele(t)
+        if (!live) return
+        teleFreshRef.current = true
+        setTeleError('')
+        setTele(prev => (telemetryEqual(prev, t) ? prev : t))
       } catch (e) {
-        if (live) setMessage(String(e))
+        if (live) setTeleError(e instanceof Error ? e.message : String(e))
+      } finally {
+        pollInFlight = false
+        schedule()
       }
-      if (live) timer = setTimeout(poll, 1000)
     }
-    poll()
+    const onVisibility = () => {
+      if (!live) return
+      if (document.hidden) {
+        if (timer !== undefined) {
+          clearTimeout(timer)
+          timer = undefined
+        }
+      } else {
+        void poll()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    void poll()
     return () => {
       live = false
-      clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
+      if (timer !== undefined) clearTimeout(timer)
     }
   }, [ready, page, access])
   const teleVehicle = tele.ordinal
     ? (tele.vehicle || cars.find((c) => c.ordinal === tele.ordinal) || { ordinal: tele.ordinal })
     : null
-  const activeUdpPort = Number(tele.port || settings.udpPort || 5500)
+  const activeUdpPort = sanitizeUdpPort(tele.port || configuredUdpPort)
   const udpPortRisk = Boolean(tele.port_conflict_risk) || (activeUdpPort >= 5200 && activeUdpPort <= 5300)
-  const primaryLanIp = Array.isArray(tele.lan_ips) && tele.lan_ips.length > 0 ? String(tele.lan_ips[0]) : ''
+  const udpRunningPort = tele.port ? Number(tele.port) : 0
+  const udpPortOutOfSync = Boolean(udpRunningPort && udpRunningPort !== configuredUdpPort)
+  const lanIps: string[] = Array.isArray(tele.lan_ips)
+    ? tele.lan_ips.map((ip: unknown) => String(ip).trim()).filter(Boolean)
+    : []
+  const draftPortNum = Number(portDraft.trim())
+  const draftPortValid = isValidUdpPort(draftPortNum)
+  const draftPortChanged = draftPortValid && (
+    draftPortNum !== configuredUdpPort || (Boolean(udpRunningPort) && draftPortNum !== udpRunningPort)
+  )
   const [liveryPick, setLiveryPick] = useState<LiveryVehiclePickIntent | null>(() => getLiveryVehiclePick())
+  const liveryPickRef = useRef(liveryPick)
+  liveryPickRef.current = liveryPick
   useEffect(() => {
     const syncPick = () => setLiveryPick(getLiveryVehiclePick())
     window.addEventListener(LIVERY_VEHICLE_PICK_EVENT, syncPick)
@@ -659,7 +978,10 @@ export function Garage() {
   }, [])
   useEffect(() => {
     if (page === '01') setLiveryPick(getLiveryVehiclePick())
-    else if (getLiveryVehiclePick()) clearLiveryVehiclePick()
+    else if (getLiveryVehiclePick()) {
+      pickSeqRef.current++
+      clearLiveryVehiclePick()
+    }
   }, [page])
   useEffect(() => {
     if (liveryPick) {
@@ -667,44 +989,88 @@ export function Garage() {
       setAccess('manual')
     }
   }, [liveryPick])
-  useEffect(() => {
-    if (page !== '01' || liveryPick || access !== 'udp' || !autoFollowTele || !tele.port || !tele.ordinal) return
-    const ord = Number(tele.ordinal)
-    if (!ord || lastTeleOrdinal.current === ord) return
-    lastTeleOrdinal.current = ord
-    const detected = tele.vehicle || cars.find((c) => c.ordinal === ord) || { ordinal: ord }
-    if (project?.vehicle?.ordinal === ord) return
-    const projectHasContent = Boolean(
-      project &&
-        (Object.values(project.faces || {}) as Data[]).some(
-          (f) => f?.asset_id || f?.artwork_revision || f?.accepted || (Array.isArray(f?.marks) && f.marks.length > 0),
-        ),
-    )
-    if (!projectHasContent) {
-      setChosen(detected)
-      void selectProject('stay')
-    } else {
-      notify(`检测到 FH6 驾驶车型：${carName(detected)}（当前工程已有涂装，点「使用当前车型」确认切换）`)
+  const selected = chosen || (project?.vehicle?.ordinal ? project.vehicle : null)
+  const showLocationGuide = needsLocation && !indexMedia && !settings.mediaPath && !guideDismissed && !mediaUnavailable
+  async function rebindUdpPort(nextPort: number) {
+    if (teleBusy) return
+    if (!isValidUdpPort(nextPort)) {
+      notify('UDP 端口需在 1–65535 之间')
+      return
     }
-  }, [page, liveryPick, access, autoFollowTele, tele.port, tele.ordinal])
-  const selected = chosen || project?.vehicle
-  const showLocationGuide = needsLocation && !indexMedia && !settings.mediaPath && !guideDismissed
-  async function selectProject(next: 'stay' | '3d', car?: Data) {
-    if (selecting.current) return
+    setTeleBusy(true)
+    setTeleError('')
+    try {
+      const wasListening = Boolean(tele.port)
+      if (wasListening) await api('/vehicles/telemetry/stop', {})
+      setSettings({ udpPort: nextPort })
+      setPortDraft(String(nextPort))
+      if (wasListening) {
+        lastTeleOrdinal.current = null
+        failedTeleOrdinal.current = null
+        const next = await api('/vehicles/telemetry/listen', { port: nextPort })
+        teleFreshRef.current = true
+        setTele(next)
+      } else {
+        setTele((prev) => ({
+          ...prev,
+          port_conflict_risk: nextPort >= 5200 && nextPort <= 5300,
+        }))
+      }
+      notify(`已将自动识车端口切换至 ${nextPort}，请同步修改 FH6 游戏内数据输出端口`)
+    } catch (e) {
+      const detail = e instanceof Error ? e.message : String(e)
+      setTeleError(detail)
+      notify(detail)
+    } finally {
+      setTeleBusy(false)
+    }
+  }
+  async function toggleUdpListening() {
+    if (teleBusy) return
+    setTeleBusy(true)
+    setTeleError('')
+    try {
+      if (tele.port) {
+        const next = await api('/vehicles/telemetry/stop', {})
+        teleFreshRef.current = true
+        setTele(next)
+      } else {
+        const targetPort = draftPortValid ? draftPortNum : configuredUdpPort
+        if (targetPort !== configuredUdpPort) setSettings({ udpPort: targetPort })
+        lastTeleOrdinal.current = null
+        failedTeleOrdinal.current = null
+        const next = await api('/vehicles/telemetry/listen', { port: targetPort })
+        teleFreshRef.current = true
+        setTele(next)
+      }
+    } catch (e) {
+      const detail = e instanceof Error ? e.message : String(e)
+      setTeleError(detail)
+      notify(detail)
+    } finally {
+      setTeleBusy(false)
+    }
+  }
+  async function selectProject(next: 'stay' | '3d', car?: Data): Promise<boolean> {
+    if (selecting.current) return false
     const source = car ? 'manual' : access === 'udp' ? 'udp' : 'manual'
     const ordinal = car?.ordinal ?? (source === 'udp' ? tele.ordinal : selected?.ordinal)
     if (!ordinal) {
       notify('请先选择车辆')
-      return
+      return false
+    }
+    const needsMutation =
+      !project ||
+      project.vehicle?.ordinal !== ordinal ||
+      (source === 'udp' && project.vehicle?.source !== 'udp')
+    if (needsMutation && hasDirtyArtwork()) {
+      notify('抠图配色还有未应用的修改，请先应用或放弃后再切换/解绑车辆')
+      return false
     }
     selecting.current = true
     setBusy(true)
     try {
-      if (
-        !project ||
-        project.vehicle.ordinal !== ordinal ||
-        (source === 'udp' && project.vehicle.source !== 'udp')
-      ) {
+      if (needsMutation) {
         const vehicle = car || (source === 'udp' ? tele.vehicle : null) || cars.find((c) => c.ordinal === ordinal) ||
           chosen || { ordinal }
         const choice = {
@@ -718,14 +1084,32 @@ export function Garage() {
               (f) => f?.asset_id || f?.artwork_revision || f?.accepted || (Array.isArray(f?.marks) && f.marks.length > 0),
             ),
         )
+        const editorDirtyForCurrent = Boolean(editorWorkspace?.dirty && editorWorkspace.project === project?.id)
+        const hasCustomAppearance = Boolean(appearanceKey(project?.vehicle?.appearance))
+        const isSavedOrCustomizedProject = Boolean(
+          project &&
+            (!project.temporary ||
+              (Array.isArray(project.palette?.colors) && project.palette.colors.length > 0)),
+        )
+        const canAutoResumeOther =
+          !projectHasContent && !editorDirtyForCurrent && !hasCustomAppearance && !isSavedOrCustomizedProject
+        const prevEmptyTempProject =
+          project && canAutoResumeOther
+            ? { id: project.id, revision: Number(project.revision || 0) }
+            : null
         let reused = false
-        if (!projectHasContent) {
+        if (canAutoResumeOther) {
           const existingList = await api<Data[]>('/projects').catch(() => [])
           const match = existingList.find(
             (row) => row.id !== project?.id && row.vehicle?.ordinal === ordinal,
           )
           if (match) {
             await openProject(match.id)
+            if (prevEmptyTempProject && prevEmptyTempProject.id !== match.id && prevEmptyTempProject.revision >= 1) {
+              void api('/projects/' + encodeURIComponent(prevEmptyTempProject.id) + '/discard-workspace', {
+                revision: prevEmptyTempProject.revision,
+              }).catch(() => {})
+            }
             notify(`已续接已有工程：${match.name || carName(vehicle)}`)
             reused = true
           }
@@ -734,20 +1118,86 @@ export function Garage() {
           if (project)
             await mutateProject('/projects/' + project.id + '/vehicle', choice)
           else
-            await createProject({...choice, name: carName(vehicle)})
+            await createProject({ ...choice, name: carName(vehicle) })
         }
+        allPagesCacheRef.current.clear()
         setChosen(vehicle)
         if (car) cueArtwork()
       }
       if (next === '3d') setMode('3d')
+      return true
     } catch (e) {
       notify(String(e))
+      return false
     } finally {
       selecting.current = false
       setBusy(false)
     }
   }
+  useEffect(() => {
+    if (
+      page !== '01' ||
+      liveryPick ||
+      access !== 'udp' ||
+      !autoFollowTele ||
+      !teleFreshRef.current ||
+      !tele.port ||
+      !tele.ordinal ||
+      !tele.vehicle ||
+      (tele.state !== 'driving' && tele.state !== 'last_driven') ||
+      selecting.current ||
+      busy ||
+      hasDirtyArtwork() ||
+      editorWorkspace?.dirty
+    ) {
+      return
+    }
+    const ord = Number(tele.ordinal)
+    if (!ord || lastTeleOrdinal.current === ord || failedTeleOrdinal.current === ord) return
+    if (project?.vehicle?.ordinal === ord) {
+      lastTeleOrdinal.current = ord
+      failedTeleOrdinal.current = null
+      return
+    }
+    const detected = tele.vehicle
+    const projectHasContent = Boolean(
+      project &&
+        (Object.values(project.faces || {}) as Data[]).some(
+          (f) => f?.asset_id || f?.artwork_revision || f?.accepted || (Array.isArray(f?.marks) && f.marks.length > 0),
+        ),
+    )
+    const hasCustomAppearance = Boolean(appearanceKey(project?.vehicle?.appearance))
+    if (!projectHasContent && !hasCustomAppearance) {
+      void selectProject('stay').then((ok) => {
+        if (ok) {
+          lastTeleOrdinal.current = ord
+          failedTeleOrdinal.current = null
+        } else {
+          failedTeleOrdinal.current = ord
+        }
+      })
+    } else {
+      lastTeleOrdinal.current = ord
+      failedTeleOrdinal.current = null
+      notify(`检测到 FH6 驾驶车型：${carName(detected)}（当前工程已有涂装或改件，点「使用当前车型」确认切换）`)
+    }
+  }, [
+    page,
+    liveryPick,
+    access,
+    autoFollowTele,
+    tele.port,
+    tele.ordinal,
+    tele.state,
+    tele.vehicle,
+    busy,
+    editorWorkspace?.dirty,
+    project?.id,
+    project?.vehicle?.ordinal,
+  ])
   async function favorite(car: Data) {
+    if (favInFlightRef.current.has(car.ordinal)) return
+    favInFlightRef.current.add(car.ordinal)
     const reqScope = scope
     const nextFav = !car.favorite
     const removeFromFavTab = reqScope === 'fav' && !nextFav && !car.game_favorite
@@ -758,7 +1208,11 @@ export function Garage() {
             item.ordinal === car.ordinal ? { ...item, favorite: nextFav } : item,
           ),
     )
-    if (removeFromFavTab) setTotal((t) => Math.max(0, t - 1))
+    if (removeFromFavTab) {
+      favRemovedRef.current.add(car.ordinal)
+      setTotal((t) => Math.max(0, t - 1))
+      offsetRef.current = Math.max(0, offsetRef.current - 1)
+    }
     setChosen((prev: Data | null) =>
       prev && prev.ordinal === car.ordinal ? { ...prev, favorite: nextFav } : prev,
     )
@@ -766,6 +1220,7 @@ export function Garage() {
       await api('/vehicles/' + car.ordinal + '/favorite', {
         enabled: nextFav,
       })
+      allPagesCacheRef.current.clear()
       if (!nextFav && car.game_favorite) notify('已取消织形收藏，游戏收藏仍保留')
     } catch (e) {
       const stillSameScope = scopeRef.current === reqScope
@@ -778,11 +1233,17 @@ export function Garage() {
           item.ordinal === car.ordinal ? { ...item, favorite: !!car.favorite } : item,
         )
       })
-      if (removeFromFavTab && stillSameScope) setTotal((t) => t + 1)
+      if (removeFromFavTab && stillSameScope) {
+        favRemovedRef.current.delete(car.ordinal)
+        setTotal((t) => t + 1)
+        offsetRef.current += 1
+      }
       setChosen((prev: Data | null) =>
         prev && prev.ordinal === car.ordinal ? { ...prev, favorite: !!car.favorite } : prev,
       )
       notify(String(e))
+    } finally {
+      favInFlightRef.current.delete(car.ordinal)
     }
   }
   async function syncPlayerGarage(account: string) {
@@ -792,11 +1253,12 @@ export function Garage() {
     setPlayerSyncing(true)
     setPlayerError('')
     try {
-      const result = await api('/vehicles/player-garage/sync', {account})
+      const result = await api('/vehicles/player-garage/sync', { account })
       if (result.selected !== account || !result.synced) throw Error('游戏账号已变化，请重新选择')
       failedAccount.current = ''
       setPlayerStatusError(false)
       setPlayer(result)
+      allPagesCacheRef.current.clear()
       setRefresh(n => n + 1)
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error)
@@ -809,6 +1271,10 @@ export function Garage() {
   }
   async function clearVehicle() {
     if (selecting.current) return
+    if (hasDirtyArtwork()) {
+      notify('抠图配色还有未应用的修改，请先应用或放弃后再切换/解绑车辆')
+      return
+    }
     selecting.current = true
     setBusy(true)
     try {
@@ -818,7 +1284,11 @@ export function Garage() {
           source: 'standalone',
           kit: null,
         })
+      } else {
+        setSide('left')
       }
+      lastTeleOrdinal.current = null
+      failedTeleOrdinal.current = null
       setChosen(null)
       notify('已取消选择车辆')
     } catch (e) {
@@ -834,6 +1304,7 @@ export function Garage() {
       if (selecting.current) return
       selecting.current = true
       setBusy(true)
+      const seq = ++pickSeqRef.current
       const label = carName(car)
       const ultraMode = Boolean(settings.ultraLayers)
       void createLiveryDocument({
@@ -842,6 +1313,10 @@ export function Garage() {
         allow_ultra_layers: ultraMode,
       })
         .then((created) => {
+          if (seq !== pickSeqRef.current || pageRef.current !== '01' || !liveryPickRef.current) {
+            void deleteLiveryDocument(created.id).catch(() => {})
+            return
+          }
           clearLiveryVehiclePick()
           setLiveryPick(null)
           dispatchLiveryLibraryRefresh()
@@ -850,7 +1325,9 @@ export function Garage() {
           go('livery3d')
         })
         .catch((err) => {
-          notify(err instanceof Error ? err.message : '新建整车涂装失败')
+          if (seq === pickSeqRef.current && pageRef.current === '01') {
+            notify(err instanceof Error ? err.message : '新建整车涂装失败')
+          }
         })
         .finally(() => {
           selecting.current = false
@@ -865,29 +1342,37 @@ export function Garage() {
     setAccess('manual')
     void selectProject('stay', car)
   }
+  const teleLampState = teleError
+    ? 'error'
+    : tele.state === 'driving'
+      ? 'live'
+      : tele.state === 'last_driven'
+        ? 'ready'
+        : tele.port && tele.state === 'waiting'
+          ? 'waiting'
+          : 'stopped'
+  const teleStatusSummary = teleError
+    ? `UDP 异常 · ${teleError}`
+    : (tele.state === 'waiting' && Number(tele.packets || 0) > 0
+      ? `已收 ${tele.packets} 包（${tele.last_packet_len}B），请驶入道路`
+      : (status[tele.state] || '读取中')) + (teleVehicle ? ' · ' + carName(teleVehicle) : '')
+  const wallEmptyHasError = Boolean((indexError && !inventory?.version) || message)
+  const wallEmptyLoading = !wallEmptyHasError && (syncing || !indexReady || carsLoading)
   return (
     <div className="m01-shell">
       {liveryPick && (
-        <div
-          className="panel"
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 12,
-            padding: '10px 14px',
-            borderColor: 'color-mix(in srgb, var(--accent) 55%, var(--border))',
-            background: 'color-mix(in srgb, var(--accent) 10%, var(--surface-solid))',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 13 }}>
-            <span style={{ fontWeight: 700, color: 'var(--text-1)' }}>新建整车涂装 · 选车模式</span>
-            <span style={{ color: 'var(--text-2)' }}>点击下方任意实车卡片，将直接为该车创建整车涂装并进入 3D 展厅</span>
+        <div className="panel m01-pick-banner">
+          <div className="m01-pick-banner-copy">
+            <span className="m01-pick-banner-title">新建整车涂装 · 选车模式</span>
+            <span className="m01-pick-banner-desc">点击下方任意实车卡片，将直接为该车创建整车涂装并进入 3D 展厅</span>
           </div>
           <button
             type="button"
-            className="btn-secondary"
+            className="btn-secondary btn-compact"
+            disabled={busy}
             onClick={() => {
+              if (busy) return
+              pickSeqRef.current++
               const target = liveryPick.returnPage
               clearLiveryVehiclePick()
               setLiveryPick(null)
@@ -910,8 +1395,8 @@ export function Garage() {
               } else setMode(v)
             }}
             options={[
-              {value: 'wall', label: '缩略图墙'},
-              {value: '3d', label: '3D 车壳排雷', disabled: busy || Boolean(liveryPick)},
+              { value: 'wall', label: '缩略图墙' },
+              { value: '3d', label: '3D 车壳排雷', disabled: busy || Boolean(liveryPick) || !selected?.ordinal },
             ]}
           />
           <Seg
@@ -928,20 +1413,39 @@ export function Garage() {
           <Info text="从游戏接收当前驾驶车型。Steam 版在 FH6 Data Out 将 IP 设为 127.0.0.1；Xbox / 微软商店版若因系统回环隔离收不到，请改填下方显示的本机局域网 IP。端口请避开 5200–5300，换车后需把车开出车库上路行驶才会发包。" />
         </div>
         <div className="studio-inline m01-toolbar-filters">
-          <input
-            className="text-input studio-search"
-            type="search"
-            value={term}
-            onChange={(e) => setTerm(e.target.value)}
-            placeholder="搜索车名 / 品牌 / 年份"
-            aria-label="搜索车库"
-          />
+          <div className="m01-search-wrap">
+            <svg className="m01-search-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <circle cx="7.2" cy="7.2" r="4.8" stroke="currentColor" strokeWidth="1.5" />
+              <path d="M10.9 10.9L14 14" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+            </svg>
+            <input
+              className="text-input m01-search-input"
+              type="search"
+              value={term}
+              onChange={(e) => setTerm(e.target.value)}
+              placeholder="搜索车名 / 品牌 / 年份"
+              aria-label="搜索车库"
+            />
+            {term && (
+              <button
+                type="button"
+                className="m01-search-clear"
+                aria-label="清空搜索"
+                onClick={() => setTerm('')}
+              >
+                ×
+              </button>
+            )}
+          </div>
           <button
-            className="btn-secondary"
+            type="button"
+            className={'m01-refresh-btn' + (syncing ? ' is-spinning' : '')}
             disabled={syncing || !ready || !(indexMedia || settings.mediaPath)}
+            aria-label="重扫车库"
+            data-tooltip={syncing ? '正在扫描车库…' : '重扫车库'}
             onClick={() => void sync(settings.mediaPath || indexMedia)}
           >
-            {syncing ? '扫描中…' : '重扫车库'}
+            <Icon name="refresh" size={14} />
           </button>
 
           {player && player.accounts?.length > 1 && (
@@ -958,85 +1462,220 @@ export function Garage() {
         </div>
       </div>
       <div className="panel studio-tele m01-status">
-        {access === 'udp' ? <>
-          <span className="m01-status-text" role="status">
-            UDP · 127.0.0.1:{activeUdpPort}
-            {primaryLanIp ? ` / 局域网 ${primaryLanIp}:${activeUdpPort}` : ''}
-            {' · '}
-            {tele.state === 'waiting' && Number(tele.packets || 0) > 0
-              ? `已收 ${tele.packets} 包（${tele.last_packet_len}B），请驶入道路`
-              : (status[tele.state] || '读取中')}
-            {teleVehicle ? ' · ' + carName(teleVehicle) : ''}
-          </span>
-          {udpPortRisk && (
+        {access === 'udp' ? (
+          <>
+            <div className="m01-tele-main">
+              <span className={'m01-tele-dot is-' + teleLampState} aria-hidden="true" />
+              <span
+                className={'m01-status-text' + (teleError ? ' is-error' : '')}
+                role={teleError ? 'alert' : 'status'}
+                data-tooltip={teleStatusSummary}
+              >
+                {teleStatusSummary}
+              </span>
+            </div>
+            <div className="m01-tele-ips">
+              <button
+                type="button"
+                className="m01-ip-chip"
+                data-tooltip="点击复制本机回环地址"
+                onClick={() => {
+                  const addr = `127.0.0.1:${activeUdpPort}`
+                  void copyTextToClipboard(addr).then((ok) => notify(ok ? `已复制 ${addr}` : '复制失败，请手动填写'))
+                }}
+              >
+                127.0.0.1:{activeUdpPort}
+              </button>
+              {lanIps.map((ip) => {
+                const addr = `${ip}:${activeUdpPort}`
+                return (
+                  <button
+                    key={ip}
+                    type="button"
+                    className="m01-ip-chip"
+                    data-tooltip="点击复制局域网 IP 与端口"
+                    onClick={() => {
+                      void copyTextToClipboard(addr).then((ok) => notify(ok ? `已复制 ${addr}` : '复制失败，请手动填写'))
+                    }}
+                  >
+                    局域网 {addr}
+                  </button>
+                )
+              })}
+            </div>
+            <div className="m01-tele-controls">
+              <label className="m01-tele-port">
+                端口
+                <input
+                  type="number"
+                  className="num-input"
+                  min={1}
+                  max={65535}
+                  value={portDraft}
+                  disabled={teleBusy}
+                  aria-label="UDP 监听端口"
+                  onChange={(e) => setPortDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && draftPortChanged) {
+                      e.preventDefault()
+                      void rebindUdpPort(draftPortNum)
+                    }
+                  }}
+                />
+              </label>
+              {draftPortChanged && (
+                <button
+                  type="button"
+                  className="btn-secondary btn-compact"
+                  disabled={teleBusy}
+                  onClick={() => void rebindUdpPort(draftPortNum)}
+                >
+                  应用端口
+                </button>
+              )}
+              {!draftPortChanged && udpPortOutOfSync && (
+                <button
+                  type="button"
+                  className="btn-secondary btn-compact"
+                  disabled={teleBusy}
+                  data-tooltip={`当前监听端口为 ${udpRunningPort}，与设置中的 ${configuredUdpPort} 不一致，点此立即重绑`}
+                  onClick={() => void rebindUdpPort(configuredUdpPort)}
+                >
+                  同步端口 {configuredUdpPort}
+                </button>
+              )}
+              {udpPortRisk && (
+                <button
+                  type="button"
+                  className="btn-secondary btn-compact"
+                  disabled={teleBusy}
+                  data-tooltip="Forza 保留 5200–5300 端口段，易导致收不到 Data Out，点此一键切换至 5500"
+                  onClick={() => void rebindUdpPort(5500)}
+                >
+                  端口冲突 · 改用 5500
+                </button>
+              )}
+              <label
+                className="m01-tele-switch"
+                data-tooltip={autoFollowTele ? '开启中：换车上路后自动定位并同步无涂装工程' : '已关闭：仅显示识别车型，需手动点「使用当前车型」'}
+              >
+                <span>自动跟随</span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={autoFollowTele}
+                  aria-label="自动跟随驾驶车型"
+                  className="switch"
+                  onClick={() => {
+                    setAutoFollowTele((v) => {
+                      const next = !v
+                      if (next) {
+                        lastTeleOrdinal.current = null
+                        failedTeleOrdinal.current = null
+                      }
+                      return next
+                    })
+                  }}
+                />
+              </label>
+              <button
+                type="button"
+                className="btn-secondary btn-compact"
+                disabled={teleBusy}
+                onClick={() => void toggleUdpListening()}
+              >
+                {tele.port ? '停止监听' : '开始监听'}
+              </button>
+              {(tele.state === 'driving' || tele.state === 'last_driven') && !!tele.ordinal && (
+                <button
+                  type="button"
+                  className="btn-primary btn-compact"
+                  disabled={busy || teleBusy || !tele.vehicle}
+                  data-tooltip={!tele.vehicle ? '当前车型尚未在本机车库索引中识别到' : undefined}
+                  onClick={() => void selectProject('stay')}
+                >
+                  使用当前车型
+                </button>
+              )}
+            </div>
+          </>
+        ) : mediaUnavailable ? (
+          <>
+            <strong className="m01-status-text is-error" role="alert" data-tooltip={inventory?.media_error || '游戏目录暂不可用'}>
+              {inventory?.media_error || '游戏目录暂不可用'}
+            </strong>
+            <button
+              type="button"
+              className="btn-primary btn-compact"
+              disabled={syncing}
+              onClick={() => void pickDirectory().then(path => sync(path)).catch(e => notify(String(e)))}
+            >
+              重新选择游戏目录
+            </button>
             <button
               type="button"
               className="btn-secondary btn-compact"
-              data-tooltip="Forza 保留 5200–5300 端口段，易导致收不到 Data Out，点此一键切换至 5500"
-              onClick={async () => {
-                try {
-                  const wasListening = Boolean(tele.port)
-                  if (wasListening) await api('/vehicles/telemetry/stop', {})
-                  setSettings({ udpPort: 5500 })
-                  if (wasListening) {
-                    lastTeleOrdinal.current = null
-                    setTele(await api('/vehicles/telemetry/listen', { port: 5500 }))
-                  } else {
-                    setTele((prev) => ({ ...prev, port_conflict_risk: false }))
-                  }
-                  notify('已将自动识车端口切换至 5500，请同步修改 FH6 游戏内数据输出端口')
-                } catch (e) {
-                  notify(String(e))
-                }
-              }}
+              disabled={syncing || !(settings.mediaPath || indexMedia)}
+              onClick={() => void sync(settings.mediaPath || indexMedia)}
             >
-              端口冲突 · 改用 5500
+              重试扫描
             </button>
-          )}
-          <button
-            type="button"
-            className={autoFollowTele ? 'btn-primary btn-compact' : 'btn-secondary btn-compact'}
-            data-tooltip={autoFollowTele ? '开启中：换车上路后自动定位并同步无涂装工程' : '已关闭：仅显示识别车型，需手动点「使用当前车型」'}
-            onClick={() => setAutoFollowTele((v) => !v)}
-          >
-            {autoFollowTele ? '自动跟随：开' : '自动跟随：关'}
-          </button>
-          <button
-            className="btn-secondary btn-compact"
-            onClick={async () => {
-              try {
-                if (!tele.port) lastTeleOrdinal.current = null
-                setTele(
-                  await api(
-                    '/vehicles/telemetry/' + (tele.port ? 'stop' : 'listen'),
-                    tele.port ? {} : { port: settings.udpPort },
-                  ),
-                )
-              } catch (e) {
-                notify(String(e))
-              }
-            }}
-          >
-            {tele.port ? '停止监听' : '开始监听'}
-          </button>
-          {(tele.state === 'driving' || tele.state === 'last_driven') && !!tele.ordinal && (
-            <button type="button" className="btn-primary btn-compact" disabled={busy}
-              onClick={() => void selectProject('stay')}>使用当前车型</button>
-          )}
-        </> : showLocationGuide ? <>
-          <strong className="m01-status-text" role="status">未找到 FH6 游戏目录</strong>
-          <button className="btn-primary" disabled={syncing}
-            onClick={() => void pickDirectory().then(path => sync(path)).catch(e => notify(String(e)))}>选择游戏目录</button>
-          <button className="btn-secondary" onClick={() => { dismissGuide(true); go('02') }}>跳过选车，去导入立绘</button>
-        </> : <span className="m01-status-text" role="status">
-          {syncing ? '正在索引车辆…' : !indexReady ? '正在读取车库…' : selected?.ordinal ? carName(selected) : '未选择车辆'}
-          {playerScope && playerName ? '　游戏账号 ' + playerName : ''}
-        </span>}
+          </>
+        ) : indexError && !inventory?.version ? (
+          <>
+            <strong className="m01-status-text is-error" role="alert" data-tooltip={indexError}>
+              车库索引读取失败 · {indexError}
+            </strong>
+            <button type="button" className="btn-secondary btn-compact" disabled={syncing} onClick={retryIndex}>
+              重试读取
+            </button>
+            <button
+              type="button"
+              className="btn-primary btn-compact"
+              disabled={syncing}
+              onClick={() => void pickDirectory().then(path => sync(path)).catch(e => notify(String(e)))}
+            >
+              选择游戏目录
+            </button>
+          </>
+        ) : showLocationGuide ? (
+          <>
+            <strong className="m01-status-text" role="status">未找到 FH6 游戏目录</strong>
+            <button
+              type="button"
+              className="btn-primary btn-compact"
+              disabled={syncing}
+              onClick={() => void pickDirectory().then(path => sync(path)).catch(e => notify(String(e)))}
+            >
+              选择游戏目录
+            </button>
+            <button type="button" className="btn-secondary btn-compact" onClick={() => { dismissGuide(true); go('02') }}>
+              跳过选车，去导入立绘
+            </button>
+          </>
+        ) : (
+          <>
+            <span className="m01-status-text" role="status">
+              {syncing ? '正在索引车辆…' : !indexReady ? '正在读取车库…' : selected?.ordinal ? carName(selected) : '未选择车辆'}
+              {playerScope && playerName ? '　游戏账号 ' + playerName : ''}
+            </span>
+            {!syncing && indexReady && !liveryPick && !!selected?.ordinal && (
+              <button
+                type="button"
+                className="btn-secondary btn-compact"
+                disabled={busy}
+                onClick={() => void clearVehicle()}
+              >
+                取消选车
+              </button>
+            )}
+          </>
+        )}
         {playerSyncing && <span className="section-meta" role="status">正在同步游戏车库…</span>}
         {playerScope && <Info text="进入选车后自动检查本机存档。读取器就绪且账号确定时，车辆和游戏收藏会同步到本机。收藏页同时显示游戏收藏和织形收藏，书签只修改织形收藏。" />}
       </div>
       {playerWarning && <div className="studio-inline" role="alert">
-        <span className="fl-warn" style={{flex: 1, overflowWrap: 'anywhere'}}>{playerWarning}
+        <span className="fl-warn" style={{ flex: 1, overflowWrap: 'anywhere' }}>{playerWarning}
           {playerError && player?.synced && playerName ? '。当前仍显示 ' + playerName + ' 的上次同步结果' : ''}
         </span>
         {(failedAccount.current || playerAccount) && player?.available &&
@@ -1077,32 +1716,41 @@ export function Garage() {
                   onClick={() => { setBrand(''); setSortBy('default') }}>
                   重置
                 </button>
-                {recent && !project && (
+                {!liveryPick && recent && !project && (
                   <button
+                    type="button"
                     className="btn-secondary m01-recent-btn"
                     data-tooltip={recent.name}
                     disabled={busy}
                     onClick={() => {
-                      if (busy) return
+                      if (busy || selecting.current) return
+                      if (hasDirtyArtwork()) {
+                        notify('抠图配色还有未应用的修改，请先应用或放弃后再切换工程')
+                        return
+                      }
+                      selecting.current = true
                       setBusy(true)
                       void openProject(recent.id)
                         .catch((e) => notify(String(e)))
-                        .finally(() => setBusy(false))
+                        .finally(() => {
+                          selecting.current = false
+                          setBusy(false)
+                        })
                     }}
                   >
                     恢复上次工程
                   </button>
                 )}
-                <span className="section-meta m01-count">{needsPlayerSave || carsLoading ? '—' : total + ' 台'}</span>
+                <span className="section-meta m01-count">{needsPlayerSave || wallEmptyLoading || wallEmptyHasError ? '—' : total + ' 台'}</span>
               </div>
             </div>
-            <div className="m01-wall-content" aria-busy={!needsPlayerSave && carsLoading}>
+            <div className="m01-wall-content" aria-busy={!needsPlayerSave && wallEmptyLoading}>
             {needsPlayerSave ? (
               <div className="studio-player-save">
                 {playerStatusError && !player ? (
                   <span role="status">未能读取车库状态，稍后将自动重试</span>
                 ) : playerSyncing || !player ? (
-                  <LoadingIndicator label="正在读取游戏车库…" size={16} showBar />
+                  <LatticeLoader label="正在读取游戏车库…" size={20} showTimer />
                 ) : !player.available ? (
                   <div className="fl-garage-guide">
                     <div className="fl-garage-guide-head">
@@ -1110,7 +1758,7 @@ export function Garage() {
                       <span className="fl-about-ver-pill">非必需</span>
                     </div>
                     <p className="fl-garage-guide-desc">
-                      不配置此项也完全不影响正常使用：你可以直接在「全部」中搜索全部车型，或在设置中开启 <strong>UDP 自动识车</strong> 实现换车自动识别。
+                      不配置此项也完全不影响正常使用：你可以直接在「全部」中搜索全部车型，或在顶栏切换至 <strong>UDP 自动识车</strong> 实现换车自动识别。
                     </p>
                     <p className="fl-garage-guide-warn">
                       风险提示：同步游戏车库需要对本地主存档 <code>C_ProfileData</code> 做离线只读解密。织形官方不内置、不分发任何第三方解密组件，是否自行配置由你自主决定并自担风险。
@@ -1152,14 +1800,24 @@ export function Garage() {
                       <button
                         type="button"
                         className="btn-primary"
+                        disabled={playerSyncing}
                         onClick={async () => {
+                          if (syncingGarage.current) return
+                          const ticket = ++garageRequest.current
                           try {
                             const next = await api('/vehicles/player-garage')
+                            if (ticket !== garageRequest.current) return
+                            setPlayerStatusError(false)
                             setPlayer(next)
-                            if (next?.available && (failedAccount.current || next.selected)) {
-                              await syncPlayerGarage(failedAccount.current || next.selected)
+                            const accounts: Data[] = Array.isArray(next?.accounts) ? next.accounts : []
+                            const failedValid = Boolean(
+                              failedAccount.current && accounts.some((a) => a.key === failedAccount.current),
+                            )
+                            const targetAcc = failedValid ? failedAccount.current : String(next?.selected || '')
+                            if (next?.available && targetAcc) {
+                              await syncPlayerGarage(targetAcc)
                             } else if (next?.available) {
-                              notify(next.accounts?.length ? '请先选择本机游戏账号' : '未找到本机游戏存档')
+                              notify(accounts.length ? '请先选择本机游戏账号' : '未找到本机游戏存档')
                             } else {
                               notify('尚未检测到完整的 .NET 8 或离线读取组件')
                             }
@@ -1185,97 +1843,142 @@ export function Garage() {
               }
               ref={garageGrid}
             >
-              {cars.map((c) => (
-                <article
-                  key={c.ordinal}
-                  className={
-                    'car-card rb-spotlight-card' +
-                    (c.ordinal === selected?.ordinal ? ' active' : '')
-                  }
-                  data-ordinal={c.ordinal}
-                  onPointerMove={onSpotlightMove}
-                >
-                  <button
-                    className="studio-car-select"
-                    aria-label={'选择 ' + carName(c)}
-                    aria-pressed={c.ordinal === selected?.ordinal}
-                    disabled={busy}
-                    onClick={() => choose(c)}
+              {cars.map((c) => {
+                const isCardSelected = !liveryPick && c.ordinal === selected?.ordinal
+                const title = carName(c)
+                return (
+                  <article
+                    key={c.ordinal}
+                    className={
+                      'car-card rb-spotlight-card' +
+                      (isCardSelected ? ' active' : '')
+                    }
+                    data-ordinal={c.ordinal}
+                    onPointerMove={onSpotlightMove}
                   >
-                    <span className="car-thumb">
-                      <span className="car-ord">{c.ordinal}</span>
-                      {c.thumbnail_available ? (
-                        <ResourceImage
-                          path={'/vehicles/' + c.ordinal + '/thumbnail'}
-                          version={indexVersion}
-                          alt={carName(c)}
-                          placeholder="读取原厂缩略图…"
-                        />
-                      ) : (
-                        <span className="studio-no-photo">暂无缩略图</span>
-                      )}
-                    </span>
-                  </button>
-                  <div className="studio-car-caption">
                     <button
-                      className="studio-car-title"
+                      type="button"
+                      className="studio-car-select"
+                      aria-label={(liveryPick ? '新建整车涂装：' : '选择 ') + title}
+                      aria-pressed={liveryPick ? undefined : isCardSelected}
                       disabled={busy}
                       onClick={() => choose(c)}
                     >
-                      <strong>{carName(c)}</strong>
-                      <small className="section-meta">
-                        {[c.game_favorite && '游戏收藏', c.year, c.short_en || c.model_en]
-                          .filter(Boolean)
-                          .join(' · ')}
-                      </small>
+                      <span className="car-thumb">
+                        <span className="car-ord">{c.ordinal}</span>
+                        {c.thumbnail_available ? (
+                          <ResourceImage
+                            path={'/vehicles/' + c.ordinal + '/thumbnail'}
+                            version={indexVersion}
+                            alt={title}
+                            placeholder="读取原厂缩略图…"
+                          />
+                        ) : (
+                          <span className="studio-no-photo">暂无缩略图</span>
+                        )}
+                      </span>
                     </button>
-                    <button
-                      className={'car-fav-btn' + (c.favorite ? ' fav' : '')}
-                      aria-label={c.favorite ? '取消织形收藏' : '添加到织形收藏'}
-                      data-tooltip={c.favorite ? '取消织形收藏' : '添加到织形收藏'}
-                      aria-pressed={!!c.favorite}
-                      onClick={(e) => {
-                        if (!c.favorite) triggerClickSpark(e)
-                        favorite(c)
-                      }}
-                    >
-                      <svg
-                        width="14"
-                        height="14"
-                        viewBox="0 0 24 24"
-                        fill={c.favorite ? 'currentColor' : 'none'}
-                        stroke="currentColor"
-                        strokeWidth="1.8"
+                    <div className="studio-car-caption">
+                      <button
+                        type="button"
+                        tabIndex={-1}
+                        className="studio-car-title"
+                        data-tooltip={title}
+                        disabled={busy}
+                        onClick={() => choose(c)}
                       >
-                        <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" />
-                      </svg>
+                        <strong>{title}</strong>
+                        <small className="section-meta">
+                          {[c.game_favorite && '游戏收藏', c.year, c.short_en || c.model_en]
+                            .filter(Boolean)
+                            .join(' · ')}
+                        </small>
+                      </button>
+                      <button
+                        type="button"
+                        className={'car-fav-btn' + (c.favorite ? ' fav' : '')}
+                        aria-label={c.favorite ? '取消织形收藏' : '添加到织形收藏'}
+                        data-tooltip={c.favorite ? '取消织形收藏' : '添加到织形收藏'}
+                        aria-pressed={!!c.favorite}
+                        onClick={(e) => {
+                          if (!c.favorite) triggerClickSpark(e)
+                          void favorite(c)
+                        }}
+                      >
+                        <svg
+                          width="14"
+                          height="14"
+                          viewBox="0 0 24 24"
+                          fill={c.favorite ? 'currentColor' : 'none'}
+                          stroke="currentColor"
+                          strokeWidth="1.8"
+                        >
+                          <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" />
+                        </svg>
+                      </button>
+                    </div>
+                  </article>
+                )
+              })}
+              {cars.length < total && (
+                <div ref={garageTail} className="studio-car-tail">
+                  {message ? (
+                    <button type="button" className="btn-secondary btn-compact" onClick={() => loadGaragePage.current()}>
+                      重试加载
                     </button>
-                  </div>
-                </article>
-              ))}
-              {cars.length < total && <div ref={garageTail} className="studio-car-tail">
-                {message && <button type="button" className="btn-secondary" onClick={() => loadGaragePage.current()}>
-                  重试加载
-                </button>}
-              </div>}
+                  ) : (
+                    <LatticeLoader size={16} inline label="加载更多车辆…" />
+                  )}
+                </div>
+              )}
             </div>}
             {!needsPlayerSave && !cars.length && (
-              <div className="studio-empty m01-wall-empty" role="status">
-                {syncing
-                  ? '正在索引车辆…'
-                  : carsLoading ? '正在读取车辆…'
-                  : message ||
-                    (q
-                      ? '没有匹配的车辆'
-                      : scope === 'all'
-                        ? '同步车库后选择车辆'
-                        : scope === 'fav'
-                          ? '尚无收藏车辆'
-                          : scope === 'game-fav'
-                            ? '游戏内没有收藏车辆'
-                            : scope === 'owned'
-                              ? '游戏车库中没有可显示的车辆'
-                          : '尚无最近车辆')}
+              <div
+                className={'studio-empty m01-wall-empty' + (wallEmptyHasError ? ' is-interactive' : '')}
+                role={wallEmptyHasError ? 'alert' : 'status'}
+              >
+                {wallEmptyLoading ? (
+                  <LatticeLoader
+                    size={20}
+                    showTimer
+                    label={syncing ? '正在索引车辆…' : !indexReady ? '正在读取车库…' : '正在读取车辆…'}
+                  />
+                ) : indexError && !inventory?.version ? (
+                  <>
+                    <span>车库索引读取失败：{indexError}</span>
+                    <div className="m01-wall-empty-actions">
+                      <button type="button" className="btn-secondary btn-compact" onClick={retryIndex}>
+                        重试读取
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-primary btn-compact"
+                        onClick={() => void pickDirectory().then(path => sync(path)).catch(e => notify(String(e)))}
+                      >
+                        选择游戏目录
+                      </button>
+                    </div>
+                  </>
+                ) : message ? (
+                  <>
+                    <span>{message}</span>
+                    <div className="m01-wall-empty-actions">
+                      <button type="button" className="btn-secondary btn-compact" onClick={() => loadGaragePage.current()}>
+                        重试加载
+                      </button>
+                    </div>
+                  </>
+                ) : q ? (
+                  '没有匹配的车辆'
+                ) : scope === 'all' ? (
+                  '同步车库后选择车辆'
+                ) : scope === 'fav' ? (
+                  '尚无收藏车辆'
+                ) : scope === 'owned' ? (
+                  '游戏车库中没有可显示的车辆'
+                ) : (
+                  '尚无最近车辆'
+                )}
               </div>
             )}
             </div>
@@ -1283,7 +1986,7 @@ export function Garage() {
         </div>
       ) : (
         <div className="m01-view active">
-          <HazardView project={project} />
+          <HazardView project={project} active={page === '01'} />
         </div>
       )}
     </div>

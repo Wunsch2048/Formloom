@@ -251,18 +251,37 @@ fn install_info(exe: Option<&Path>, install: Option<&Path>) -> Value {
                "contains_spaces": text.contains(' ')})
     };
     let check = |name: &str| install.is_some_and(|root| root.join(name).is_file());
+    let check_dir = |name: &str| install.is_some_and(|root| root.join(name).is_dir());
+    let app_root = install.and_then(Path::parent).or_else(|| exe.and_then(Path::parent));
+    let engine_profile = install.map(|root| match crate::engine_profile::installed(root) {
+        Ok(engine) => engine.name(),
+        Err(_) => "mismatch",
+    });
     json!({
         "app_directory": exe.and_then(Path::parent).map(flags),
         "service_directory": install.map(flags),
+        "engine_profile": engine_profile,
         "files": {
             "desktop_executable": exe.is_some_and(Path::is_file),
+            "engine-profile.json": app_root.is_some_and(|root| root.join("engine-profile.json").is_file()),
             "start_service.py": check("start_service.py"),
             "Start-Formloom.ps1": check("Start-Formloom.ps1"),
             "deps/python/python.exe": check("deps/python/python.exe"),
+            "deps/python/msvcp140.dll": check("deps/python/msvcp140.dll"),
             "deps/cuda/bin/cudart64_12.dll": check("deps/cuda/bin/cudart64_12.dll"),
             "deps/cuda/bin/msvcp140.dll": check("deps/cuda/bin/msvcp140.dll"),
+            "deps/subject-ort/onnxruntime/capi/DirectML.dll": check("deps/subject-ort/onnxruntime/capi/DirectML.dll"),
             "deps/engine/engine.json": check("deps/engine/engine.json"),
             "unified/service/start_service.py": check("unified/service/start_service.py"),
+            "unified/portrait-vulkan": check_dir("unified/portrait-vulkan"),
+            "unified/portrait-vulkan/worker.py": check("unified/portrait-vulkan/worker.py"),
+            "unified/portrait-vulkan/FROZEN.json": check("unified/portrait-vulkan/FROZEN.json"),
+            "unified/portrait-vulkan/vulkan-kernels.json": check("unified/portrait-vulkan/vulkan-kernels.json"),
+            "unified/mark-vulkan": check_dir("unified/mark-vulkan"),
+            "unified/service/probe_vulkan.py": check("unified/service/probe_vulkan.py"),
+            "unified/service/probe_mark_vulkan.py": check("unified/service/probe_mark_vulkan.py"),
+            "unified/service/editor_vulkan.py": check("unified/service/editor_vulkan.py"),
+            "unified/service/marks_vulkan_api.py": check("unified/service/marks_vulkan_api.py"),
             "module-c-runtime.json": check("unified/service/module-c-runtime.json") || check("service/module-c-runtime.json"),
             "portrait-runtime.json": check("unified/service/portrait-runtime.json") || check("service/portrait-runtime.json"),
             "shape_geometry.json.gz": check("unified/service/editor_resources/shape_geometry.json.gz")
@@ -306,7 +325,8 @@ fn create_bundle(
         true
     });
     let page = match snapshot.page.as_str() {
-        "01" | "02" | "03" | "04" | "05" | "06" | "settings" | "library" | "projects" | "recovery" => snapshot.page.as_str(),
+        "01" | "02" | "03" | "04" | "05" | "06" | "settings" | "library" | "liveries"
+        | "livery3d" | "telemetry" | "projects" | "recovery" => snapshot.page.as_str(),
         _ => "startup",
     };
     let env = json!({

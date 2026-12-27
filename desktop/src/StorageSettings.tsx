@@ -43,7 +43,7 @@ function lines(error: unknown) {
 }
 
 export function StorageSettings({ active }: { active: boolean }) {
-  const { upgradeDataTarget, dismissUpgradeDataTarget, jobs, getExitWork, capabilityReady, editorWorkspace } = useApp()
+  const { upgradeDataTarget, dismissUpgradeDataTarget, jobs, getExitWork, capabilityReady, editorWorkspace, workspaceRecovery } = useApp()
   const confirmation = useRef<HTMLDivElement>(null)
   const [usage, setUsage] = useState<Usage | null>(null)
   const [location, setLocation] = useState<DataLocation | null>(null)
@@ -116,6 +116,8 @@ export function StorageSettings({ active }: { active: boolean }) {
         const running = jobs.filter((j) => activeJob(jobState(j.row)))
         if (running.length > 0) risks.push(`当前有 ${running.length} 个生成任务正在运行`)
         if (win.__FORMLOOM_PATCH_RUNNING__) risks.push('局部补画任务正在运行')
+        if (win.__FORMLOOM_MODELS_INSTALLING__) risks.push('正在补装本地 AI 抠图模型')
+        if (workspaceRecovery) risks.push('存在尚未处理的异常关闭恢复提示')
         if (win.__FORMLOOM_ARTWORK_DIRTY__) risks.push('抠图配色尚有未应用的修改')
         if (win.__FORMLOOM_PATCH_DIRTY__) risks.push('局部精修尚有未提交的选区')
         if (win.__FORMLOOM_EDITOR_DIRTY__ || editorWorkspace?.dirty) risks.push('贴图编辑器尚有未保存的图层修改')
@@ -205,10 +207,53 @@ export function StorageSettings({ active }: { active: boolean }) {
           <span className="text-muted">{location?.path || usage?.data_path}</span></div>}
         <div className="fl-storage-actions">
           <button type="button" className="btn-secondary" onClick={() => void openDataFolder().catch(problem => setError(lines(problem)))}>打开数据目录</button>
-          {location && <button type="button" className="btn-secondary" disabled={!location.migration_available || location.source === 'environment' || choosing || moving || restarting || working}
-            onClick={() => void chooseTarget()}>迁移数据目录</button>}
+          {location && (() => {
+            const migrateDisabled = !location.migration_available || location.source === 'environment' || choosing || moving || restarting || working
+            const migrateTip =
+              location.source === 'environment'
+                ? '当前数据目录由环境变量指定，请在启动配置中更改'
+                : !location.migration_available
+                  ? '当前运行环境不支持在线迁移数据目录'
+                  : moving || restarting
+                    ? '正在迁移并准备重启服务…'
+                    : working
+                      ? '正在清理缓存，请稍候再迁移'
+                      : undefined
+            return (
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={migrateDisabled}
+                data-tooltip={migrateTip}
+                onClick={() => void chooseTarget()}
+              >
+                迁移数据目录
+              </button>
+            )
+          })()}
           <button type="button" className="btn-secondary" disabled={working || moving || restarting} onClick={() => setRefresh(value => value + 1)}>刷新</button>
-          <button type="button" className="btn-primary" disabled={working || choosing || !!target || moving || restarting || !usage} onClick={() => void previewCleanup()}>预览可清理项</button>
+          {(() => {
+            const previewDisabled = working || choosing || !!target || moving || restarting || !usage
+            const previewTip =
+              target
+                ? '请先完成或取消当前的数据目录迁移确认'
+                : moving || restarting
+                  ? '正在迁移数据目录…'
+                  : !usage
+                    ? '等待存储占用统计加载完成'
+                    : undefined
+            return (
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={previewDisabled}
+                data-tooltip={previewTip}
+                onClick={() => void previewCleanup()}
+              >
+                预览可清理项
+              </button>
+            )
+          })()}
         </div>
         {location?.source === 'environment' && <p className="fl-storage-status">当前数据目录由环境变量指定，请在启动配置中更改。</p>}
         {locationError && <p role="alert" className="fl-storage-status">{locationError}</p>}

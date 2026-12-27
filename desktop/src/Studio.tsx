@@ -1,24 +1,25 @@
 import { Choice, Info, Range, SelectMenu, SliderReset } from './controls'
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { api, blobUrl, bytes } from './api'
+import { api, ApiError, blobUrl, bytes } from './api'
 import { prepareArtwork, useImageDrop } from './imageDrop'
-import { activeJob, pageAvailable, persist, recall, resolveWorkspaceMode, useApp } from './store'
+import { activeJob, pageAvailable, persist, recall, useApp } from './store'
 import { useModalFocus } from './useModalFocus'
 import { Seg } from './ui'
 import { CountUp, ShinyText, triggerClickSpark } from './motion/MotionPrimitives'
-import { FuseButton, LoadingIndicator, RollingNumber, StatusMark, ThoughtLine, type MicroStatus } from './motion/MicroPrimitives'
+import { FuseButton, LatticeLoader, LoadingIndicator, RollingNumber, StatusMark, ThoughtLine, type MicroStatus } from './motion/MicroPrimitives'
 import type { Data, Side } from './types'
 import { Scene, useScene, sideNames } from './Scene'
 import { appearanceKey } from './Appearance'
 import { ResourceImage, useImage } from './sceneAssets'
 import { useArtImage } from './artTools'
-import { EffectsPanel, useFaceEffects } from './Artwork'
+import { clearAppliedFaceFx, EffectsPanel } from './Artwork'
+import { clearBackingColor } from './backingColor'
 import { faceLimit, initialFaceBudget, recommendedFaceBudget } from './faceBudget'
 import { installedEngine, portraitDevice } from './computeCapabilities'
-import { clearFaceEffects, flushFaceEffects } from './effectQueue'
+import { flushFaceEffects } from './effectQueue'
 import { useReplay } from './useReplay'
-import { PortraitPatch } from './PortraitPatch'
+import { isActivePatchJob, PortraitPatch, type ActivePatchTask, type PatchJob, type PatchProgress } from './PortraitPatch'
 import { refreshSplitDelivery, splitDeliveryState } from './studioTasks'
 import { fitArtworkWidth, placementFrame } from './studioPlacement'
 import { RoboMaxMark, RoboText } from './RoboMaxBadge'
@@ -59,7 +60,7 @@ function AppearanceOcclusion({ path }: { path: string }) {
     {mask && <div className="appearance-occlusion" aria-hidden="true" style={{maskImage:'url(' + mask + ')'}} />}
     <span className="appearance-occlusion-key" role="status">
       {mask ? '斜纹为不可贴区' : failed ? <>未显示不可贴区 <button type="button" className="btn-secondary btn-compact"
-        onClick={() => setAttempt(n => n + 1)}>重试</button></> : '正在读取遮挡…'}
+        onClick={() => setAttempt(n => n + 1)}>重试</button></> : <LatticeLoader size={14} inline label="正在读取遮挡…" />}
     </span>
   </>
 }
@@ -107,44 +108,6 @@ function poseWidthToSlider(width: number, max: number) {
   return width <= 0.8 ? (width - 0.1) * 100 : 70 + (width - 0.8) * 30 / (max - 0.8)
 }
 
-function splitPreviewRegistration(spec?: Data) {
-  const atlas = spec?.atlas_size_px, bounds = spec?.alpha_bounds_xyxy
-  const work = spec?.working_size_px, scaled = spec?.scaled_size_px, offset = spec?.working_offset_xy
-  if (!atlas || !bounds || !work || !scaled || !offset) return undefined
-  const [aw, ah] = atlas, [ww, wh] = work, [sw, sh] = scaled, [ox, oy] = offset
-  const [x0, y0, x1, y1] = bounds
-  const width = (x1 - x0) / aw, height = (y1 - y0) / ah
-  const left = (spec?.working_flip_x ? aw - x1 : x0) / aw
-  const top = (spec?.working_flip_y ? ah - y1 : y0) / ah
-  const percent = (n: number) => `${100 * n}%`
-  const leftInset = spec?.working_flip_x ? ww - ox - sw : ox
-  const topInset = spec?.working_flip_y ? wh - oy - sh : oy
-  return {
-    aspect: aw / ah,
-    pose: undefined,
-    bounds: { left: percent(left), top: percent(top), width: percent(width), height: percent(height) },
-    picture: { left: percent(-leftInset / sw), top: percent(-topInset / sh), width: percent(ww / sw), height: percent(wh / sh) },
-  }
-}
-
-function ordinaryPreviewRegistration(frame: Data | undefined, pose: Placement) {
-  if (!frame?.alpha_bounds || !frame.scaled_size || !frame.offset || !frame.working_size || !frame.original_size) return undefined
-  const [width, height] = frame.original_size, [sw, sh] = frame.scaled_size
-  const [ww, wh] = frame.working_size, [ox, oy] = frame.offset
-  const [x0, y0, x1, y1] = frame.alpha_bounds
-  const percent = (n: number) => `${100 * n}%`
-  return {
-    aspect: placementFrame.width / placementFrame.height,
-    pose: {
-      left: percent(pose.center_x), top: percent(pose.center_y), width: percent(pose.width),
-      height: percent(pose.width * height / width * placementFrame.width / placementFrame.height),
-      transform: `translate(-50%, -50%) rotate(${pose.rotation_deg}deg) scaleX(${pose.flip_x ? -1 : 1})`,
-    },
-    bounds: { left: percent(x0 / width), top: percent(y0 / height), width: percent((x1 - x0) / width), height: percent((y1 - y0) / height) },
-    picture: { left: percent(-ox / sw), top: percent(-oy / sh), width: percent(ww / sw), height: percent(wh / sh) },
-  }
-}
-
 type LivePreviewMeta = {
   seq: number
   step: number
@@ -182,6 +145,7 @@ function useLivePreview(jobId?: string, enabled?: boolean) {
     let lastSeq = -1
     let timer: number | undefined
     let inFlight = false
+    const revokeTimers = new Map<number, string>()
 
     const tick = async () => {
       if (!alive || inFlight) return
@@ -220,7 +184,13 @@ function useLivePreview(jobId?: string, enabled?: boolean) {
                   eta_sec: typeof status.eta_sec === 'number' ? status.eta_sec : null,
                 },
               })
-              if (old) window.setTimeout(() => URL.revokeObjectURL(old), 200)
+              if (old) {
+                const revokeId = window.setTimeout(() => {
+                  revokeTimers.delete(revokeId)
+                  URL.revokeObjectURL(old)
+                }, 200)
+                revokeTimers.set(revokeId, old)
+              }
             }
           } catch {
             /* Ignore transient polling errors while frame updates */
@@ -250,6 +220,11 @@ function useLivePreview(jobId?: string, enabled?: boolean) {
       alive = false
       document.removeEventListener('visibilitychange', onVisibility)
       if (timer != null) window.clearTimeout(timer)
+      for (const [revokeId, url] of revokeTimers) {
+        window.clearTimeout(revokeId)
+        URL.revokeObjectURL(url)
+      }
+      revokeTimers.clear()
       if (prevUrl.current) {
         URL.revokeObjectURL(prevUrl.current)
         prevUrl.current = undefined
@@ -262,7 +237,7 @@ function useLivePreview(jobId?: string, enabled?: boolean) {
 const opts = (v: string[][]) => v.map(([value, label]) => ({ value, label }))
 const paintPresets = [800, 1000, 1500, 2000, 2500]
 const paintHistoryKey = 'paint-budget-history'
-const paintHistoryLimit = 7
+const paintHistoryLimit = 4
 const recentPaintBudgets = (values: unknown[]) =>
   [...new Set(values.filter((n): n is number =>
     typeof n === 'number' && Number.isInteger(n) && n >= 3 && n <= 3000 &&
@@ -410,6 +385,7 @@ function Slot({
       )
   return (
     <button
+      type="button"
       className={'face-item' + (active ? ' active' : '')}
       onClick={onClick}
       aria-pressed={active}
@@ -443,7 +419,7 @@ function Slot({
 }
 
 function RunMetrics({
-  id, state, row, events, source, native, readbackStage, liveMeta, budget,
+  id, state, row, events, source, native, readbackStage, liveMeta, budget, deliveredLayers, active = true,
 }: {
   id?: string
   state: string
@@ -454,36 +430,41 @@ function RunMetrics({
   readbackStage?: string
   liveMeta?: LivePreviewMeta | null
   budget?: number
+  deliveredLayers?: number
+  active?: boolean
 }) {
   const [timeline, setTimeline] = useState<Data>()
   const [fit, setFit] = useState<{ source: string; native: string; percent: number }>()
   useEffect(() => {
-    if (!source || !native) return
+    if (!active || !source || !native) return
     const worker = new Worker(new URL('./portraitFit.worker.ts', import.meta.url), { type: 'module' })
     worker.onmessage = ({ data }) => {
       if (typeof data === 'number' && Number.isFinite(data)) setFit({ source, native, percent: data })
       worker.terminate()
     }
+    worker.onerror = () => {
+      worker.terminate()
+    }
     worker.postMessage({ source, native, isPreview: readbackStage === 'solver_preview' })
     return () => worker.terminate()
-  }, [source, native, readbackStage])
+  }, [active, source, native, readbackStage])
   const [now, setNow] = useState(() => Date.now() / 1000)
   useEffect(() => {
     if (!id || state !== 'complete') return
-    let active = true
+    let live = true
     api('/jobs/' + id + '/replay/timeline.json')
       .then((data) => {
-        if (active && data.job_id === id) setTimeline(data)
+        if (live && data.job_id === id) setTimeline(data)
       })
       .catch(() => {})
-    return () => { active = false }
+    return () => { live = false }
   }, [id, state])
   useEffect(() => {
-    if (state !== 'running' || typeof row?.started !== 'number') return
+    if (!active || state !== 'running' || typeof row?.started !== 'number') return
     setNow(Date.now() / 1000)
     const timer = window.setInterval(() => setNow(Date.now() / 1000), 1000)
     return () => window.clearInterval(timer)
-  }, [state, row?.started])
+  }, [active, state, row?.started])
 
   const currentEvents = events.filter((event) => id && event.job_id === id)
   let layers: number | undefined
@@ -496,6 +477,9 @@ function RunMetrics({
   if (id && timeline?.job_id === id && state === 'complete') {
     layers = timeline.delivered_layers ?? layers
     elapsed = timeline.elapsed_sec ?? elapsed
+  }
+  if (state === 'complete' && typeof deliveredLayers === 'number' && deliveredLayers > 0) {
+    layers = deliveredLayers
   }
   if (typeof row?.started === 'number') {
     if (state === 'running') elapsed = Math.max(elapsed ?? 0, now - row.started)
@@ -598,7 +582,6 @@ export function Generation() {
 }
 
 function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
-  const { patch: patchEffects } = useFaceEffects()
   const {
     side,
     setSide,
@@ -613,20 +596,22 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     go,
     notify,
   } = app
+  const isStudioPage = app.page === '03'
   const appearance = appearanceKey(project?.vehicle?.appearance)
-  const scene = useScene(project?.vehicle?.ordinal ? project.id : undefined, side, project?.vehicle?.ordinal, appearance)
+  const scene = useScene(project?.vehicle?.ordinal ? project.id : undefined, side, project?.vehicle?.ordinal, appearance, isStudioPage)
   const [preferManual, setPreferManual] = useState(false)
   const [shellFailure, setShellFailure] = useState('')
   const [iconWarn, setIconWarn] = useState<string | null>(null)
   const iconWarnRef = useRef<HTMLDivElement>(null)
-  useModalFocus(iconWarnRef, app.page === '03' && !!iconWarn, () => setIconWarn(null))
+  useModalFocus(iconWarnRef, isStudioPage && !!iconWarn, () => setIconWarn(null))
   const [preGenAlert, setPreGenAlert] = useState<PreGenAlert | null>(null)
   const preGenAlertRef = useRef<HTMLDivElement>(null)
   const acknowledgedPortraitWarnRef = useRef<Set<string>>(new Set())
   const preGenCheckingRef = useRef(false)
-  useModalFocus(preGenAlertRef, app.page === '03' && !!preGenAlert, () => setPreGenAlert(null))
+  useModalFocus(preGenAlertRef, isStudioPage && !!preGenAlert, () => setPreGenAlert(null))
   useEffect(() => {
     setPreGenAlert(null)
+    setIconWarn(null)
   }, [project?.id, side])
   useEffect(() => {
     setShellFailure('')
@@ -637,15 +622,17 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     faceUrl = '/projects/' + project?.id + '/faces/' + side
   const [view, setView] = useState('3d'),
     [tab, setTab] = useState('gen'),
-    [bg, setBg] = useState<string>(() => settings.canvasBg || 'neutral'),
+    [bg, setBg] = useState<string>(() => (settings.canvasBg === 'dark' ? 'black' : settings.canvasBg || 'neutral')),
     [zoom, setZoom] = useState(1),
     [resultPan, setResultPan] = useState<[number, number]>([0, 0]),
     [resultPanning, setResultPanning] = useState(false),
     [split, setSplit] = useState(50),
     [big, setBig] = useState(false)
+  const stagePanelRef = useRef<HTMLElement>(null)
   const resultStageRef = useRef<HTMLDivElement>(null)
   const resultFrameRef = useRef<HTMLDivElement>(null)
   const resultPanDragRef = useRef<{ pointerId: number; startX: number; startY: number; originX: number; originY: number } | null>(null)
+  const [resultBoxTick, setResultBoxTick] = useState(0)
   type StudioHdTile = { url: string; x0: number; y0: number; x1: number; y1: number; key: string }
   const [studioHdAfter, setStudioHdAfter] = useState<StudioHdTile | null>(null)
   const [studioHdBefore, setStudioHdBefore] = useState<StudioHdTile | null>(null)
@@ -654,6 +641,8 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
   studioHdAfterUrlRef.current = studioHdAfter?.url || ''
   studioHdBeforeUrlRef.current = studioHdBefore?.url || ''
   const studioHdCacheRef = useRef(new Map<string, string>())
+  const studioHdBlockedRef = useRef(new Set<string>())
+  const studioHdBackoffUntilRef = useRef(0)
   const studioHdInFlightRef = useRef(false)
   const studioHdPendingRef = useRef<{
     token: string
@@ -678,19 +667,74 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     if (previousView.current === '3d' && view !== '3d') setZoom(1)
     previousView.current = view
   }, [view])
+  const [docHidden, setDocHidden] = useState(() => (typeof document !== 'undefined' ? document.hidden : false))
+  useEffect(() => {
+    const onVisibility = () => setDocHidden(document.hidden)
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => document.removeEventListener('visibilitychange', onVisibility)
+  }, [])
+  const studioActive = app.page === '03' && !docHidden
   const wipePointer = useRef<number | null>(null)
-  function moveWipe(event: ReactPointerEvent<HTMLDivElement>) {
-    const frame = resultFrameRef.current || event.currentTarget
-    const { left, width } = frame.getBoundingClientRect()
-    if (width) setSplit(Math.round(clamp((event.clientX - left) / width, 0, 1) * 100))
+  const wipeRectRef = useRef<{ left: number; width: number } | null>(null)
+  const wipeRafRef = useRef(0)
+  const wipePendingXRef = useRef<number | null>(null)
+  const resultPanRafRef = useRef(0)
+  const resultPanPendingRef = useRef<[number, number] | null>(null)
+  const manualDragRafRef = useRef(0)
+  const manualDragPendingRef = useRef<Placement | null>(null)
+  useEffect(() => {
+    return () => {
+      cancelAnimationFrame(wipeRafRef.current)
+      wipeRafRef.current = 0
+      wipePendingXRef.current = null
+      cancelAnimationFrame(resultPanRafRef.current)
+      resultPanRafRef.current = 0
+      resultPanPendingRef.current = null
+      cancelAnimationFrame(manualDragRafRef.current)
+      manualDragRafRef.current = 0
+      manualDragPendingRef.current = null
+    }
+  }, [app.page])
+  function applyWipeAt(clientX: number, fallbackEl?: HTMLElement | null) {
+    let rect = wipeRectRef.current
+    if (!rect || !rect.width) {
+      const frame = resultFrameRef.current || fallbackEl
+      if (!frame) return
+      const r = frame.getBoundingClientRect()
+      rect = { left: r.left, width: r.width }
+      wipeRectRef.current = rect
+    }
+    if (rect.width) setSplit(Math.round(clamp((clientX - rect.left) / rect.width, 0, 1) * 100))
+  }
+  function moveWipe(event: ReactPointerEvent<HTMLDivElement>, immediate = false) {
+    if (immediate) {
+      cancelAnimationFrame(wipeRafRef.current)
+      wipeRafRef.current = 0
+      wipePendingXRef.current = null
+      applyWipeAt(event.clientX, event.currentTarget)
+      return
+    }
+    wipePendingXRef.current = event.clientX
+    if (!wipeRafRef.current) {
+      wipeRafRef.current = requestAnimationFrame(() => {
+        wipeRafRef.current = 0
+        const x = wipePendingXRef.current
+        wipePendingXRef.current = null
+        if (x !== null) applyWipeAt(x)
+      })
+    }
   }
   function releaseWipe(event: ReactPointerEvent<HTMLDivElement>) {
     if (wipePointer.current !== event.pointerId) return
+    cancelAnimationFrame(wipeRafRef.current)
+    wipeRafRef.current = 0
+    wipePendingXRef.current = null
+    wipeRectRef.current = null
     wipePointer.current = null
     if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId)
   }
   useEffect(() => {
-    if (settings.canvasBg) setBg(settings.canvasBg)
+    if (settings.canvasBg) setBg(settings.canvasBg === 'dark' ? 'black' : settings.canvasBg)
   }, [settings.canvasBg])
   const [busy, setBusy] = useState(false),
     lock = useRef(false),
@@ -736,7 +780,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     editCount = useRef(0)
   pose.current = place
   const [pickedJob, setPickedJob] = useState(''),
-    [section, setSection] = useState('Right')
+    [section, setSection] = useState('')
   const [dismissed, setDismissed] = useState<Set<string>>(() => new Set())
   const setPlacement = (p: Placement) => {
     editCount.current++
@@ -759,53 +803,6 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
   const splitJobs = latest?.row.studio?.split
     ? faceTasks.filter((j) => j.row.studio.split === latest.row.studio.split)
     : []
-  const job = splitJobs.find((j) => j.row.studio.section === section) || latest
-  // A fresh WebView can see a verified project result before its local task context is restored.
-  const jobId = job?.id || [pre.adoptable_job, face.accepted?.job].find(id => id && !isDismissed(id)),
-    jobState = job?.row.status || (jobId ? 'complete' : '')
-  const [showRegions, setShowRegions] = useState(true)
-  const patchPointer = face.accepted?.editor_artifact
-  const patchPath = faceUrl + '/portrait-patches'
-  const patchSplit = job?.row.studio?.split as string | undefined
-  const patchSection = job?.row.studio?.section as string | undefined
-  const patchContext = JSON.stringify([identity,jobId,patchSplit,patchSection])
-  const [patchResult,setPatchResult] = useState<{ context: string; version: string | null; layers?: number }>()
-  const knownPatch = patchResult?.context === patchContext ? patchResult : undefined
-  const patchVersion = knownPatch ? knownPatch.version
-    : patchPointer?.kind === 'portrait_patch' && face.accepted?.job === jobId ? patchPointer.id : null
-  const patchQuery = new URLSearchParams()
-  if (jobId) patchQuery.set('base_job',jobId)
-  if (patchSplit && patchSection) { patchQuery.set('split',patchSplit); patchQuery.set('section',patchSection) }
-  const patchImage = useImage(patchVersion ? patchPath + '/' + patchVersion + '/preview.png?' + patchQuery : undefined)
-  const replay = useReplay(jobId, jobState),
-    nativeImg = useImage(replay.native),
-    otherFrameImg = useImage(
-      !replay.cachedFrameUrl && replay.frame !== replay.native ? replay.frame : undefined,
-    ),
-    frameImg =
-      replay.cachedFrameUrl ||
-      (replay.frame === replay.native ? nativeImg : otherFrameImg) ||
-      nativeImg,
-    livePreview = useLivePreview(jobId, jobState === 'running' && view !== '3d' && caps?.live_preview !== false),
-    atLiveHead = jobState === 'running' && (replay.frames === 0 || replay.index >= replay.frames - 1),
-    finalFrameImg = patchImage || nativeImg || frameImg,
-    displayFrameImg = atLiveHead && livePreview.url ? livePreview.url
-      : view === 'split' && jobState === 'complete' ? finalFrameImg
-      : patchImage && replay.index >= replay.frames - 1 ? patchImage : frameImg,
-    sourceImg = useImage(replay.original)
-  const splitPlanPath = project?.id && job?.row.studio?.split
-    ? `/projects/${project.id}/vehicle-split/${job.row.studio.split}` : undefined
-  const [splitPlan, setSplitPlan] = useState<{ path: string; data?: Data }>()
-  useEffect(() => {
-    if (!splitPlanPath) return
-    let live = true
-    api(splitPlanPath).then((data) => {
-      if (live) setSplitPlan({ path: splitPlanPath, data })
-    }).catch(() => { if (live) setSplitPlan({ path: splitPlanPath }) })
-    return () => { live = false }
-  }, [splitPlanPath])
-  const workingAspect = replay.workingAspect ?? 1000 / 688
-  const compare = view === 'split' && !!sourceImg && !!displayFrameImg
   const scenePending = Boolean(project?.vehicle?.ordinal) && !preferManual && !shellFailure && !scene.scene && !scene.error
   const canSplit = !!scene.scene?.auto_crop_available && !face.backing && !face.accepted?.compact_from
   const [splitCap, setSplitCap] = useState<Data | null>(null)
@@ -819,6 +816,202 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
   const latestWantsCropPending = useRef(wantsCropPending)
   latestWantsCropPending.current = wantsCropPending
   const bodySection = activeSplit?.body_section || 'Right'
+  const primarySection = (latest?.row.studio?.primarySection as string | undefined) || bodySection
+  const job =
+    (section ? splitJobs.find((j) => j.row.studio.section === section) : undefined) ||
+    splitJobs.find((j) => j.row.studio.section === primarySection) ||
+    splitJobs.find((j) => !j.row.studio.section?.startsWith('Glass_') && j.row.studio.section !== 'Top') ||
+    latest
+  // A fresh WebView can see a verified project result before its local task context is restored.
+  const jobId = job?.id || [pre.adoptable_job, face.accepted?.job].find(id => id && !isDismissed(id)),
+    jobState = job?.row.status || (jobId ? 'complete' : '')
+  const [showRegions, setShowRegions] = useState(true)
+  const patchPointer = face.accepted?.editor_artifact
+  const patchPath = faceUrl + '/portrait-patches'
+  const patchSplit = job?.row.studio?.split as string | undefined
+  const patchSection = job?.row.studio?.section as string | undefined
+  const patchContext = JSON.stringify([identity,jobId,patchSplit,patchSection])
+  const [patchResultsMap, setPatchResultsMap] = useState<Record<string, { version: string | null; layers?: number }>>({})
+  const knownPatch = patchResultsMap[patchContext]
+  const patchVersion = knownPatch ? knownPatch.version
+    : patchPointer?.kind === 'portrait_patch' && face.accepted?.job === jobId ? patchPointer.id : null
+  const [activePatch, setActivePatch] = useState<ActivePatchTask | null>(null)
+  const [openPatchToken, setOpenPatchToken] = useState(0)
+  const pendingPatchJumpRef = useRef<{ side: Side; baseJob: string; section?: string } | null>(null)
+  const [patchCompletedSignal, setPatchCompletedSignal] = useState<{
+    contextKey: string
+    token: number
+    jobId: string
+    version: string | null
+    layers?: number
+  } | null>(null)
+  const completedPatchJobsRef = useRef<Set<string>>(new Set())
+  const patchRunning = Boolean(
+    activePatch &&
+      activePatch.projectId === project?.id &&
+      isActivePatchJob(activePatch.job),
+  )
+  const patchRunningRef = useRef(patchRunning)
+  patchRunningRef.current = patchRunning
+  const appLiveRef = useRef(app)
+  appLiveRef.current = app
+  useEffect(() => {
+    ;(window as Data).__FORMLOOM_PATCH_RUNNING__ = patchRunning
+    return () => {
+      ;(window as Data).__FORMLOOM_PATCH_RUNNING__ = false
+    }
+  }, [patchRunning])
+  useEffect(() => {
+    if (activePatch && project?.id && activePatch.projectId !== project.id) {
+      setActivePatch(null)
+    }
+  }, [project?.id, activePatch])
+  const activePatchJobId = activePatch?.job.id
+  useEffect(() => {
+    if (!activePatchJobId || !activePatch || completedPatchJobsRef.current.has(activePatchJobId)) return
+    const task = activePatch
+    let live = true
+    let timer: number | undefined
+    let failCount = 0
+    async function pollPatch() {
+      try {
+        const [row, events] = await Promise.all([
+          api<PatchJob>('/jobs/' + task.job.id),
+          api<PatchProgress[]>('/jobs/' + task.job.id + '/events'),
+        ])
+        if (!live) return
+        failCount = 0
+        const latestProg = [...events].reverse().find((e) => e.stage_progress)
+        setActivePatch((cur) =>
+          cur && cur.job.id === task.job.id
+            ? { ...cur, job: row, progress: latestProg ?? cur.progress }
+            : cur,
+        )
+        if (!isActivePatchJob(row)) {
+          if (completedPatchJobsRef.current.has(task.job.id)) return
+          completedPatchJobsRef.current.add(task.job.id)
+          if (row.status === 'complete') {
+            const limitsQuery = new URLSearchParams({
+              safe_limit: String(task.safeLimit),
+              base_job: task.baseJob,
+            })
+            if (task.split && task.section) {
+              limitsQuery.set('split', task.split)
+              limitsQuery.set('section', task.section)
+            }
+            const [freshProject, freshLimits] = await Promise.all([
+              api('/projects/' + task.projectId).catch(() => null),
+              api<{ version: string | null; layers?: number }>(task.path + '?' + limitsQuery).catch(() => undefined),
+            ])
+            if (!live) return
+            if (freshProject && appLiveRef.current.isActiveProject(task.projectId)) {
+              appLiveRef.current.setProject(freshProject)
+            }
+            if (freshLimits) {
+              setPatchResultsMap((prev) => ({
+                ...prev,
+                [task.contextKey]: { version: freshLimits.version, layers: freshLimits.layers },
+              }))
+            }
+            if (task.split) {
+              const splitRows = appLiveRef.current.jobs.filter(
+                (j) => j.kind === 'portrait' && j.row.studio?.split === task.split,
+              )
+              const expectedSections = splitRows[0]?.row.studio?.sections as string[] | undefined
+              if (
+                splitRows.length > 0 &&
+                splitRows.every((r) => r.row.status === 'complete') &&
+                (!expectedSections || splitRows.length === expectedSections.length)
+              ) {
+                const existingPatchVersions = new Map<string, string | null>()
+                for (const existing of appLiveRef.current.items) {
+                  if (existing.project === task.projectId && existing.meta?.splitId === task.split && existing.meta?.section) {
+                    if (Object.prototype.hasOwnProperty.call(existing.meta, 'patchVersion')) {
+                      existingPatchVersions.set(existing.meta.section, existing.meta.patchVersion ?? null)
+                    }
+                  }
+                }
+                await refreshSplitDelivery(
+                  task.projectId,
+                  task.side,
+                  task.split,
+                  Object.fromEntries(splitRows.map((r) => [r.row.studio.section, r.id])),
+                  (item) => {
+                    const sec = item.meta?.section
+                    const nextPatchVer =
+                      sec && sec === task.section && freshLimits
+                        ? freshLimits.version
+                        : sec && existingPatchVersions.has(sec)
+                          ? existingPatchVersions.get(sec)
+                          : undefined
+                    appLiveRef.current.addItem(
+                      nextPatchVer !== undefined
+                        ? { ...item, meta: { ...item.meta, patchVersion: nextPatchVer } }
+                        : item,
+                    )
+                  },
+                ).catch(() => {
+                  appLiveRef.current.notify('补画已保存，导出预览待刷新')
+                })
+              }
+            }
+            setPatchCompletedSignal((prev) => ({
+              contextKey: task.contextKey,
+              token: (prev?.token ?? 0) + 1,
+              jobId: task.job.id,
+              version: freshLimits?.version ?? null,
+              layers: freshLimits?.layers,
+            }))
+            appLiveRef.current.notify(
+              `${sideNames[task.side]}局部补画完成，已更新成品`,
+            )
+          } else if (row.status === 'failed') {
+            appLiveRef.current.notify(row.error || '补画失败')
+          }
+          setActivePatch((cur) => (cur?.job.id === task.job.id ? null : cur))
+          return
+        }
+      } catch (err) {
+        if (!live) return
+        const status = err instanceof ApiError ? err.status : (err as { status?: number })?.status
+        failCount += 1
+        if (status === 404 || failCount >= 8) {
+          completedPatchJobsRef.current.add(task.job.id)
+          setActivePatch((cur) => (cur?.job.id === task.job.id ? null : cur))
+          appLiveRef.current.notify('补画任务状态已失效或服务中断，已停止轮询')
+          return
+        }
+      }
+      if (live) timer = window.setTimeout(pollPatch, 650)
+    }
+    void pollPatch()
+    return () => {
+      live = false
+      window.clearTimeout(timer)
+    }
+  }, [activePatchJobId])
+  const patchQuery = new URLSearchParams()
+  if (jobId) patchQuery.set('base_job',jobId)
+  if (patchSplit && patchSection) { patchQuery.set('split',patchSplit); patchQuery.set('section',patchSection) }
+  const patchImage = useImage(patchVersion ? patchPath + '/' + patchVersion + '/preview.png?' + patchQuery : undefined)
+  const replay = useReplay(jobId, jobState, studioActive),
+    nativeImg = useImage(replay.native),
+    otherFrameImg = useImage(
+      !replay.cachedFrameUrl && replay.frame !== replay.native ? replay.frame : undefined,
+    ),
+    frameImg =
+      replay.cachedFrameUrl ||
+      (replay.frame === replay.native ? nativeImg : otherFrameImg) ||
+      nativeImg,
+    livePreview = useLivePreview(jobId, studioActive && jobState === 'running' && view !== '3d' && caps?.live_preview !== false),
+    atLiveHead = jobState === 'running' && (replay.frames === 0 || replay.index >= replay.frames - 1),
+    finalFrameImg = patchImage || nativeImg || frameImg,
+    displayFrameImg = atLiveHead && livePreview.url ? livePreview.url
+      : view === 'split' && jobState === 'complete' ? finalFrameImg
+      : patchImage && replay.index >= replay.frames - 1 ? patchImage : frameImg,
+    sourceImg = useImage(replay.original)
+  const workingAspect = replay.workingAspect ?? 1000 / 688
+  const compare = view === 'split' && !!sourceImg && !!displayFrameImg
   const topMax = ultra
     ? Math.min(activeSplit?.ultra_top_limit ?? activeSplit?.top_limit ?? 0, hardware)
     : Math.min(activeSplit?.top_limit ?? 0, hardware, effectiveSafeLimit, 3000)
@@ -867,11 +1060,22 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     h: number
   } | null>(null)
   useLayoutEffect(() => {
+    const jump = pendingPatchJumpRef.current
+    if (jump && jump.side === side) {
+      pendingPatchJumpRef.current = null
+      setView('result')
+      setZoom(1)
+      setPickedJob(jump.baseJob)
+      setBig(false)
+      setSection(jump.section || '')
+      setOpenPatchToken((n) => n + 1)
+      return
+    }
     setView('3d')
     setZoom(1)
     setPickedJob('')
     setBig(false)
-    setSection('Right')
+    setSection('')
   }, [identity, project?.vehicle?.ordinal])
   const restoredView = useRef<string | undefined>(undefined)
   const recoveryTarget = faceTasks.find(j => j.id === app.restoringPortrait && !isDismissed(j.id) &&
@@ -900,7 +1104,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
   }, [identity, face.asset_id, face.budget, face.placement, max, min, dirty])
   useEffect(() => {
     let live = true
-    if (project)
+    if (isStudioPage && project)
       api(
         '/projects/' +
           project.id +
@@ -914,7 +1118,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     return () => {
       live = false
     }
-  }, [project?.id, project?.revision, side, preflightKey])
+  }, [isStudioPage, project?.id, project?.revision, side, preflightKey])
   useEffect(() => {
     let live = true
     setOriginal(undefined)
@@ -929,6 +1133,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     }
   }, [face.asset_id])
   useEffect(() => {
+    if (!isStudioPage) return
     let live = true
     setSplitCap(null)
     if (scene.scene?.auto_crop_available)
@@ -942,15 +1147,43 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     return () => {
       live = false
     }
-  }, [scene.scene?.auto_crop_available, splitIdentity])
+  }, [isStudioPage, scene.scene?.auto_crop_available, splitIdentity])
   useEffect(() => {
-    if (!big) return
+    if (!isStudioPage && big) setBig(false)
+  }, [isStudioPage, big])
+  useEffect(() => {
+    if (!isStudioPage || !big) return
+    const stageEl = stagePanelRef.current
+    if (stageEl && !stageEl.contains(document.activeElement)) {
+      stageEl.focus({ preventScroll: true })
+    }
     const close = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setBig(false)
+      if (e.key !== 'Escape') return
+      if (
+        e.defaultPrevented ||
+        e.isComposing ||
+        document.querySelector('[aria-modal="true"], dialog[open], .queue-drawer.open, .fl-select-list, .color-popover.open')
+      )
+        return
+      setBig(false)
+    }
+    const keepFocusInStage = (e: FocusEvent) => {
+      const target = e.target as HTMLElement | null
+      if (!target || !stageEl) return
+      if (
+        stageEl.contains(target) ||
+        target.closest('.topbar, [aria-modal="true"], dialog[open], .queue-drawer.open, .fl-select-list, .color-popover.open')
+      )
+        return
+      stageEl.focus({ preventScroll: true })
     }
     window.addEventListener('keydown', close)
-    return () => window.removeEventListener('keydown', close)
-  }, [big])
+    document.addEventListener('focusin', keepFocusInStage)
+    return () => {
+      window.removeEventListener('keydown', close)
+      document.removeEventListener('focusin', keepFocusInStage)
+    }
+  }, [isStudioPage, big])
 
   async function operation(fn: () => Promise<void>) {
     if (lock.current) return
@@ -967,6 +1200,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
   }
   async function commit(p = pose.current, requestedBudget = budgetValue.current) {
     if (!project) throw Error('请先导入当前车面的立绘')
+    if (patchRunningRef.current) throw Error('后台局部补画进行中，请等待完成或取消后再修改')
     if (!Number.isInteger(requestedBudget) || requestedBudget < min || requestedBudget > max)
       throw Error('车面预算可用范围为 ' + min + '–' + max + ' 层')
     if (
@@ -987,8 +1221,71 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
       setDirty(false)
     return response
   }
+  const pendingDraftRef = useRef<{
+    projectId?: string
+    identity: string
+    faceUrl: string
+    face: Data
+    pose: Placement
+    budget: number
+    ultra: boolean
+    min: number
+    max: number
+    dirty: boolean
+    edit: number
+  } | null>(null)
+  pendingDraftRef.current = {
+    projectId: project?.id,
+    identity,
+    faceUrl,
+    face,
+    pose: { ...pose.current },
+    budget: budgetValue.current,
+    ultra,
+    min,
+    max,
+    dirty,
+    edit: editCount.current,
+  }
+  async function flushPlacement(snap = pendingDraftRef.current) {
+    if (!snap || !snap.dirty || !snap.projectId || !snap.face?.asset_id || patchRunningRef.current)
+      return
+    if (!Number.isInteger(snap.budget) || snap.budget < snap.min || snap.budget > snap.max)
+      return
+    if (
+      snap.budget === snap.face.budget &&
+      JSON.stringify(snap.pose) === JSON.stringify(snap.face.placement)
+    ) {
+      if (expected.current === snap.identity && editCount.current === snap.edit) setDirty(false)
+      return
+    }
+    await mutateProject(snap.faceUrl, {
+      asset_id: snap.face.asset_id,
+      placement: snap.pose,
+      allow_ultra_layers: snap.ultra,
+      budget: snap.budget,
+      occupied_layers: snap.face.occupied_layers || 0,
+    })
+    if (expected.current === snap.identity && editCount.current === snap.edit) {
+      setDirty(false)
+    }
+  }
+  const flushPlacementRef = useRef(flushPlacement)
+  flushPlacementRef.current = flushPlacement
+  useEffect(() => {
+    app.registerStudioFlush(() => flushPlacementRef.current())
+    return () => app.registerStudioFlush(null)
+  }, [app.registerStudioFlush])
+  useEffect(() => {
+    return () => {
+      const snap = pendingDraftRef.current
+      if (snap && snap.dirty && snap.identity === identity && snap.projectId && snap.face?.asset_id && !patchRunningRef.current) {
+        void flushPlacementRef.current(snap).catch(() => {})
+      }
+    }
+  }, [identity])
   async function importFace(dropped?: File) {
-    if (window.__FORMLOOM_ARTWORK_DIRTY__) throw Error('请先回到「抠图配色」应用或清空修改，再更换立绘。')
+    if (patchRunningRef.current) throw Error('后台局部补画进行中，请等待完成或取消后再修改')
     const startIdentity = identity
     const hadProject = Boolean(project?.id)
     const startPose = { ...pose.current }
@@ -998,14 +1295,19 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     if (!prepared) return
     if (expected.current !== startIdentity) return
     const { assetId, artwork: art, size } = prepared
-    const current = await app.ensureProject(),
-      target = current.faces[side],
-      targetIdentity = current.id + '/' + side,
-      faceUrl = '/projects/' + current.id + '/faces/' + side
+    const current = await app.ensureProject()
+    const actualSide: Side = side
+    const target = current.faces[actualSide]
+    const targetIdentity = current.id + '/' + actualSide
+    const targetFaceUrl = '/projects/' + current.id + '/faces/' + actualSide
     if (expected.current !== targetIdentity && (hadProject || expected.current !== startIdentity)) return
+    const actualUltraMax = ultraActive && faceLimit(actualSide) === 3000 ? ultraCap : 0
+    const actualUltra = actualUltraMax > 3000
+    const actualLimit = actualUltra ? actualUltraMax : Math.min(effectiveSafeLimit, faceLimit(actualSide))
+    const actualHardware = actualUltra ? actualUltraMax : Number(caps?.modes?.[mode]?.max_capacity) || 0
     const marks = (target.marks || []).reduce((sum: number, mark: Data) => sum + Number(mark.layers || 0), 0)
     const importMin = target.asset_id === assetId ? Math.max(3, (target.backing?.layers || 0) + 3) : 3
-    const importMax = Math.min(limit - (target.occupied_layers || 0) - marks, hardware || 2500)
+    const importMax = Math.min(actualLimit - (target.occupied_layers || 0) - marks, actualHardware || 2500)
     if (importMax < importMin) throw Error('当前车面预算不足，请先减少已占用层数')
     let placement = startPose
     if (
@@ -1016,24 +1318,31 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     ) {
       placement = {
         ...basePlacement,
-        width: fitArtworkWidth(side, size),
+        width: fitArtworkWidth(actualSide, size),
       }
     }
-    clearFaceEffects(targetIdentity)
-    await mutateProject(faceUrl, {
+    clearAppliedFaceFx(targetIdentity)
+    clearBackingColor(current.id, actualSide)
+    await mutateProject(targetFaceUrl, {
       asset_id: assetId,
-      allow_ultra_layers: ultra,
-      budget: clamp(wasDirty ? startBudget : initialFaceBudget(side, target, importMax), importMin, importMax),
+      allow_ultra_layers: actualUltra,
+      budget: clamp(wasDirty ? startBudget : initialFaceBudget(actualSide, target, importMax), importMin, importMax),
       placement,
       occupied_layers: target.occupied_layers || 0,
     })
-    await mutateProject(faceUrl + '/artwork', { artwork_revision: art.id })
+    await mutateProject(targetFaceUrl + '/artwork', { artwork_revision: art.id })
     setFaceOptions({
       effectBase: art.id,
       effectResult: art.id,
       edge: 'none',
       style: 'color',
-      backMode: 'none',
+      backMode: undefined,
+      angle: undefined,
+      distance: undefined,
+      opacity: undefined,
+      shadowColor: undefined,
+      outlineWidth: undefined,
+      workingCopy: undefined,
     }, targetIdentity)
     if (expected.current === targetIdentity) setDirty(false)
     const isFlat = await looksLikeFlatIcon(dropped || imagePath(art.id)!)
@@ -1041,13 +1350,14 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
   }
   async function removeFace() {
     if (!project || !face.asset_id) return
-    if (window.__FORMLOOM_ARTWORK_DIRTY__) throw Error('请先回到「抠图配色」应用或清空修改，再移除立绘。')
+    if (patchRunningRef.current) throw Error('后台局部补画进行中，请等待完成或取消后再修改')
     const targetIdentity = identity
     const marks = (face.marks || []).reduce((sum: number, mark: Data) => sum + Number(mark.layers || 0), 0)
     const physicalMax = Math.max(3, (ultra ? ultraMax : faceLimit(side)) - (face.occupied_layers || 0) - marks)
     const rawBudget = dirty ? budgetValue.current : (face.budget ?? budgetValue.current)
     const preservedBudget = clamp(Math.round(Number(rawBudget) || recommendedFaceBudget(side)), 3, physicalMax)
-    clearFaceEffects(targetIdentity)
+    clearAppliedFaceFx(targetIdentity)
+    clearBackingColor(project.id, side)
     const faceUrl = '/projects/' + project.id + '/faces/' + side
     await mutateProject(faceUrl, {
       asset_id: null,
@@ -1056,9 +1366,25 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
       placement: basePlacement,
       occupied_layers: face.occupied_layers || 0,
     })
+    setFaceOptions({
+      effectBase: undefined,
+      effectResult: undefined,
+      edge: 'none',
+      style: 'color',
+      backMode: undefined,
+      angle: undefined,
+      distance: undefined,
+      opacity: undefined,
+      shadowColor: undefined,
+      outlineWidth: undefined,
+      workingCopy: undefined,
+    }, targetIdentity)
     if (expected.current === targetIdentity) {
-      setPlacement(basePlacement)
+      pose.current = basePlacement
+      setPlace(basePlacement)
       setDirty(false)
+      setPickedJob('')
+      setView('3d')
     }
     notify('已移除当前面原图')
   }
@@ -1125,7 +1451,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
       section: referenceSection, asset_id: spec.asset_id })
   }
   async function requestGenerate() {
-    if (preGenCheckingRef.current || busy || generating) return
+    if (preGenCheckingRef.current || busy || generating || patchRunning) return
     if (wantsCropPending) {
       notify('正在核对车壳投影，请稍候片刻再开始生成')
       return
@@ -1135,7 +1461,26 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     try {
       const artworkKey = `${face.asset_id || ''}:${face.artwork_revision || ''}`
       const alreadyAcked = acknowledgedPortraitWarnRef.current.has(artworkKey)
-      const imgCheck = !alreadyAcked && decoded?.url === sourceUrl ? inspectPortraitImage(decoded.image) : null
+      let imgCheck: ReturnType<typeof inspectPortraitImage> = null
+      if (!alreadyAcked) {
+        if (sourceUrl && decoded?.url === sourceUrl) {
+          imgCheck = inspectPortraitImage(decoded.image)
+        } else if (placementSource) {
+          let tempUrl = ''
+          try {
+            const raw = await bytes(placementSource)
+            tempUrl = blobUrl(raw)
+            const img = new Image()
+            img.src = tempUrl
+            await img.decode()
+            imgCheck = inspectPortraitImage(img)
+          } catch {
+            imgCheck = null
+          } finally {
+            if (tempUrl) URL.revokeObjectURL(tempUrl)
+          }
+        }
+      }
       let gameRunning = false
       try {
         const res = await api<{ running?: boolean | null }>('/vinyl-library/game-status')
@@ -1164,6 +1509,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
   }
   async function generate() {
     if (!project || !face.asset_id) throw Error('请先为当前车面载入立绘')
+    if (patchRunningRef.current) throw Error('后台局部补画进行中，请等待完成或取消后再开始生成')
     if (wantsCropPending) throw Error('正在核对车壳投影，请稍候片刻再开始生成')
     const targetIdentity = identity
     const startSplitIdentity = splitIdentity
@@ -1172,10 +1518,23 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     const submittedPose = { ...pose.current }
     await flushFaceEffects(targetIdentity)
     if (expected.current !== targetIdentity) return
-    await commit(submittedPose, submittedBudget)
+    const flushedDoc = await api('/projects/' + project.id)
+    if (expected.current !== targetIdentity) return
+    const flushedFace = flushedDoc.faces?.[side] || {}
+    const latestBacking = flushedFace.backing?.layers || 0
+    const latestMin = Math.max(3, latestBacking + 3)
+    const effectiveBudget = Math.max(submittedBudget, latestMin)
+    if (!Number.isInteger(effectiveBudget) || effectiveBudget < latestMin || effectiveBudget > max)
+      throw Error('车面预算可用范围为 ' + latestMin + '–' + max + ' 层')
+    if (effectiveBudget !== submittedBudget) {
+      budgetValue.current = effectiveBudget
+      setBudget(effectiveBudget)
+    }
+    const effectiveCrop = crop && !flushedFace.backing && !flushedFace.accepted?.compact_from
+    await commit(submittedPose, effectiveBudget)
     if (expected.current !== targetIdentity) return
     const rememberBudget = () => {
-      const history = recentPaintBudgets([submittedBudget, ...paintHistory])
+      const history = recentPaintBudgets([effectiveBudget, ...paintHistory])
       setPaintHistory(history)
       persist(paintHistoryKey, history)
     }
@@ -1184,9 +1543,11 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     if (expected.current !== targetIdentity) return
     if (doc.vehicle?.ordinal !== project.vehicle?.ordinal || appearanceKey(doc.vehicle?.appearance) !== appearance)
       throw Error('车型或外观已更改，请刷新摆位后重新提交')
-    if (wantedCrop && (latestWantsCropPending.current || latestSplitIdentity.current !== startSplitIdentity))
+    const finalFace = doc.faces?.[side] || {}
+    const finalCrop = effectiveCrop && !finalFace.backing && !finalFace.accepted?.compact_from
+    if (wantedCrop && finalCrop && (latestWantsCropPending.current || latestSplitIdentity.current !== startSplitIdentity))
       throw Error('车壳投影状态已刷新，请稍候重新开始生成')
-    if (crop) {
+    if (finalCrop) {
       // Completed, review, dismissed, or failed splits need a fresh plan on regeneration so they do not hit idempotency.
       const headSplitRunning = Boolean(
         head?.row.studio?.split &&
@@ -1194,14 +1555,24 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
       )
       const retryOf = head?.row.studio?.split && !splitRunning && !headSplitRunning
         ? head.row.studio.split : undefined
-      const plan = await prepareSplit(doc, submittedBudget, retryOf)
+      const plan = await prepareSplit(doc, effectiveBudget, retryOf)
       if (expected.current !== targetIdentity) return
-      const sections = referenceSections.map(s => s.id).filter(s => !plan.skipped_sections?.includes(s))
-      if (!sections.length || !sections.every((s) => plan.generation_requests?.[s]))
+      const skippedSet = new Set<string>(Array.isArray(plan.skipped_sections) ? plan.skipped_sections : [])
+      const requests = plan.generation_requests && typeof plan.generation_requests === 'object'
+        ? plan.generation_requests
+        : {}
+      const sections = referenceSections
+        .map(s => s.id)
+        .filter(s => !skippedSet.has(s) && Boolean(requests[s]))
+      if (!sections.length) {
+        const bodyState = plan.sections?.[bodySection]?.state
+        if (bodyState === 'insufficient_ink')
+          throw Error('当前摆位在有效车漆区域覆盖的图案像素过少，请放大或移动图案后重试')
         throw Error('当前摆位没有覆盖可用的生成范围，请调整摆位后重试')
+      }
       const rows = await app.submitStudioSplit(sections.map(s => ({
         request: {
-          ...plan.generation_requests[s],
+          ...requests[s],
           allow_ultra_layers: ultra,
           request_id: 'desktop-split/' + plan.id + '/' + s,
           split_project: doc.id,
@@ -1336,11 +1707,11 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
           )
         : replay.frames
           ? Math.ceil((Math.max(0, replay.index) + 1) / replay.frames * TICK_GAUGE_COUNT) : 0
-  const manualPreview = useArtImage(manualMode ? placementPreview : undefined, placementPreview, undefined, !!face.asset_id)
+  const manualPreview = useArtImage(isStudioPage && manualMode ? placementPreview : undefined, placementPreview, undefined, !!face.asset_id)
   const placementAsset = face.asset_id ? faceUrl + '/placement-preview?layer=source&revision=' + project?.revision : undefined
   const placementSource = face.asset_id && (imagePath(face.artwork_revision) || placementAsset)
-  const sourceUrl = useArtImage(view === '3d' ? placementSource : undefined)
-  const backingPath = face.backing && view === '3d'
+  const sourceUrl = useArtImage(isStudioPage && view === '3d' ? placementSource : undefined)
+  const backingPath = isStudioPage && face.backing && view === '3d'
     ? faceUrl + '/placement-preview?layer=backing&revision=' + project?.revision : undefined
   const backingUrl = useArtImage(backingPath)
   const [backingImage, setBackingImage] = useState<{ url: string; image: HTMLImageElement }>()
@@ -1420,13 +1791,14 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
   const updatePose = (k: keyof Placement, v: number | boolean) =>
     setPlacement({ ...pose.current, [k]: v })
   useEffect(() => {
-    if (!dirty || !project || !face.asset_id || busy || generating || budgetText !== null) return
+    if (!dirty || !project || !face.asset_id || busy || generating || patchRunning || budgetText !== null) return
     const timer = window.setTimeout(() => {
       void commit().catch((error) => notify(error instanceof Error ? error.message : String(error)))
     }, 420)
     return () => window.clearTimeout(timer)
-  }, [dirty, place, budget, budgetText, busy, generating, project?.id, side, face.asset_id, min, max])
+  }, [dirty, place, budget, budgetText, busy, generating, patchRunning, project?.id, side, face.asset_id, min, max])
   const beginDrag = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (busy || generating || patchRunning) return
     const r = (
       manualMode && manualRect.current
         ? manualRect.current
@@ -1444,11 +1816,24 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
   const resultZoomRef = useRef(zoom)
   resultZoomRef.current = zoom
   const showResultStage = view !== '3d' && Boolean(displayFrameImg)
+  const clampResultPan = (px: number, py: number, targetZoom = resultZoomRef.current): [number, number] => {
+    const stage = resultStageRef.current
+    const frame = resultFrameRef.current
+    const sr = stage?.getBoundingClientRect()
+    const baseW = frame?.offsetWidth || (sr ? sr.width * 0.94 : 600)
+    const baseH = frame?.offsetHeight || (sr ? sr.height * 0.94 : 400)
+    const maxX = Math.max((sr?.width || 400) * 0.45, baseW * targetZoom * 0.55)
+    const maxY = Math.max((sr?.height || 300) * 0.45, baseH * targetZoom * 0.55)
+    return [clamp(px, -maxX, maxX), clamp(py, -maxY, maxY)]
+  }
   useEffect(() => {
     if (!showResultStage) return
     const stage = resultStageRef.current
     if (!stage) return
+    const ro = new ResizeObserver(() => setResultBoxTick((n) => n + 1))
+    ro.observe(stage)
     const onWheel = (event: WheelEvent) => {
+      if (wipePointer.current !== null) return
       event.preventDefault()
       const currentZoom = resultZoomRef.current
       const factor = event.deltaY < 0 ? 1.15 : 1 / 1.15
@@ -1458,15 +1843,17 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
       const cx = event.clientX - (rect.left + rect.width / 2)
       const cy = event.clientY - (rect.top + rect.height / 2)
       const ratio = nextZoom / currentZoom
-      setResultPan(([px, py]) => [
-        cx - (cx - px) * ratio,
-        cy - (cy - py) * ratio,
-      ])
+      setResultPan(([px, py]) =>
+        clampResultPan(cx - (cx - px) * ratio, cy - (cy - py) * ratio, nextZoom),
+      )
       resultZoomRef.current = nextZoom
       setZoom(nextZoom)
     }
     stage.addEventListener('wheel', onWheel, { passive: false })
-    return () => stage.removeEventListener('wheel', onWheel)
+    return () => {
+      ro.disconnect()
+      stage.removeEventListener('wheel', onWheel)
+    }
   }, [showResultStage])
   const onResultPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0 && event.button !== 1 && event.button !== 2) return
@@ -1486,14 +1873,29 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
   const onResultPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
     const drag = resultPanDragRef.current
     if (!drag || drag.pointerId !== event.pointerId) return
-    setResultPan([
+    resultPanPendingRef.current = clampResultPan(
       drag.originX + (event.clientX - drag.startX),
       drag.originY + (event.clientY - drag.startY),
-    ])
+    )
+    if (!resultPanRafRef.current) {
+      resultPanRafRef.current = requestAnimationFrame(() => {
+        resultPanRafRef.current = 0
+        const next = resultPanPendingRef.current
+        resultPanPendingRef.current = null
+        if (next) setResultPan(next)
+      })
+    }
   }
   const onResultPointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
     const drag = resultPanDragRef.current
     if (!drag || drag.pointerId !== event.pointerId) return
+    const pending = resultPanPendingRef.current
+    cancelAnimationFrame(resultPanRafRef.current)
+    resultPanRafRef.current = 0
+    resultPanPendingRef.current = null
+    if (event.type === 'pointerup' && pending) {
+      setResultPan(pending)
+    }
     resultPanDragRef.current = null
     setResultPanning(false)
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
@@ -1517,13 +1919,17 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     }
   }, [project?.id, side, jobId, patchVersion, patchSplit, patchSection])
   useEffect(() => {
+    const prefix = `${patchPath}|${jobId || ''}|${patchVersion || ''}|${patchSplit || ''}|${patchSection || ''}`
     const readyForHd =
+      studioActive &&
       view !== '3d' &&
       zoom > 1.25 &&
       completed &&
       !runningJob &&
       replay.atEnd &&
-      Boolean(project?.id && jobId)
+      (deliveredLayers ?? 0) <= 3000 &&
+      Boolean(project?.id && jobId) &&
+      !studioHdBlockedRef.current.has(prefix)
     if (!readyForHd || !jobId) {
       setStudioHdAfter(null)
       setStudioHdBefore(null)
@@ -1557,7 +1963,6 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     const ph = Math.max(128, Math.min(1400, Math.round((visH * cap) / 16) * 16))
     const kinds: ('result' | 'reference')[] = compare ? ['result', 'reference'] : ['result']
     const boxSig = `${x0},${y0},${x1},${y1}@${pw}x${ph}`
-    const prefix = `${patchPath}|${jobId}|${patchVersion || ''}|${patchSplit || ''}|${patchSection || ''}`
     const token = `${prefix}|${kinds.join('+')}|${boxSig}`
     studioHdLatestRef.current = token
     const keyOf = (k: 'result' | 'reference') => `${prefix}|${k}|${boxSig}`
@@ -1650,15 +2055,22 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
               : null,
           )
         }
-      } catch {
+      } catch (err) {
+        const status = err instanceof ApiError ? err.status : (err as { status?: number })?.status
+        if (status === 409 || status === 404) {
+          studioHdBlockedRef.current.add(next.prefix)
+        } else if (status === 503) {
+          studioHdBackoffUntilRef.current = Date.now() + 2500
+        }
         // Keep base preview seamlessly visible
       } finally {
         studioHdInFlightRef.current = false
         if (studioHdPendingRef.current) void pump()
       }
     }
+    const waitMs = Math.max(140, studioHdBackoffUntilRef.current - Date.now())
     const timer = window.setTimeout(() => {
-      if (studioHdLatestRef.current !== token) return
+      if (studioHdLatestRef.current !== token || studioHdBlockedRef.current.has(prefix)) return
       studioHdPendingRef.current = {
         token,
         prefix,
@@ -1676,19 +2088,94 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
         ph,
       }
       void pump()
-    }, 140)
+    }, waitMs)
     return () => {
       window.clearTimeout(timer)
       if (studioHdPendingRef.current?.token === token) studioHdPendingRef.current = null
     }
-  }, [view, zoom, resultPan, compare, completed, runningJob, replay.atEnd, project?.id, side, jobId, patchPath, patchVersion, patchSplit, patchSection, big])
+  }, [studioActive, view, zoom, resultPan, resultBoxTick, compare, completed, runningJob, replay.atEnd, deliveredLayers, project?.id, side, jobId, patchPath, patchVersion, patchSplit, patchSection, big])
 
   const drop = useImageDrop(
-    app.page === '03',
+    isStudioPage && !generating && !busy && !patchRunning,
     file => operation(() => importFace(file)),
     name => notify(`不支持的图片格式：${name}（支持 PNG / JPG / WEBP / BMP / SVG）`),
   )
   const hasShell = Boolean(project?.vehicle?.ordinal)
+  const mirrorSourceSide: 'left' | 'right' | null =
+    side === 'left' ? 'right' : side === 'right' ? 'left' : null
+  const mirrorSourceFace = mirrorSourceSide ? project?.faces?.[mirrorSourceSide] : null
+  const canReuseMirror = Boolean(
+    project &&
+      mirrorSourceSide &&
+      mirrorSourceFace?.accepted &&
+      mirrorSourceFace?.accepted_exportable,
+  )
+  const mirrorSourceLabel = mirrorSourceSide ? sideNames[mirrorSourceSide] : ''
+  const reuseFromOpposite = async (flipX: boolean) => {
+    if (!project || !mirrorSourceSide || !mirrorSourceFace?.accepted) return
+    if (patchRunningRef.current) throw Error('后台局部补画进行中，请等待完成或取消后再修改')
+    const targetIdentity = identity
+    const srcPose = mirrorSourceFace.placement || basePlacement
+    const nextPlacement = {
+      center_x: flipX ? clamp(1 - Number(srcPose.center_x ?? 0.5), 0, 1) : Number(srcPose.center_x ?? 0.5),
+      center_y: Number(srcPose.center_y ?? 0.5),
+      width: Number(srcPose.width ?? 1),
+      rotation_deg: flipX ? -Number(srcPose.rotation_deg ?? 0) : Number(srcPose.rotation_deg ?? 0),
+      flip_x: flipX ? !Boolean(srcPose.flip_x) : Boolean(srcPose.flip_x),
+    }
+    clearAppliedFaceFx(targetIdentity)
+    clearBackingColor(project.id, side)
+    const response = await mutateProject(`/projects/${project.id}/faces/${side}/reuse-portrait`, {
+      from_side: mirrorSourceSide,
+      placement: nextPlacement,
+    })
+    const updatedProject = response?.project?.faces
+      ? response.project
+      : response?.faces && response?.id
+        ? response
+        : null
+    const updatedFace = updatedProject?.faces?.[side]
+    const reusedJobId = updatedFace?.accepted?.job
+    for (const j of faceTasks) {
+      if (j.id !== reusedJobId) {
+        app.trackJob('portrait', { id: j.id, deliveryState: 'dismissed' })
+      }
+    }
+    for (const it of app.items) {
+      if (it.project === project.id && (it.meta?.side === side || it.id.startsWith(`${project.id}-${side}-`))) {
+        app.removeItem(it.id)
+      }
+    }
+    setFaceOptions({
+      effectBase: updatedFace?.artwork_revision,
+      effectResult: updatedFace?.artwork_revision,
+      edge: 'none',
+      style: 'color',
+      backMode: undefined,
+      angle: undefined,
+      distance: undefined,
+      opacity: undefined,
+      shadowColor: undefined,
+      outlineWidth: undefined,
+      workingCopy: undefined,
+    }, targetIdentity)
+    if (expected.current === targetIdentity) {
+      pose.current = nextPlacement
+      setPlace(nextPlacement)
+      setPickedJob('')
+      if (Number.isInteger(updatedFace?.budget)) {
+        budgetValue.current = updatedFace.budget
+        setBudget(updatedFace.budget)
+        setBudgetText(null)
+      }
+      setDirty(false)
+    }
+    notify(
+      flipX
+        ? `已镜像复用${mirrorSourceLabel}立绘（免重跑），可直接微调摆位、导入游戏或送入 3D 涂装`
+        : `已原向复用${mirrorSourceLabel}立绘（免重跑）`,
+    )
+  }
   return (
     <div className={'studio-grid fl-file-drop' + (!hasShell ? ' studio-no-shell' : '') +
       (big ? ' studio-immersive' : '') + drop.className} {...drop.events}>
@@ -1722,8 +2209,8 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
             <span className="section-meta">{sideNames[side]}</span>
           </div>
           <div
-            className={'face-source-thumb' + (!face.asset_id ? ' is-clickable' : '')}
-            onClick={!face.asset_id && !busy ? () => operation(importFace) : undefined}
+            className={'face-source-thumb' + (!face.asset_id && !busy && !generating && !patchRunning ? ' is-clickable' : '')}
+            onClick={!face.asset_id && !busy && !generating && !patchRunning ? () => operation(importFace) : undefined}
           >
             {original || face.artwork_revision ? (
               <>
@@ -1735,7 +2222,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                   <button
                     type="button"
                     className="face-source-remove"
-                    disabled={busy}
+                    disabled={busy || generating || patchRunning}
                     aria-label="移除当前面原图"
                     data-tooltip="移除原图"
                     onClick={(e) => {
@@ -1756,12 +2243,23 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
           </div>
           <div className="face-source-actions">
             <button
+              type="button"
               className="btn-secondary"
-              disabled={busy}
+              disabled={busy || generating || patchRunning}
               onClick={() => operation(importFace)}
             >
               {face.asset_id ? '更换原图' : '导入'}
             </button>
+            {canReuseMirror && (
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={busy || generating || patchRunning}
+                onClick={() => void operation(() => reuseFromOpposite(true))}
+              >
+                镜像复用{mirrorSourceLabel}
+              </button>
+            )}
           </div>
         </div>
         <div className="budget-summary-box">
@@ -1784,7 +2282,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                 <button
                   type="button"
                   className="studio-added-mark-del"
-                  disabled={busy || generating}
+                  disabled={busy || generating || patchRunning}
                   aria-label={`移除车面贴图 ${mark.name || ''}`}
                   data-tooltip="从此车面移除并释放预算"
                   onClick={() => void operation(async () => {
@@ -1801,7 +2299,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
         </div>
       </aside>}
 
-      <section className="panel stage-panel">
+      <section ref={stagePanelRef} tabIndex={big ? -1 : undefined} className="panel stage-panel">
         <div className="stage-toolbar">
           <Seg
             value={view}
@@ -1814,10 +2312,10 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
           />
           <div className="studio-inline">
             {!project?.vehicle?.ordinal && !!face.asset_id && <>
-              <button type="button" className="btn-secondary" disabled={busy || generating} onClick={() => operation(importFace)}>
+              <button type="button" className="btn-secondary" disabled={busy || generating || patchRunning} onClick={() => operation(importFace)}>
                 更换原图
               </button>
-              <button type="button" className="btn-secondary" disabled={busy || generating} onClick={() => operation(removeFace)}>
+              <button type="button" className="btn-secondary" disabled={busy || generating || patchRunning} onClick={() => operation(removeFace)}>
                 移除原图
               </button>
             </>}
@@ -1840,6 +2338,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                 ].map(([key, label, color]) => (
                   <button
                     key={key}
+                    type="button"
                     aria-label={label}
                     data-tooltip={label}
                     style={{ backgroundColor: color }}
@@ -1855,13 +2354,21 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
             )}
             <div className="zoom-ctrl">
               <button
+                type="button"
                 className="zoom-btn"
                 aria-label="缩小"
-                onClick={() => setZoom((z) => clamp(Number((z - (view === '3d' ? 0.1 : 0.25)).toFixed(2)), view === '3d' ? 0.35 : 0.5, view === '3d' ? 3 : 6))}
+                onClick={() =>
+                  setZoom((z) => {
+                    const next = clamp(Number((z - (view === '3d' ? 0.1 : 0.25)).toFixed(2)), view === '3d' ? 0.35 : 0.5, view === '3d' ? 3 : 6)
+                    if (view !== '3d') setResultPan(([px, py]) => clampResultPan(px, py, next))
+                    return next
+                  })
+                }
               >
                 −
               </button>
               <button
+                type="button"
                 className="zoom-btn dot-num"
                 aria-label="重置缩放与位置"
                 onClick={() => {
@@ -1872,9 +2379,16 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                 {Math.round(zoom * 100)}%
               </button>
               <button
+                type="button"
                 className="zoom-btn"
                 aria-label="放大"
-                onClick={() => setZoom((z) => clamp(Number((z + (view === '3d' ? 0.1 : 0.25)).toFixed(2)), view === '3d' ? 0.35 : 0.5, view === '3d' ? 3 : 6))}
+                onClick={() =>
+                  setZoom((z) => {
+                    const next = clamp(Number((z + (view === '3d' ? 0.1 : 0.25)).toFixed(2)), view === '3d' ? 0.35 : 0.5, view === '3d' ? 3 : 6)
+                    if (view !== '3d') setResultPan(([px, py]) => clampResultPan(px, py, next))
+                    return next
+                  })
+                }
               >
                 ＋
               </button>
@@ -1890,11 +2404,50 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                 识别区
               </button>
             )}
-            <button className="btn-secondary" onClick={() => setBig((v) => !v)}>
+            <button type="button" className="btn-secondary" onClick={() => setBig((v) => !v)}>
               {big ? '退出大视口' : '大视口'}
             </button>
           </div>
         </div>
+        {patchRunning && activePatch && (
+          <div className="studio-patch-banner" role="status">
+            <span className="studio-patch-banner-left">
+              <LatticeLoader size={14} inline />
+              <span>
+                后台局部补画进行中（{sideNames[activePatch.side]}）·{' '}
+                {activePatch.job.status === 'queued'
+                  ? '排队中…'
+                  : activePatch.job.status === 'stopping'
+                    ? '正在取消…'
+                    : activePatch.progress?.stage_progress
+                      ? `${Math.round((100 * activePatch.progress.stage_progress.completed) / Math.max(1, activePatch.progress.stage_progress.total))}%` +
+                        (activePatch.progress.eta_sec ? ` · 剩余 ${Math.ceil(activePatch.progress.eta_sec)} 秒` : '')
+                      : '计算中…'}
+              </span>
+            </span>
+            <button
+              type="button"
+              className="btn-secondary btn-compact"
+              onClick={() => {
+                if (activePatch.side === side) {
+                  setPickedJob(activePatch.baseJob)
+                  if (activePatch.section) setSection(activePatch.section)
+                  setView('result')
+                  setOpenPatchToken((n) => n + 1)
+                } else {
+                  pendingPatchJumpRef.current = {
+                    side: activePatch.side,
+                    baseJob: activePatch.baseJob,
+                    section: activePatch.section,
+                  }
+                  setSide(activePatch.side)
+                }
+              }}
+            >
+              回到补画工作台
+            </button>
+          </div>
+        )}
         <div
           className={'canvas-viewport fl-studio-stage bg-' + (view === '3d' ? 'neutral' : bg)}
           style={
@@ -1934,7 +2487,9 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                       style={{ transform: 'scale(' + zoom + ')' }}
                     />
                   ) : (
-                    <div className="studio-empty">正在读取原图</div>
+                    <div className="studio-empty">
+                      <LatticeLoader size={20} showTimer label="正在读取原图" />
+                    </div>
                   )}
                 </div>
               ) : manualMode ? (
@@ -1950,7 +2505,9 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                     ) : manualPreview ? (
                       <img src={manualPreview} alt="车面归一化摆位" />
                     ) : (
-                      <div className="studio-empty">正在读取摆位</div>
+                      <div className="studio-empty">
+                        <LatticeLoader size={20} showTimer label="正在读取摆位" />
+                      </div>
                     )}
                     {!!appearance && activeSplit?.occlusion_url &&
                       <AppearanceOcclusion key={activeSplit.occlusion_url + glass + adjacentTop}
@@ -1958,8 +2515,10 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                           : (!glass ? '&exclude_glass=true' : '') + (!adjacentTop ? '&exclude_top=true' : ''))} />}
                     {hasShell && (
                       <button
+                        type="button"
                         className="studio-position-handle"
                         aria-label="拖动立绘中心"
+                        disabled={busy || generating || patchRunning}
                         style={{
                           left: clamp(place.center_x * 100, 0, 100) + '%',
                           top: clamp(place.center_y * 100, 0, 100) + '%',
@@ -1967,18 +2526,40 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                         onPointerDown={beginDrag}
                         onPointerMove={(e) => {
                           const d = drag.current
-                          if (d)
-                            setPlacement({
-                              ...d.p,
-                              center_x: d.p.center_x + (e.clientX - d.x) / d.w,
-                              center_y: d.p.center_y + (e.clientY - d.y) / d.h,
+                          if (!d) return
+                          manualDragPendingRef.current = {
+                            ...d.p,
+                            center_x: clamp(d.p.center_x + (e.clientX - d.x) / d.w, -1.5, 2.5),
+                            center_y: clamp(d.p.center_y + (e.clientY - d.y) / d.h, -1.5, 2.5),
+                          }
+                          if (!manualDragRafRef.current) {
+                            manualDragRafRef.current = requestAnimationFrame(() => {
+                              manualDragRafRef.current = 0
+                              const next = manualDragPendingRef.current
+                              manualDragPendingRef.current = null
+                              if (next && drag.current) setPlacement(next)
                             })
+                          }
                         }}
                         onPointerCancel={() => {
+                          cancelAnimationFrame(manualDragRafRef.current)
+                          manualDragRafRef.current = 0
+                          manualDragPendingRef.current = null
+                          drag.current = null
+                        }}
+                        onLostPointerCapture={() => {
+                          cancelAnimationFrame(manualDragRafRef.current)
+                          manualDragRafRef.current = 0
+                          manualDragPendingRef.current = null
                           drag.current = null
                         }}
                         onPointerUp={() => {
+                          const pending = manualDragPendingRef.current
+                          cancelAnimationFrame(manualDragRafRef.current)
+                          manualDragRafRef.current = 0
+                          manualDragPendingRef.current = null
                           if (drag.current) {
+                            if (pending) setPlacement(pending)
                             drag.current = null
                             void operation(() => commit().then(() => {}))
                           }
@@ -1989,7 +2570,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                     )}
                   </div>
                 </div>
-              ) : shellAvailable ? (
+              ) : isStudioPage && shellAvailable ? (
                 <Scene
                   info={scene}
                   look={side}
@@ -1999,13 +2580,22 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                   glass={glass}
                   adjacentTop={adjacentTop}
                   nativeCrop={!!appearance || (crop && !exactPlacement)}
-                  artworkPath={placementPreview}
+                  artworkPath={draftReady ? undefined : placementPreview}
                   artworkDraft={draftReady ? draftCanvas : undefined}
                   artworkHit={draftReady ? draftCanvas : undefined}
                   artworkDraftVersion={place}
-                  onArtworkDrag={!!face.asset_id ? (x, y) =>
-                    setPlacement({ ...pose.current, center_x: pose.current.center_x + x, center_y: pose.current.center_y + y })
-                    : undefined}
+                  onArtworkDrag={!!face.asset_id && !generating && !busy && !patchRunning ? (dx, dy) => {
+                    if (dx !== 0 || dy !== 0) {
+                      setPlacement({
+                        ...pose.current,
+                        center_x: clamp(pose.current.center_x + dx, -1.5, 2.5),
+                        center_y: clamp(pose.current.center_y + dy, -1.5, 2.5),
+                      })
+                    }
+                  } : undefined}
+                  onArtworkDragEnd={!!face.asset_id && !generating && !busy && !patchRunning ? () => {
+                    void commit().catch((error) => notify(error instanceof Error ? error.message : String(error)))
+                  } : undefined}
                   approximateArtwork={!exactPlacement}
                   onError={setShellFailure}
                 />
@@ -2015,18 +2605,25 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                     <button
                       type="button"
                       className="studio-canvas-label is-action"
-                      disabled={busy}
+                      disabled={busy || generating || patchRunning}
                       onClick={() => operation(importFace)}
                     >
                       拖入图片或点击导入立绘（也可先在「抠图配色」去除背景）
                     </button>
+                  ) : shellFailure || scene.error ? (
+                    <span className="studio-canvas-label">车壳不可用</span>
                   ) : (
-                    <span className="studio-canvas-label">
-                      {shellFailure || scene.error
-                        ? '车壳不可用'
-                        : scene.phase === 'reading_modelbin' ? '正在解码本机车壳'
-                          : scene.phase === 'encoding_glb' ? '正在转换 3D 车壳' : '正在载入车壳'}
-                    </span>
+                    <LatticeLoader
+                      size={20}
+                      showTimer
+                      label={
+                        scene.phase === 'reading_modelbin'
+                          ? '正在解码本机车壳'
+                          : scene.phase === 'encoding_glb'
+                            ? '正在转换 3D 车壳'
+                            : '正在载入车壳'
+                      }
+                    />
                   )}
                 </div>
               )}
@@ -2036,7 +2633,11 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
               {displayFrameImg ? (
                 <div
                   ref={resultStageRef}
-                  className={'studio-result is-pannable' + (resultPanning ? ' is-panning' : '')}
+                  className={
+                    'studio-result is-pannable' +
+                    (resultPanning ? ' is-panning' : '') +
+                    (splitJobs.length > 0 ? ' has-sections' : '')
+                  }
                   onPointerDown={onResultPointerDown}
                   onPointerMove={onResultPointerMove}
                   onPointerUp={onResultPointerUp}
@@ -2128,10 +2729,13 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                               event.currentTarget.focus({ preventScroll: true })
                               event.currentTarget.setPointerCapture(event.pointerId)
                               wipePointer.current = event.pointerId
-                              moveWipe(event)
+                              const frame = resultFrameRef.current || event.currentTarget
+                              const r = frame.getBoundingClientRect()
+                              wipeRectRef.current = { left: r.left, width: r.width }
+                              moveWipe(event, true)
                             }}
                             onPointerMove={(event) => { if (wipePointer.current === event.pointerId) moveWipe(event) }}
-                            onPointerUp={(event) => { if (wipePointer.current === event.pointerId) moveWipe(event); releaseWipe(event) }}
+                            onPointerUp={(event) => { if (wipePointer.current === event.pointerId) moveWipe(event, true); releaseWipe(event) }}
                             onPointerCancel={releaseWipe}
                             onLostPointerCapture={releaseWipe}
                             onKeyDown={(event) => {
@@ -2147,19 +2751,29 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                   </div>
                   {compare && (
                     <>
-                      <span className="split-tag left">原图</span>
-                      <span className="split-tag right">生成</span>
+                      <span className="split-tag left visible">原图</span>
+                      <span className="split-tag right visible">生成</span>
                     </>
                   )}
                 </div>
               ) : (
-                <div className="studio-empty"><span className="studio-canvas-label">
-                  {jobId
-                    ? (states[jobState] || '读取中') +
-                      ' · ' +
-                      (phase?.summary || '等待首帧')
-                    : '尚无生成记录'}
-                </span></div>
+                <div className="studio-empty">
+                  {jobId && activeJob(jobState) ? (
+                    <LatticeLoader
+                      size={20}
+                      showTimer
+                      label={(states[jobState] || '读取中') + ' · ' + (phase?.summary || '等待首帧')}
+                    />
+                  ) : (
+                    <span className="studio-canvas-label">
+                      {jobId
+                        ? (states[jobState] || '读取中') +
+                          ' · ' +
+                          (phase?.summary || '等待首帧')
+                        : '尚无生成记录'}
+                    </span>
+                  )}
+                </div>
               )}
               {splitJobs.length > 0 && (
                 <div className="studio-section-select">
@@ -2188,10 +2802,11 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
             </span>
           ) : (
             <button
+              type="button"
               className="play-btn"
               disabled={replay.frames < 2}
               onClick={() => {
-                if (view === '3d') setView('result')
+                if (view !== 'result') setView('result')
                 replay.play()
               }}
               aria-label={
@@ -2280,7 +2895,32 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                   baseJob={jobId} split={patchSplit} section={patchSection}
                   deliveredVersion={splitDeliveryItem ? ((splitDeliveryItem.meta?.patchVersion as string | null | undefined) ?? null) : undefined}
                   deliveredLayers={splitDeliveryItem?.layers}
-                  onVersion={(version,layers) => setPatchResult({context:patchContext,version,layers})}
+                  externalTask={activePatch?.contextKey === patchContext ? activePatch : null}
+                  projectPatchRunning={patchRunning}
+                  forceOpenToken={openPatchToken}
+                  completedSignal={patchCompletedSignal?.contextKey === patchContext ? patchCompletedSignal : null}
+                  onStartTask={(startedJob: PatchJob) => {
+                    if (!project?.id || !jobId) return
+                    setActivePatch({
+                      projectId: project.id,
+                      side,
+                      baseJob: jobId,
+                      split: patchSplit,
+                      section: patchSection,
+                      path: patchPath,
+                      safeLimit: effectiveSafeLimit,
+                      contextKey: patchContext,
+                      job: startedJob,
+                    })
+                  }}
+                  onUpdateTask={(updatedJob: PatchJob) => {
+                    setActivePatch((cur) =>
+                      cur && cur.job.id === updatedJob.id ? { ...cur, job: updatedJob } : cur,
+                    )
+                  }}
+                  onVersion={(version, layers) =>
+                    setPatchResultsMap((prev) => ({ ...prev, [patchContext]: { version, layers } }))
+                  }
                   onChanged={async (syncedVersion) => {
                     if (patchSplit && splitJobs.every(row => row.row.status === 'complete') &&
                         splitJobs.length === job?.row.studio?.sections?.length) {
@@ -2318,6 +2958,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
               )
             })()}
             {pageAvailable('06', settings) && <button
+              type="button"
               className={'btn-secondary' + (!sourceEditor ? ' is-disabled-hint' : '')}
               aria-disabled={!sourceEditor}
               onClick={() => {
@@ -2341,20 +2982,35 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                   confirmLabel="确认放弃"
                   danger
                   fuseMs={2800}
-                  disabled={busy}
+                  disabled={busy || patchRunning}
                   onConfirm={dismissPreview}
                 />
                 <button
+                  type="button"
                   className="btn-primary rb-star-border rb-glare-hover"
-                  disabled={busy}
+                  disabled={busy || patchRunning}
                   onClick={(e) => {
                     triggerClickSpark(e)
                     if (!jobId || !project) return
-                    trackJob('portrait', {
-                      id: jobId, status: 'complete',
-                      studio: job?.row.studio || { project: project.id, side, shadowColor: o.shadowColor },
-                      deliveryState: null, deliveryIssue: null,
-                    })
+                    if (splitJobs.length > 0) {
+                      for (const r of splitJobs) {
+                        trackJob('portrait', {
+                          id: r.id,
+                          status: 'complete',
+                          studio: r.row.studio,
+                          deliveryState: null,
+                          deliveryIssue: null,
+                        })
+                      }
+                    } else {
+                      trackJob('portrait', {
+                        id: jobId,
+                        status: 'complete',
+                        studio: job?.row.studio || { project: project.id, side, shadowColor: o.shadowColor },
+                        deliveryState: null,
+                        deliveryIssue: null,
+                      })
+                    }
                     notify('正在采用成品并加入导出…')
                   }}
                 >
@@ -2364,18 +3020,20 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
             ) : (
               <>
                 <button
+                  type="button"
                   className={
                     (exportReady ? 'btn-secondary' : 'btn-primary rb-glare-hover') +
-                    (!busy && !generating && (!face.asset_id || !hardware || !gpuReady || !Number.isInteger(budget) || budget > max || budget < min)
+                    (!busy && !generating && !patchRunning && (!face.asset_id || !hardware || !gpuReady || !Number.isInteger(budget) || budget > max || budget < min)
                       ? ' is-disabled-hint'
                       : '')
                   }
-                  disabled={busy || generating || waitingOtherSections || verifyingDelivery || wantsCropPending}
+                  disabled={busy || generating || patchRunning || waitingOtherSections || verifyingDelivery || wantsCropPending}
                   aria-disabled={
                     !face.asset_id ||
                     !hardware || !gpuReady ||
                     busy ||
                     generating ||
+                    patchRunning ||
                     waitingOtherSections ||
                     verifyingDelivery ||
                     wantsCropPending ||
@@ -2384,6 +3042,10 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                     budget < min
                   }
                   onClick={() => {
+                    if (patchRunning) {
+                      notify('后台局部补画进行中，请等待完成或取消后再开始生成')
+                      return
+                    }
                     if (!gpuReady || !hardware) {
                       notify(!gpuReady ? gpuWarning : '立绘引擎未就绪，无法生图。')
                       return
@@ -2445,7 +3107,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                         <RollingNumber value={deliveredLayers} /> 层
                       </span>
                     ) : (
-                      <span className="muted">正在读取层数</span>
+                      <span className="section-meta">正在读取层数</span>
                     )}
                   </>
                 ) : splitIssue ? (
@@ -2461,7 +3123,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                         当前分区 <RollingNumber value={deliveredLayers} /> 层
                       </span>
                     ) : (
-                      <span className="muted">正在读取层数</span>
+                      <span className="section-meta">正在读取层数</span>
                     )}
                   </>
                 ) : verifyingDelivery ? (
@@ -2475,7 +3137,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                         <RollingNumber value={deliveredLayers} /> 层
                       </span>
                     ) : (
-                      <span className="muted">正在读取层数</span>
+                      <span className="section-meta">正在读取层数</span>
                     )}
                   </>
                 )}
@@ -2506,9 +3168,13 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                 <button
                   type="button"
                   className="btn-secondary"
-                  onClick={() =>
-                    trackJob('portrait', { id: job.id, deliveryState: null })
-                  }
+                  disabled={patchRunning}
+                  onClick={() => {
+                    const targets = splitJobs.length ? splitJobs : [job]
+                    for (const r of targets) {
+                      trackJob('portrait', { id: r.id, deliveryState: null, deliveryIssue: null })
+                    }
+                  }}
                 >
                   重新核验
                 </button>
@@ -2529,7 +3195,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
         />
         {tab === 'fx' ? (
           <div className="tab-pane active">
-            <EffectsPanel lockedPreGen={generating} />
+            <EffectsPanel lockedPreGen={generating || patchRunning} active={isStudioPage} />
           </div>
         ) : (
           <div className="tab-pane active studio-gen-controls">
@@ -2554,8 +3220,8 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                         <span className="rb-thought-robo">
                           <RoboText
                             text="FORMLOOM 1.2"
-                            height={ultra ? 7.5 : 8.5}
-                            tracking={ultra ? 22 : 28}
+                            height={10}
+                            tracking={16}
                             accent={!ultra}
                             label="Formloom 1.2"
                           />
@@ -2564,7 +3230,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                       {ultra && (
                         <span className="rb-thought-badge">
                           <span className="rb-thought-sep" aria-hidden="true" />
-                          <RoboMaxMark height={7.5} tracking={22} />
+                          <RoboMaxMark height={10} tracking={16} />
                         </span>
                       )}
                       <span className={`rb-thought-standby-status${!gpuReady ? ' is-warn' : ''}`}>
@@ -2653,8 +3319,8 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                     <span className="rb-thought-robo">
                       <RoboText
                         text="FORMLOOM 1.2"
-                        height={isUltraThought ? 7.5 : 8.5}
-                        tracking={isUltraThought ? 22 : 28}
+                        height={10}
+                        tracking={16}
                         accent={!isUltraThought}
                         label="Formloom 1.2"
                       />
@@ -2664,7 +3330,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                     isUltraThought ? (
                       <>
                         <span className="rb-thought-sep" aria-hidden="true" />
-                        <RoboMaxMark height={7.5} tracking={22} />
+                        <RoboMaxMark height={10} tracking={16} />
                       </>
                     ) : undefined
                   }
@@ -2704,7 +3370,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                     type="number"
                     min={min}
                     max={max}
-                    disabled={generating || busy || max < min}
+                    disabled={generating || busy || patchRunning || max < min}
                     value={budgetText ?? budget}
                     onChange={(e) => setBudgetText(e.currentTarget.value)}
                     onBlur={(e) => {
@@ -2718,7 +3384,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                   />
                   <SliderReset
                     dirty={budget !== resetBudget}
-                    disabled={generating || busy || max < min}
+                    disabled={generating || busy || patchRunning || max < min}
                     label="重置为默认层数"
                     onReset={() => updateRange(resetBudget)}
                   />
@@ -2729,7 +3395,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                 min={min}
                 max={Math.max(min, max)}
                 threshold={ultra ? 3000 : undefined}
-                disabled={generating || busy || max <= min}
+                disabled={generating || busy || patchRunning || max <= min}
                 value={clamp(budget, min, Math.max(min, max))}
                 onInput={(e) => updateRange(e.currentTarget.valueAsNumber)}
                 onChange={(e) => updateRange(e.currentTarget.valueAsNumber)}
@@ -2748,7 +3414,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                     className={'preset-chip' + (n === budget ? ' active' : '') + (ultra && n > 3000 ? ' is-ultra-chip' : '')}
                     aria-label={n + ' 层' + (!ultra && index >= paintPresets.length ? '，最近使用' : '')}
                     aria-pressed={n === budget}
-                    disabled={generating || n < min || n > max}
+                    disabled={generating || patchRunning || n < min || n > max}
                     onClick={() => updateRange(n)}
                   >
                     {n}
@@ -2802,110 +3468,95 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                 )
               })()}
             </div>
-            <div className="ctrl-card">
-              {hasShell && (
-                <>
-                  <Switch
-                    label="3D 反向裁切"
-                    on={crop}
-                    disabled={!canSplit || !activeSplit?.available || generating}
-                    change={() => setFaceOptions({ crop: !crop, glass: false })}
-                    title={splitPending ? splitReason : '按车壳的可贴范围裁除车窗和禁区。'}
-                  />
-                  <div className="divider" />
-                  <Switch
-                    label="跨车身裁切"
-                    on={crossBody}
-                    disabled={!canSplit || !crossAvailable || generating}
-                    change={() => setFaceOptions({ crop: true, glass: !crossBody })}
-                    title={splitReason || '按可贴部位分别生成图组。'}
-                  />
-                  {activeSplit?.available && crossAvailable &&
-                    <span className="badge">{activeSplit.calibration === 'exact' ? '精确校准' : '自动推算'}</span>}
-                  {glass && (
-                    <div className="slider-row">
-                      <div className="slider-top">
-                        <label htmlFor="studio-glass-budget">车窗延伸层数 (≤{glassMax})</label>
-                        <span className="fl-slider-val-wrap">
-                          <SplitBudgetInput key={identity} id="studio-glass-budget"
-                            max={glassMax} disabled={generating || busy} value={glassBudget}
-                            onCommit={glassBudget => setFaceOptions({ glassBudget })} />
-                          <SliderReset
-                            dirty={glassBudget !== glassDefault}
-                            disabled={generating}
-                            onReset={() => setFaceOptions({ glassBudget: glassDefault })}
-                          />
-                        </span>
-                      </div>
-                      <Range
-                        aria-label="车窗延伸层数"
-                        min="3"
-                        max={glassMax}
-                        disabled={generating}
-                        value={glassBudget}
-                        onChange={(e) =>
-                          setFaceOptions({ glassBudget: clamp(+e.target.value, 3, glassMax) })
-                        }
-                      />
+            {hasShell && (
+              <div className="ctrl-card">
+                <Switch
+                  label="3D 反向裁切"
+                  on={crop}
+                  disabled={!canSplit || !activeSplit?.available || generating || patchRunning}
+                  change={() => setFaceOptions({ crop: !crop, glass: false })}
+                  title={splitPending ? splitReason : '按车壳的可贴范围裁除车窗和禁区。'}
+                />
+                <div className="divider" />
+                <Switch
+                  label="跨车身裁切"
+                  on={crossBody}
+                  disabled={!canSplit || !crossAvailable || generating || patchRunning}
+                  change={() => setFaceOptions({ crop: true, glass: !crossBody })}
+                  title={splitReason || '按可贴部位分别生成图组。'}
+                />
+                {activeSplit?.available && crossAvailable &&
+                  <span className="badge">{activeSplit.calibration === 'exact' ? '精确校准' : '自动推算'}</span>}
+                {glass && (
+                  <div className="slider-row">
+                    <div className="slider-top">
+                      <label htmlFor="studio-glass-budget">车窗延伸层数 (≤{glassMax})</label>
+                      <span className="fl-slider-val-wrap">
+                        <SplitBudgetInput key={identity} id="studio-glass-budget"
+                          max={glassMax} disabled={generating || busy || patchRunning} value={glassBudget}
+                          onCommit={glassBudget => setFaceOptions({ glassBudget })} />
+                        <SliderReset
+                          dirty={glassBudget !== glassDefault}
+                          disabled={generating || patchRunning}
+                          onReset={() => setFaceOptions({ glassBudget: glassDefault })}
+                        />
+                      </span>
                     </div>
-                  )}
-                  {adjacentTop && (
-                    <div className="slider-row">
-                      <div className="slider-top">
-                        <label htmlFor="studio-top-budget">共享顶部层数{topBudget > 3000 ? " · 最多 " + Math.ceil(topBudget/3000) + " 组" : ""}</label>
-                        <span className="fl-slider-val-wrap">
-                          <span className="section-meta dot-num">/ {topMax}</span>
-                          <SplitBudgetInput key={identity} id="studio-top-budget"
-                            max={topMax} disabled={generating || busy} value={topBudget}
-                            onCommit={topBudget => setFaceOptions({ topBudget })} />
-                          <SliderReset
-                            dirty={topBudget !== topDefault}
-                            disabled={generating}
-                            onReset={() => setFaceOptions({ topBudget: topDefault })}
-                          />
-                        </span>
-                      </div>
-                      <Range
-                        aria-label="共享顶部层数"
-                        min="3"
-                        max={topMax}
-                        disabled={generating}
-                        value={topBudget}
-                        onChange={(e) => setFaceOptions({ topBudget: clamp(+e.target.value, 3, topMax) })}
-                      />
-                      {topBudget > topWarning && <span className="fl-warn" role="status">
-                        超过 {topWarning} 层，另一侧可用的顶部预算将少于 {topWarning} 层。
-                      </span>}
+                    <Range
+                      aria-label="车窗延伸层数"
+                      min="3"
+                      max={glassMax}
+                      disabled={generating || patchRunning}
+                      value={glassBudget}
+                      onChange={(e) =>
+                        setFaceOptions({ glassBudget: clamp(+e.target.value, 3, glassMax) })
+                      }
+                    />
+                  </div>
+                )}
+                {adjacentTop && (
+                  <div className="slider-row">
+                    <div className="slider-top">
+                      <label htmlFor="studio-top-budget">共享顶部层数{topBudget > 3000 ? " · 最多 " + Math.ceil(topBudget/3000) + " 组" : ""}</label>
+                      <span className="fl-slider-val-wrap">
+                        <span className="section-meta dot-num">/ {topMax}</span>
+                        <SplitBudgetInput key={identity} id="studio-top-budget"
+                          max={topMax} disabled={generating || busy || patchRunning} value={topBudget}
+                          onCommit={topBudget => setFaceOptions({ topBudget })} />
+                        <SliderReset
+                          dirty={topBudget !== topDefault}
+                          disabled={generating || patchRunning}
+                          onReset={() => setFaceOptions({ topBudget: topDefault })}
+                        />
+                      </span>
                     </div>
-                  )}
-                  {pageAvailable('06', settings) && crop && !!face.asset_id && (
-                    <div className="studio-inline">
-                      {referenceSections.length > 1 && (
-                        <SelectMenu className="text-input" aria-label="参考底图分区" value={referenceSection}
-                          disabled={busy || generating} onValueChange={setReferenceChoice}>
-                          {referenceSections.map(section => <Choice key={section.id} value={section.id}>{section.label}</Choice>)}
-                        </SelectMenu>
-                      )}
-                      <button type="button" className="btn-secondary" disabled={busy || generating}
-                        onClick={() => void operation(sendSplitReference)}>送往编辑器作底图</button>
-                    </div>
-                  )}
-                  <div className="divider" />
-                </>
-              )}
-              <Switch
-                label="纯线稿模式"
-                on={o.style === 'lineart'}
-                disabled={generating || !face.artwork_revision}
-                title={generating ? '生图结束后可切换画面风格。' : undefined}
-                change={() => {
-                  patchEffects({
-                    style: o.style === 'lineart' ? 'color' : 'lineart',
-                  })
-                  setTab('fx')
-                }}
-              />
-            </div>
+                    <Range
+                      aria-label="共享顶部层数"
+                      min="3"
+                      max={topMax}
+                      disabled={generating || patchRunning}
+                      value={topBudget}
+                      onChange={(e) => setFaceOptions({ topBudget: clamp(+e.target.value, 3, topMax) })}
+                    />
+                    {topBudget > topWarning && <span className="fl-warn" role="status">
+                      超过 {topWarning} 层，另一侧可用的顶部预算将少于 {topWarning} 层。
+                    </span>}
+                  </div>
+                )}
+                {pageAvailable('06', settings) && crop && !!face.asset_id && (
+                  <div className="studio-inline">
+                    {referenceSections.length > 1 && (
+                      <SelectMenu className="text-input" aria-label="参考底图分区" value={referenceSection}
+                        disabled={busy || generating || patchRunning} onValueChange={setReferenceChoice}>
+                        {referenceSections.map(section => <Choice key={section.id} value={section.id}>{section.label}</Choice>)}
+                      </SelectMenu>
+                    )}
+                    <button type="button" className="btn-secondary" disabled={busy || generating || patchRunning}
+                      onClick={() => void operation(sendSplitReference)}>送往编辑器作底图</button>
+                  </div>
+                )}
+              </div>
+            )}
             {hasShell && !!face.asset_id && (
               <div className="ctrl-card studio-pose-card">
                 <div className="slider-top">
@@ -2918,7 +3569,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                     <b className="dot-num">{Math.round(place.width * 100)}%</b>
                     <SliderReset
                       dirty={Math.abs(place.width - 1) > 0.005}
-                      disabled={generating}
+                      disabled={generating || patchRunning}
                       onReset={() => updatePose('width', 1)}
                     />
                   </span>
@@ -2928,7 +3579,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                     type="button"
                     className="studio-pose-step"
                     aria-label="缩小 1%"
-                    disabled={generating}
+                    disabled={generating || patchRunning}
                     onClick={() => stepPoseWidth(-1)}
                   >
                     −
@@ -2939,7 +3590,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                     max="100"
                     step="any"
                     aria-valuetext={`${Math.round(place.width * 100)}%`}
-                    disabled={generating}
+                    disabled={generating || patchRunning}
                     value={poseWidthToSlider(place.width, maxPoseWidth)}
                     onChange={(e) => updatePose('width', clamp(poseWidthFromSlider(+e.target.value, maxPoseWidth), minPoseWidth, maxPoseWidth))}
                     onKeyDown={(event) => {
@@ -2953,7 +3604,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                     type="button"
                     className="studio-pose-step"
                     aria-label="放大 1%"
-                    disabled={generating}
+                    disabled={generating || patchRunning}
                     onClick={() => stepPoseWidth(1)}
                   >
                     +
@@ -2965,7 +3616,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                     <b className="dot-num">{Math.round(place.rotation_deg)}°</b>
                     <SliderReset
                       dirty={Math.round(place.rotation_deg) !== 0}
-                      disabled={generating}
+                      disabled={generating || patchRunning}
                       onReset={() => updatePose('rotation_deg', 0)}
                     />
                   </span>
@@ -2975,7 +3626,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                     type="button"
                     className="studio-pose-step"
                     aria-label="逆时针旋转 1 度"
-                    disabled={generating}
+                    disabled={generating || patchRunning}
                     onClick={() => updatePose('rotation_deg', clamp(Math.round(place.rotation_deg) - 1, -180, 180))}
                   >
                     −
@@ -2985,7 +3636,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                     min="-180"
                     max="180"
                     step="1"
-                    disabled={generating}
+                    disabled={generating || patchRunning}
                     value={clamp(place.rotation_deg, -180, 180)}
                     onChange={(e) => updatePose('rotation_deg', +e.target.value)}
                   />
@@ -2993,7 +3644,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                     type="button"
                     className="studio-pose-step"
                     aria-label="顺时针旋转 1 度"
-                    disabled={generating}
+                    disabled={generating || patchRunning}
                     onClick={() => updatePose('rotation_deg', clamp(Math.round(place.rotation_deg) + 1, -180, 180))}
                   >
                     +
@@ -3003,7 +3654,8 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                   <button
                     type="button"
                     className={'btn-secondary' + (place.flip_x ? ' on' : '')}
-                    disabled={generating}
+                    aria-pressed={place.flip_x}
+                    disabled={generating || patchRunning}
                     onClick={() => updatePose('flip_x', !place.flip_x)}
                   >
                     水平翻转
@@ -3011,7 +3663,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                   <button
                     type="button"
                     className="btn-secondary"
-                    disabled={generating || !place.rotation_deg}
+                    disabled={generating || patchRunning || !place.rotation_deg}
                     onClick={() => updatePose('rotation_deg', 0)}
                   >
                     摆正 0°
@@ -3019,7 +3671,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                   <button
                     type="button"
                     className="btn-secondary"
-                    disabled={generating || (!face.artwork_revision && !draftReady) || busy}
+                    disabled={generating || patchRunning || (!face.artwork_revision && !draftReady) || busy}
                     onClick={() =>
                       operation(async () => {
                         const targetIdentity = identity
@@ -3042,43 +3694,53 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                 </div>
               </div>
             )}
-            {side === 'right' && (
+            {canReuseMirror && (
               <div className="ctrl-card">
-                <strong className="ctrl-label">右车身镜像</strong>
-                <Seg
-                  className="full"
-                  value={place.flip_x ? 'all' : 'frame'}
-                  onChange={(v) => {
-                    if (generating || busy || !face.asset_id) return
-                    const p = { ...place, flip_x: v === 'all' }
-                    setPlacement(p)
-                    if (project) void operation(() => commit(p).then(() => {}))
-                  }}
-                  options={[
-                    { value: 'frame', label: '仅拉花与标', disabled: generating || busy || !face.asset_id },
-                    { value: 'all', label: '含立绘', disabled: generating || busy || !face.asset_id },
-                  ]}
-                />
+                <div className="slider-top">
+                  <strong className="ctrl-label">复用{mirrorSourceLabel}立绘（免重跑）</strong>
+                  {face.accepted?.reused_from_side === mirrorSourceSide && (
+                    <span className="badge ok">已复用</span>
+                  )}
+                </div>
+                <div className="studio-pose-actions is-two-col">
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={generating || busy || patchRunning}
+                    onClick={() => void operation(() => reuseFromOpposite(true))}
+                  >
+                    镜像复用
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={generating || busy || patchRunning}
+                    onClick={() => void operation(() => reuseFromOpposite(false))}
+                  >
+                    原向复用
+                  </button>
+                </div>
               </div>
             )}
             {pageAvailable('02', settings) && !project?.vehicle?.ordinal && !face.asset_id && (
-              <button className="btn-secondary" onClick={() => go('02')}>
+              <button type="button" className="btn-secondary" onClick={() => go('02')}>
                 前往「抠图配色」去背景
               </button>
             )}
           </div>
         )}
         <RunMetrics key={jobId || 'idle'} id={jobId} state={jobState} row={job?.row} events={replay.sequence}
-          source={replay.original ? sourceImg : undefined} native={nativeImg} readbackStage={replay.nativeStage}
-          liveMeta={livePreview.meta} budget={budget} />
+          source={replay.original ? sourceImg : undefined} native={patchImage || nativeImg} readbackStage={replay.nativeStage}
+          liveMeta={livePreview.meta} budget={budget} deliveredLayers={deliveredLayers} active={studioActive} />
       </aside>
-      {app.page === '03' && iconWarn && createPortal(
+      {isStudioPage && iconWarn && createPortal(
         <div
           ref={iconWarnRef}
           className="fl-hard-alert-backdrop"
           role="alertdialog"
           aria-modal="true"
           aria-label="疑似图标车标警告"
+          onClick={() => setIconWarn(null)}
         >
           <div className="fl-hard-alert-card" onClick={(e) => e.stopPropagation()}>
             <div className="fl-hard-alert-head">
@@ -3124,13 +3786,14 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
         </div>,
         document.body,
       )}
-      {app.page === '03' && preGenAlert && createPortal(
+      {isStudioPage && preGenAlert && createPortal(
         <div
           ref={preGenAlertRef}
           className="fl-hard-alert-backdrop"
           role="alertdialog"
           aria-modal="true"
           aria-label="生图前状态提醒"
+          onClick={() => setPreGenAlert(null)}
         >
           <div className="fl-hard-alert-card" onClick={(e) => e.stopPropagation()}>
             <div className="fl-hard-alert-head">

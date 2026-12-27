@@ -56,6 +56,17 @@ function fromBase64(encoded: string): Uint8Array {
   return out
 }
 
+export function defaultExportFilename(
+  stem: string,
+  format: ExportFormat,
+  multiGroup = false,
+): string {
+  const cleanStem = fileName((stem || '').replace(/\.zip$/i, '') || 'Formloom')
+  if (format === 'zip' || multiGroup) return cleanStem + '.zip'
+  if (format === 'svg') return cleanStem + '.svg'
+  return cleanStem + '.json'
+}
+
 export async function saveFormattedBundle(
   baseName: string,
   zipBytes: Uint8Array,

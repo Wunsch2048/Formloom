@@ -388,8 +388,8 @@ export function RoboText({
   label?: string
 }) {
   const chars = text.toUpperCase().split('')
-  const tracking = trackingProp ?? (height <= 10 ? 38 : 34)
-  const spaceW = trackingProp !== undefined ? Math.round(trackingProp * 2.8) : 92
+  const tracking = trackingProp ?? (height <= 10 ? 40 : 30)
+  const spaceW = trackingProp !== undefined ? Math.round(trackingProp * 2.6) : 80
   const items: Array<{ ch: string; x: number; def: RoboGlyphDef }> = []
   let cursor = 0
   for (let i = 0; i < chars.length; i++) {
@@ -419,11 +419,23 @@ export function RoboText({
     if (accentIdx < 0) accentIdx = items.findIndex((it) => it.def.accent)
   }
 
+  const vbW = Math.max(10, cursor)
+
   return (
     <svg
       className={'fl-robo-svg ' + className}
-      style={{ height: `var(--fl-robo-h, ${height}px)`, width: 'auto', display: 'block', flexShrink: 0, overflow: 'visible', ...style }}
-      viewBox={`-2 0 ${Math.max(10, cursor + 4)} 100`}
+      style={{
+        height: `var(--fl-robo-h, ${height}px)`,
+        width: 'auto',
+        aspectRatio: `${vbW} / 100`,
+        display: 'block',
+        flexShrink: 0,
+        overflow: 'visible',
+        ...style,
+      }}
+      viewBox={`0 0 ${vbW} 100`}
+      preserveAspectRatio="xMinYMid meet"
+      shapeRendering="geometricPrecision"
       fill="none"
       role={label ? 'img' : undefined}
       aria-label={label}
@@ -538,7 +550,7 @@ export function RoboUltraPill({
   className?: string
 }) {
   const capText = maxCapacity.toLocaleString('en-US')
-  const markH = variant === 'brand' ? 9.5 : variant === 'inline' ? 9 : asTag ? 9 : 10
+  const markH = 10
   const variantCls = variant === 'brand' ? ' is-brand' : variant === 'inline' ? ' is-inline' : ''
   const mutedCls = muted ? ' is-muted' : ''
   const content = (

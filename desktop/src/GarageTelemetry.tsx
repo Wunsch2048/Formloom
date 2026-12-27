@@ -9,7 +9,10 @@ import { ResourceImage } from './sceneAssets'
 import { pageAvailable, useApp } from './store'
 import { Icon, Seg } from './ui'
 import { dispatchLivery3DTransfer, LIVERY_LIBRARY_REFRESH_EVENT } from './livery3d/liveryApi'
+import { editorProjectsRemovedEvent } from './editorModel'
 import './telemetry.css'
+
+const TELEMETRY_DIRTY_EVENT = 'formloom:telemetry-dirty'
 
 interface CreatorTitle {
   level?: number
@@ -146,14 +149,14 @@ const TIER_REPORT_COLORS = ['#6B7280', '#D2935B', '#CBD5E1', '#F0B928', '#38BDF8
 type CarZoneKey = 'Left' | 'Right' | 'Top' | 'Glass' | 'Back' | 'Front' | 'Wing'
 type ActivityTab = 'daily' | 'weekly' | 'hourly'
 
-const ZONE_META: Record<CarZoneKey, { label: string; color: string }> = {
-  Right: { label: '右车身', color: '#6366F1' },
-  Left: { label: '左车身', color: '#38BDF8' },
-  Top: { label: '车顶', color: '#A855F7' },
-  Glass: { label: '全车窗', color: '#2DD4BF' },
-  Back: { label: '车尾', color: '#F97316' },
-  Front: { label: '车头', color: '#F43F5E' },
-  Wing: { label: '尾翼', color: '#EAB308' },
+const ZONE_META: Record<CarZoneKey, { label: string; color: string; lightInk: string; darkInk: string }> = {
+  Right: { label: '右车身', color: '#6366F1', lightInk: '#4338CA', darkInk: '#818CF8' },
+  Left: { label: '左车身', color: '#38BDF8', lightInk: '#0369A1', darkInk: '#38BDF8' },
+  Top: { label: '车顶', color: '#A855F7', lightInk: '#7E22CE', darkInk: '#C084FC' },
+  Glass: { label: '全车窗', color: '#2DD4BF', lightInk: '#0F766E', darkInk: '#2DD4BF' },
+  Back: { label: '车尾', color: '#F97316', lightInk: '#C2410C', darkInk: '#FB923C' },
+  Front: { label: '车头', color: '#F43F5E', lightInk: '#BE123C', darkInk: '#FB7185' },
+  Wing: { label: '尾翼', color: '#EAB308', lightInk: '#A16207', darkInk: '#FACC15' },
 }
 
 const ZONE_KEYS: CarZoneKey[] = ['Right', 'Left', 'Top', 'Glass', 'Back', 'Front', 'Wing']
@@ -330,7 +333,7 @@ function useCountUp(target: number, duration = 680): number {
 }
 
 /** Track live resolved dark theme & reduced-motion preference for hero dark silk backdrop */
-function useDarkSilkEnv(): { isDark: boolean; reducedMotion: boolean } {
+function useDarkSilkEnv(active: boolean): { isDark: boolean; reducedMotion: boolean } {
   const [env, setEnv] = useState(() => ({
     isDark: typeof document !== 'undefined' && document.documentElement.dataset.theme === 'dark',
     reducedMotion:
@@ -339,6 +342,7 @@ function useDarkSilkEnv(): { isDark: boolean; reducedMotion: boolean } {
   }))
 
   useEffect(() => {
+    if (!active) return
     const sync = () => {
       const nextDark = document.documentElement.dataset.theme === 'dark'
       const nextReduced = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
@@ -357,7 +361,7 @@ function useDarkSilkEnv(): { isDark: boolean; reducedMotion: boolean } {
       obs.disconnect()
       mq?.removeEventListener('change', sync)
     }
-  }, [])
+  }, [active])
 
   return env
 }
@@ -619,8 +623,10 @@ async function renderReportPng(
     })
     ctx.restore()
 
-    swatches.forEach((sw, idx) => {
-      const lx = 72 + idx * 106
+    const legendSwatches = swatches.slice(0, 5)
+    const legendStep = Math.floor(barW / Math.max(1, legendSwatches.length))
+    legendSwatches.forEach((sw, idx) => {
+      const lx = 72 + idx * legendStep
       ctx.fillStyle = sw.hex
       ctx.beginPath()
       ctx.arc(lx + 7, 592, 6, 0, Math.PI * 2)
@@ -713,18 +719,40 @@ function readTelemetrySnapshot(): { data: TelemetryStats; savedAt: number } | nu
   }
 }
 
-function writeTelemetrySnapshot(data: TelemetryStats, savedAt: number): void {
+let telemetrySnapTimer: ReturnType<typeof setTimeout> | null = null
+let pendingTelemetrySnap: { data: TelemetryStats; savedAt: number } | null = null
+
+function flushTelemetrySnapshot(): void {
+  if (telemetrySnapTimer !== null) {
+    clearTimeout(telemetrySnapTimer)
+    telemetrySnapTimer = null
+  }
+  const latest = pendingTelemetrySnap
+  pendingTelemetrySnap = null
+  if (!latest) return
   try {
-    localStorage.setItem(TELEMETRY_SNAP_KEY, JSON.stringify({ v: 1, savedAt, data }))
+    localStorage.setItem(
+      TELEMETRY_SNAP_KEY,
+      JSON.stringify({ v: 1, savedAt: latest.savedAt, data: latest.data }),
+    )
   } catch {
     // ignore storage quota errors
   }
 }
 
+function writeTelemetrySnapshot(data: TelemetryStats, savedAt: number): void {
+  pendingTelemetrySnap = { data, savedAt }
+  if (telemetrySnapTimer !== null) clearTimeout(telemetrySnapTimer)
+  telemetrySnapTimer = setTimeout(() => {
+    telemetrySnapTimer = null
+    flushTelemetrySnapshot()
+  }, 500)
+}
+
 export function GarageTelemetry() {
   const { page, go, notify, settings } = useApp()
   const active = page === 'telemetry'
-  const { isDark, reducedMotion } = useDarkSilkEnv()
+  const { isDark, reducedMotion } = useDarkSilkEnv(active)
   const heroCardRef = useRef<HTMLElement | null>(null)
   const showHeroSilk = active && isDark
   const showHeroLightSilk = active && !isDark && settings.ambientGlow !== 'off'
@@ -747,14 +775,21 @@ export function GarageTelemetry() {
   const [flipAnims, setFlipAnims] = useState<Record<string, 'to-back' | 'to-front'>>({})
   const flipTimersRef = useRef<Record<string, number>>({})
   const reqSeqRef = useRef(0)
-  const dirtyRef = useRef(true)
+  const dirtyRef = useRef(false)
+  const dirtyGenRef = useRef(0)
   const lastLoadedAtRef = useRef<number | null>(null)
   const mountedRef = useRef(true)
 
   useEffect(() => {
     mountedRef.current = true
+    const onPageHide = () => flushTelemetrySnapshot()
+    window.addEventListener('pagehide', onPageHide)
+    window.addEventListener('beforeunload', onPageHide)
     return () => {
       mountedRef.current = false
+      window.removeEventListener('pagehide', onPageHide)
+      window.removeEventListener('beforeunload', onPageHide)
+      flushTelemetrySnapshot()
       for (const t of Object.values(flipTimersRef.current)) window.clearTimeout(t)
       flipTimersRef.current = {}
     }
@@ -809,6 +844,7 @@ export function GarageTelemetry() {
 
   const fetchStats = useCallback(async (force = false) => {
     const seq = ++reqSeqRef.current
+    const gen = dirtyGenRef.current
     setLoading(true)
     setErr('')
     setMalformed(false)
@@ -826,7 +862,9 @@ export function GarageTelemetry() {
       const now = Date.now()
       lastLoadedAtRef.current = now
       setLastLoadedAt(now)
-      dirtyRef.current = false
+      if (gen === dirtyGenRef.current) {
+        dirtyRef.current = false
+      }
       writeTelemetrySnapshot(data, now)
     } catch (e) {
       if (!mountedRef.current || seq !== reqSeqRef.current) return
@@ -851,11 +889,22 @@ export function GarageTelemetry() {
 
   useEffect(() => {
     const onRefresh = () => {
+      dirtyGenRef.current += 1
       dirtyRef.current = true
-      if (active) void fetchStats(true)
+      if (active) {
+        void fetchStats(true)
+      } else {
+        reqSeqRef.current += 1
+      }
     }
     window.addEventListener(LIVERY_LIBRARY_REFRESH_EVENT, onRefresh)
-    return () => window.removeEventListener(LIVERY_LIBRARY_REFRESH_EVENT, onRefresh)
+    window.addEventListener(TELEMETRY_DIRTY_EVENT, onRefresh)
+    window.addEventListener(editorProjectsRemovedEvent, onRefresh)
+    return () => {
+      window.removeEventListener(LIVERY_LIBRARY_REFRESH_EVENT, onRefresh)
+      window.removeEventListener(TELEMETRY_DIRTY_EVENT, onRefresh)
+      window.removeEventListener(editorProjectsRemovedEvent, onRefresh)
+    }
   }, [active, fetchStats])
 
   // Build React Bits Stats-23 inspired 10x10 (100-dot) waffle breakdown across the 7 car zones
@@ -881,6 +930,8 @@ export function GarageTelemetry() {
       key,
       label: ZONE_META[key].label,
       color: ZONE_META[key].color,
+      lightInk: ZONE_META[key].lightInk,
+      darkInk: ZONE_META[key].darkInk,
       layers: counts[key],
       pct: total > 0 ? (counts[key] / total) * 100 : 0,
     })).sort((a, b) => b.layers - a.layers)
@@ -1047,13 +1098,32 @@ export function GarageTelemetry() {
   }, [stats])
 
   const handleCopyHex = useCallback(
-    (hex: string) => {
+    async (hex: string) => {
+      let copied = false
       try {
-        void navigator.clipboard?.writeText(hex)
-        notify(`已复制色值 ${hex}`)
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(hex)
+          copied = true
+        }
       } catch {
-        notify(`色值：${hex}`)
+        copied = false
       }
+      if (!copied) {
+        try {
+          const area = document.createElement('textarea')
+          area.value = hex
+          area.style.position = 'fixed'
+          area.style.opacity = '0'
+          area.style.pointerEvents = 'none'
+          document.body.appendChild(area)
+          area.select()
+          copied = document.execCommand('copy')
+          area.remove()
+        } catch {
+          copied = false
+        }
+      }
+      notify(copied ? `已复制色值 ${hex}` : `复制失败，请手动记录色值：${hex}`)
     },
     [notify],
   )
@@ -1158,7 +1228,7 @@ export function GarageTelemetry() {
             </span>
             {stats?.account_label && <span className="section-meta">{stats.account_label}</span>}
             {stats && lastLoadedHHMM && (
-              <span className="section-meta dot-num" data-tooltip="最近一次成功汇总车库统计的时间">
+              <span className="section-meta dot-num">
                 汇总于 {lastLoadedHHMM}
               </span>
             )}
@@ -1171,9 +1241,13 @@ export function GarageTelemetry() {
             className="btn-secondary"
             disabled={!stats || exporting}
             data-tooltip={
-              err
-                ? `刷新失败，将按上次汇总数据（${lastLoadedHHMM || '旧缓存'}）生成 1280×720 战报图`
-                : '生成 1280×720 个人车库战报 PNG 分享图'
+              exporting
+                ? '正在生成 1280×720 车库战报图…'
+                : !stats
+                  ? '等待车库统计加载完成后可导出战报图'
+                  : err
+                    ? `刷新失败，将按上次汇总数据（${lastLoadedHHMM || '旧缓存'}）生成 1280×720 战报图`
+                    : '导出 1280×720 高清车库创作战报图'
             }
             onClick={() => void handleExportReport()}
           >
@@ -1271,7 +1345,7 @@ export function GarageTelemetry() {
                 </span>
                 {stats.summary.ultra_count > 0 && (
                   <span className="fl-tel-ultra-chip" data-tooltip="车库中存在突破原生 3,000 层上限的 MAX 涂装">
-                    <RoboText text="MAX" height={9.5} />
+                    <RoboText text="MAX" height={10} />
                     <span>×{stats.summary.ultra_count}</span>
                   </span>
                 )}
@@ -1325,53 +1399,62 @@ export function GarageTelemetry() {
               </div>
 
               <div className="fl-tel-kpi-grid">
-                {canLiveries ? (
-                  <button type="button" className="fl-tel-kpi" onClick={() => go('liveries')}>
-                    <span className="fl-tel-kpi-label">原创涂装</span>
-                    <strong className="fl-tel-kpi-val dot-num">{stats.summary.own_liveries}</strong>
-                    <small>已上车 {stats.summary.applied_on_car} · 归档 {stats.summary.archived_liveries}</small>
-                  </button>
-                ) : (
-                  <div
-                    className="fl-tel-kpi is-static"
-                    data-tooltip="当前工作区模式未开启「涂装库」，可在设置中开启"
-                  >
-                    <span className="fl-tel-kpi-label">原创涂装</span>
-                    <strong className="fl-tel-kpi-val dot-num">{stats.summary.own_liveries}</strong>
-                    <small>已上车 {stats.summary.applied_on_car} · 归档 {stats.summary.archived_liveries}</small>
-                  </div>
-                )}
-                {canLibrary ? (
-                  <button type="button" className="fl-tel-kpi" onClick={() => go('library')}>
-                    <span className="fl-tel-kpi-label">贴图库藏</span>
-                    <strong className="fl-tel-kpi-val dot-num">{stats.summary.vinyl_groups}</strong>
-                    <small>本地草稿 {stats.summary.sticker_drafts_count + stats.summary.livery_drafts_count} 份</small>
-                  </button>
-                ) : (
-                  <div
-                    className="fl-tel-kpi is-static"
-                    data-tooltip="当前工作区模式未开启「贴图库」，可在设置中开启"
-                  >
-                    <span className="fl-tel-kpi-label">贴图库藏</span>
-                    <strong className="fl-tel-kpi-val dot-num">{stats.summary.vinyl_groups}</strong>
-                    <small>本地草稿 {stats.summary.sticker_drafts_count + stats.summary.livery_drafts_count} 份</small>
-                  </div>
-                )}
-                <div className="fl-tel-kpi is-static">
-                  <span className="fl-tel-kpi-label">实车涂装覆盖</span>
-                  <strong className="fl-tel-kpi-val dot-num">
-                    {stats.summary.unique_cars}
-                    {stats.summary.catalog_cars > 0 ? <em className="fl-tel-kpi-den">/{stats.summary.catalog_cars}</em> : null}
-                  </strong>
-                  <small>
-                    {stats.summary.catalog_cars > 0 ? `全库 ${stats.summary.coverage_pct}% 实车` : '等待扫描车库目录'}
-                  </small>
-                </div>
-                <div className="fl-tel-kpi is-static">
-                  <span className="fl-tel-kpi-label">AI 生成次数</span>
-                  <strong className="fl-tel-kpi-val dot-num">{stats.compute.total_jobs_done}</strong>
-                  <small>立绘 {stats.compute.portrait_done} · 车标 {stats.compute.mark_done}</small>
-                </div>
+                {(() => {
+                  const ownSub = `已上车 ${stats.summary.applied_on_car} · 归档 ${stats.summary.archived_liveries}`
+                  const vinylSub = `本地草稿 ${stats.summary.sticker_drafts_count + stats.summary.livery_drafts_count} 份`
+                  const carSub =
+                    stats.summary.catalog_cars > 0 ? `全库 ${stats.summary.coverage_pct}% 实车` : '等待扫描车库目录'
+                  const computeSub = `立绘 ${stats.compute.portrait_done} · 车标 ${stats.compute.mark_done}`
+                  return (
+                    <>
+                      {canLiveries ? (
+                        <button type="button" className="fl-tel-kpi" onClick={() => go('liveries')}>
+                          <span className="fl-tel-kpi-label">原创涂装</span>
+                          <strong className="fl-tel-kpi-val dot-num">{stats.summary.own_liveries}</strong>
+                          <small data-tooltip={ownSub}>{ownSub}</small>
+                        </button>
+                      ) : (
+                        <div
+                          className="fl-tel-kpi is-static"
+                          data-tooltip="当前工作区模式未开启「涂装库」，可在设置中开启"
+                        >
+                          <span className="fl-tel-kpi-label">原创涂装</span>
+                          <strong className="fl-tel-kpi-val dot-num">{stats.summary.own_liveries}</strong>
+                          <small data-tooltip={ownSub}>{ownSub}</small>
+                        </div>
+                      )}
+                      {canLibrary ? (
+                        <button type="button" className="fl-tel-kpi" onClick={() => go('library')}>
+                          <span className="fl-tel-kpi-label">贴图库藏</span>
+                          <strong className="fl-tel-kpi-val dot-num">{stats.summary.vinyl_groups}</strong>
+                          <small data-tooltip={vinylSub}>{vinylSub}</small>
+                        </button>
+                      ) : (
+                        <div
+                          className="fl-tel-kpi is-static"
+                          data-tooltip="当前工作区模式未开启「贴图库」，可在设置中开启"
+                        >
+                          <span className="fl-tel-kpi-label">贴图库藏</span>
+                          <strong className="fl-tel-kpi-val dot-num">{stats.summary.vinyl_groups}</strong>
+                          <small data-tooltip={vinylSub}>{vinylSub}</small>
+                        </div>
+                      )}
+                      <div className="fl-tel-kpi is-static">
+                        <span className="fl-tel-kpi-label">实车涂装覆盖</span>
+                        <strong className="fl-tel-kpi-val dot-num">
+                          {stats.summary.unique_cars}
+                          {stats.summary.catalog_cars > 0 ? <em className="fl-tel-kpi-den">/{stats.summary.catalog_cars}</em> : null}
+                        </strong>
+                        <small data-tooltip={carSub}>{carSub}</small>
+                      </div>
+                      <div className="fl-tel-kpi is-static">
+                        <span className="fl-tel-kpi-label">AI 生成次数</span>
+                        <strong className="fl-tel-kpi-val dot-num">{stats.compute.total_jobs_done}</strong>
+                        <small data-tooltip={computeSub}>{computeSub}</small>
+                      </div>
+                    </>
+                  )
+                })()}
               </div>
             </SpotlightCard>
 
@@ -1386,7 +1469,21 @@ export function GarageTelemetry() {
                 </div>
                 {activeZoneItem && (
                   <div className="fl-tel-zone-readout">
-                    <span style={{ color: activeZoneItem.color }}>{activeZoneItem.label}</span>
+                    <div className="fl-tel-zone-readout-top">
+                      <span style={{ color: isDark ? activeZoneItem.darkInk : activeZoneItem.lightInk }}>
+                        {activeZoneItem.label}
+                      </span>
+                      {effectivePinnedZone && (
+                        <button
+                          type="button"
+                          className="fl-tel-pin-badge"
+                          data-tooltip="已固定该分区，点击取消固定"
+                          onClick={() => setPinnedZone(null)}
+                        >
+                          已固定 · 再点取消
+                        </button>
+                      )}
+                    </div>
                     <strong className="dot-num">
                       {formatNum(activeZoneItem.layers)} 层 · {Math.round(activeZoneItem.pct)}%
                     </strong>
@@ -1465,7 +1562,7 @@ export function GarageTelemetry() {
                         <span
                           key={activeZoneItem.key}
                           className="fl-tel-ring-label"
-                          style={{ color: activeZoneItem.color }}
+                          style={{ color: isDark ? activeZoneItem.darkInk : activeZoneItem.lightInk }}
                         >
                           {activeZoneItem.label}
                         </span>
@@ -1475,6 +1572,9 @@ export function GarageTelemetry() {
                           <RollingNumber value={Math.round(activeZoneItem.pct)} className="fl-tel-ring-pct-roll" />
                           <span>%</span>
                         </strong>
+                        {effectivePinnedZone === activeZoneItem.key && (
+                          <span className="fl-tel-ring-pin-hint">已固定</span>
+                        )}
                       </>
                     ) : (
                       <span className="fl-tel-ring-sub">暂无数据</span>
@@ -1494,6 +1594,13 @@ export function GarageTelemetry() {
                         type="button"
                         disabled={!hasLayers}
                         aria-pressed={isPinnedRow}
+                        data-tooltip={
+                          hasLayers
+                            ? isPinnedRow
+                              ? '已固定该分区 · 再次点击取消固定'
+                              : '点击固定查看该分区'
+                            : undefined
+                        }
                         className={`fl-tel-waffle-row${activeRow ? ' is-focus' : ''}${isPinnedRow ? ' is-pinned' : ''}${!hasLayers ? ' is-zero' : ''}`}
                         style={
                           {
@@ -1526,7 +1633,7 @@ export function GarageTelemetry() {
                   <span className="section-meta">{stats.color_dna.persona}</span>
                 </div>
                 <span className="fl-tel-mini-code">
-                  <RoboText text="PALETTE" height={9.5} />
+                  <RoboText text="PALETTE" height={10} />
                 </span>
               </div>
 
@@ -1541,7 +1648,7 @@ export function GarageTelemetry() {
                           className="fl-tel-dna-seg"
                           style={{ flex: Math.max(10, sw.share), background: sw.hex }}
                           data-tooltip={`点击复制 ${sw.hex}（占比 ${sw.share}%）`}
-                          onClick={() => handleCopyHex(sw.hex)}
+                          onClick={() => void handleCopyHex(sw.hex)}
                         />
                       ) : null,
                     )}
@@ -1553,7 +1660,7 @@ export function GarageTelemetry() {
                           key={`${sw.hex}-${idx}`}
                           type="button"
                           className="fl-tel-swatch-chip"
-                          onClick={() => handleCopyHex(sw.hex)}
+                          onClick={() => void handleCopyHex(sw.hex)}
                           data-tooltip="点击复制 HEX 色值"
                         >
                           <i style={{ background: sw.hex }} />
@@ -1624,7 +1731,7 @@ export function GarageTelemetry() {
                       const maxCnt = safeTopMakes[0]?.count || 1
                       return (
                         <div key={m.make} className="fl-tel-bar-row">
-                          <span className="fl-tel-bar-name">{m.make}</span>
+                          <span className="fl-tel-bar-name" data-tooltip={m.make}>{m.make}</span>
                           <div className="fl-tel-bar-track">
                             <span
                               className="fl-tel-bar-fill"
@@ -1665,7 +1772,7 @@ export function GarageTelemetry() {
                   </strong>
                 </div>
                 <span className="fl-tel-mini-code">
-                  <RoboText text="PODIUM" height={9.5} />
+                  <RoboText text="PODIUM" height={10} />
                 </span>
               </div>
 
@@ -1710,7 +1817,7 @@ export function GarageTelemetry() {
                         <div className="fl-tel-hof-body">
                           <strong className="fl-tel-hof-name" data-tooltip={item.name}>{item.name}</strong>
                           <span className="section-meta fl-tel-hof-sub">
-                            <span>{item.car_name}</span>
+                            <span data-tooltip={item.car_name}>{item.car_name}</span>
                             <strong className="dot-num">{formatNum(item.total_layers)} 层</strong>
                           </span>
                           {hofZones.length > 0 && (
@@ -1946,7 +2053,6 @@ export function GarageTelemetry() {
                     type="button"
                     className="fl-tel-flip-all"
                     onClick={toggleAllFlipped}
-                    data-tooltip={allFlipped ? '全部翻回正面' : '全部翻面查看各铭牌下一阶进度'}
                   >
                     {allFlipped ? '全部翻回' : '全部翻面'}
                   </button>

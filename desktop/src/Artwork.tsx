@@ -2,14 +2,13 @@ import { Check, Choice, Info, SelectMenu } from './controls'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal, flushSync } from 'react-dom'
 import { HsvControls, colorHex, rgbHex, type RGB } from './editorTools'
-import { api, launchWorkingCopy, pickFile, workingCopyEditor } from './api'
+import { api, ApiError, launchWorkingCopy, pickFile, workingCopyEditor } from './api'
 import { runInstallAiModels, type AiModelsProgress } from './aiModels'
-import { prepareArtwork, useImageDrop } from './imageDrop'
-import { bitmapAsset } from './markMedia'
+import { isSupportedImageFile, prepareArtwork, useImageDrop } from './imageDrop'
 import { fitArtworkWidth } from './studioPlacement'
 import { useApp } from './store'
 import { Seg } from './ui'
-import type { Data } from './types'
+import type { Data, Side } from './types'
 import {
   choices,
   ArtImage,
@@ -19,13 +18,19 @@ import {
   useArtImage,
   isArtImageReady,
 } from './artTools'
-import { rememberBackingColor } from './backingColor'
-import { clearFaceEffects, draftFaceEffects, flushFaceEffects } from './effectQueue'
+import { clearBackingColor, rememberBackingColor } from './backingColor'
+import {
+  clearFaceEffects,
+  draftFaceEffects,
+  flushFaceEffects,
+  hasPendingFaceEffect,
+  onFaceEffectsCancel,
+} from './effectQueue'
 import { faceLimit, initialFaceBudget } from './faceBudget'
 import { useMatteZoom } from './useMatteZoom'
-import { MorphHeight, RollingNumber, StatusMark } from './motion/MicroPrimitives'
+import { useModalFocus } from './useModalFocus'
+import { LatticeLoader, MorphHeight, RollingNumber } from './motion/MicroPrimitives'
 import { triggerClickSpark } from './motion/MotionPrimitives'
-import './artPages.css'
 
 declare global {
   interface Window {
@@ -104,65 +109,147 @@ function pointInDeleteRegion(p: Pixel, reg: DeleteRegion): boolean {
   return inside
 }
 
+const MAX_STRUCTURED_STROKES = 48
+const CLEAR_BACKING_DRAFT = {
+  backMode: undefined,
+  angle: undefined,
+  distance: undefined,
+  opacity: undefined,
+  shadowColor: undefined,
+  outlineWidth: undefined,
+}
+
+function hasNonCollinearArea(pts: Pixel[]): boolean {
+  if (pts.length < 3) return false
+  const [x0, y0] = pts[0]
+  let ax = 0
+  let ay = 0
+  let hasAnchor = false
+  for (let i = 1; i < pts.length; i++) {
+    const dx = pts[i][0] - x0
+    const dy = pts[i][1] - y0
+    if (!hasAnchor) {
+      if (dx !== 0 || dy !== 0) {
+        ax = dx
+        ay = dy
+        hasAnchor = true
+      }
+    } else if (Math.abs(ax * dy - ay * dx) >= 2) {
+      return true
+    }
+  }
+  return false
+}
+
 type GuidedCandidate = { kind: 'original' | 'standard' | 'near'; artwork: Data }
 type WorkingCopyChoice = { scope: object; handle: string; current: string; candidate: string; conflict: boolean }
 
 function WorkingCopyConflict({conflict, onKeep, onLoad}: {
   conflict: boolean; onKeep: () => void; onLoad: () => void
 }) {
-  const dialog = useRef<HTMLDialogElement>(null)
-  useEffect(() => {
-    const node = dialog.current
-    if (node && !node.open) node.showModal()
-    return () => { if (node?.open) node.close() }
-  }, [])
-  return <dialog ref={dialog} className="panel fl-confirm" aria-labelledby="m02-ps-conflict"
-    onCancel={event => { event.preventDefault(); onKeep() }}>
-    <h2 id="m02-ps-conflict">{conflict ? '当前稿与外部副本都已修改' : '当前稿有未应用的修改'}</h2>
-    <p>载入外部副本会替换当前画面并清除未应用的笔迹。已应用的修改可用「撤销」找回。</p>
-    <div className="fl-inline">
-      <button type="button" className="btn-secondary" onClick={onKeep} autoFocus>保留当前稿</button>
-      <button type="button" className="btn-primary" onClick={onLoad}>载入外部副本</button>
-    </div>
-  </dialog>
+  const cardRef = useRef<HTMLDivElement>(null)
+  useModalFocus(cardRef, true, onKeep)
+  return createPortal(
+    <div
+      className="fl-hard-alert-backdrop"
+      onMouseDown={(e) => { if (e.target === e.currentTarget) onKeep() }}
+    >
+      <div
+        ref={cardRef}
+        className="fl-hard-alert-card"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="m02-ps-conflict"
+      >
+        <div className="fl-hard-alert-head">
+          <h2 id="m02-ps-conflict" className="fl-hard-alert-title">
+            {conflict ? '当前稿与外部副本都已修改' : '当前稿有未应用的修改'}
+          </h2>
+        </div>
+        <p className="fl-hard-alert-body">
+          载入外部副本会替换当前画面并清除未应用的笔迹。已应用的修改可用「撤销」找回。
+        </p>
+        <div className="fl-hard-alert-actions">
+          <button type="button" className="btn-secondary" data-modal-initial-focus onClick={onKeep}>
+            保留当前稿
+          </button>
+          <button type="button" className="btn-primary" onClick={onLoad}>
+            载入外部副本
+          </button>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  )
 }
 
-function GuidedMatteChoice({items, onChoose, onDismiss}: {
+function GuidedMatteChoice({items, busy = false, onChoose, onDismiss}: {
   items: GuidedCandidate[]
+  busy?: boolean
   onChoose: (item: GuidedCandidate) => void
   onDismiss: () => void
 }) {
-  const dialog = useRef<HTMLDialogElement>(null)
+  const cardRef = useRef<HTMLDivElement>(null)
   const [light, setLight] = useState(true)
-  useEffect(() => {
-    const node = dialog.current
-    if (node && !node.open) node.showModal()
-    return () => { if (node?.open) node.close() }
-  }, [])
+  useModalFocus(cardRef, true, () => { if (!busy) onDismiss() })
   const titles = {original: '保留原图', standard: '标准抠图', near: '近色去背景'}
-  return <dialog ref={dialog} className="panel m02-guided-choice" aria-label="选择抠图结果"
-    onCancel={e => { e.preventDefault(); onDismiss() }}>
-    <div className="fl-inline m02-guided-heading">
-      <div className="m02-guided-title">
-        <h2>选择抠图结果</h2>
-        <span className="section-meta">检测到多个可行方案，可切换浅 / 深底色对比发丝与边缘后采用</span>
-      </div>
-      <button type="button" className="btn-secondary" aria-pressed={light} onClick={() => setLight(!light)}>
-        {light ? '切换深底' : '切换浅底'}
-      </button>
-    </div>
-    <div className="m02-guided-grid">
-      {items.map(item => <section key={item.kind}>
-        <div className="m02-guided-frame" data-light={light}>
-          <ArtImage path={'/artwork/' + item.artwork.id + '/image'} alt={titles[item.kind]} />
+  return createPortal(
+    <div
+      className="fl-hard-alert-backdrop"
+      onMouseDown={(e) => { if (e.target === e.currentTarget && !busy) onDismiss() }}
+    >
+      <div
+        ref={cardRef}
+        className="fl-hard-alert-card m02-guided-choice"
+        role="dialog"
+        aria-modal="true"
+        aria-label="选择抠图结果"
+      >
+        <div className="fl-inline m02-guided-heading">
+          <div className="m02-guided-title">
+            <h2 className="fl-hard-alert-title">选择抠图结果</h2>
+            <span className="section-meta">检测到多个可行方案，可切换浅 / 深底色对比发丝与边缘后采用</span>
+          </div>
+          <button
+            type="button"
+            className="btn-secondary btn-compact"
+            aria-pressed={light}
+            disabled={busy}
+            onClick={() => setLight(!light)}
+          >
+            {light ? '切换深底' : '切换浅底'}
+          </button>
         </div>
-        <button type="button" className="btn-secondary" onClick={() => onChoose(item)}>
-          {'采用 · ' + titles[item.kind]}
-        </button>
-      </section>)}
-    </div>
-    <button type="button" className="btn-secondary m02-guided-cancel" onClick={onDismiss} autoFocus>保留当前稿</button>
-  </dialog>
+        <div className="m02-guided-grid">
+          {items.map(item => <section key={item.kind}>
+            <div className="m02-guided-frame" data-light={light}>
+              <ArtImage path={'/artwork/' + item.artwork.id + '/image'} alt={titles[item.kind]} />
+            </div>
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={busy}
+              onClick={() => onChoose(item)}
+            >
+              {busy ? '应用中…' : '采用 · ' + titles[item.kind]}
+            </button>
+          </section>)}
+        </div>
+        <div className="fl-hard-alert-actions">
+          <button
+            type="button"
+            className="btn-secondary"
+            data-modal-initial-focus
+            disabled={busy}
+            onClick={onDismiss}
+          >
+            保留当前稿
+          </button>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  )
 }
 
 function RegionDeleteOverlay({outside}: {outside: RegionDeletePreview['outside']}) {
@@ -191,7 +278,7 @@ function BrushPreviewOverlay({preview}: {preview: BrushPreview}) {
           <image x={x} y={y} width={width} height={height} href={'data:image/png;base64,' + png}/>
         </mask>
         <rect x={x} y={y} width={width} height={height} mask={'url(#' + id + ')'}
-          fill={change === 'removed' ? 'var(--nothing-red)' : 'var(--ok)'}/>
+          fill={change === 'removed' ? 'var(--danger)' : 'var(--ok)'}/>
       </g>
     })}
   </g>
@@ -220,11 +307,18 @@ const appliedFx = new Map<
   string,
   { base: string; revision: string; signature: string }
 >()
+const selfEffectRevs = new Map<string, string>()
 const readyFx = new Map<string,string>()
+
+export function clearAppliedFaceFx(key: string) {
+  clearFaceEffects(key)
+  appliedFx.delete(key)
+  selfEffectRevs.delete(key)
+}
 function effectSignature(base: string, options: Data, project: Data) {
   const accent = options.style === 'lineart' && options.lineColor === 'accent'
     ? [project.palette?.asset, project.palette?.colors?.accent?.hex] : null
-  return JSON.stringify([base, options.edge || 'none', options.region || 'canvas_edges',
+  return JSON.stringify([base, options.edge || 'none', options.region || 'outline',
     options.edgeRadius ?? 18, options.style || 'color', options.lineColor, options.lineBg, accent])
 }
 function rememberEffect(signature: string, revision: string) {
@@ -249,10 +343,13 @@ function modelMessage(report: Data | null, name: string) {
   return '未能完成模型检查，请重试。'
 }
 
+type OperationKind = 'ai' | 'edit' | 'io'
+
 function useOperation() {
   const { notify } = useApp()
   const [busy, setBusy] = useState(false)
   const [busyLabel, setBusyLabel] = useState('')
+  const [busyKind, setBusyKind] = useState<OperationKind>('edit')
   const [elapsed, setElapsed] = useState(0)
   const lock = useRef(false)
   const timerRef = useRef(0)
@@ -260,18 +357,20 @@ function useOperation() {
   return {
     busy,
     busyLabel,
+    busyKind,
     elapsed,
-    run: async (fn: () => Promise<void>, label = '正在处理画面') => {
+    run: async (fn: () => Promise<void>, label = '正在处理画面…', kind: OperationKind = 'edit') => {
       if (lock.current) return
       lock.current = true
       const started = performance.now()
       setBusy(true)
       setBusyLabel(label)
+      setBusyKind(kind)
       setElapsed(0)
       if (timerRef.current) window.clearInterval(timerRef.current)
       timerRef.current = window.setInterval(() => {
         setElapsed((performance.now() - started) / 1000)
-      }, 200)
+      }, 250)
       try {
         await fn()
       } catch (e) {
@@ -284,6 +383,7 @@ function useOperation() {
         lock.current = false
         setBusy(false)
         setBusyLabel('')
+        setBusyKind('edit')
         setElapsed(0)
       }
     },
@@ -293,12 +393,15 @@ function useOperation() {
 function backingSpec(opts: Data) {
   const angle = ((opts.angle ?? 45) * Math.PI) / 180,
     dist = opts.distance ?? 11
+  const rawHex = String(opts.shadowColor || '#000000').trim().toUpperCase()
+  const color_hex = /^#[0-9A-F]{6}$/.test(rawHex) ? rawHex : '#000000'
   return {
     mode: opts.backMode === 'accent' ? 'outline' : (opts.backMode ?? 'none'),
     dx: Math.round(Math.cos(angle) * dist),
     dy: Math.round(Math.sin(angle) * dist),
     opacity: (opts.opacity ?? 32) / 100,
-    shade: opts.shadowColor === '#404040' ? 'gray' : 'black',
+    shade: color_hex === '#404040' ? 'gray' : 'black',
+    color_hex,
     width_px: opts.outlineWidth ?? 10,
     outline_color: opts.backMode === 'accent' ? 'accent' : 'white',
   }
@@ -316,131 +419,193 @@ function appliedSettings(face: Data) {
     ),
     distance: Math.round(Math.hypot(config.dx ?? 8, config.dy ?? 8)),
     opacity: Math.round((config.opacity ?? 0.32) * 100),
-    shadowColor: config.shade === 'gray' ? '#404040' : '#000000',
+    shadowColor:
+      typeof config.color_hex === 'string' && /^#[0-9A-Fa-f]{6}$/.test(config.color_hex)
+        ? config.color_hex.toUpperCase()
+        : config.shade === 'gray'
+          ? '#404040'
+          : '#000000',
     outlineWidth: config.width_px ?? 10,
   }
 }
 
-export function useFaceEffects() {
+export function useFaceEffects(onPatch?: () => void) {
   const { project, side, faceOptions, setFaceOptions, isActiveProject, mutateProject, notify } =
     useApp()
   const face = project?.faces[side] || {},
     opts: Data = { ...appliedSettings(face), ...faceOptions }
   const rev = face.artwork_revision as string | undefined
   const effectKey = (project?.id || '') + '/' + side
+  const [applying, setApplying] = useState(false)
+  const applyTokenRef = useRef(0)
+  useEffect(() => {
+    applyTokenRef.current += 1
+    setApplying(false)
+    return onFaceEffectsCancel(effectKey, () => {
+      applyTokenRef.current += 1
+      setApplying(false)
+    })
+  }, [effectKey])
   function patch(delta: Data) {
-    if (!project) return
+    if (!project || !rev) return
+    onPatch?.()
     const next = { ...opts, ...delta }
+    const expectedRev = rev
+    const expectedAsset = face.asset_id
     const previous = appliedFx.get(effectKey)
-    const base = rev && ((previous?.revision === rev && previous?.base) ||
-      (opts.effectResult === rev && opts.effectBase) || rev)
-    const cached = project && base && readyFx.get(effectSignature(base,next,project))
+    const base = expectedRev && ((previous?.revision === expectedRev && previous?.base) ||
+      (opts.effectResult === expectedRev && opts.effectBase) || expectedRev)
+    const cached = project && base && readyFx.get(effectSignature(base, next, project))
     if (cached && isArtImageReady('/artwork/' + cached + '/image')) {
       flushSync(() => setFaceOptions(delta))
     } else setFaceOptions(delta)
+    const token = ++applyTokenRef.current
+    setApplying(true)
     draftFaceEffects(
       effectKey,
-      () => apply(next),
+      async (isCurrent) => {
+        try {
+          await apply(next, isCurrent, expectedRev, expectedAsset)
+        } finally {
+          if (applyTokenRef.current === token) setApplying(false)
+        }
+      },
       (e) => {
+        if (applyTokenRef.current === token) setApplying(false)
         if (!isActiveProject(project.id)) return
         notify(e instanceof Error ? e.message : String(e))
       },
     )
   }
-  async function apply(options: Data) {
-    if (!project || !rev || !isActiveProject(project.id)) return
+  async function apply(
+    options: Data,
+    isCurrent: () => boolean,
+    expectedRev: string,
+    expectedAsset: unknown,
+  ) {
+    if (!project || !expectedRev || !isActiveProject(project.id) || !isCurrent()) return
     const path = '/projects/' + project.id + '/faces/' + side
     const live = (await api('/projects/' + project.id)).faces[side]
-    if (!isActiveProject(project.id)) return
+    if (!isActiveProject(project.id) || !isCurrent()) return
     const previous = appliedFx.get(effectKey)
     if (
-      live.asset_id !== face.asset_id ||
-      (live.artwork_revision !== rev &&
+      live.asset_id !== expectedAsset ||
+      (live.artwork_revision !== expectedRev &&
         previous?.revision !== live.artwork_revision)
     )
       throw Error('车面立绘已更新，请重新核对效果')
     const base =
       (previous?.revision === live.artwork_revision && previous?.base) ||
-      (options.effectResult === rev && options.effectBase) ||
-      rev
+      (options.effectResult === expectedRev && options.effectBase) ||
+      expectedRev
     const signature = effectSignature(base, options, project)
     const same =
       previous?.signature === signature &&
       previous?.revision === live.artwork_revision
     const cached = readyFx.get(signature)
     let current = same ? live.artwork_revision : (cached || base)
+    let computedAsync = false
     if (!same && !cached && options.edge && options.edge !== 'none') {
+      const region = options.region || 'outline'
+      computedAsync = true
       const r = await api('/artwork/' + current + '/edge-treatment', {
         style: options.edge,
-        region: options.region || 'canvas_edges',
+        region,
         radius_px: options.edgeRadius ?? 18,
       })
-      if (!isActiveProject(project.id)) return
+      if (!isActiveProject(project.id) || !isCurrent()) return
+      if (Number(r?.changed_pixels ?? 1) === 0 && region === 'canvas_edges') {
+        notify('当前立绘四周未触及画布边缘，「截断边」暂无生效区域，请切换为「外轮廓」')
+      }
       current = r.artwork.id
     }
     if (!same && !cached && options.style === 'lineart') {
+      computedAsync = true
       const r = await api('/artwork/' + current + '/lineart', {
         method: 'auto',
         line_color: options.lineColor || 'black',
         background: options.lineBg || 'transparent',
         project_id: project.id,
       })
-      if (!isActiveProject(project.id)) return
+      if (!isActiveProject(project.id) || !isCurrent()) return
       current = r.artwork.id
     }
-    let result = project
+    let result: Data = project
     if (current !== live.artwork_revision) {
-      if (!isActiveProject(project.id)) return
+      if (!isActiveProject(project.id) || !isCurrent()) return
+      if (computedAsync) {
+        const verifyLive = (await api('/projects/' + project.id)).faces[side]
+        if (!isActiveProject(project.id) || !isCurrent()) return
+        if (
+          verifyLive.asset_id !== expectedAsset ||
+          verifyLive.artwork_revision !== live.artwork_revision
+        ) {
+          return
+        }
+      }
+      selfEffectRevs.set(effectKey, current)
       try {
         result = await mutateProject(path + '/artwork', {
           artwork_revision: current,
         })
       } catch (e) {
-        if (!isActiveProject(project.id)) return
+        if (selfEffectRevs.get(effectKey) === current) selfEffectRevs.delete(effectKey)
+        if (!isActiveProject(project.id) || !isCurrent()) return
         throw e
       }
     }
-    if (!isActiveProject(project.id)) return
-    rememberEffect(signature,current)
+    if (!isActiveProject(project.id) || !isCurrent()) return
+    rememberEffect(signature, current)
     // Revision creation and binding are independent immutable operations. Remember the clean root before writing the underlay.
     setFaceOptions({ effectBase: base, effectResult: current }, effectKey)
     appliedFx.set(effectKey, { base, revision: current, signature })
+    const latestFace =
+      current !== live.artwork_revision
+        ? (result?.faces?.[side] ?? result?.project?.faces?.[side] ?? live)
+        : live
     const cfg = backingSpec(options)
-    const backing = result.faces[side].backing || live.backing
+    const backing = latestFace.backing
     if (
       (cfg.mode !== 'none' || backing) &&
-      (backing?.asset !== result.faces[side].prepared_asset ||
-        Object.entries(cfg).some(([k, v]) => backing?.config[k] !== v))
+      (backing?.asset !== latestFace.prepared_asset ||
+        Object.entries(cfg).some(([k, v]) => backing?.config?.[k] !== v))
     ) {
-      if (!isActiveProject(project.id)) return
+      if (!isActiveProject(project.id) || !isCurrent()) return
       try {
         await mutateProject(path + '/backing', cfg)
       } catch (e) {
-        if (!isActiveProject(project.id)) return
+        if (!isActiveProject(project.id) || !isCurrent()) return
         throw e
       }
     }
-    if (!isActiveProject(project.id)) return
-    rememberBackingColor(project.id, side, options.shadowColor)
+    if (!isActiveProject(project.id) || !isCurrent()) return
+    if (['shadow', 'soft'].includes(cfg.mode)) {
+      rememberBackingColor(project.id, side, options.shadowColor)
+    } else {
+      clearBackingColor(project.id, side)
+    }
   }
-  return { project, rev, opts, patch }
+  return { project, rev, opts, patch, applying }
 }
 
-export function EffectsPanel({ lockedPreGen = false }: { lockedPreGen?: boolean } = {}) {
-  const { project, rev, opts, patch } = useFaceEffects()
+export function EffectsPanel({
+  lockedPreGen = false,
+  active = true,
+  onPatch,
+}: {
+  lockedPreGen?: boolean
+  active?: boolean
+  onPatch?: () => void
+} = {}) {
+  const { project, rev, opts, patch, applying } = useFaceEffects(onPatch)
   const hasShell = Boolean(project?.vehicle?.ordinal)
   return (
     <fieldset className="ctrl-card fl-effects" disabled={!rev || lockedPreGen}>
       <div className="fx-row">
         <span className="ctrl-label fl-help-label">
           收边消融{' '}
-          <Info
-            text={
-              hasShell
-                ? '向内收去半透明边缘，减轻贴到深色车漆时出现的浅色边。较强设置可能削掉细发丝。'
-                : '向内收去半透明边缘，减轻贴到深色底面时出现的浅色边。较强设置可能削掉细发丝。'
-            }
-          />
+          <Info text="沿立绘外轮廓或画布截断边生成柔雾渐变、漫画网点或水墨飞白消融过渡（自动保护人脸区域）。" />
+          {applying && <span className="m02-fx-applying">计算中…</span>}
         </span>
         <Seg
           className="full fl-effect-choices"
@@ -451,20 +616,24 @@ export function EffectsPanel({ lockedPreGen = false }: { lockedPreGen?: boolean 
         />
       </div>
       {opts.edge && opts.edge !== 'none' && (
-        <div className="fl-inline">
-          <SelectMenu
-            aria-label="消融范围"
-            value={opts.region || 'canvas_edges'}
-            onValueChange={value => patch({ region: value })}
-          >
-            <Choice value="canvas_edges">截断边</Choice>
-            <Choice value="outline">外轮廓</Choice>
-          </SelectMenu>
+        <div className="fl-edge-sub">
+          <div className="fl-edge-scope-row">
+            <span className="ctrl-label">消融范围</span>
+            <SelectMenu
+              aria-label="消融范围"
+              value={opts.region || 'outline'}
+              onValueChange={value => patch({ region: value })}
+            >
+              <Choice value="outline">外轮廓</Choice>
+              <Choice value="canvas_edges">截断边</Choice>
+            </SelectMenu>
+          </div>
           <Slider
             label="宽度"
             min={2}
             max={128}
             unit="px"
+            defaultValue={18}
             value={opts.edgeRadius ?? 18}
             onChange={(n) => patch({ edgeRadius: n })}
           />
@@ -499,7 +668,7 @@ export function EffectsPanel({ lockedPreGen = false }: { lockedPreGen?: boolean 
               role="slider"
               aria-label="底影方向"
               aria-valuemin={0}
-              aria-valuemax={360}
+              aria-valuemax={359}
               aria-valuenow={opts.angle}
               data-tooltip="拖动调节底影方向"
               onKeyDown={(e) => {
@@ -520,7 +689,7 @@ export function EffectsPanel({ lockedPreGen = false }: { lockedPreGen?: boolean 
                     e.key === 'Home'
                       ? 0
                       : e.key === 'End'
-                        ? 360
+                        ? 359
                         : (opts.angle +
                             (['ArrowRight', 'ArrowUp'].includes(e.key)
                               ? 1
@@ -574,6 +743,7 @@ export function EffectsPanel({ lockedPreGen = false }: { lockedPreGen?: boolean 
             label="距离"
             min={0}
             max={48}
+            defaultValue={11}
             value={opts.distance}
             onChange={(n) => patch({ distance: n })}
           />
@@ -582,10 +752,12 @@ export function EffectsPanel({ lockedPreGen = false }: { lockedPreGen?: boolean 
             min={20}
             max={45}
             unit="%"
+            defaultValue={32}
             value={opts.opacity}
             onChange={(n) => patch({ opacity: n })}
           />
           <ColorSelector
+            active={active}
             value={opts.shadowColor}
             swatches={Object.values(project?.palette?.colors || {}).map(
               (c) => (c as Data).hex,
@@ -600,42 +772,10 @@ export function EffectsPanel({ lockedPreGen = false }: { lockedPreGen?: boolean 
           min={6}
           max={18}
           unit="px"
+          defaultValue={10}
           value={opts.outlineWidth}
           onChange={(n) => patch({ outlineWidth: n })}
         />
-      )}
-      <div className="divider" />
-      <div className="fx-row">
-        <span className="ctrl-label fl-help-label">画面风格 <Info text={lockedPreGen ? '生图结束后可切换画面风格。' : '改变预处理后用于生成的画面。切回全彩可恢复原始显示。'} /></span>
-        <Seg
-          value={opts.style ?? 'color'}
-          options={[
-            { value: 'color', label: '全彩', disabled: lockedPreGen },
-            { value: 'lineart', label: '纯线稿', disabled: lockedPreGen },
-          ]}
-          onChange={(v) => !lockedPreGen && patch({ style: v })}
-        />
-      </div>
-      {opts.style === 'lineart' && !lockedPreGen && (
-        <div className="fl-inline">
-          <SelectMenu
-            aria-label="线稿颜色"
-            value={opts.lineColor || 'black'}
-            onValueChange={value => patch({ lineColor: value })}
-          >
-            <Choice value="black">黑线</Choice>
-            <Choice value="white">白线</Choice>
-            <Choice value="accent">强调色线</Choice>
-          </SelectMenu>
-          <SelectMenu
-            aria-label="线稿背景"
-            value={opts.lineBg || 'transparent'}
-            onValueChange={value => patch({ lineBg: value })}
-          >
-            <Choice value="transparent">透明底</Choice>
-            <Choice value="solid">实底</Choice>
-          </SelectMenu>
-        </div>
       )}
     </fieldset>
   )
@@ -643,21 +783,22 @@ export function EffectsPanel({ lockedPreGen = false }: { lockedPreGen?: boolean 
 
 function PalettePanel({
   onSave,
+  onReset,
   busy,
 }: {
-  onSave: (env?: string, overrides?: Data) => Promise<void>
+  onSave: (overrides: Data) => Promise<void>
+  onReset: () => Promise<void>
   busy: boolean
 }) {
-  const { project, side, faceOptions, setFaceOptions, notify, page } = useApp()
+  const { project, side, notify, page } = useApp()
   const hasShell = Boolean(project?.vehicle?.ordinal)
   const roleLabel = (k: string) => (!hasShell && k === 'paint' ? '底色' : roles[k])
   const colors = project?.palette?.colors || {}
   const [open, setOpen] = useState(''),
     [hex, setHex] = useState('#000000'),
     [previewHex, setPreviewHex] = useState<string | null>(null),
-    [pickerOpen, setPickerOpen] = useState(false),
     [popPos, setPopPos] = useState<{ left: number; top: number }>({ left: 16, top: 16 })
-  const swatchBtnRef = useRef<HTMLButtonElement>(null)
+  const rowRefs = useRef<Record<string, HTMLButtonElement | null>>({})
   const popRef = useRef<HTMLDivElement>(null)
   const toRgb = (value: string): RGB => {
     const clean = value.trim().replace(/^#/, '')
@@ -665,38 +806,32 @@ function PalettePanel({
     if (/^[\da-f]{3}$/i.test(clean)) return rgbHex('#' + [...clean].map((c) => c + c).join(''))
     return [0, 0, 0]
   }
+  const hasEyeDropper = typeof window !== 'undefined' && 'EyeDropper' in window
   useEffect(() => {
     setOpen('')
-    setPickerOpen(false)
     setPreviewHex(null)
   }, [project?.id, side])
   useEffect(() => {
-    if (!open) {
-      setPickerOpen(false)
-      setPreviewHex(null)
-    }
-  }, [open])
-  useEffect(() => {
     if (page !== '02') {
-      setPickerOpen(false)
+      setOpen('')
       setPreviewHex(null)
     }
   }, [page])
   useLayoutEffect(() => {
-    if (!pickerOpen || page !== '02') return
+    if (!open || page !== '02') return
     const place = () => {
-      const btn = swatchBtnRef.current
+      const btn = rowRefs.current[open]
       const pop = popRef.current
       if (!btn || !pop) return
       const rect = btn.getBoundingClientRect()
-      const w = pop.offsetWidth || 240
-      const h = pop.offsetHeight || 320
-      const gap = 8
-      const left = Math.max(gap, Math.min(rect.left, window.innerWidth - w - gap))
-      const below = rect.bottom + gap
-      const top = below + h <= window.innerHeight - gap
-        ? below
-        : Math.max(gap, rect.top - h - gap)
+      const w = pop.offsetWidth || 244
+      const h = pop.offsetHeight || 310
+      const gap = 10
+      const leftBeside = rect.left - w - gap
+      const left = leftBeside >= gap
+        ? leftBeside
+        : Math.max(gap, Math.min(rect.left, window.innerWidth - w - gap))
+      const top = Math.max(gap, Math.min(rect.top - 24, window.innerHeight - h - gap))
       setPopPos({ left, top })
     }
     place()
@@ -706,13 +841,14 @@ function PalettePanel({
       window.removeEventListener('resize', place)
       window.removeEventListener('scroll', place, true)
     }
-  }, [pickerOpen, open, page])
+  }, [open, page])
   useEffect(() => {
-    if (!pickerOpen || page !== '02') return
+    if (!open || page !== '02') return
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node
-      if (!popRef.current?.contains(target) && !swatchBtnRef.current?.contains(target)) {
-        setPickerOpen(false)
+      const clickedRow = Object.values(rowRefs.current).some((el) => el?.contains(target))
+      if (!popRef.current?.contains(target) && !clickedRow) {
+        setOpen('')
         setPreviewHex(null)
       }
     }
@@ -720,7 +856,7 @@ function PalettePanel({
       if (e.key === 'Escape') {
         e.preventDefault()
         e.stopPropagation()
-        setPickerOpen(false)
+        setOpen('')
         setPreviewHex(null)
       }
     }
@@ -730,59 +866,64 @@ function PalettePanel({
       window.removeEventListener('pointerdown', onPointerDown, true)
       window.removeEventListener('keydown', onKeyDown, true)
     }
-  }, [pickerOpen, page])
-  const liveHex = previewHex || hex
+  }, [open, page])
+  const eyeDropperAbortRef = useRef<AbortController | null>(null)
+  useEffect(() => {
+    if (!open || page !== '02') eyeDropperAbortRef.current?.abort()
+    return () => {
+      eyeDropperAbortRef.current?.abort()
+    }
+  }, [open, page])
+  const liveHex = (previewHex || hex).toUpperCase()
+  async function pickFromScreen() {
+    const Picker = (
+      window as unknown as {
+        EyeDropper?: new () => { open(options?: { signal?: AbortSignal }): Promise<{ sRGBHex: string }> }
+      }
+    ).EyeDropper
+    if (!Picker) {
+      notify('当前环境不支持屏幕吸管')
+      return
+    }
+    eyeDropperAbortRef.current?.abort()
+    const ctl = new AbortController()
+    eyeDropperAbortRef.current = ctl
+    try {
+      const res = await new Picker().open({ signal: ctl.signal })
+      if (ctl.signal.aborted) return
+      const picked = res.sRGBHex.toUpperCase()
+      setPreviewHex(null)
+      setHex(picked)
+    } catch (e) {
+      if ((e as Error).name !== 'AbortError') notify(String(e))
+    } finally {
+      if (eyeDropperAbortRef.current === ctl) eyeDropperAbortRef.current = null
+    }
+  }
   return (
     <div className="ctrl-card fl-palette">
       <div className="ctrl-head">
         <span className="ctrl-label">五色配比</span>
-        <div className="fl-inline">
-          <span className="section-meta">锁主色</span>
-          <button
-            className="switch"
-            role="switch"
-            aria-label="锁主色"
-            aria-checked={Boolean(faceOptions.lockColor)}
-            onClick={() =>
-              setFaceOptions({ lockColor: !faceOptions.lockColor })
-            }
-          />
-          <button
-            className="btn-secondary"
-            disabled={busy || !project?.faces[side]?.artwork_revision}
-            onClick={async () => {
-              try {
-                const p = await pickFile('image')
-                if (p) {
-                  const a = await bitmapAsset(p)
-                  await onSave(a.asset_id)
-                }
-              } catch (e) {
-                notify(String(e))
-              }
-            }}
-          >
-            吸色
-          </button>
-        </div>
+        <button
+          type="button"
+          className="btn-secondary btn-compact"
+          disabled={busy || !project?.faces[side]?.artwork_revision}
+          data-tooltip="根据当前立绘重新提取五色方案"
+          onClick={() => {
+            setOpen('')
+            setPreviewHex(null)
+            void onReset()
+          }}
+        >
+          重提色
+        </button>
       </div>
-      {!Object.keys(colors).length &&
-        project?.faces[side]?.artwork_revision && (
-          <button
-            type="button"
-            className="btn-secondary"
-            disabled={busy}
-            onClick={() => void onSave()}
-          >
-            从当前立绘提取五色
-          </button>
-        )}
       <div className="m02-color-bar">
         {Object.keys(roles).map((k) => (
           <span
             key={k}
             style={{
-              background: (open === k ? liveHex : colors[k]?.hex) || 'var(--line)',
+              background: (open === k ? liveHex : colors[k]?.hex) || 'var(--surface-subtle)',
               flex: Math.max(0.1, colors[k]?.area_fraction || 0.2),
             }}
           />
@@ -792,13 +933,21 @@ function PalettePanel({
         {Object.entries(roles).map(([k]) => (
           <button
             key={k}
-            className="fl-palette-row"
+            ref={(el) => { rowRefs.current[k] = el }}
+            type="button"
+            className={'fl-palette-row' + (open === k ? ' is-editing' : '')}
             disabled={!colors[k] || busy}
+            aria-haspopup="dialog"
+            aria-expanded={open === k}
             onClick={() => {
+              if (open === k) {
+                setOpen('')
+                setPreviewHex(null)
+                return
+              }
               setHex(colors[k].hex)
               setPreviewHex(null)
-              setPickerOpen(false)
-              setOpen(open === k ? '' : k)
+              setOpen(k)
             }}
           >
             <i style={{ background: open === k ? liveHex : colors[k]?.hex }} />
@@ -812,63 +961,25 @@ function PalettePanel({
           </button>
         ))}
       </div>
-      {open && (
-        <div className="fl-inline">
-          <button
-            ref={swatchBtnRef}
-            type="button"
-            className="btn-secondary"
-            disabled={busy}
-            aria-label={roleLabel(open) + '拾色器'}
-            aria-haspopup="dialog"
-            aria-expanded={pickerOpen}
-            style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
-            onClick={() => setPickerOpen((v) => !v)}
-          >
-            <span
-              aria-hidden="true"
-              style={{
-                width: 14,
-                height: 14,
-                borderRadius: '50%',
-                background: liveHex,
-                border: '1px solid var(--line-strong)',
-                flex: 'none',
-              }}
-            />
-            <code className="dot-num" style={{ fontSize: 11 }}>{liveHex.toUpperCase()}</code>
-          </button>
-          <button
-            type="button"
-            className="btn-primary"
-            disabled={busy}
-            onClick={() => {
-              void onSave(project?.palette?.asset, { [open]: liveHex })
-              setPickerOpen(false)
-              setPreviewHex(null)
-              setOpen('')
-            }}
-          >
-            应用{roleLabel(open)}
-          </button>
-        </div>
-      )}
-      {page === '02' && open && pickerOpen && createPortal(
+      {page === '02' && open && createPortal(
         <div
           ref={popRef}
           role="dialog"
-          aria-label={roleLabel(open) + ' HSV 拾色器'}
+          aria-label={roleLabel(open) + ' 拾色器'}
           className="ed-popup ed-hsv-popup"
           style={{ left: popPos.left, top: popPos.top }}
         >
           <div className="ed-hsv-head">
-            <span className="ctrl-label">{roleLabel(open)} · {liveHex.toUpperCase()}</span>
+            <span className="ctrl-label">
+              <i className="m02-hsv-chip" style={{ background: liveHex }} aria-hidden="true" />
+              {roleLabel(open)} · {liveHex}
+            </span>
             <button
               type="button"
               className="ed-icon-action"
               aria-label="关闭拾色器"
               onClick={() => {
-                setPickerOpen(false)
+                setOpen('')
                 setPreviewHex(null)
               }}
             >
@@ -885,30 +996,41 @@ function PalettePanel({
               setHex(colorHex(rgb))
             }}
           />
-          <div className="fl-ed-actions" style={{ justifyContent: 'flex-end', marginTop: 8 }}>
-            <button
-              type="button"
-              className="btn-secondary btn-compact"
-              onClick={() => {
-                setPickerOpen(false)
-                setPreviewHex(null)
-              }}
-            >
-              关闭
-            </button>
-            <button
-              type="button"
-              className="btn-primary btn-compact"
-              disabled={busy}
-              onClick={() => {
-                void onSave(project?.palette?.asset, { [open]: liveHex })
-                setPickerOpen(false)
-                setPreviewHex(null)
-                setOpen('')
-              }}
-            >
-              应用{roleLabel(open)}
-            </button>
+          <div className="fl-ed-actions" style={{ justifyContent: 'space-between', marginTop: 8 }}>
+            {hasEyeDropper ? (
+              <button
+                type="button"
+                className="btn-secondary btn-compact"
+                disabled={busy}
+                onClick={() => void pickFromScreen()}
+              >
+                屏幕吸管
+              </button>
+            ) : <span />}
+            <div className="fl-inline" style={{ gap: 6 }}>
+              <button
+                type="button"
+                className="btn-secondary btn-compact"
+                onClick={() => {
+                  setOpen('')
+                  setPreviewHex(null)
+                }}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn-primary btn-compact"
+                disabled={busy}
+                onClick={() => {
+                  void onSave({ [open]: liveHex })
+                  setPreviewHex(null)
+                  setOpen('')
+                }}
+              >
+                应用{roleLabel(open)}
+              </button>
+            </div>
           </div>
         </div>,
         document.body,
@@ -951,11 +1073,16 @@ export function Artwork() {
       setInstallNote('')
     }
   }
-  const { busy, busyLabel, elapsed, run } = useOperation(),
+  const { busy, busyLabel, busyKind, elapsed, run } = useOperation(),
     face = project?.faces[side] || {},
     rev = face.artwork_revision as string | undefined,
     path = '/projects/' + project?.id + '/faces/' + side
   const sideLabel = faces.find((f) => f.value === side)?.label
+  const pickingFileRef = useRef(false)
+  const [dropFace, setDropFace] = useState<typeof side | null>(null)
+  useEffect(() => {
+    if (app.page !== '02') setDropFace(null)
+  }, [app.page])
   const [mode, setMode] = useState('bg'),
     [stageBg, setStageBg] = useState<'checker' | 'dark' | 'light' | 'paint'>('checker'),
     [tool, setTool] = useState('remove'),
@@ -1010,7 +1137,9 @@ export function Artwork() {
   const [shrink, setShrink] = useState(0),
     [decon, setDecon] = useState(0),
     [parts, setParts] = useState<Data[]>([]),
-    [remove, setRemove] = useState<number[]>([])
+    [remove, setRemove] = useState<number[]>([]),
+    [dustInfo, setDustInfo] = useState<{ count: number; pixels: number }>({ count: 0, pixels: 0 }),
+    [clearDust, setClearDust] = useState(false)
   const [marks, setMarks] = useState<MatteMark[]>([])
   const [liveStroke, setLiveStroke] = useState<BrushStroke | null>(null)
   const points = marks.filter((mark): mark is Guide => 'p' in mark)
@@ -1029,9 +1158,13 @@ export function Artwork() {
   const [undoSteps, setUndoSteps] = useState<{scope: string; from: string; to: string}[]>([])
   const [chooser, setChooser] = useState(false),
     [floatMode, setFloatMode] = useState(false)
-  const previousFx = appliedFx.get((project?.id || '') + '/' + side)
+  const effectKey = (project?.id || '') + '/' + side
+  const imageIdentity = JSON.stringify([project?.id, side, face.asset_id])
+  const structuredStrokeCount = strokes.filter((s) => s.mode === 'structured').length
+  const previousFx = appliedFx.get(effectKey)
   const effectBase = rev && ((previousFx?.revision === rev && previousFx?.base) ||
     (faceOptions.effectResult === rev && faceOptions.effectBase))
+  const hasActiveEdgeFx = Boolean(effectBase && effectBase !== rev && faceOptions.edge && faceOptions.edge !== 'none')
   const pendingVisual = effectBase && project && readyFx.get(effectSignature(effectBase,faceOptions,project))
   const displayRev = pendingVisual || rev
   const drawing = useRef<{pointer: number; stroke: BrushStroke} | null>(null),
@@ -1047,17 +1180,38 @@ export function Artwork() {
     rightPanOrigin = useRef<Pixel | null>(null),
     rightPanMoved = useRef(false),
     [localCursor, setLocalCursor] = useState<string>('crosshair'),
-    [hoverPixel, setHoverPixel] = useState<Pixel | null>(null),
     [hoveredPoint, setHoveredPoint] = useState<number | null>(null),
     [hoveredDeleteIdx, setHoveredDeleteIdx] = useState<number | null>(null),
     [draggingGuide, setDraggingGuide] = useState(false),
     image = useRef<HTMLImageElement>(null),
-    url = useArtImage(displayRev ? '/artwork/' + displayRev + '/image' : undefined, undefined, undefined, true)
+    imageRectRef = useRef<DOMRect | null>(null),
+    brushCursorRef = useRef<SVGGElement>(null),
+    brushRingRef = useRef<SVGCircleElement>(null),
+    brushCenterRef = useRef<SVGCircleElement>(null),
+    brushVisibleRef = useRef(false),
+    lastBrushPixelRef = useRef<Pixel | null>(null),
+    url = useArtImage(
+      displayRev ? '/artwork/' + displayRev + '/image' : undefined,
+      undefined,
+      undefined,
+      true,
+      false,
+      imageIdentity,
+    )
   const [dragBox, setDragBox] = useState<Rect | null>(null)
-  const comparing = showSource && (mode === 'bg' || mode === 'subject' || mode === 'local')
+  const comparing = showSource
   const sourceUrl = useArtImage(comparing && rev ? '/artwork/' + rev + '/image?view=source' : undefined, rev)
-  const visibleUrl = comparing ? sourceUrl : url
-  const imageIdentity = JSON.stringify([project?.id, side, face.asset_id])
+  const visibleUrl = comparing ? (sourceUrl || url) : url
+  const backingPreviewUrl = useArtImage(
+    !comparing && project?.id && face.backing
+      ? `/projects/${project.id}/faces/${side}/placement-preview?layer=backing&revision=${project.revision}`
+      : undefined,
+    face.backing?.drawing,
+  )
+  const [backingDims, setBackingDims] = useState<[number, number] | null>(null)
+  useEffect(() => {
+    setBackingDims(null)
+  }, [backingPreviewUrl])
   const last = useRef({ project: project?.id, side, source: face.asset_id, rev })
   const draftMatches = last.current.project === project?.id && last.current.side === side &&
     last.current.source === face.asset_id && last.current.rev === rev
@@ -1066,11 +1220,20 @@ export function Artwork() {
   const previewQueue = useRef(Promise.resolve())
   const [stale, setStale] = useState(false)
   const previewPath = rev && '/artwork/' + rev + '/edits'
-  const previewBody = previewPath && draftMatches && app.page === '02' && (mode === 'subject' || mode === 'fx') && !stale && strokes.length
+  const wantPreview = Boolean(
+    previewPath && draftMatches && app.page === '02' && !stale &&
+    ((mode === 'subject' && strokes.length > 0) || (mode === 'fx' && (shrink !== 0 || decon !== 0)))
+  )
+  const previewBody = wantPreview
     ? JSON.stringify({
-        strokes, remove_components: remove, lock_strokes: true, shrink_px: shrink, decontaminate: decon / 100,
-        positive_xy: points.filter(p => p.type === 'positive').map(p => p.p),
-        negative_xy: points.filter(p => p.type === 'negative').map(p => p.p),
+        strokes: mode === 'subject' ? strokes : [],
+        remove_components: [],
+        clear_dust: false,
+        lock_strokes: mode === 'subject' && strokes.length > 0,
+        shrink_px: mode === 'fx' ? shrink : 0,
+        decontaminate: mode === 'fx' ? decon / 100 : 0,
+        positive_xy: mode === 'subject' ? points.filter(p => p.type === 'positive').map(p => p.p) : [],
+        negative_xy: mode === 'subject' ? points.filter(p => p.type === 'negative').map(p => p.p) : [],
       })
     : ''
   const previewKey = previewBody ? JSON.stringify([imageIdentity, previewPath, app.bootAttempt, previewRetry, previewBody]) : ''
@@ -1082,20 +1245,65 @@ export function Artwork() {
       return
     }
     let active = true
-    previewQueue.current = previewQueue.current.then(async () => {
-      if (!active) return
-      try {
-        const result = await api<BrushPreview>(previewPath + '/preview', JSON.parse(previewBody))
-        if (active) setPreviewState({key: previewKey, result})
-      } catch (err) {
-        if (active) setPreviewState({key: previewKey, error: err instanceof Error ? err.message : String(err)})
-      }
-    })
-    return () => { active = false }
-  }, [previewKey, previewPath, previewBody])
+    const delay = mode === 'fx' && strokes.length === 0 ? 140 : 0
+    const timer = window.setTimeout(() => {
+      previewQueue.current = previewQueue.current.then(async () => {
+        if (!active) return
+        try {
+          const result = await api<BrushPreview>(previewPath + '/preview', JSON.parse(previewBody))
+          if (active) setPreviewState({key: previewKey, result})
+        } catch (err) {
+          if (active) setPreviewState({key: previewKey, error: err instanceof Error ? err.message : String(err)})
+        }
+      })
+    }, delay)
+    return () => { active = false; window.clearTimeout(timer) }
+  }, [previewKey, previewPath, previewBody, mode, strokes.length])
   const canZoom = Boolean(visibleUrl || url)
   const isDrawingMode = mode === 'subject' || mode === 'local'
-  const zoom = useMatteZoom(canZoom, imageIdentity, !isDrawingMode)
+  const zoom = useMatteZoom(canZoom, imageIdentity, !isDrawingMode || comparing)
+  const brushCursorAllowed =
+    mode === 'subject' &&
+    (tool === 'restore' || tool === 'remove') &&
+    !comparing &&
+    !busy &&
+    !stale &&
+    !zoom.panning &&
+    !(zoom.percent > 100 && zoom.spaceDown)
+  const refreshImageRect = () => {
+    const im = image.current
+    imageRectRef.current = im ? im.getBoundingClientRect() : null
+  }
+  const updateBrushCursor = (p: Pixel | null) => {
+    lastBrushPixelRef.current = p
+    const g = brushCursorRef.current
+    if (!g) return
+    if (!p || !brushCursorAllowed) {
+      if (brushVisibleRef.current || g.style.display !== 'none') {
+        g.style.display = 'none'
+        brushVisibleRef.current = false
+      }
+      return
+    }
+    const sx = String(p[0])
+    const sy = String(p[1])
+    brushRingRef.current?.setAttribute('cx', sx)
+    brushRingRef.current?.setAttribute('cy', sy)
+    brushCenterRef.current?.setAttribute('cx', sx)
+    brushCenterRef.current?.setAttribute('cy', sy)
+    brushCenterRef.current?.setAttribute('r', String(Math.max(1, localMetrics().unit * 1.4)))
+    if (!brushVisibleRef.current || g.style.display === 'none') {
+      g.style.display = ''
+      brushVisibleRef.current = true
+    }
+  }
+  useEffect(() => {
+    if (!brushCursorAllowed) {
+      const g = brushCursorRef.current
+      if (g) g.style.display = 'none'
+      brushVisibleRef.current = false
+    }
+  }, [brushCursorAllowed])
   const recentImages = useRef<{key:string; urls:string[]}>({key:'',urls:[]})
   const artFrames = visibleUrl ? Array.from(new Set([
     ...(recentImages.current.key === imageIdentity ? recentImages.current.urls : []), visibleUrl,
@@ -1104,6 +1312,26 @@ export function Artwork() {
     if (visibleUrl) recentImages.current = {key:imageIdentity,urls:artFrames}
   }, [visibleUrl, imageIdentity])
   const [dims, setDims] = useState([1, 1])
+  useLayoutEffect(() => {
+    imageRectRef.current = null
+    if (brushVisibleRef.current && lastBrushPixelRef.current) {
+      brushCenterRef.current?.setAttribute('r', String(Math.max(1, localMetrics().unit * 1.4)))
+    }
+  }, [zoom.style?.transform, visibleUrl, dims[0], dims[1], app.page])
+  useEffect(() => {
+    if (app.page !== '02') return
+    const invalidate = () => { imageRectRef.current = null }
+    const observer = new ResizeObserver(() => { refreshImageRect() })
+    if (image.current) observer.observe(image.current)
+    if (zoom.frame.current) observer.observe(zoom.frame.current)
+    window.addEventListener('resize', invalidate)
+    window.addEventListener('scroll', invalidate, true)
+    return () => {
+      observer.disconnect()
+      window.removeEventListener('resize', invalidate)
+      window.removeEventListener('scroll', invalidate, true)
+    }
+  }, [app.page, visibleUrl, dims[0], dims[1]])
   const shownBox = dragBox || local.box
   const visiblePoints = mode === 'local' ? local.guides : points
   const checkout =
@@ -1118,6 +1346,19 @@ export function Artwork() {
       prev.project === project?.id &&
       prev.side === side &&
       prev.source === face.asset_id
+    const isSelfEffect = Boolean(rev && selfEffectRevs.get(effectKey) === rev)
+    if (isSelfEffect) selfEffectRevs.delete(effectKey)
+    if (isSelfEffect && sameSource) {
+      setDragBox(null)
+      boxing.current = null
+      drawing.current = null
+      setLiveStroke(null)
+      updateBrushCursor(null)
+      setDraggingGuide(false)
+      setShowSource(false)
+      setStale(false)
+      return
+    }
     if (!sameSource || (prev.rev !== rev && rev !== expected.current)) {
       setUndoSteps([])
     }
@@ -1132,7 +1373,7 @@ export function Artwork() {
     boxing.current = null
     drawing.current = null
     setLiveStroke(null)
-    setHoverPixel(null)
+    updateBrushCursor(null)
     setHoveredPoint(null)
     setHoveredDeleteIdx(null)
     setDraggingGuide(false)
@@ -1141,7 +1382,7 @@ export function Artwork() {
       sameSource &&
       prev.rev !== rev &&
       rev !== expected.current &&
-      (points.length || strokes.length || remove.length || shrink || decon)
+      (points.length || strokes.length || remove.length || clearDust || shrink || decon)
     ) {
       setStale(true)
       setBoxes([])
@@ -1150,6 +1391,8 @@ export function Artwork() {
     setStale(false)
     setParts([])
     setRemove([])
+    setDustInfo({ count: 0, pixels: 0 })
+    setClearDust(false)
     setBoxes([])
     setMarks([])
     setFloatMode(false)
@@ -1181,61 +1424,116 @@ export function Artwork() {
     const syncKey = project.id + ':' + rev
     if (syncedPaletteRev.current === syncKey) return
     syncedPaletteRev.current = syncKey
-    void choosePalette(rev, undefined, {}, project).catch(() => {})
+    void choosePalette(rev, {}, project).catch(() => {})
   }, [project?.id, side, rev])
   async function resetArt() {
     if (!project || !face.asset_id) return
-    if (protectDraft()) return
-    clearFaceEffects(project.id + '/' + side)
+    const key = project.id + '/' + side
+    const prevRev = rev
+    clearAppliedFaceFx(key)
+    clearBackingColor(project.id, side)
+    setShowSource(false)
     const scope = operationScope.current
     const targetFace = faceScope.current
     const r = await api('/assets/' + face.asset_id + '/prepare', {})
-    if (scope !== operationScope.current) return
-    await bind(r)
-    if (targetFace !== faceScope.current) return
+    if (scope !== operationScope.current || !app.isActiveProject(project.id)) return
+    await bind(r, undefined, true)
+    if (targetFace !== faceScope.current || !app.isActiveProject(project.id)) return
+    if (prevRev && r.id !== prevRev) {
+      setUndoSteps((steps) => [...steps.slice(-31), { scope: imageIdentity, from: prevRev, to: r.id }])
+    }
     setFaceOptions({
       effectBase: r.id,
       effectResult: r.id,
       edge: 'none',
       style: 'color',
-      backMode: 'none',
-    }, project.id + '/' + side)
+      ...CLEAR_BACKING_DRAFT,
+      workingCopy: undefined,
+    }, key)
     if (face.backing) {
       await mutateProject(path + '/backing', { mode: 'none' }).catch(() => {})
       if (targetFace !== faceScope.current) return
     }
+    setLocal(blankLocal())
+    setDeleteRegions([])
     setMarks([])
-    setUndoSteps([])
     setRemove([])
     setParts([])
+    setDustInfo({ count: 0, pixels: 0 })
+    setClearDust(false)
     setFloatMode(false)
     setChooser(false)
     setShrink(0)
     setDecon(0)
-    notify('已重置为原始立绘')
+    setStale(false)
+    notify('已重置为原始立绘，可按 Ctrl+Z 撤销')
   }
-  async function clearSlot(targetSide: string) {
+  async function clearSlot(targetSide: Side) {
     if (!project) return
-    if (targetSide === side && protectDraft()) return
-    clearFaceEffects(project.id + '/' + targetSide)
+    const targetKey = project.id + '/' + targetSide
     const target = project.faces[targetSide] || {}
+    const ultraActive = Boolean(settings.ultraLayers && caps?.ultra_layers?.supported)
+    const ultraCap = Math.min(
+      30000,
+      Number(caps?.ultra_layers?.max_layers || caps?.ultra_layers?.max_capacity || 30000),
+    )
+    const canUltra = faceLimit(targetSide) === 3000 && Boolean(caps?.ultra_layers?.supported)
+    const allowUltra = canUltra && Boolean(target.allow_ultra_layers || ultraActive)
+    const targetMarks = (target.marks || []).reduce(
+      (sum: number, mark: Data) => sum + Number(mark.layers || 0),
+      0,
+    )
+    const physicalMax = Math.max(
+      3,
+      (allowUltra ? ultraCap : faceLimit(targetSide)) - (target.occupied_layers || 0) - targetMarks,
+    )
+    const rawBudget = Number(target.budget) || Math.min(2500, faceLimit(targetSide))
+    const preservedBudget = Math.max(3, Math.min(Math.round(rawBudget), physicalMax))
+    clearFaceEffects(targetKey)
     await mutateProject('/projects/' + project.id + '/faces/' + targetSide, {
       asset_id: null,
+      allow_ultra_layers: allowUltra,
       occupied_layers: target.occupied_layers || 0,
-      budget: target.budget || 1000,
+      budget: preservedBudget,
       placement: target.placement,
     })
+    if (!app.isActiveProject(project.id)) return
+    clearAppliedFaceFx(targetKey)
+    clearBackingColor(project.id, targetSide)
     setFaceOptions({
       effectBase: undefined,
       effectResult: undefined,
       edge: 'none',
       style: 'color',
-      backMode: 'none',
-    }, project.id + '/' + targetSide)
+      ...CLEAR_BACKING_DRAFT,
+      workingCopy: undefined,
+    }, targetKey)
+    if (targetSide === side || activeFaceRef.current.side === targetSide) {
+      setLocal(blankLocal())
+      setDeleteRegions([])
+      setMarks([])
+      setUndoSteps([])
+      setRemove([])
+      setParts([])
+      setDustInfo({ count: 0, pixels: 0 })
+      setClearDust(false)
+      setFloatMode(false)
+      setChooser(false)
+      setShrink(0)
+      setDecon(0)
+      setStale(false)
+      setShowSource(false)
+    }
     notify('已清空该槽位立绘')
   }
-  async function bind(row: Data, working?: WorkingCopyChoice & { replace: boolean }) {
-    if (!project) return
+  async function bind(
+    row: Data,
+    working?: WorkingCopyChoice & { replace: boolean },
+    skipBackingRefresh = false,
+  ) {
+    if (!project) return false
+    clearAppliedFaceFx(effectKey)
+    setShowSource(false)
     expected.current = row.id
     const changed = await mutateProject(path + '/artwork', {
       artwork_revision: row.id,
@@ -1243,14 +1541,17 @@ export function Artwork() {
         working_copy: working.handle, expected_artwork: working.current, replace_current: working.replace,
       }),
     })
-    if (working && changed.faces?.[side]?.artwork_revision !== row.id) return false
+    if (!app.isActiveProject(project.id)) return false
+    const latestFaces = changed?.faces ?? changed?.project?.faces
+    if (working && latestFaces?.[side]?.artwork_revision !== row.id) return false
     setFaceOptions({
       effectBase: row.id,
       effectResult: row.id,
       edge: 'none',
       style: 'color',
-    })
-    if (face.backing) {
+      ...(working ? { workingCopy: undefined } : {}),
+    }, effectKey)
+    if (!skipBackingRefresh && face.backing) {
       const refresh = mutateProject(path + '/backing', face.backing.config)
       if (working) void refresh.catch(() => notify('已载入外部修改，底影刷新失败'))
       else await refresh.catch((err) => notify('立绘已更新，底影刷新失败：' + (err instanceof Error ? err.message : String(err))))
@@ -1259,8 +1560,18 @@ export function Artwork() {
   }
   async function applyMatteRevision(row: Data) {
     if (!rev || row.id === rev) return
-    await bind(row)
+    const hadEdge = hasActiveEdgeFx
+    const ok = await bind(row)
+    if (!ok) return
     setUndoSteps(steps => [...steps.slice(-31), {scope: imageIdentity, from: rev, to: row.id}])
+    if (hadEdge) {
+      notify('原收边消融已随此次编辑合并并重置，可按 Ctrl+Z 撤销')
+    }
+  }
+  async function restoreCleanEdgeBase() {
+    if (!effectBase || effectBase === rev) return
+    const ok = await bind({ id: effectBase })
+    if (ok) notify('已关闭收边消融并还原至干净底图')
   }
   const lastUndo = undoSteps.at(-1)
   const canUndoApplied = !!rev && lastUndo?.to === rev && lastUndo.scope === imageIdentity
@@ -1292,7 +1603,19 @@ export function Artwork() {
       .catch((err) => {
         if (cancelled || reqScope !== operationScope.current) return
         setRegionDeleteState(null)
-        notify('圈选预览失败：' + (err instanceof Error ? err.message : String(err)))
+        const is422 = err instanceof ApiError && err.status === 422
+        const detail = err instanceof Error ? err.message.trim() : String(err || '').trim()
+        if (is422) {
+          setDeleteRegions((prev) => (prev.length > 0 ? prev.slice(0, -1) : prev))
+          const isAreaInvalid = /面积|没有覆盖任何像素|不共线|两个对角点|像素内/.test(detail)
+          if (detail) {
+            notify(isAreaInvalid ? `${detail}，已自动撤销该区域` : `${detail}（已撤销刚画的区域）`)
+          } else {
+            notify('刚画的选区面积无效，已自动撤销该区域')
+          }
+          return
+        }
+        notify('圈选预览失败：' + (detail || String(err)))
       })
       .finally(() => {
         if (!cancelled) setRegionDeleteLoading(false)
@@ -1302,7 +1625,9 @@ export function Artwork() {
     }
   }, [regionDeleteKey, rev, deleteRegions, regionDeleteNonce])
   const hasLocalDraft = mode === 'local' && (!!local.box || deleteRegions.length > 0)
-  const hasDraft = hasLocalDraft || Boolean(marks.length || remove.length || shrink || decon)
+  const hasNonComponentDraft = Boolean(hasLocalDraft || marks.length || shrink || decon)
+  const hasDraft = hasNonComponentDraft || Boolean(remove.length || clearDust)
+  const canUndoLocal = Boolean(hasLocalDraft || marks.length || shrink || decon)
   function protectDraft() {
     if (!hasDraft) return false
     notify(hasLocalDraft
@@ -1310,49 +1635,71 @@ export function Artwork() {
       : '请先应用或清空当前画笔、碎点和边缘调整。')
     return true
   }
-  async function undoMatte() {
+  function triggerUndo() {
+    setShowSource(false)
     if (mode === 'local' && regionMode === 'delete' && deleteRegions.length > 0) {
       setDeleteRegions((prev) => prev.slice(0, -1))
       setRegionDeleteState(null)
       return
     }
     if (hasLocalDraft) {
-      if (local.guides.length) setLocal({...local, guides: local.guides.slice(0, -1)})
+      if (local.guides.length) setLocal({ ...local, guides: local.guides.slice(0, -1) })
       else { setLocal(blankLocal()); setLocalTool('box') }
       return
     }
-    if (marks.length) { setMarks(marks.slice(0,-1)); return }
+    if (marks.length) {
+      setMarks(marks.slice(0, -1))
+      return
+    }
+    if (shrink !== 0 || decon !== 0) {
+      setShrink(0)
+      setDecon(0)
+      return
+    }
     if (!canUndoApplied) return
-    const step = undoSteps.at(-1)!
-    await bind({id: step.from})
-    setUndoSteps(steps => steps.slice(0, -1))
-    notify('已撤销上一步抠图修改')
+    void run(async () => {
+      const step = undoSteps.at(-1)
+      if (!step) return
+      const ok = await bind({ id: step.from })
+      if (!ok) return
+      setUndoSteps(steps => steps.slice(0, -1))
+      notify('已撤销上一步抠图修改')
+    }, '正在撤销上一步…', 'edit')
   }
   async function choosePalette(
     art: string,
-    env?: string,
     overrides: Data = {},
     currentProject = project,
+    resetAll = false,
   ) {
     if (!currentProject) return
     const keep: Data = {}
-    Object.entries(currentProject.palette?.colors || {}).forEach(([key, color]) => {
-      if (
-        (color as Data).source === 'manual' ||
-        (key === 'primary' && Boolean(faceOptions.lockColor))
-      )
-        keep[key] = (color as Data).hex
-    })
+    if (!resetAll) {
+      Object.entries(currentProject.palette?.colors || {}).forEach(([key, color]) => {
+        if ((color as Data).source === 'manual') keep[key] = (color as Data).hex
+      })
+    }
+    const oldAccent = currentProject.palette?.colors?.accent?.hex?.toUpperCase()
     const body = {
       artwork_revision: art,
-      environment_asset: env === undefined ? (currentProject.palette?.asset ?? null) : (env || null),
-      overrides: { ...keep, ...overrides },
+      environment_asset: null,
+      overrides: resetAll ? {} : { ...keep, ...overrides },
     }
-    await api('/artwork/' + art + '/palette', body)
-    await mutateProject('/projects/' + currentProject.id + '/palette', body)
+    const updated = await mutateProject('/projects/' + currentProject.id + '/palette', body)
+    if (!app.isActiveProject(currentProject.id)) return
+    const latestProject = updated?.faces ? updated : updated?.project
+    const newAccent = latestProject?.palette?.colors?.accent?.hex?.toUpperCase()
+    if (latestProject && newAccent && newAccent !== oldAccent) {
+      for (const [faceSide, faceData] of Object.entries(latestProject.faces || {}) as [string, Data][]) {
+        const cfg = faceData?.backing?.config
+        if (cfg && cfg.mode === 'outline' && cfg.outline_color === 'accent') {
+          if (!app.isActiveProject(currentProject.id)) break
+          await mutateProject(`/projects/${currentProject.id}/faces/${faceSide}/backing`, cfg).catch(() => {})
+        }
+      }
+    }
   }
-  async function importArt(dropped?: File, targetSide: typeof side = side) {
-    if (protectDraft()) return
+  async function importArt(source: File | string, targetSide: typeof side = side) {
     const originProjectId = project?.id ?? null
     const originBootAttempt = app.bootAttempt
     const originFaceScope = targetSide === side ? faceScope.current : null
@@ -1366,22 +1713,24 @@ export function Artwork() {
         activeFaceRef.current.bootAttempt !== originBootAttempt
       )
     }
-    const prepared = await prepareArtwork(dropped)
+    const prepared = await prepareArtwork(source)
     if (!prepared || scopeChanged()) return
     const { assetId, artwork: r, size } = prepared
     const current = await app.ensureProject()
     if (
+      !app.isActiveProject(current.id) ||
       faceScope.current === null ||
       activeFaceRef.current.page !== '02' ||
       activeFaceRef.current.side !== targetSide ||
       activeFaceRef.current.bootAttempt !== originBootAttempt ||
       (originProjectId !== null && activeFaceRef.current.projectId !== originProjectId)
     ) return
-    const face = current.faces[targetSide],
-      path = '/projects/' + current.id + '/faces/' + targetSide
-    let placement = face.placement
+    const targetFace = current.faces[targetSide],
+      facePath = '/projects/' + current.id + '/faces/' + targetSide,
+      targetKey = current.id + '/' + targetSide
+    let placement = targetFace.placement
     if (
-      !face.asset_id &&
+      !targetFace.asset_id &&
       placement?.width === 1 &&
       placement.center_x === 0.5 &&
       placement.center_y === 0.5 &&
@@ -1393,31 +1742,104 @@ export function Artwork() {
         width: fitArtworkWidth(targetSide, size),
       }
     }
-    const marks = (face.marks || []).reduce((sum: number, mark: Data) => sum + Number(mark.layers || 0), 0)
-    const ultraActive = Boolean(settings.ultraLayers && caps?.ultra_layers?.supported)
-    const effectiveSafeLimit = ultraActive ? 3000 : settings.safeLimit
-    const max = Math.min(
-      faceLimit(targetSide) - (face.occupied_layers || 0) - marks,
-      effectiveSafeLimit, caps?.modes?.quality?.max_capacity || 2500,
+    const faceMarks = (targetFace.marks || []).reduce(
+      (sum: number, mark: Data) => sum + Number(mark.layers || 0),
+      0,
     )
+    const ultraActive = Boolean(settings.ultraLayers && caps?.ultra_layers?.supported)
+    const ultraCap = Math.min(
+      30000,
+      Number(caps?.ultra_layers?.max_layers || caps?.ultra_layers?.max_capacity || 30000),
+    )
+    const canUltra = faceLimit(targetSide) === 3000 && Boolean(caps?.ultra_layers?.supported)
+    const allowUltra = canUltra && Boolean(ultraActive || targetFace.allow_ultra_layers)
+    const effectiveSafeLimit = allowUltra ? 3000 : settings.safeLimit
+    const max = allowUltra
+      ? ultraCap - (targetFace.occupied_layers || 0) - faceMarks
+      : Math.min(
+          faceLimit(targetSide) - (targetFace.occupied_layers || 0) - faceMarks,
+          effectiveSafeLimit,
+          caps?.modes?.quality?.max_capacity || 2500,
+        )
     if (max < 3) throw Error('当前车面不足 3 层，请先空出一些车面预算')
-    clearFaceEffects(current.id + '/' + targetSide)
-    await mutateProject(path, {
+    clearAppliedFaceFx(targetKey)
+    clearBackingColor(current.id, targetSide)
+    await mutateProject(facePath, {
       asset_id: assetId,
-      occupied_layers: face.occupied_layers || 0,
-      budget: initialFaceBudget(targetSide, face, max),
+      allow_ultra_layers: allowUltra,
+      occupied_layers: targetFace.occupied_layers || 0,
+      budget: initialFaceBudget(targetSide, targetFace, max),
       placement,
     })
-    await mutateProject(path + '/artwork', { artwork_revision: r.id })
+    if (!app.isActiveProject(current.id)) return
+    syncedPaletteRev.current = current.id + ':' + r.id
+    if (targetSide === side || activeFaceRef.current.side === targetSide) {
+      expected.current = r.id
+    }
+    const updatedProject = await mutateProject(facePath + '/artwork', { artwork_revision: r.id })
+    if (!app.isActiveProject(current.id)) return
+    if (targetSide === side || activeFaceRef.current.side === targetSide) {
+      setLocal(blankLocal())
+      setDeleteRegions([])
+      setMarks([])
+      setUndoSteps([])
+      setRemove([])
+      setParts([])
+      setDustInfo({ count: 0, pixels: 0 })
+      setClearDust(false)
+      setFloatMode(false)
+      setChooser(false)
+      setShrink(0)
+      setDecon(0)
+      setStale(false)
+      setShowSource(false)
+    }
     setFaceOptions({
       effectBase: r.id,
       effectResult: r.id,
       edge: 'none',
       style: 'color',
-      backMode: 'none',
-    }, current.id + '/' + targetSide)
-    await choosePalette(r.id, undefined, {}, current)
-    notify('立绘和五色卡已载入')
+      ...CLEAR_BACKING_DRAFT,
+      workingCopy: undefined,
+    }, targetKey)
+    const latestProj = updatedProject?.faces ? updatedProject : (updatedProject?.project ?? current)
+    const hasPalette = Boolean(latestProj.palette?.colors && Object.keys(latestProj.palette.colors).length > 0)
+    if (!hasPalette) {
+      await choosePalette(r.id, {}, latestProj)
+      if (!app.isActiveProject(current.id)) return
+      notify('立绘和五色卡已载入')
+    } else {
+      notify('立绘已载入（已保留当前五色配比，可按需重提色）')
+    }
+  }
+  async function pickAndImportArt(targetSide: typeof side = side) {
+    if (busy || pickingFileRef.current) return
+    if (protectDraft()) return
+    pickingFileRef.current = true
+    let chosenPath: string | null = null
+    try {
+      chosenPath = await pickFile('image')
+    } catch (e) {
+      notify(e instanceof Error ? e.message : String(e))
+      return
+    } finally {
+      pickingFileRef.current = false
+    }
+    if (!chosenPath) return
+    if (targetSide !== side) {
+      activeFaceRef.current.side = targetSide
+      setSide(targetSide)
+    }
+    await run(() => importArt(chosenPath!, targetSide), '正在载入立绘与提取五色…', 'io')
+  }
+  function dropIntoFace(file: File, targetSide: typeof side = side) {
+    if (busy) return
+    if (protectDraft()) return
+    if (targetSide !== side) {
+      activeFaceRef.current.side = targetSide
+      setSide(targetSide)
+    }
+    void run(() => importArt(file, targetSide), '正在载入立绘与提取五色…', 'io')
   }
   async function loadComponents() {
     const scope = operationScope.current
@@ -1426,19 +1848,23 @@ export function Artwork() {
     const sorted = (r.components as Data[])
       .slice()
       .sort((a, b) => b.area_px - a.area_px)
+    const dustCount = Math.max(0, Number(r.dust_count || 0))
+    const dustPixels = Math.max(0, Number(r.dust_pixels || 0))
     setParts(sorted)
+    setDustInfo({ count: dustCount, pixels: dustPixels })
+    setClearDust(dustCount > 0)
     setFloatMode(true)
+    setChooser(false)
+    const threshold = sorted.length > 0 ? Math.max(16, sorted[0].area_px * 0.01) : 16
     setRemove(
       sorted
-        .filter(
-          (p, i) => i > 0 && p.area_px < Math.max(16, sorted[0].area_px * 0.01),
-        )
+        .filter((p, i) => i > 0 && p.area_px < threshold)
         .map((p) => p.id),
     )
   }
   async function rebaseDraft() {
     const scope = operationScope.current
-    if (remove.length) {
+    if (remove.length || clearDust) {
       const result = await api('/artwork/' + rev + '/components')
       if (scope !== operationScope.current) return
       const kept = parts.filter((p) => remove.includes(p.id))
@@ -1455,12 +1881,57 @@ export function Artwork() {
           .map((n) => n.id),
       )
       setParts(next)
-      setChooser(true)
+      const dustCount = Math.max(0, Number(result.dust_count || 0))
+      const dustPixels = Math.max(0, Number(result.dust_pixels || 0))
+      setDustInfo({ count: dustCount, pixels: dustPixels })
+      if (dustCount === 0) setClearDust(false)
+      setChooser(next.length > 1)
     }
     setStale(false)
   }
-  async function edits() {
+  async function applyComponentsClean() {
+    if (!rev || (remove.length === 0 && !clearDust)) return
+    setShowSource(false)
     const scope = operationScope.current
+    const r = await api('/artwork/' + rev + '/edits', {
+      remove_components: remove,
+      clear_dust: clearDust,
+      shrink_px: 0,
+      decontaminate: 0,
+    })
+    if (scope !== operationScope.current) return
+    await applyMatteRevision(r)
+    notify('已清除选中碎点与边缘微尘')
+  }
+  async function edits() {
+    if (!rev) return
+    setShowSource(false)
+    const scope = operationScope.current
+    if (mode === 'fx' && (shrink !== 0 || decon !== 0)) {
+      if (brushPreview && previewPath && !liveStroke) {
+        let result: Data
+        try {
+          result = await api(previewPath + '/apply-preview', { token: brushPreview.token })
+        } catch (err) {
+          if (scope === operationScope.current) setPreviewRetry(n => n + 1)
+          throw err
+        }
+        if (scope !== operationScope.current) return
+        await applyMatteRevision(result)
+        notify('已保存边缘清理修订')
+        return
+      }
+      const r = await api('/artwork/' + rev + '/edits', {
+        remove_components: [],
+        clear_dust: false,
+        shrink_px: shrink,
+        decontaminate: decon / 100,
+      })
+      if (scope !== operationScope.current) return
+      await applyMatteRevision(r)
+      notify('已保存边缘清理修订')
+      return
+    }
     if (strokes.length) {
       if (!brushPreview || !previewPath || liveStroke) return
       let result: Data
@@ -1475,78 +1946,82 @@ export function Artwork() {
       notify('已保存预处理修订')
       return
     }
-    const marks = points.filter(
+    const guideMarks = points.filter(
       (p) => p.type === 'positive' || p.type === 'negative',
     )
-    let art = rev, selected = remove
-    if (marks.length) {
-      if (!marks.some(mark => mark.type === 'positive')) {
-        notify('请先在要保留的人物或物件上点一个前景点')
-        return
-      }
-      const r = await api('/artwork/' + art + '/refine', {
-        positive_xy: marks.filter((p) => p.type === 'positive').map((p) => p.p),
-        negative_xy: marks.filter((p) => p.type === 'negative').map((p) => p.p),
-      })
-      if (scope !== operationScope.current) return
-      art = r.artwork.id
-      if (remove.length && art !== rev) {
-        const refined = await api('/artwork/' + art + '/components')
-        const previous = parts.filter((part) => remove.includes(part.id))
-        selected = (refined.components as Data[]).filter((part) =>
-          previous.some((old) => old.area_px === part.area_px && String(old.bbox_xywh) === String(part.bbox_xywh)),
-        ).map((part) => part.id)
-      }
+    if (!guideMarks.length) return
+    if (!guideMarks.some(mark => mark.type === 'positive')) {
+      notify('请先在要保留的人物或物件上点一个前景点')
+      return
     }
+    const r = await api('/artwork/' + rev + '/refine', {
+      positive_xy: guideMarks.filter((p) => p.type === 'positive').map((p) => p.p),
+      negative_xy: guideMarks.filter((p) => p.type === 'negative').map((p) => p.p),
+    })
     if (scope !== operationScope.current) return
-    const r = selected.length || shrink || decon
-      ? await api('/artwork/' + art + '/edits', {
-        remove_components: selected, shrink_px: shrink, decontaminate: decon / 100,
-      })
-      : {id: art}
-    if (scope !== operationScope.current) return
-    await applyMatteRevision(r)
-    const changed = remove.length - selected.length
-    notify(changed > 0 ? `已应用修改，${changed} 个形状已变化的碎点请重新勾选` : '已保存预处理修订')
+    await applyMatteRevision(r.artwork)
+    notify('已保存预处理修订')
   }
   async function external() {
     const scope = operationScope.current
     if (!scope || !rev) return
     if (checkout) {
-      const result = await api(path + '/artwork/working/' + checkout.id, {})
+      let result: Data
+      try {
+        result = await api(path + '/artwork/working/' + checkout.id, {})
+      } catch (err) {
+        if (scope !== operationScope.current) return
+        const msg = err instanceof Error ? err.message : String(err)
+        const shouldReset =
+          (err instanceof ApiError && [400, 404, 410, 422].includes(err.status)) ||
+          /不存在|失效|过期|尺寸|deleted|missing|not found/i.test(msg)
+        if (shouldReset) {
+          setFaceOptions({ workingCopy: undefined }, effectKey)
+          notify(`外部副本已失效或无法回读（${msg}），已重置按钮，可重新点击「PS 精修」导出`)
+          return
+        }
+        throw err
+      }
       if (scope !== operationScope.current || result.current !== rev) return
       if (result.status === 'unchanged') {
-        notify('外部副本没有新修改，已保留当前稿')
+        notify('外部副本没有新修改，已保留当前稿（右键「载入 PS」可放弃副本重导）')
         return
       }
       const conflict = result.status === 'conflict'
       const choice = {scope, handle: checkout.id, current: result.current, candidate: result.candidate, conflict}
-      if (conflict || marks.length || remove.length || shrink || decon || local.box || deleteRegions.length) {
+      if (conflict || marks.length || remove.length || clearDust || shrink || decon || local.box || deleteRegions.length) {
         setWorkingChoice(choice)
       } else await loadExternal(choice, false)
       return
     }
     const w = await api('/artwork/' + rev + '/working-copy', {})
     if (scope !== operationScope.current) return
-    setFaceOptions({ workingCopy: { ...w, source: face.asset_id } })
-    const editor = isTauriEnv ? await workingCopyEditor() : null
-    if (scope !== operationScope.current) return
-    if (editor) {
-      await launchWorkingCopy(editor, w.id)
-    } else {
-      await navigator.clipboard.writeText(w.path)
-      notify('已复制 PNG 编辑原图路径')
+    setFaceOptions({ workingCopy: { ...w, source: face.asset_id } }, effectKey)
+    try {
+      const editor = isTauriEnv ? await workingCopyEditor() : null
+      if (scope !== operationScope.current) return
+      if (editor) {
+        await launchWorkingCopy(editor, w.id)
+      } else {
+        await navigator.clipboard.writeText(w.path)
+        notify('已复制 PNG 编辑原图路径')
+      }
+    } catch (err) {
+      setFaceOptions({ workingCopy: undefined }, effectKey)
+      throw err
     }
   }
   async function loadExternal(choice: WorkingCopyChoice, replace: boolean) {
     if (choice.scope !== operationScope.current || choice.current !== rev) return
     if (await bind({id: choice.candidate}, {...choice, replace})) {
+      setFaceOptions({ workingCopy: undefined }, effectKey)
       setUndoSteps(steps => [...steps.slice(-31), {scope: imageIdentity, from: choice.current, to: choice.candidate}])
       notify('已载入外部修改，可撤销回载入前的画面')
     }
   }
   async function applyRegionDelete(applyMode: 'inside' | 'expanded') {
     if (!rev || !activeRegionDeletePreview) return
+    setShowSource(false)
     const scope = operationScope.current
     const targetFace = faceScope.current
     const cid = activeRegionDeletePreview.candidate_id
@@ -1576,6 +2051,7 @@ export function Artwork() {
   }
   async function refineLocal() {
     if (!rev || !local.box) return
+    setShowSource(false)
     const scope = operationScope.current
     const result = await api('/artwork/' + rev + '/refine', {
       roi_xyxy: local.box, roi_mode: regionMode,
@@ -1592,7 +2068,11 @@ export function Artwork() {
   }
   function coord(e: React.PointerEvent): Pixel {
     const im = image.current!
-    const r = im.getBoundingClientRect()
+    let r = imageRectRef.current
+    if (!r || !r.width || !r.height) {
+      r = im.getBoundingClientRect()
+      imageRectRef.current = r
+    }
     return [
       Math.min(
         dims[0] - 1,
@@ -1608,7 +2088,7 @@ export function Artwork() {
     return [Math.min(a[0],b[0]), Math.min(a[1],b[1]), Math.max(a[0],b[0])+1, Math.max(a[1],b[1])+1]
   }
   function localMetrics() {
-    const r = image.current?.getBoundingClientRect()
+    const r = (imageRectRef.current && imageRectRef.current.width > 0 ? imageRectRef.current : null) ?? image.current?.getBoundingClientRect()
     const unit = r && r.width > 16 && dims[0] > 1
       ? dims[0] / r.width
       : Math.max(dims[0], dims[1], 400) / (900 * Math.max(0.25, zoom.percent / 100))
@@ -1662,13 +2142,14 @@ export function Artwork() {
     return 'ew-resize'
   }
   function down(e: React.PointerEvent<SVGSVGElement>) {
+    refreshImageRect()
     if (e.button === 2) {
       rightPanOrigin.current = [e.clientX, e.clientY]
       rightPanMoved.current = false
     }
     if (zoom.startPan(e)) return
-    if ((mode !== 'subject' && mode !== 'local') || busy || stale || !image.current ||
-        !image.current.complete || (!comparing && displayRev && !isArtImageReady('/artwork/' + displayRev + '/image')) ||
+    if (comparing || (mode !== 'subject' && mode !== 'local') || busy || stale || !image.current ||
+        !image.current.complete || (displayRev && !isArtImageReady('/artwork/' + displayRev + '/image')) ||
         !e.isPrimary || e.button !== 0 || drawing.current || boxing.current) return
     const p = coord(e)
     if (mode === 'local') {
@@ -1756,6 +2237,10 @@ export function Artwork() {
       setMarks((v) => [...v, { p, type: tool }])
       return
     }
+    if (strokeMode === 'structured' && structuredStrokeCount >= MAX_STRUCTURED_STROKES) {
+      notify(`沿边扩选单次最多 ${MAX_STRUCTURED_STROKES} 笔，请先点击「应用修改」保存后再继续`)
+      return
+    }
     const stroke: BrushStroke = { action: tool === 'restore' ? 'restore' : 'remove', points: [p], radius, mode: strokeMode }
     drawing.current = {pointer:e.pointerId, stroke}
     e.currentTarget.setPointerCapture(e.pointerId)
@@ -1784,7 +2269,7 @@ export function Artwork() {
   function onSvgContextMenu(e: React.MouseEvent<SVGSVGElement>) {
     const zoomed = zoom.percent > 100
     if (zoomed) e.preventDefault()
-    if (busy || stale || rightPanMoved.current || !image.current?.complete) return
+    if (comparing || busy || stale || rightPanMoved.current || !image.current?.complete) return
     const p = coord(e as unknown as React.PointerEvent)
     if (mode === 'local' && regionMode === 'delete' && deleteRegions.length > 0) {
       for (let i = deleteRegions.length - 1; i >= 0; i--) {
@@ -1823,7 +2308,7 @@ export function Artwork() {
       }
     }
     if (image.current?.complete) {
-      setHoverPixel(coord(e))
+      updateBrushCursor(coord(e))
     }
     if (zoom.movePan(e)) return
     if (boxing.current?.pointer === e.pointerId) {
@@ -1963,7 +2448,7 @@ export function Artwork() {
         const pts = downsampleLasso(op.points, 256)
         setLiveLasso(null)
         if (!cancel) {
-          if (pts.length < 3) notify('请沿需要删除的区域画出一个闭合圈')
+          if (pts.length < 3 || !hasNonCollinearArea(pts)) notify('请沿需要删除的区域画出一个闭合圈')
           else {
             setRegionDeleteState(null)
             setDeleteRegions((prev) => [...prev, { kind: 'lasso', points: pts }])
@@ -2025,32 +2510,44 @@ export function Artwork() {
       setLiveStroke(null)
     }
   }
+  const liveBackingOpts = { ...appliedSettings(face), ...faceOptions }
+  const desiredBacking = backingSpec(liveBackingOpts)
+  const realBackingSynced = Boolean(
+    !comparing &&
+    liveBackingOpts.backMode !== 'none' &&
+    backingPreviewUrl &&
+    face.backing?.frame &&
+    face.backing?.config &&
+    Object.entries(desiredBacking).every(([k, v]) => face.backing.config[k] === v),
+  )
   const stageStyle: React.CSSProperties = {}
-  if (['shadow', 'soft'].includes(faceOptions.backMode)) {
-    const a = ((faceOptions.angle ?? 45) * Math.PI) / 180,
-      d = (faceOptions.distance ?? 11) * 0.32,
-      col = faceOptions.shadowColor || '#000000'
-    stageStyle.filter =
-      'drop-shadow(' +
-      Math.cos(a) * d +
-      'px ' +
-      Math.sin(a) * d +
-      'px ' +
-      (faceOptions.backMode === 'soft' ? 4 : 0) +
-      'px ' +
-      col +
-      Math.round((faceOptions.opacity ?? 32) * 2.55)
-        .toString(16)
-        .padStart(2, '0') +
-      ')'
-  } else if (['outline', 'accent'].includes(faceOptions.backMode)) {
-    const w = Math.max(1, Math.round((faceOptions.outlineWidth ?? 10) * 0.25))
-    const col =
-      faceOptions.backMode === 'accent'
-        ? project?.palette?.colors?.accent?.hex || '#d71921'
-        : '#ffffff'
-    stageStyle.filter =
-      `drop-shadow(${w}px 0 0 ${col}) drop-shadow(${-w}px 0 0 ${col}) drop-shadow(0 ${w}px 0 ${col}) drop-shadow(0 ${-w}px 0 ${col})`
+  if (!comparing && !realBackingSynced) {
+    if (['shadow', 'soft'].includes(liveBackingOpts.backMode)) {
+      const a = ((liveBackingOpts.angle ?? 45) * Math.PI) / 180,
+        d = (liveBackingOpts.distance ?? 11) * 0.32,
+        col = liveBackingOpts.shadowColor || '#000000'
+      stageStyle.filter =
+        'drop-shadow(' +
+        Math.cos(a) * d +
+        'px ' +
+        Math.sin(a) * d +
+        'px ' +
+        (liveBackingOpts.backMode === 'soft' ? 4 : 0) +
+        'px ' +
+        col +
+        Math.round((liveBackingOpts.opacity ?? 32) * 2.55)
+          .toString(16)
+          .padStart(2, '0') +
+        ')'
+    } else if (['outline', 'accent'].includes(liveBackingOpts.backMode)) {
+      const w = Math.max(1, Math.round((liveBackingOpts.outlineWidth ?? 10) * 0.25))
+      const col =
+        liveBackingOpts.backMode === 'accent'
+          ? project?.palette?.colors?.accent?.hex || '#d71921'
+          : '#ffffff'
+      stageStyle.filter =
+        `drop-shadow(${w}px 0 0 ${col}) drop-shadow(${-w}px 0 0 ${col}) drop-shadow(0 ${w}px 0 ${col}) drop-shadow(0 ${-w}px 0 ${col})`
+    }
   }
   useLayoutEffect(() => {
     window.__FORMLOOM_ARTWORK_DIRTY__ = hasDraft
@@ -2065,39 +2562,48 @@ export function Artwork() {
   }, [app.leaveArtwork, hasDraft, notify])
   const hasShell = Boolean(project?.vehicle?.ordinal)
   const paintBgHex = project?.palette?.colors?.paint?.hex || '#2b303a'
+  const canApplySubject = !stale && !liveStroke && (strokes.length ? !!brushPreview : points.length > 0)
+  const canApplyLocal = regionMode === 'delete'
+    ? Boolean(activeRegionDeletePreview) && !stale && !regionDeleteLoading
+    : Boolean(local.box) && !stale && (regionMode === 'color' ? local.guides.some(p => p.type === 'negative') : pointState === 'available')
+  const canApplyFx = !stale && (shrink !== 0 || decon !== 0) && (!wantPreview || !!brushPreview || !!previewError)
   const shortcutRef = useRef({
-    busy, rev, mode, stale, hasLocalDraft, canUndoApplied, marksLen: marks.length,
-    canApplySubject: !stale && !liveStroke && (strokes.length ? !!brushPreview : points.length > 0 || remove.length > 0),
-    canApplyLocal: regionMode === 'delete'
-      ? Boolean(activeRegionDeletePreview) && !stale && !regionDeleteLoading
-      : Boolean(local.box) && !stale && (regionMode === 'color' ? local.guides.some(p => p.type === 'negative') : pointState === 'available'),
-    canApplyFx: !stale && (strokes.length ? !!brushPreview : Boolean(shrink) || Boolean(decon) || remove.length > 0),
+    busy, rev, mode, stale, hasLocalDraft, canUndoApplied, canUndoLocal,
+    canApplySubject,
+    canApplyLocal,
+    canApplyFx,
     regionMode, guidedOpen: Boolean(guidedChoices || workingChoice),
-    undo: () => void run(undoMatte, '正在撤销上一步'),
+    undo: () => triggerUndo(),
     applyEdits: () => void run(edits, '正在应用画笔精修'),
     applyLocal: () => void (regionMode === 'delete'
-      ? run(() => applyRegionDelete('inside'), '正在删除圈内区域')
-      : run(refineLocal, regionMode === 'color' ? '正在按底色清理框内背景' : '正在执行框选修补')),
-    applyFx: () => void run(edits, '正在应用边缘调整'),
+      ? run(
+          () => applyRegionDelete(activeRegionDeletePreview && activeRegionDeletePreview.outside.pixels > 0 ? 'expanded' : 'inside'),
+          activeRegionDeletePreview && activeRegionDeletePreview.outside.pixels > 0 ? '正在连同高亮残影一起清除…' : '正在删除圈内区域…',
+          'edit',
+        )
+      : run(refineLocal, regionMode === 'color' ? '正在按底色清理框内背景…' : '正在执行 AI 局部重抠…', regionMode === 'color' ? 'edit' : 'ai')),
+    applyFx: () => void run(edits, '正在应用边缘调整…', 'edit'),
     clearLocal: () => {
       setLocal(blankLocal()); setLocalTool('box')
       setDeleteRegions([]); setLiveLasso(null); setRegionDeleteState(null)
     },
   })
   shortcutRef.current = {
-    busy, rev, mode, stale, hasLocalDraft, canUndoApplied, marksLen: marks.length,
-    canApplySubject: !stale && !liveStroke && (strokes.length ? !!brushPreview : points.length > 0 || remove.length > 0),
-    canApplyLocal: regionMode === 'delete'
-      ? Boolean(activeRegionDeletePreview) && !stale && !regionDeleteLoading
-      : Boolean(local.box) && !stale && (regionMode === 'color' ? local.guides.some(p => p.type === 'negative') : pointState === 'available'),
-    canApplyFx: !stale && (strokes.length ? !!brushPreview : Boolean(shrink) || Boolean(decon) || remove.length > 0),
+    busy, rev, mode, stale, hasLocalDraft, canUndoApplied, canUndoLocal,
+    canApplySubject,
+    canApplyLocal,
+    canApplyFx,
     regionMode, guidedOpen: Boolean(guidedChoices || workingChoice),
-    undo: () => void run(undoMatte, '正在撤销上一步'),
+    undo: () => triggerUndo(),
     applyEdits: () => void run(edits, '正在应用画笔精修'),
     applyLocal: () => void (regionMode === 'delete'
-      ? run(() => applyRegionDelete('inside'), '正在删除圈内区域')
-      : run(refineLocal, regionMode === 'color' ? '正在按底色清理框内背景' : '正在执行框选修补')),
-    applyFx: () => void run(edits, '正在应用边缘调整'),
+      ? run(
+          () => applyRegionDelete(activeRegionDeletePreview && activeRegionDeletePreview.outside.pixels > 0 ? 'expanded' : 'inside'),
+          activeRegionDeletePreview && activeRegionDeletePreview.outside.pixels > 0 ? '正在连同高亮残影一起清除…' : '正在删除圈内区域…',
+          'edit',
+        )
+      : run(refineLocal, regionMode === 'color' ? '正在按底色清理框内背景…' : '正在执行 AI 局部重抠…', regionMode === 'color' ? 'edit' : 'ai')),
+    applyFx: () => void run(edits, '正在应用边缘调整…', 'edit'),
     clearLocal: () => {
       setLocal(blankLocal()); setLocalTool('box')
       setDeleteRegions([]); setLiveLasso(null); setRegionDeleteState(null)
@@ -2125,7 +2631,7 @@ export function Artwork() {
         return
       }
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'z') {
-        if (s.canUndoApplied || s.marksLen > 0 || s.hasLocalDraft) {
+        if (s.canUndoApplied || s.canUndoLocal) {
           e.preventDefault()
           s.undo()
         }
@@ -2146,111 +2652,209 @@ export function Artwork() {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [app.page])
   const drop = useImageDrop(
-    app.page === '02',
-    file => run(() => importArt(file)),
+    app.page === '02' && !busy,
+    file => dropIntoFace(file, side),
     name => notify(`不支持的图片格式：${name}（支持 PNG / JPG / WEBP / BMP / SVG）`),
   )
+  const mirrorOpposite = (() => {
+    const otherSide: 'left' | 'right' | null =
+      side === 'left' ? 'right' : side === 'right' ? 'left' : null
+    const otherFace = otherSide ? project?.faces?.[otherSide] : null
+    if (!hasShell || !project || !otherSide || face.asset_id || !otherFace?.accepted || !otherFace?.accepted_exportable) {
+      return null
+    }
+    const otherLabel = otherSide === 'left' ? '左车身' : '右车身'
+    return {
+      otherSide,
+      otherLabel,
+      apply: () =>
+        void run(async () => {
+          const srcPose = otherFace.placement || {}
+          const nextPlacement = {
+            center_x: Math.max(0, Math.min(1, 1 - Number(srcPose.center_x ?? 0.5))),
+            center_y: Number(srcPose.center_y ?? 0.5),
+            width: Number(srcPose.width ?? 1),
+            rotation_deg: -Number(srcPose.rotation_deg ?? 0),
+            flip_x: !Boolean(srcPose.flip_x),
+          }
+          clearAppliedFaceFx(effectKey)
+          clearBackingColor(project.id, side)
+          const response = await mutateProject(`/projects/${project.id}/faces/${side}/reuse-portrait`, {
+            from_side: otherSide,
+            placement: nextPlacement,
+          })
+          if (!app.isActiveProject(project.id)) return
+          const updatedProject = response?.project?.faces
+            ? response.project
+            : response?.faces && response?.id
+              ? response
+              : null
+          const reusedJobId = updatedProject?.faces?.[side]?.accepted?.job
+          for (const j of app.jobs) {
+            if (
+              j.kind === 'portrait' &&
+              j.row.studio?.project === project.id &&
+              j.row.studio?.side === side &&
+              j.id !== reusedJobId
+            ) {
+              app.trackJob('portrait', { id: j.id, deliveryState: 'dismissed' })
+            }
+          }
+          for (const it of app.items) {
+            if (it.project === project.id && (it.meta?.side === side || it.id.startsWith(`${project.id}-${side}-`))) {
+              app.removeItem(it.id)
+            }
+          }
+          setFaceOptions({
+            effectBase: undefined,
+            effectResult: undefined,
+            edge: 'none',
+            style: 'color',
+            ...CLEAR_BACKING_DRAFT,
+            workingCopy: undefined,
+          }, effectKey)
+          notify(`已直接镜像复用${otherLabel}立绘（免重抠重跑）`)
+          app.go('03')
+        }, `正在镜像复用${otherLabel}成品…`, 'io'),
+    }
+  })()
   return (
-    <div className={'m02-grid fl-file-drop' + drop.className} {...drop.events}>
-      <aside className="panel m02-left">
-        {hasShell && (
-          <>
-            <div className="section-head">
-              <span className="section-title">立绘槽位</span>
-              <span className="section-meta">点击空槽位导入</span>
-            </div>
-            <div className="slot-grid m02-slot-col">
+    <div
+      className={'m02-grid fl-file-drop' + (dropFace ? '' : drop.className)}
+      data-drop-label={hasShell ? `松手导入图片到「${sideLabel}」` : '松手导入图片'}
+      {...drop.events}
+      onDrop={(e) => {
+        setDropFace(null)
+        drop.events.onDrop(e)
+      }}
+      onDragLeave={(e) => {
+        if (!e.relatedTarget || !(e.relatedTarget instanceof Node) || !e.currentTarget.contains(e.relatedTarget)) {
+          setDropFace(null)
+        }
+        drop.events.onDragLeave(e)
+      }}
+    >
+      <section className="panel m02-stage-col">
+        <div className="m02-stage-head">
+          {hasShell ? (
+            <div className="m02-face-rail" role="tablist" aria-label="车面立绘槽位">
               {faces.map((f) => {
                 const row = project?.faces[f.value]
                 const hasArt = Boolean(row?.artwork_revision)
+                const markLayers = (row?.marks || []).reduce((sum: number, m: Data) => sum + Number(m.layers || 0), 0)
+                const occ = Number(row?.occupied_layers || 0)
+                const used = markLayers + occ
+                const limit = faceLimit(f.value)
+                const tip = hasArt
+                  ? used > 0
+                    ? `${f.label} · 预算 ${row.budget} 层（已占 ${used} 层，上限 ${limit} 层）`
+                    : `${f.label} · 预算 ${row.budget} 层（可拖入新图替换）`
+                  : `点击切换到${f.label}，或直接拖入图片到此槽位`
                 return (
                   <div
                     key={f.value}
-                    className={'art-slot m02-slot-row ' + (hasArt ? 'has-art rb-glare-hover ' : 'empty-art ') + (side === f.value ? 'active' : '')}
+                    className={
+                      'm02-face-tab' +
+                      (hasArt ? ' has-art' : ' is-empty') +
+                      (side === f.value ? ' active' : '') +
+                      (dropFace === f.value ? ' is-drop-target' : '')
+                    }
+                    onDragOver={(e) => {
+                      if (busy || !e.dataTransfer.types.includes('Files')) return
+                      e.preventDefault()
+                      e.stopPropagation()
+                      e.dataTransfer.dropEffect = 'copy'
+                      if (dropFace !== f.value) setDropFace(f.value)
+                    }}
+                    onDragLeave={(e) => {
+                      if (!e.relatedTarget || !(e.relatedTarget instanceof Node) || !e.currentTarget.contains(e.relatedTarget)) {
+                        if (dropFace === f.value) setDropFace(null)
+                      }
+                    }}
+                    onDrop={(e) => {
+                      if (busy || !e.dataTransfer.types.includes('Files')) return
+                      e.preventDefault()
+                      e.stopPropagation()
+                      setDropFace(null)
+                      drop.clear()
+                      const dropped = [...e.dataTransfer.files]
+                      const file = dropped.find(isSupportedImageFile)
+                      if (file) dropIntoFace(file, f.value)
+                      else if (dropped[0]) notify(`不支持的图片格式：${dropped[0].name}（支持 PNG / JPG / WEBP / BMP / SVG）`)
+                    }}
                   >
                     <button
                       type="button"
-                      className="m02-slot-main"
-                      aria-pressed={side === f.value}
+                      role="tab"
+                      aria-selected={side === f.value}
+                      className="m02-face-tab-btn"
+                      data-tooltip={tip}
                       disabled={busy}
                       onClick={() => {
-                        if (f.value !== side && protectDraft()) return
+                        if (f.value === side) return
+                        if (protectDraft()) return
+                        if (project?.id && hasPendingFaceEffect(effectKey)) {
+                          void run(async () => {
+                            await flushFaceEffects(effectKey)
+                            setSide(f.value)
+                          }, '正在保存当前车面效果…', 'edit')
+                          return
+                        }
                         setSide(f.value)
-                        if (!hasArt) void run(() => importArt(undefined, f.value))
                       }}
                     >
-                      <span className="art-slot-img">
-                        {hasArt ? (
+                      {hasArt ? (
+                        <span className="m02-face-thumb">
                           <ArtImage
                             path={'/artwork/' + row.artwork_revision + '/image'}
                             alt={f.label}
                           />
-                        ) : (
-                          <span className="empty-plus">+</span>
-                        )}
-                      </span>
-                      <span className="art-slot-foot">
-                        <strong>{f.label}</strong>
-                        {(() => {
-                          if (!row?.asset_id) {
-                            return <span className="section-meta dot-num">点击导入</span>
-                          }
-                          const markLayers = (row.marks || []).reduce((sum: number, m: Data) => sum + Number(m.layers || 0), 0)
-                          const occ = Number(row.occupied_layers || 0)
-                          const used = markLayers + occ
-                          const limit = faceLimit(f.value)
-                          const tip = used > 0
-                            ? `本面层数上限 ${limit} 层；${[markLayers > 0 ? `已叠加贴图 ${markLayers} 层` : '', occ > 0 ? `已有图层 ${occ} 层` : ''].filter(Boolean).join('、')}，剩余可用 ${Math.max(0, limit - used)} 层。可在立绘生图或导入游戏中移除多余贴图。`
-                            : undefined
-                          return (
-                            <span className="section-meta dot-num" data-tooltip={tip}>
-                              {used > 0 ? `预算 ${row.budget} 层 · 已占 ${used}` : `预算 ${row.budget} 层`}
-                            </span>
-                          )
-                        })()}
-                      </span>
+                        </span>
+                      ) : (
+                        <svg className="m02-face-plus" viewBox="0 0 12 12" aria-hidden="true">
+                          <path d="M6 2.5v7M2.5 6h7" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+                        </svg>
+                      )}
+                      <span className="m02-face-name">{f.label}</span>
                     </button>
                     {hasArt && (
                       <button
                         type="button"
-                        className="m02-slot-del"
+                        className="m02-face-del"
                         aria-label={'清空' + f.label + '立绘'}
                         data-tooltip="移除立绘"
                         disabled={busy}
                         onClick={(e) => {
                           e.stopPropagation()
-                          void run(() => clearSlot(f.value))
+                          if (f.value === side && protectDraft()) return
+                          void run(() => clearSlot(f.value), '正在移除立绘…', 'io')
                         }}
                       >
-                        ×
+                        <svg viewBox="0 0 12 12" aria-hidden="true">
+                          <path d="M3.2 3.2l5.6 5.6M8.8 3.2L3.2 8.8" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+                        </svg>
                       </button>
                     )}
                   </div>
                 )
               })}
             </div>
-          </>
-        )}
-        <PalettePanel
-          busy={busy}
-          onSave={async (env, overrides) => {
-            if (rev) await run(() => choosePalette(rev, env, overrides))
-          }}
-        />
-      </aside>
-      <section className="panel m02-right">
-        <div className="section-head">
-          <span className="section-title">{hasShell ? '立绘处理预览 · ' + sideLabel : '立绘处理预览'}</span>
-          <div className="fl-inline">
+          ) : (
+            <span className="section-title">立绘处理</span>
+          )}
+          <div className="fl-inline m02-stage-actions">
             {face.backing && (
-              <span className="badge ok">底影 {face.backing.layers} 层</span>
+              <span className="m02-backing-pill">
+                <i aria-hidden="true" />
+                底影 {face.backing.layers} 层
+              </span>
             )}
-            {!hasShell && (
+            {(face.asset_id || !hasShell) && (
               <button
                 type="button"
                 className="btn-secondary"
                 disabled={busy}
-                onClick={() => void run(() => importArt())}
+                onClick={() => void pickAndImportArt(side)}
               >
                 {face.asset_id ? '更换图片' : '导入图片'}
               </button>
@@ -2260,7 +2864,10 @@ export function Artwork() {
                 type="button"
                 className="btn-secondary"
                 disabled={busy}
-                onClick={() => void run(() => clearSlot(side))}
+                onClick={() => {
+                  if (protectDraft()) return
+                  void run(() => clearSlot(side), '正在移除立绘…', 'io')
+                }}
               >
                 移除
               </button>
@@ -2270,15 +2877,38 @@ export function Artwork() {
                 type="button"
                 className="btn-secondary"
                 disabled={busy}
-                onClick={() => run(resetArt)}
+                onClick={() => {
+                  if (protectDraft()) return
+                  void run(resetArt, '正在重置原始立绘…', 'io')
+                }}
               >
                 重置原图
               </button>
             )}
+            {mirrorOpposite && (
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={busy}
+                onClick={mirrorOpposite.apply}
+              >
+                镜像复用{mirrorOpposite.otherLabel}成品 →
+              </button>
+            )}
             <button
+              type="button"
               className="btn-primary"
               disabled={busy || !face.asset_id}
-              onClick={() => app.go('03')}
+              onClick={() => {
+                if (project?.id && hasPendingFaceEffect(effectKey)) {
+                  void run(async () => {
+                    await flushFaceEffects(effectKey)
+                    app.go('03')
+                  }, '正在保存当前车面效果…', 'edit')
+                  return
+                }
+                app.go('03')
+              }}
             >
               {hasShell ? '下一步：车壳生图' : '下一步：立绘生图'}
             </button>
@@ -2331,18 +2961,11 @@ export function Artwork() {
               />
             </div>
           )}
-          {url && canZoom && <button type="button" className="btn-secondary m02-zoom-reset"
+          {url && canZoom && !busy && <button type="button" className="btn-secondary m02-zoom-reset"
             aria-label="恢复适应画布" data-tooltip="滚轮放大细节，空格/右键/中键/Alt 拖动平移；点击恢复全图"
             onClick={zoom.reset}><RollingNumber value={zoom.percent} suffix="%" /></button>}
-          {((comparing && !sourceUrl) || (url && boxes.length > 0 && !isDrawingMode && zoom.percent === 100 && !busy) || busy) && (
+          {((comparing && !sourceUrl) || (url && boxes.length > 0 && !isDrawingMode && zoom.percent === 100 && !busy)) && (
             <div className="m02-tl-stack">
-              {busy && (
-                <span className="m02-tl-pill m02-busy-corner" role="status" aria-live="polite">
-                  <i className="stage-live-dot pulsing" aria-hidden="true" />
-                  <span>{busyLabel || '正在处理画面'}</span>
-                  <span className="dot-num m02-busy-clock">{elapsed.toFixed(1)}s</span>
-                </span>
-              )}
               {comparing && !sourceUrl && (
                 <span className="m02-tl-pill artwork-face-note">正在载入原图…</span>
               )}
@@ -2352,27 +2975,47 @@ export function Artwork() {
             </div>
           )}
           {busy && (
-            <div className="m02-busy-strip" aria-hidden="true">
-              <div className="m02-busy-strip-head">
-                <StatusMark status="running" size={14} />
-                <span className="m02-busy-sub">
-                  {elapsed < 1.8
-                    ? '正在提交本地计算，请稍候…'
-                    : elapsed < 6.5
-                      ? '正在运行本地 AI 模型计算前景蒙版…'
-                      : '首次加载模型权重耗时稍长，仍在正常处理中…'}
-                </span>
-                <span className="dot-num m02-busy-clock">{elapsed.toFixed(1)}s</span>
-              </div>
-              <div className="m02-busy-dots">
-                {Array.from({ length: 32 }, (_, idx) => (
-                  <i key={idx} style={{ animationDelay: `${idx * 42}ms` }} />
-                ))}
-              </div>
+            <div className="m02-live-busy-pill" role="status" aria-live="polite">
+              <LatticeLoader label={busyLabel || '正在处理画面…'} size={18} showTimer inline />
+              {busyKind === 'ai' && elapsed >= 5.5 && (
+                <span className="m02-live-busy-hint">首次加载本地模型权重耗时稍长，仍在正常处理中…</span>
+              )}
             </div>
           )}
           {(visibleUrl || url) ? (
             <div className="fl-art-image" style={zoom.style}>
+              {realBackingSynced && liveBackingOpts.backMode !== 'none' && face.backing?.frame && dims[0] > 1 && dims[1] > 1 && (() => {
+                const fr = face.backing.frame
+                const [left, top, right, bottom] = fr.alpha_bounds || [0, 0, dims[0], dims[1]]
+                const [sw, sh] = fr.scaled_size || [1, 1]
+                const [ox, oy] = fr.offset || [0, 0]
+                const [ww, wh] = fr.working_size || [1000, 688]
+                const bw = backingDims?.[0] || (ww + 192)
+                const bh = backingDims?.[1] || (wh + 192)
+                const sx = sw > 0 ? (right - left) / sw : 1
+                const sy = sh > 0 ? (bottom - top) / sh : 1
+                const padX = (bw - ww) / 2
+                const padY = (bh - wh) / 2
+                return (
+                  <img
+                    src={backingPreviewUrl}
+                    alt=""
+                    aria-hidden="true"
+                    className="m02-backing-layer"
+                    style={{
+                      left: `${((left - (ox + padX) * sx) / dims[0]) * 100}%`,
+                      top: `${((top - (oy + padY) * sy) / dims[1]) * 100}%`,
+                      width: `${((bw * sx) / dims[0]) * 100}%`,
+                      height: `${((bh * sy) / dims[1]) * 100}%`,
+                    }}
+                    onLoad={(e) => {
+                      const nw = e.currentTarget.naturalWidth
+                      const nh = e.currentTarget.naturalHeight
+                      if (nw > 0 && nh > 0) setBackingDims([nw, nh])
+                    }}
+                  />
+                )
+              })()}
               {artFrames.map(frame => <img key={frame}
                 ref={frame === visibleUrl ? image : undefined}
                 src={frame}
@@ -2386,9 +3029,10 @@ export function Artwork() {
               <svg
                 viewBox={'0 0 ' + dims.join(' ')}
                 preserveAspectRatio="none"
+                onPointerEnter={refreshImageRect}
                 onPointerDown={down}
                 onPointerMove={move}
-                onPointerLeave={() => { setHoverPixel(null); setHoveredPoint(null); setHoveredDeleteIdx(null) }}
+                onPointerLeave={() => { updateBrushCursor(null); setHoveredPoint(null); setHoveredDeleteIdx(null) }}
                 onPointerUp={e => finish(e)}
                 onPointerCancel={e => finish(e,true)}
                 onLostPointerCapture={e => finish(e,true)}
@@ -2397,24 +3041,26 @@ export function Artwork() {
                   touchAction: 'none',
                   cursor: zoom.panning
                     ? 'grabbing'
-                    : (zoom.percent > 100 && (zoom.spaceDown || !isDrawingMode))
+                    : (zoom.percent > 100 && (zoom.spaceDown || !isDrawingMode || comparing))
                       ? 'grab'
-                      : mode === 'subject' && (tool === 'restore' || tool === 'remove') && hoverPixel && !busy && !stale
-                        ? 'none'
-                        : mode === 'subject' && (tool === 'positive' || tool === 'negative') && hoveredPoint !== null
-                          ? (draggingGuide ? 'grabbing' : 'grab')
-                          : mode === 'local'
-                            ? (regionMode === 'delete'
+                      : comparing
+                        ? 'default'
+                        : mode === 'subject' && (tool === 'restore' || tool === 'remove') && !busy && !stale
+                          ? 'none'
+                          : mode === 'subject' && (tool === 'positive' || tool === 'negative') && hoveredPoint !== null
+                            ? (draggingGuide ? 'grabbing' : 'grab')
+                            : mode === 'local'
+                              ? (regionMode === 'delete'
+                                  ? 'crosshair'
+                                  : local.box
+                                    ? (draggingGuide ? 'grabbing' : localCursor)
+                                    : 'crosshair')
+                              : isDrawingMode
                                 ? 'crosshair'
-                                : local.box
-                                  ? (draggingGuide ? 'grabbing' : localCursor)
-                                  : 'crosshair')
-                            : isDrawingMode
-                              ? 'crosshair'
-                              : 'default',
+                                : 'default',
                 }}
               >
-                {!isDrawingMode && zoom.percent === 100 && boxes.map((b, i) => (
+                {!comparing && !isDrawingMode && zoom.percent === 100 && boxes.map((b, i) => (
                   <rect
                     key={i}
                     x={b.box_xyxy[0]}
@@ -2422,14 +3068,14 @@ export function Artwork() {
                     width={b.box_xyxy[2] - b.box_xyxy[0]}
                     height={b.box_xyxy[3] - b.box_xyxy[1]}
                     fill="none"
-                    stroke="var(--nothing-red)"
+                    stroke="var(--nothing-red-ink, var(--nothing-red))"
                     vectorEffect="non-scaling-stroke"
                   />
                 ))}
-                {mode === 'local' && regionMode === 'delete' && activeRegionDeletePreview && (
+                {!comparing && mode === 'local' && regionMode === 'delete' && activeRegionDeletePreview && (
                   <RegionDeleteOverlay outside={activeRegionDeletePreview.outside} />
                 )}
-                {mode === 'local' && regionMode === 'delete' && (
+                {!comparing && mode === 'local' && regionMode === 'delete' && (
                   <g className="m02-delete-regions" pointerEvents="none">
                     {deleteRegions.map((reg, idx) =>
                       reg.kind === 'rect' ? (
@@ -2470,7 +3116,7 @@ export function Artwork() {
                     )}
                   </g>
                 )}
-                {mode === 'local' && regionMode !== 'delete' && shownBox && (() => {
+                {!comparing && mode === 'local' && regionMode !== 'delete' && shownBox && (() => {
                   const [bx0, by0, bx1, by1] = shownBox
                   const bw = Math.max(0, bx1 - bx0)
                   const bh = Math.max(0, by1 - by0)
@@ -2502,13 +3148,13 @@ export function Artwork() {
                     </g>
                   )
                 })()}
-                {visiblePoints.map(({ p, type }, i) => {
+                {!comparing && visiblePoints.map(({ p, type }, i) => {
                   const m = localMetrics()
                   const r = m.pointDraw
                   const isHov = hoveredPoint === i
-                  const fill = type === 'positive' ? 'var(--ok)' : 'var(--nothing-red)'
+                  const fill = type === 'positive' ? 'var(--ok)' : 'var(--danger)'
                   return (
-                    <g key={i} pointerEvents="none">
+                    <g key={i} className="m02-guide-dot" pointerEvents="none">
                       {isHov && (
                         <circle
                           cx={p[0]}
@@ -2517,7 +3163,7 @@ export function Artwork() {
                           fill="none"
                           stroke={fill}
                           strokeWidth={1.5}
-                          strokeOpacity={0.9}
+                          strokeOpacity={0.95}
                           vectorEffect="non-scaling-stroke"
                         />
                       )}
@@ -2527,47 +3173,53 @@ export function Artwork() {
                         r={r}
                         fill={fill}
                         stroke="#ffffff"
-                        strokeWidth={1.4}
-                        style={{ opacity: dragBox ? 0.3 : 0.94 }}
+                        strokeWidth={1.5}
+                        style={{ opacity: dragBox ? 0.3 : 0.96 }}
                         vectorEffect="non-scaling-stroke"
                       />
                     </g>
                   )
                 })}
-                {mode === 'subject' && (tool === 'restore' || tool === 'remove') && hoverPixel && !busy && !stale && !zoom.panning && !(zoom.percent > 100 && zoom.spaceDown) && (
-                  <g className="m02-brush-cursor" pointerEvents="none" aria-hidden="true">
-                    <circle
-                      cx={hoverPixel[0]}
-                      cy={hoverPixel[1]}
-                      r={radius}
-                      className={'m02-brush-ring ' + (tool === 'restore' ? 'is-restore' : 'is-remove')}
-                      vectorEffect="non-scaling-stroke"
-                    />
-                    <circle
-                      cx={hoverPixel[0]}
-                      cy={hoverPixel[1]}
-                      r={Math.max(1, localMetrics().unit * 1.4)}
-                      className={'m02-brush-center ' + (tool === 'restore' ? 'is-restore' : 'is-remove')}
-                    />
-                  </g>
-                )}
-                {brushPreview && !liveStroke && <BrushPreviewOverlay preview={brushPreview} />}
-                {(mode === 'subject' && draftMatches ? (liveStroke ? [...strokes, liveStroke] : brushPreview ? [] : strokes) : []).map((s, i) => (
+                <g
+                  ref={brushCursorRef}
+                  className="m02-brush-cursor"
+                  pointerEvents="none"
+                  aria-hidden="true"
+                  style={{ display: brushCursorAllowed && brushVisibleRef.current ? undefined : 'none' }}
+                >
+                  <circle
+                    ref={brushRingRef}
+                    cx={lastBrushPixelRef.current?.[0] ?? 0}
+                    cy={lastBrushPixelRef.current?.[1] ?? 0}
+                    r={radius}
+                    className={'m02-brush-ring ' + (tool === 'restore' ? 'is-restore' : 'is-remove')}
+                    vectorEffect="non-scaling-stroke"
+                  />
+                  <circle
+                    ref={brushCenterRef}
+                    cx={lastBrushPixelRef.current?.[0] ?? 0}
+                    cy={lastBrushPixelRef.current?.[1] ?? 0}
+                    r={Math.max(1, localMetrics().unit * 1.4)}
+                    className={'m02-brush-center ' + (tool === 'restore' ? 'is-restore' : 'is-remove')}
+                  />
+                </g>
+                {!comparing && brushPreview && !liveStroke && <BrushPreviewOverlay preview={brushPreview} />}
+                {!comparing && (mode === 'subject' && draftMatches ? (liveStroke ? [...strokes, liveStroke] : brushPreview ? [] : strokes) : []).map((s, i) => (
                   s.points.length === 1 ? <circle key={i} cx={s.points[0][0]} cy={s.points[0][1]} r={s.radius}
-                    fill={s.action === 'remove' ? 'var(--nothing-red)' : 'var(--ok)'} opacity={0.6} /> : <polyline
+                    fill={s.action === 'remove' ? 'var(--danger)' : 'var(--ok)'} opacity={0.62} /> : <polyline
                     key={i}
                     points={s.points
                       .map((p: number[]) => p.join(','))
                       .join(' ')}
                     fill="none"
-                    stroke={s.action === 'remove' ? 'var(--nothing-red)' : 'var(--ok)'}
-                    strokeOpacity={0.6}
+                    stroke={s.action === 'remove' ? 'var(--danger)' : 'var(--ok)'}
+                    strokeOpacity={0.62}
                     strokeWidth={s.radius * 2}
                     strokeLinecap="round"
                     strokeLinejoin="round"
                   />
                 ))}
-                {floatMode &&
+                {!comparing && floatMode &&
                   parts
                     .filter((p) => remove.includes(p.id))
                     .map((p) => (
@@ -2577,25 +3229,47 @@ export function Artwork() {
                         y={p.bbox_xywh[1]}
                         width={p.bbox_xywh[2]}
                         height={p.bbox_xywh[3]}
-                        fill="#ef4b4355"
-                        stroke="#ef4b43"
+                        className="m02-debris-box"
                         vectorEffect="non-scaling-stroke"
                       />
                     ))}
               </svg>
             </div>
           ) : (
-            <button
-              className="btn-secondary"
-              onClick={() => run(importArt)}
-            >
-              {hasShell ? '点击或拖入图片到当前槽位' : '点击或拖入图片'}
-            </button>
+            <div className="m02-empty-stage">
+              <button
+                type="button"
+                className="m02-empty-drop"
+                disabled={busy}
+                onClick={() => void pickAndImportArt(side)}
+              >
+                <span className="m02-empty-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M12 16V4m0 0-4 4m4-4 4 4" />
+                    <path d="M4 16.5v1.5A2 2 0 0 0 6 20h12a2 2 0 0 0 2-2v-1.5" />
+                  </svg>
+                </span>
+                <strong>{hasShell ? `点击选择或拖入图片到「${sideLabel}」` : '点击选择或拖入立绘图片'}</strong>
+                <span className="section-meta">支持 PNG / JPG / WEBP / BMP / SVG · 也可直接拖到上方任意车面槽位</span>
+              </button>
+              {mirrorOpposite && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={busy}
+                  onClick={mirrorOpposite.apply}
+                >
+                  直接镜像复用{mirrorOpposite.otherLabel}成品 →
+                </button>
+              )}
+            </div>
           )}
         </div>
-        <fieldset className="ctrl-card fl-matte m02-tool-dock" disabled={busy}>
+      </section>
+      <fieldset className="panel fl-matte m02-tool-dock" disabled={busy}>
           <fieldset className="m02-dock-head m02-tool-controls" disabled={!rev}>
             <Seg
+              className="full"
               value={mode}
               options={choices([
                 ['bg', '自动去底'],
@@ -2605,7 +3279,8 @@ export function Artwork() {
               ])}
               onChange={next => {
                 if (next === mode) return
-                if (hasLocalDraft || marks.length) { protectDraft(); return }
+                if (hasLocalDraft || marks.length || shrink !== 0 || decon !== 0) { protectDraft(); return }
+                setShowSource(false)
                 setMode(next)
                 setLocal(blankLocal())
                 setLocalTool('box')
@@ -2615,448 +3290,592 @@ export function Artwork() {
               }}
             />
             <div className="m02-util-bar">
-              {(mode === 'bg' || mode === 'subject' || mode === 'local') && (
-                <button
-                  type="button"
-                  className={'btn-secondary' + (comparing ? ' is-active' : '')}
-                  aria-pressed={comparing}
-                  data-tooltip="切换对比未抠图的原始图片"
-                  onClick={() => setShowSource(!comparing)}
-                >
-                  {comparing ? '返回抠图结果' : '查看原图'}
-                </button>
-              )}
+              <button
+                type="button"
+                className={'btn-secondary' + (comparing ? ' is-active' : '')}
+                aria-pressed={comparing}
+                onClick={() => setShowSource(!comparing)}
+              >
+                {comparing ? '返回抠图' : '查看原图'}
+              </button>
               <button
                 type="button"
                 className="btn-secondary"
-                disabled={!canUndoApplied && !marks.length && !hasLocalDraft}
+                disabled={!canUndoApplied && !canUndoLocal}
                 data-tooltip="撤销上一步抠图结果或当前画布标记 (Ctrl+Z)"
-                onClick={() => run(undoMatte, '正在撤销上一步')}
+                onClick={triggerUndo}
               >
                 撤销
               </button>
-              <span className="m02-v-div" aria-hidden="true" />
               <button
                 type="button"
-                className="btn-secondary"
-                data-tooltip="自动标出画面外孤立的微小杂点"
-                onClick={() => run(loadComponents, '正在扫描孤立碎点')}
+                className={'btn-secondary' + (floatMode ? ' is-active' : '')}
+                aria-pressed={floatMode}
+                data-tooltip={floatMode ? '收起碎点扫描结果' : '扫描画面外的孤立碎块与极淡边缘微尘'}
+                onClick={() => {
+                  if (floatMode) {
+                    setFloatMode(false)
+                    setChooser(false)
+                    setParts([])
+                    setRemove([])
+                    setDustInfo({ count: 0, pixels: 0 })
+                    setClearDust(false)
+                    return
+                  }
+                  void run(loadComponents, '正在扫描孤立碎点…', 'edit')
+                }}
               >
                 清碎点
               </button>
               <button
                 type="button"
                 className="btn-secondary"
-                data-tooltip={checkout ? '读取你在外部修图软件保存后的最新图片' : '导出临时 PNG 用 Photoshop 等软件精修，修完保存后再点此重新载入'}
-                onClick={() => run(external, checkout ? '正在读取外部精修图片' : '正在导出编辑原图')}
+                data-tooltip={checkout ? '读取外部修图软件保存后的最新图片（右键可重置）' : '导出临时 PNG 用 Photoshop 等软件精修，修完保存后再点此重新载入'}
+                onContextMenu={(e) => {
+                  if (!checkout) return
+                  e.preventDefault()
+                  setFaceOptions({ workingCopy: undefined }, effectKey)
+                  notify('已重置外部精修关联，可重新点击「PS 精修」导出')
+                }}
+                onClick={() => run(external, checkout ? '正在读取外部精修图片…' : '正在导出编辑原图…', 'io')}
               >
-                {checkout ? '载入 PS 修改' : 'PS 精修'}
+                {checkout ? '载入 PS' : 'PS 精修'}
               </button>
-              {floatMode && (
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  onClick={() => setChooser(!chooser)}
-                >
-                  碎点 {remove.length}/{parts.length}
-                </button>
-              )}
             </div>
           </fieldset>
 
+          <div className="m02-dock-scroll">
           <MorphHeight className="m02-dock-body">
             <div className="m02-dock-pane" key={mode}>
             {mode === 'bg' && (
-              <>
-                <div className="m02-dock-desc">
-                  <span className="m02-dock-lead">
-                    <i className="m02-dock-dot" aria-hidden="true" />
-                    自动去底仅作快速粗抠（适合简单背景）；复杂光影、发丝或精细配饰建议优先用「框选修补 / 手动画笔」，或直接导入外部软件抠好的透明 PNG。
+              <div className="ctrl-card m02-panel-card">
+                <div className="m02-card-head">
+                  <span className="ctrl-label fl-help-label">
+                    快速粗抠
+                    <Info text="内置动漫立绘模型（IS-Net + 近色重测），适合清晰背景一键去底；复杂光影或发丝建议配合「手动画笔 / 框选修补」，或直接导入透明 PNG。" />
                   </span>
-                  <span className="m02-dock-tip">滚轮缩放 · 拖动平移</span>
+                  <span className="m02-card-tag">IS-Net</span>
                 </div>
-                <div className="m02-dock-row">
-                  <div className="m02-dock-groups">
-                    <div className="m02-grp">
-                      <span className="m02-grp-label">内置模型 · 动漫立绘（IS-Net + 近色重测）</span>
+                {(matteState === 'unavailable' || installingModels) && (
+                  <div className="m02-model-recovery">
+                    <span role="status" className="section-meta m02-model-notice">{matteNotice}</span>
+                    <div className="m02-model-recovery-actions">
+                      {isTauriEnv && <button type="button" className="btn-primary"
+                        disabled={installingModels} onClick={() => void installMissingModels()}>
+                        {installingModels ? '正在补装模型…' : '一键补装 AI 模型'}
+                      </button>}
+                      <button type="button" className="btn-secondary" disabled={installingModels}
+                        onClick={() => void app.retryModels()}>重试检查</button>
                     </div>
-                    {(matteState === 'unavailable' || installingModels) && (
-                      <div className="m02-model-recovery">
-                        <span role="status" className="section-meta m02-model-notice" tabIndex={0} data-tooltip={matteNotice}>{matteNotice}</span>
-                        {isTauriEnv && <button type="button" className="btn-primary"
-                          disabled={installingModels} onClick={() => void installMissingModels()}>
-                          {installingModels ? '正在补装模型…' : '一键补装 AI 模型'}
-                        </button>}
-                        <button type="button" className="btn-secondary" disabled={installingModels}
-                          onClick={() => void app.retryModels()}>重试模型检查</button>
-                      </div>
-                    )}
                   </div>
-                  <div className="m02-dock-actions">
-                    {remove.length > 0 && (
-                      <button
-                        type="button"
-                        className="btn-secondary m02-remove-apply"
-                        disabled={!rev || stale}
-                        onClick={() => run(edits, '正在应用碎点清除')}
-                      >
-                        应用碎点清除
-                      </button>
-                    )}
-                    {!(matteState === 'unavailable' || installingModels) && (
-                      <button
-                        type="button"
-                        className="btn-primary"
-                        disabled={!rev || matteState !== 'available'}
-                        onClick={(e) => {
-                          triggerClickSpark(e)
-                          void run(async () => {
-                            const scope = operationScope.current
-                            const r = await api('/artwork/' + rev + '/matte', { model: 'isnet', force:true, quality: 'guided' })
-                            if (scope !== operationScope.current) return
-                            if (rev && r.candidates?.length > 1) {
-                              setGuidedChoices({parent:rev, scope:imageIdentity, items:r.candidates})
+                )}
+                <div className="m02-dock-actions">
+                  {!(matteState === 'unavailable' || installingModels) && (
+                    <button
+                      type="button"
+                      className="btn-primary m02-full-action"
+                      disabled={!rev || matteState !== 'available'}
+                      onClick={(e) => {
+                        triggerClickSpark(e)
+                        setShowSource(false)
+                        void run(async () => {
+                          const scope = operationScope.current
+                          const r = await api('/artwork/' + rev + '/matte', { model: 'isnet', force:true, quality: 'guided' })
+                          if (scope !== operationScope.current) return
+                          if (rev && r.candidates?.length > 1) {
+                            setGuidedChoices({parent:rev, scope:imageIdentity, items:r.candidates})
+                            return
+                          }
+                          if (r.stats?.changed_pixels === 0) {
+                            if (r.stats?.guidance?.decision === 'strongly_supported_transparent_original') {
+                              notify('已保留透明原图')
                               return
                             }
-                            if (r.stats?.changed_pixels === 0) {
-                              if (r.stats?.guidance?.decision === 'strongly_supported_transparent_original') {
-                                notify('已保留透明原图')
-                                return
-                              }
-                              notify('已重新识别，结果与当前画面相同')
-                              return
-                            }
-                            await applyMatteRevision(r.artwork)
-                            notify('抠图完成，可在「手动画笔 / 框选修补」微调，或在「边缘与效果」中收边去白边')
-                          }, '正在一键去背景（动漫立绘）')
-                        }}
-                      >
-                        {busy ? '正在去背景…' : matteState === 'checking' ? '正在校验抠图模型…' : '一键去背景'}
-                      </button>
-                    )}
-                  </div>
+                            notify('已重新识别，结果与当前画面相同')
+                            return
+                          }
+                          await applyMatteRevision(r.artwork)
+                          notify('抠图完成，可在「手动画笔 / 框选修补」微调，或在「边缘与效果」中收边去白边')
+                        }, '正在一键去背景（IS-Net）…', 'ai')
+                      }}
+                    >
+                      {busy ? '正在去背景…' : matteState === 'checking' ? '正在校验模型…' : '一键去背景'}
+                    </button>
+                  )}
                 </div>
-              </>
+              </div>
             )}
 
             {mode === 'local' && (
-              <fieldset className="m02-tool-controls m02-dock-stack" disabled={!rev}>
-                <div className="m02-dock-desc">
-                  <span className="m02-dock-lead" role="status">
-                    <i className="m02-dock-dot" aria-hidden="true" />
-                    {regionMode === 'delete'
-                      ? deleteRegions.length === 0
-                        ? '直接用矩形框或套索圈出要删的区域（可连续圈 1–8 处），松手自动高亮圈外相连残雾。'
-                        : regionDeleteLoading
-                          ? `已圈选 ${deleteRegions.length} 处，正在扫描圈外相连残影…`
-                          : activeRegionDeletePreview
-                            ? activeRegionDeletePreview.outside.pixels > 0
-                              ? `已圈选 ${deleteRegions.length} 处：青色高亮为圈外相连残影（${activeRegionDeletePreview.outside.pixels.toLocaleString()} px），可只删圈内或连高亮一起删。`
-                              : `已圈选 ${deleteRegions.length} 处：圈外无相连残影，可直接删除圈内区域。`
-                            : `已圈选 ${deleteRegions.length} 处（可继续叠加或按 Ctrl+Z 撤销上一个）。`
-                      : regionMode === 'color'
-                        ? local.box
-                          ? '框内点一下清一片连通底色，分开的小洞可连续点多处（点已有标记删除）；拖四角/边框微调，框外拖动直接重画。'
-                          : '拖框圈住发丝或镂空一带，再在框内点一下要去掉的底色（无需 AI，分开的小洞可连续点多处）。'
-                        : pointState !== 'available'
-                          ? pointState === 'checking' ? '正在校验精修模型…' : modelMessage(app.models, 'sam2.1-tiny')
-                          : local.box
-                            ? '框内点击放标记（Alt+点击放反向点，点已有标记删除）；拖四角/边框微调，框外拖动直接重画。'
-                            : '直接拖框圈住要修补的局部，框内打点后按 Enter 或点右侧「精修选区」，框外保持不变。'}
-                  </span>
-                  <span className="m02-dock-tip">Esc 清空 · 空格 / 右键拖动平移</span>
-                </div>
-                <div className="m02-dock-row">
-                  <div className="m02-dock-groups">
+              <fieldset className="ctrl-card m02-panel-card m02-tool-controls" disabled={!rev}>
+                <div className="m02-dock-groups">
+                  {hasActiveEdgeFx && (
+                    <div className="m02-status-line" role="status">
+                      <span>已开启收边消融，建议先关闭再框选修补</span>
+                      <button type="button" className="btn-secondary btn-compact"
+                        onClick={() => void run(restoreCleanEdgeBase, '正在还原无消融底图…', 'edit')}>
+                        关闭消融
+                      </button>
+                    </div>
+                  )}
+                  <div className="m02-grp-stack">
+                    <span className="ctrl-label fl-help-label">
+                      修补模式
+                      <Info text="圈选删除：矩形或套索圈多片直接删，并高亮预览相连残影；取色清缝：框住发丝/镂空后点击去掉连通底色；AI 局部重抠：框选整块打前景/背景点由模型重算（Esc 清空）。" />
+                    </span>
+                    <Seg
+                      className="full"
+                      label="修补模式"
+                      value={regionMode === 'delete' ? 'delete' : regionMode === 'color' ? 'color' : 'replace'}
+                      options={[
+                        { value: 'delete', label: '圈选删除' },
+                        { value: 'color', label: '取色清缝' },
+                        { value: 'replace', label: 'AI 重抠', disabled: pointState !== 'available' },
+                      ]}
+                      onChange={v => {
+                        if (v === regionMode) return
+                        if (hasLocalDraft && (regionMode === 'delete' || v === 'delete')) {
+                          protectDraft()
+                          return
+                        }
+                        setRegionMode(v as RegionMode)
+                        setRegionDeleteState(null)
+                        if (v !== 'delete') {
+                          setDeleteRegions([])
+                          setLiveLasso(null)
+                        }
+                        if (v === 'color') {
+                          setLocal((prev) => ({
+                            ...prev,
+                            guides: prev.guides.filter((g) => g.type === 'negative'),
+                          }))
+                        }
+                        if (v !== 'delete' && local.box) setLocalTool(v === 'color' ? 'negative' : 'positive')
+                      }}
+                    />
+                  </div>
+                  {regionMode === 'delete' && (
                     <div className="m02-grp">
-                      <span className="m02-grp-label">修补模式</span>
-                      <Info text="圈选删除：框或套索圈多片直接删，并高亮预览周围相连淡雾；取色清缝：点一下清掉框内连通近色小洞；AI 局部重抠：框住整块由模型重算。" />
+                      <span className="ctrl-label">选区形状</span>
                       <Seg
-                        label="修补模式"
-                        value={regionMode === 'delete' ? 'delete' : regionMode === 'color' ? 'color' : 'replace'}
+                        label="选区形状"
+                        value={deleteShape}
                         options={[
-                          { value: 'delete', label: '圈选删除' },
-                          { value: 'color', label: '取色清缝' },
-                          { value: 'replace', label: 'AI 局部重抠', disabled: pointState !== 'available' },
+                          { value: 'rect', label: '矩形框' },
+                          { value: 'lasso', label: '套索' },
                         ]}
-                        onChange={v => {
-                          if (v === regionMode) return
-                          if (hasLocalDraft && (regionMode === 'delete' || v === 'delete')) {
-                            protectDraft()
-                            return
-                          }
-                          setRegionMode(v as RegionMode)
-                          setRegionDeleteState(null)
-                          if (v !== 'delete') {
-                            setDeleteRegions([])
-                            setLiveLasso(null)
-                          }
-                          if (v !== 'delete' && local.box) setLocalTool(v === 'color' ? 'negative' : 'positive')
-                        }}
+                        onChange={v => setDeleteShape(v as 'rect' | 'lasso')}
                       />
                     </div>
-                    {regionMode === 'delete' && (
-                      <>
-                        <span className="m02-v-div" aria-hidden="true" />
-                        <div className="m02-grp">
-                          <span className="m02-grp-label">选区形状</span>
-                          <Info text="大片规则区域用矩形框，不规则边缘用套索；两种形状可在同一次删除里自由混用（最多 8 处）。" />
-                          <Seg
-                            label="选区形状"
-                            value={deleteShape}
-                            options={[
-                              { value: 'rect', label: '矩形框' },
-                              { value: 'lasso', label: '套索' },
-                            ]}
-                            onChange={v => setDeleteShape(v as 'rect' | 'lasso')}
-                          />
-                        </div>
-                      </>
-                    )}
-                    {regionMode !== 'delete' && regionMode !== 'color' && local.box && (
-                      <>
-                        <span className="m02-v-div" aria-hidden="true" />
-                        <div className="m02-grp">
-                          <span className="m02-grp-label">标记点</span>
-                          <Info text="绿点 = 保留前景，红点 = 去除背景；按住 Alt+点击可快速放相反点，点击已有标记直接删除。" />
-                          <Seg
-                            label="标记点类型"
-                            value={localTool === 'negative' ? 'negative' : 'positive'}
-                            options={[
-                              { value: 'positive', label: '前景点' },
-                              { value: 'negative', label: '背景点' },
-                            ]}
-                            onChange={v => setLocalTool(v as typeof localTool)}
-                          />
-                        </div>
-                      </>
-                    )}
-                    {regionMode !== 'delete' && regionMode !== 'color' && pointState === 'unavailable' && (
-                      <div className="m02-grp">
-                        <button type="button" className="btn-secondary" onClick={() => void app.retryModels()}>
-                          重试模型检查
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                  <div className="m02-dock-actions">
-                    {regionMode === 'delete' ? (
-                      <>
+                  )}
+                  {regionMode === 'color' && local.box && (
+                    <div className="m02-grp">
+                      <span className="ctrl-label fl-help-label">
+                        框内操作
+                        <Info text="点击框内需清除的底色位置打取色点；切到「移选框」可整体拖动选框位置。" />
+                      </span>
+                      <Seg
+                        label="框内操作"
+                        value={localTool === 'box' ? 'box' : 'negative'}
+                        options={[
+                          { value: 'negative', label: '取色点' },
+                          { value: 'box', label: '移选框' },
+                        ]}
+                        onChange={v => setLocalTool(v as typeof localTool)}
+                      />
+                    </div>
+                  )}
+                  {regionMode !== 'delete' && regionMode !== 'color' && local.box && (
+                    <div className="m02-grp-stack">
+                      <span className="ctrl-label fl-help-label">
+                        框内操作
+                        <Info text="绿点保留前景、红点去除背景，切到「移选框」可整体拖动选框；Alt+点击放反向点，点击已有标记删除。" />
+                      </span>
+                      <Seg
+                        className="full"
+                        label="框内操作"
+                        value={localTool}
+                        options={[
+                          { value: 'positive', label: '前景点' },
+                          { value: 'negative', label: '背景点' },
+                          { value: 'box', label: '移选框' },
+                        ]}
+                        onChange={v => setLocalTool(v as typeof localTool)}
+                      />
+                    </div>
+                  )}
+                  {regionMode !== 'delete' && regionMode !== 'color' && pointState === 'unavailable' && (
+                    <div className="m02-status-line">
+                      <span>{modelMessage(app.models, 'sam2.1-tiny')}</span>
+                      <button type="button" className="btn-secondary btn-compact" onClick={() => void app.retryModels()}>
+                        重试
+                      </button>
+                    </div>
+                  )}
+                  {regionMode === 'delete' && deleteRegions.length > 0 && (
+                    <div className="m02-status-line" role="status">
+                      {regionDeleteLoading
+                        ? `已圈选 ${deleteRegions.length} 处，正在扫描相连残影…`
+                        : activeRegionDeletePreview?.outside.pixels
+                          ? `已圈选 ${deleteRegions.length} 处 · 青色残影 ${activeRegionDeletePreview.outside.pixels.toLocaleString()} px`
+                          : `已圈选 ${deleteRegions.length} 处 · 圈外无相连残影`}
+                    </div>
+                  )}
+                </div>
+                <div className="m02-dock-actions">
+                  {regionMode === 'delete' ? (
+                    <>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        disabled={deleteRegions.length === 0 || busy}
+                        onClick={() => { setDeleteRegions([]); setLiveLasso(null); setRegionDeleteState(null) }}
+                      >
+                        清空{deleteRegions.length > 0 ? ` (${deleteRegions.length})` : ''}
+                      </button>
+                      <button
+                        type="button"
+                        className={activeRegionDeletePreview && activeRegionDeletePreview.outside.pixels > 0 ? 'btn-secondary' : 'btn-primary'}
+                        disabled={!activeRegionDeletePreview || regionDeleteLoading || stale || busy}
+                        onClick={(e) => { triggerClickSpark(e); void run(() => applyRegionDelete('inside'), '正在删除圈内区域') }}
+                      >
+                        {busy ? '应用中…' : '只删圈内'}
+                      </button>
+                      {activeRegionDeletePreview && activeRegionDeletePreview.outside.pixels > 0 && (
                         <button
                           type="button"
-                          className="btn-secondary"
-                          disabled={deleteRegions.length === 0 || busy}
-                          onClick={() => { setDeleteRegions([]); setLiveLasso(null); setRegionDeleteState(null) }}
+                          className="btn-primary"
+                          disabled={regionDeleteLoading || stale || busy}
+                          onClick={(e) => { triggerClickSpark(e); void run(() => applyRegionDelete('expanded'), '正在连同高亮残影一起清除') }}
                         >
-                          清空{deleteRegions.length > 0 ? ` (${deleteRegions.length})` : ''}
+                          {busy ? '应用中…' : '连残影一起删'}
                         </button>
-                        <button
-                          type="button"
-                          className={activeRegionDeletePreview && activeRegionDeletePreview.outside.pixels > 0 ? 'btn-secondary' : 'btn-primary'}
-                          disabled={!activeRegionDeletePreview || regionDeleteLoading || stale || busy}
-                          onClick={(e) => { triggerClickSpark(e); void run(() => applyRegionDelete('inside'), '正在删除圈内区域') }}
-                        >
-                          {busy ? '正在应用…' : '只删圈内'}
-                        </button>
-                        {activeRegionDeletePreview && activeRegionDeletePreview.outside.pixels > 0 && (
-                          <button
-                            type="button"
-                            className="btn-primary"
-                            disabled={regionDeleteLoading || stale || busy}
-                            onClick={(e) => { triggerClickSpark(e); void run(() => applyRegionDelete('expanded'), '正在连同高亮残影一起清除') }}
-                          >
-                            {busy ? '正在应用…' : '连高亮一起删'}
-                          </button>
-                        )}
-                      </>
-                    ) : (
-                      <>
-                        <button type="button" className="btn-secondary" disabled={!local.box}
-                          onClick={() => { setLocal(blankLocal()); setLocalTool('box') }}>清空选框</button>
-                        <button type="button" className="btn-primary" disabled={!local.box || stale ||
-                          (regionMode === 'color' ? !local.guides.some(p => p.type === 'negative') : pointState !== 'available')}
-                          onClick={(e) => { triggerClickSpark(e); void run(refineLocal, regionMode === 'color' ? '正在按底色清理框内背景' : '正在执行框选修补') }}>{busy ? '正在修补…' : '精修选区'}</button>
-                      </>
-                    )}
-                  </div>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <button type="button" className="btn-secondary" disabled={!local.box}
+                        onClick={() => { setLocal(blankLocal()); setLocalTool('box') }}>清空选框</button>
+                      <button type="button" className="btn-primary" disabled={!local.box || stale ||
+                        (regionMode === 'color' ? !local.guides.some(p => p.type === 'negative') : pointState !== 'available')}
+                        onClick={(e) => { triggerClickSpark(e); void run(refineLocal, regionMode === 'color' ? '正在按底色清理框内背景…' : '正在执行 AI 局部重抠…', regionMode === 'color' ? 'edit' : 'ai') }}>{busy ? '修补中…' : '精修选区'}</button>
+                    </>
+                  )}
                 </div>
               </fieldset>
             )}
 
             {mode === 'subject' && (
-              <fieldset className="m02-tool-controls m02-dock-stack" disabled={!rev}>
-                <div className="m02-dock-desc">
-                  <span className="m02-dock-lead">
-                    <i className="m02-dock-dot" aria-hidden="true" />
-                    {tool === 'restore'
-                      ? '保留刷：直接涂抹从原图刷回误删部位，松笔实时预览、应用后锁定。'
-                      : '去除刷：直接涂抹擦掉多余残留背景，松笔实时预览、应用后保持透明。'}
-                  </span>
-                  <span className="m02-dock-tip">空格 / 右键拖动平移</span>
-                </div>
-                <div className="m02-dock-row">
-                  <div className="m02-dock-groups">
-                    <div className="m02-grp">
-                      <span className="m02-grp-label">画笔</span>
-                      <Info text="保留刷：从原图刷回误删前景；去除刷：擦掉残留背景。松笔即可实时预览，确认后点击右侧「应用修改」。" />
-                      <Seg
-                        value={tool === 'remove' ? 'remove' : 'restore'}
-                        options={[
-                          {value:'restore',label:'保留刷'},
-                          {value:'remove',label:'去除刷'},
-                        ]}
-                        onChange={setTool}
-                      />
+              <fieldset className="ctrl-card m02-panel-card m02-tool-controls" disabled={!rev}>
+                <div className="m02-dock-groups">
+                  {hasActiveEdgeFx && (
+                    <div className="m02-status-line" role="status">
+                      <span>已开启收边消融，建议先关闭再手动画笔</span>
+                      <button type="button" className="btn-secondary btn-compact"
+                        onClick={() => void run(restoreCleanEdgeBase, '正在还原无消融底图…', 'edit')}>
+                        关闭消融
+                      </button>
                     </div>
-                    {(tool === 'restore' || tool === 'remove') && (
-                      <>
-                        <span className="m02-v-div" aria-hidden="true" />
-                        <div className="m02-grp">
-                          <span className="m02-grp-label">笔刷范围</span>
-                          <Info text="沿边扩选按轮廓扩展，避免碰到细线。仅画过处只改笔尖经过的像素。每笔松开即可预览。" />
-                          <SelectMenu aria-label="画笔范围"
-                            value={strokeMode} onValueChange={selectStrokeMode}>
-                            <Choice value="structured">沿边扩选</Choice>
-                            <Choice value="pixel">仅画过处</Choice>
-                          </SelectMenu>
-                        </div>
-                      </>
-                    )}
-                    {tool !== 'positive' && tool !== 'negative' && (
-                      <>
-                        <span className="m02-v-div" aria-hidden="true" />
-                        <div className="m02-grp m02-grp-slider">
-                          <Slider
-                            label="笔刷半径"
-                            min={1}
-                            max={80}
-                            unit="px"
-                            value={radius}
-                            onChange={setRadius}
-                          />
-                        </div>
-                      </>
-                    )}
+                  )}
+                  <div className="m02-grp">
+                    <span className="ctrl-label fl-help-label">
+                      画笔
+                      <Info text="保留刷从原图刷回误删前景，去除刷擦掉残留背景；松笔即时预览，确认后点击「应用修改」（快捷键 [ / ] 调半径）。" />
+                    </span>
+                    <Seg
+                      value={tool === 'remove' ? 'remove' : 'restore'}
+                      options={[
+                        {value:'restore',label:'保留刷'},
+                        {value:'remove',label:'去除刷'},
+                      ]}
+                      onChange={setTool}
+                    />
                   </div>
-                  <div className="m02-dock-actions">
-                    {previewKey && <span className="section-meta" role="status">
-                      {previewError || (brushPreview
-                        ? (brushPreview.removed.pixels || brushPreview.restored.pixels ? '已标出变更范围' : '没有像素变化')
-                        : '正在预览范围…')}
-                    </span>}
-                    {previewError && <button type="button" className="btn-secondary"
-                      onClick={() => setPreviewRetry(n => n + 1)}>重试预览</button>}
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      disabled={!marks.length}
-                      onClick={() => setMarks([])}
-                    >
-                      清空标记
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-primary"
-                      disabled={!shortcutRef.current.canApplySubject}
-                      onClick={() => run(edits, '正在应用画笔精修')}
-                    >
-                      {busy ? '正在应用…' : '应用修改'}
-                    </button>
-                  </div>
+                  {(tool === 'restore' || tool === 'remove') && (
+                    <div className="m02-grp">
+                      <span className="ctrl-label fl-help-label">
+                        笔刷范围
+                        <Info text="沿边扩选按轮廓自动吸附，避免伤到细线（单次最多 48 笔）；仅画过处只改笔尖经过的像素。" />
+                      </span>
+                      <SelectMenu aria-label="画笔范围"
+                        value={strokeMode} onValueChange={selectStrokeMode}>
+                        <Choice value="structured">沿边扩选</Choice>
+                        <Choice value="pixel">仅画过处</Choice>
+                      </SelectMenu>
+                    </div>
+                  )}
+                  {(strokeMode === 'structured' || structuredStrokeCount > 0) && (
+                    <div className="m02-stroke-quota">
+                      <span className="section-meta">沿边扩选笔数</span>
+                      <span className={'dot-num' + (structuredStrokeCount >= 40 ? ' fl-warn' : '')}>
+                        {structuredStrokeCount} / {MAX_STRUCTURED_STROKES}
+                      </span>
+                    </div>
+                  )}
+                  {tool !== 'positive' && tool !== 'negative' && (
+                    <Slider
+                      label="笔刷半径"
+                      min={1}
+                      max={80}
+                      unit="px"
+                      defaultValue={14}
+                      value={radius}
+                      onChange={setRadius}
+                    />
+                  )}
+                  {previewKey && (
+                    <div className="m02-status-line" role="status">
+                      <span>
+                        {previewError || (brushPreview
+                          ? (brushPreview.removed.pixels || brushPreview.restored.pixels ? '画布已标出变更范围' : '当前笔迹无像素变化')
+                          : '正在预览变更范围…')}
+                      </span>
+                      {previewError && <button type="button" className="btn-secondary btn-compact"
+                        onClick={() => setPreviewRetry(n => n + 1)}>重试</button>}
+                    </div>
+                  )}
+                </div>
+                <div className="m02-dock-actions">
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={!marks.length}
+                    onClick={() => setMarks([])}
+                  >
+                    清空标记
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={!canApplySubject}
+                    onClick={() => run(edits, '正在应用画笔精修')}
+                  >
+                    {busy ? '应用中…' : '应用修改'}
+                  </button>
                 </div>
               </fieldset>
             )}
 
             {mode === 'fx' && (
-              <fieldset className="m02-fx-dock m02-tool-controls" disabled={!rev}>
-                <div className="m02-sub-section">
-                  <div className="m02-sub-head">
-                    <span>抠图边缘清理</span>
-                    <Info text="边缘收边：正值向内缩掉一圈毛边或白边，负值轻微向外扩张；去杂色边：消除半透明边缘残留的背景色光晕。" />
-                    <small>向内收边或消除残留的浅色 / 背景溢色边</small>
-                  </div>
-                  <div className="m02-dock-row">
-                    <div className="m02-dock-groups">
-                      <div className="m02-grp m02-grp-slider">
-                        <Slider
-                          label="边缘收边"
-                          min={-2}
-                          max={12}
-                          value={shrink}
-                          unit="px"
-                          onChange={setShrink}
-                        />
-                      </div>
-                      <span className="m02-v-div" aria-hidden="true" />
-                      <div className="m02-grp m02-grp-slider">
-                        <Slider
-                          label="去杂色边"
-                          min={0}
-                          max={100}
-                          value={decon}
-                          unit="%"
-                          onChange={setDecon}
-                        />
-                      </div>
-                    </div>
-                    <div className="m02-dock-actions">
+              <div className="m02-fx-dock">
+                <fieldset className="ctrl-card m02-panel-card m02-tool-controls" disabled={!rev}>
+                  <div className="m02-card-head">
+                    <span className="ctrl-label fl-help-label">
+                      边缘清理
+                      <Info text="边缘收边：正值向内缩掉毛边或白边，负值轻微外扩；去杂色边：消除半透明边缘残留的背景溢色。拖动可实时预览范围，满意后点击应用。" />
+                    </span>
+                    <div className="fl-inline" style={{ gap: 5 }}>
                       <button
                         type="button"
-                        className="btn-secondary"
-                        disabled={!shortcutRef.current.canApplyFx}
-                        onClick={() => run(edits, '正在应用边缘调整')}
+                        className="btn-secondary btn-compact"
+                        disabled={!shrink && !decon}
+                        onClick={() => {
+                          setShrink(0)
+                          setDecon(0)
+                        }}
                       >
-                        应用边缘调整
+                        重置
+                      </button>
+                      <button
+                        type="button"
+                        className={(shrink !== 0 || decon !== 0 ? 'btn-primary' : 'btn-secondary') + ' btn-compact'}
+                        disabled={!canApplyFx}
+                        onClick={() => run(edits, '正在应用边缘调整…', 'edit')}
+                      >
+                        应用
                       </button>
                     </div>
                   </div>
-                </div>
-                <div className="m02-sub-divider" aria-hidden="true" />
-                <div className="m02-sub-section">
-                  <div className="m02-sub-head">
-                    <span>{hasShell ? '底影、描边与车面效果' : '底影与描边装饰'}</span>
-                    <small>叠加在抠图结果上的出图风格与外轮廓效果</small>
+                  <div className="m02-dock-groups">
+                    {hasActiveEdgeFx && (shrink !== 0 || decon !== 0) && (
+                      <div className="m02-status-line" role="status">
+                        <span>已开启收边消融，建议先关闭再做边缘清理</span>
+                        <button type="button" className="btn-secondary btn-compact"
+                          onClick={() => void run(restoreCleanEdgeBase, '正在还原无消融底图…', 'edit')}>
+                          关闭消融
+                        </button>
+                      </div>
+                    )}
+                    <Slider
+                      label="边缘收边"
+                      min={-2}
+                      max={12}
+                      defaultValue={0}
+                      value={shrink}
+                      unit="px"
+                      onChange={setShrink}
+                    />
+                    <Slider
+                      label="去杂色边"
+                      min={0}
+                      max={100}
+                      defaultValue={0}
+                      value={decon}
+                      unit="%"
+                      onChange={setDecon}
+                    />
+                    {previewKey && (shrink !== 0 || decon !== 0) && (
+                      <div className="m02-status-line" role="status">
+                        <span>
+                          {previewError || (brushPreview
+                            ? (brushPreview.removed.pixels || brushPreview.restored.pixels ? '画布已标出边缘变更范围' : '当前数值无边缘变化')
+                            : '正在预览边缘变化…')}
+                        </span>
+                        {previewError && (
+                          <button
+                            type="button"
+                            className="btn-secondary btn-compact"
+                            onClick={() => setPreviewRetry(n => n + 1)}
+                          >
+                            重试
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
-                  <EffectsPanel />
-                </div>
-              </fieldset>
+                </fieldset>
+                <EffectsPanel active={app.page === '02'} onPatch={() => setShowSource(false)} />
+              </div>
             )}
             </div>
           </MorphHeight>
-          {chooser && (
-            <div className="fl-parts">
-              {parts.map((p) => (
-                <label key={p.id}>
-                  <Check
-                    aria-label={'移除碎点 ' + p.id}
-                    checked={remove.includes(p.id)}
-                    onChange={() =>
-                      setRemove((a) =>
-                        a.includes(p.id)
-                          ? a.filter((n) => n !== p.id)
-                          : [...a, p.id],
-                      )
-                    }
-                  />
-                  #{p.id} · {p.area_px}px
-                </label>
-              ))}
-            </div>
-          )}
+          {floatMode && (() => {
+            const debrisParts = parts.slice(1)
+            const hasAnything = debrisParts.length > 0 || dustInfo.count > 0
+            const summaryBits: string[] = []
+            if (debrisParts.length > 0) summaryBits.push(`可见 ${remove.length}/${debrisParts.length}`)
+            if (dustInfo.count > 0) summaryBits.push(`微尘 ${dustInfo.count.toLocaleString()}`)
+            return (
+              <div className="ctrl-card m02-panel-card m02-parts-card">
+                <div className="m02-card-head">
+                  <span className="ctrl-label fl-help-label">
+                    孤立碎点
+                    <Info text="红框标出画面外可见的孤立碎块；「边缘隐形微尘」是不透明度低于 6% 的肉眼难见残影噪点，清理可防止描边起毛刺或撑大画布边界。" />
+                  </span>
+                  <span className="m02-card-tag dot-num">
+                    {summaryBits.length > 0 ? summaryBits.join(' · ') : '画面干净'}
+                  </span>
+                </div>
+                {hasActiveEdgeFx && hasAnything && (
+                  <div className="m02-status-line" role="status">
+                    <span>已开启收边消融，建议先关闭再清碎点</span>
+                    <button type="button" className="btn-secondary btn-compact"
+                      onClick={() => void run(restoreCleanEdgeBase, '正在还原无消融底图…', 'edit')}>
+                      关闭消融
+                    </button>
+                  </div>
+                )}
+                {!hasAnything ? (
+                  <span className="section-meta">未检测到多余的孤立碎块或边缘微尘。</span>
+                ) : (
+                  <>
+                    {dustInfo.count > 0 && (
+                      <label className="m02-dust-row">
+                        <Check
+                          aria-label="清理边缘隐形微尘"
+                          checked={clearDust}
+                          onChange={setClearDust}
+                        />
+                        <span>清理边缘隐形微尘</span>
+                        <small className="section-meta dot-num">
+                          {dustInfo.count.toLocaleString()} 处 · {dustInfo.pixels.toLocaleString()}px
+                        </small>
+                      </label>
+                    )}
+                    {chooser && debrisParts.length > 0 && (
+                      <div className="fl-parts">
+                        {debrisParts.map((p) => (
+                          <label key={p.id}>
+                            <Check
+                              aria-label={'移除碎点 ' + p.id}
+                              checked={remove.includes(p.id)}
+                              onChange={() =>
+                                setRemove((a) =>
+                                  a.includes(p.id)
+                                    ? a.filter((n) => n !== p.id)
+                                    : [...a, p.id],
+                                )
+                              }
+                            />
+                            <span>#{p.id} · {p.area_px}px</span>
+                          </label>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                )}
+                <div className="m02-dock-actions">
+                  {debrisParts.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn-secondary btn-compact"
+                      onClick={() => setChooser((v) => !v)}
+                    >
+                      {chooser ? '收起明细' : `碎块明细 (${debrisParts.length})`}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-secondary btn-compact"
+                    onClick={() => {
+                      setFloatMode(false)
+                      setChooser(false)
+                      setParts([])
+                      setRemove([])
+                      setDustInfo({ count: 0, pixels: 0 })
+                      setClearDust(false)
+                    }}
+                  >
+                    {hasAnything ? '取消' : '收起'}
+                  </button>
+                  {hasAnything && (
+                    <button
+                      type="button"
+                      className="btn-primary btn-compact"
+                      disabled={!rev || stale || (remove.length === 0 && !clearDust)}
+                      onClick={() => {
+                        if (hasNonComponentDraft) {
+                          protectDraft()
+                          return
+                        }
+                        void run(applyComponentsClean, '正在清除选中碎点与边缘微尘…', 'edit')
+                      }}
+                    >
+                      应用清除
+                    </button>
+                  )}
+                </div>
+              </div>
+            )
+          })()}
           {stale && (
-            <button type="button" className="btn-secondary" disabled={!rev} onClick={() => run(rebaseDraft)}>
+            <button type="button" className="btn-secondary" disabled={!rev} onClick={() => run(rebaseDraft, '正在同步未应用草稿…', 'edit')}>
               原图已更新 · 点击同步未应用的画笔和碎点
             </button>
           )}
-        </fieldset>
-      </section>
+          <PalettePanel
+            busy={busy}
+            onSave={async (overrides) => {
+              if (rev) await run(() => choosePalette(rev, overrides), '正在保存五色配比…', 'io')
+            }}
+            onReset={async () => {
+              if (!rev) return
+              await run(async () => {
+                await choosePalette(rev, {}, project, true)
+                notify('已从当前立绘重新提取五色')
+              }, '正在从当前立绘提取五色…', 'io')
+            }}
+          />
+          </div>
+      </fieldset>
       {workingChoice &&
         <WorkingCopyConflict conflict={workingChoice.conflict} onKeep={() => setWorkingChoice(null)} onLoad={() => {
           setWorkingChoice(null)
           void run(() => loadExternal(workingChoice, true), '正在载入外部精修图片')
         }} />}
-      {guidedChoices && guidedChoices.parent === rev && guidedChoices.scope === imageIdentity &&
+      {app.page === '02' && guidedChoices && guidedChoices.parent === rev && guidedChoices.scope === imageIdentity &&
         <GuidedMatteChoice items={guidedChoices.items}
+          busy={busy}
           onDismiss={() => setGuidedChoices(null)}
           onChoose={item => run(async () => {
             if (busy) return

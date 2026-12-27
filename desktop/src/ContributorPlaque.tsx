@@ -36,9 +36,11 @@ export function ContributorPlaqueModal({ open, onClose }: ContributorPlaqueModal
     }
     const element = dialog.current
     const opener = document.activeElement
-    element?.showModal()
+    if (element && !element.open) {
+      element.showModal()
+    }
     return () => {
-      element?.close()
+      if (element?.open) element.close()
       if (opener instanceof HTMLElement && opener.isConnected) {
         window.dispatchEvent(new CustomEvent('formloom:clear-tooltip'))
         opener.focus({ preventScroll: true })
@@ -320,7 +322,7 @@ export function ContributorPlaqueModal({ open, onClose }: ContributorPlaqueModal
                             <circle className="fl-promo-rec" cx="19.8" cy="5.1" r="1.3"
                               fill="var(--nothing-red, #d71921)" stroke="none" />
                           </svg>
-                        ) : (
+                        ) : isVzPlaque ? null : (
                           <span className="fl-plaque-dot" aria-hidden="true" />
                         )}
                       </div>
@@ -369,7 +371,6 @@ export function ContributorPlaqueModal({ open, onClose }: ContributorPlaqueModal
                             className="fl-plaque-pager is-btn"
                             tabIndex={isFlipped ? 0 : -1}
                             onClick={nextQuote}
-                            data-tooltip="切换下一句原话"
                           >
                             {active + 1}/{total} · 下一句
                           </button>
@@ -380,7 +381,7 @@ export function ContributorPlaqueModal({ open, onClose }: ContributorPlaqueModal
                       <blockquote className="fl-plaque-quote">
                         {item.quotes[active]}
                       </blockquote>
-                      <div className="fl-plaque-author" data-tooltip={item.author}>—— {item.author}</div>
+                      <div className="fl-plaque-author">—— {item.author}</div>
                       {isSeamKeeper && (
                         <span className="fl-seam-note" aria-hidden="true">本卡不担保 · 要验，去跑一遍</span>
                       )}

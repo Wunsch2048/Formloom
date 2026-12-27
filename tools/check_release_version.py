@@ -99,7 +99,7 @@ def vulkan_manifest(root, manifest, *, require_current_runtime=True):
              isinstance(alt.get("modules", {}).get("runtime-base"), dict)
              and alt["modules"]["runtime-base"].get("id") == "runtime-base")
     if (alt.get("engine") != "vulkan" or alt.get("engine_variants") is not None
-            or alt.get("core_overrides") or from_manifest(alt) != from_manifest(manifest)
+            or from_manifest(alt) != from_manifest(manifest)
             or sha(folder / "FILES.json") != variants["vulkan"].get("catalog_sha256")
             or not rt_ok
             or any(alt["modules"][m] != manifest["modules"][m] for m in ("ai-models", "prereq-webview2"))):

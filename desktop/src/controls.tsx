@@ -6,6 +6,14 @@ import './controls.css'
 type ChoiceProps = { value: string | number; children: ReactNode; disabled?: boolean; title?: string }
 export function Choice(_: ChoiceProps) { return null }
 
+function extractNodeText(node: ReactNode): string {
+  if (node == null || typeof node === 'boolean') return ''
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(extractNodeText).join('')
+  if (isValidElement<{ children?: ReactNode }>(node)) return extractNodeText(node.props?.children)
+  return ''
+}
+
 export function SelectMenu({ value, children, onValueChange, disabled, className = '', 'aria-label': label }: {
   value?: string | number
   children: ReactNode
@@ -20,9 +28,11 @@ export function SelectMenu({ value, children, onValueChange, disabled, className
   const [menu, setMenu] = useState<{ left: number; top: number; width: number; maxHeight: number }>()
   const [active, setActive] = useState(-1)
   const id = useId(), button = useRef<HTMLButtonElement>(null), list = useRef<HTMLDivElement>(null), glide = useRef<HTMLDivElement>(null), placedGlide = useRef(false)
+  const pointerInListRef = useRef(false)
   useEffect(() => {
     if (!menu) {
       placedGlide.current = false
+      pointerInListRef.current = false
       return
     }
     const outside = (event: PointerEvent) => {
@@ -32,6 +42,22 @@ export function SelectMenu({ value, children, onValueChange, disabled, className
     const onScroll = (event: Event) => {
       const target = event.target as Node | null
       if (target && list.current && (target === list.current || list.current.contains(target))) return
+      const btn = button.current
+      if (!btn) {
+        setMenu(undefined)
+        return
+      }
+      const isAncestorScroll =
+        target === document ||
+        target === document.documentElement ||
+        target === document.body ||
+        (target instanceof Node && target.contains(btn))
+      if (!isAncestorScroll) return
+      const rect = btn.getBoundingClientRect()
+      if (rect.bottom < 0 || rect.top > innerHeight || rect.right < 0 || rect.left > innerWidth) {
+        setMenu(undefined)
+        return
+      }
       setMenu(undefined)
     }
     document.addEventListener('pointerdown', outside, true)
@@ -86,7 +112,12 @@ export function SelectMenu({ value, children, onValueChange, disabled, className
       data-tooltip={options[selected]?.title}
       aria-label={label} aria-controls={menu ? id : undefined} aria-expanded={!!menu}
       aria-activedescendant={menu && active >= 0 ? id + '-' + active : undefined}
-      disabled={disabled || !options.length} onBlur={() => setMenu(undefined)}
+      disabled={disabled || !options.length}
+      onBlur={(e) => {
+        const next = e.relatedTarget as Node | null
+        if (pointerInListRef.current || (next && list.current?.contains(next))) return
+        setMenu(undefined)
+      }}
       onClick={() => menu ? setMenu(undefined) : open()}
       onKeyDown={e => {
         if (e.key === 'Escape' && menu) { e.preventDefault(); e.stopPropagation(); setMenu(undefined); return }
@@ -105,14 +136,20 @@ export function SelectMenu({ value, children, onValueChange, disabled, className
         else if (e.key === 'Home') setActive(order[0])
         else if (e.key === 'End') setActive(order.at(-1) ?? -1)
         else {
-          const next = order.find(i => String(options[i].children).toLocaleLowerCase().startsWith(e.key.toLocaleLowerCase()))
+          const needle = e.key.toLocaleLowerCase()
+          const next = order.find(i => extractNodeText(options[i].children).trim().toLocaleLowerCase().startsWith(needle))
           if (next !== undefined) setActive(next)
         }
       }}>
       <span>{options[selected]?.children ?? '请选择'}</span><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 4l4 4 4-4" fill="none" stroke="currentColor" /></svg>
     </button>
-    {menu && createPortal(<div id={id} ref={list} role="listbox" className="fl-select-list" style={menu} aria-label={label}
-      onPointerDown={e => e.preventDefault()}>
+    {menu && createPortal(<div id={id} ref={list} role="listbox" tabIndex={-1} className="fl-select-list" style={menu} aria-label={label}
+      onPointerDown={(e) => {
+        pointerInListRef.current = true
+        e.preventDefault()
+        window.setTimeout(() => { pointerInListRef.current = false }, 0)
+      }}
+      onPointerUp={() => { pointerInListRef.current = false }}>
       <div ref={glide} className="fl-select-glide" aria-hidden="true" />
       {options.map((item, n) => <div key={item.value} id={id + '-' + n} role="option"
         data-tooltip={item.title}
@@ -126,7 +163,7 @@ export function SelectMenu({ value, children, onValueChange, disabled, className
           </svg>
         )}
       </div>)}
-    </div>, document.body)}
+    </div>, button.current?.closest('dialog[open]') || document.body)}
   </>
 }
 
@@ -180,6 +217,36 @@ export function Range({
     pointerId: null,
     focalIdx: -1,
   })
+  const reducedMotionRef = useRef(
+    typeof window !== 'undefined' && Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches),
+  )
+  const onScrubEndRef = useRef(onScrubEnd)
+  onScrubEndRef.current = onScrubEnd
+  useEffect(() => {
+    const mq = window.matchMedia?.('(prefers-reduced-motion: reduce)')
+    if (!mq) return
+    const sync = () => { reducedMotionRef.current = mq.matches }
+    sync()
+    mq.addEventListener('change', sync)
+    return () => mq.removeEventListener('change', sync)
+  }, [])
+  useEffect(() => {
+    if (!disabled) return
+    const pid = dragState.current.pointerId
+    if (pid !== null) {
+      dragState.current.pointerId = null
+      wrapRef.current?.classList.remove('is-dragging')
+      try {
+        if (wrapRef.current?.hasPointerCapture(pid)) wrapRef.current.releasePointerCapture(pid)
+      } catch { /* ignore */ }
+      onScrubEndRef.current?.(true)
+    }
+    const prev = dragState.current.focalIdx
+    if (prev >= 0) {
+      dragState.current.focalIdx = -1
+      tickRefs.current[prev]?.classList.remove('is-focal')
+    }
+  }, [disabled])
   const physRef = useRef<{
     inited: boolean
     head: number
@@ -224,7 +291,7 @@ export function Range({
     const denom = Math.max(1, tickCount - 1)
     const h = (Math.max(0, Math.min(100, headPct)) / 100) * denom
     const litIdx = Math.round(h + 0.001)
-    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+    const reduced = reducedMotionRef.current
     const amp = reduced ? 0 : wakeSmoothstep(Math.abs(velPctPerSec) / WAKE_FULL_SPEED)
     const dir = Math.sign(velPctPerSec) || 1
     const r = WAKE_MIN_REACH + (WAKE_MAX_REACH - WAKE_MIN_REACH) * amp
@@ -520,9 +587,9 @@ interface Spring1D {
 
 const TIP_GAP = 9
 const TIP_MARGIN = 8
-const TIP_COLD_DELAY = 140
+const TIP_COLD_DELAY = 340
 const TIP_LEAVE_GRACE = 80
-const TIP_WARM_WINDOW = 320
+const TIP_WARM_WINDOW = 260
 const TIP_OPEN_MS = 150
 const TIP_CLOSE_MS = 125
 const TIP_TRAVEL_MS = 320
@@ -561,6 +628,24 @@ function stepSpring(s: Spring1D, k: number, c: number, mass: number, dt: number)
 function easeOutCubicBezier(t: number): number {
   const u = Math.max(0, Math.min(1, t))
   return 1 - Math.pow(1 - u, 3)
+}
+
+function isUnclippedDuplicateTooltip(el: HTMLElement, text: string): boolean {
+  const tipNorm = text.replace(/\s+/g, ' ').trim()
+  if (!tipNorm) return true
+  const rawVisible =
+    el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement
+      ? el.value
+      : (el.textContent || '')
+  const visibleNorm = rawVisible.replace(/\s+/g, ' ').trim()
+  if (!visibleNorm || visibleNorm !== tipNorm) return false
+  const isClipped = (node: HTMLElement) =>
+    node.scrollWidth > node.clientWidth + 1 || node.scrollHeight > node.clientHeight + 1
+  if (isClipped(el)) return false
+  for (const child of Array.from(el.querySelectorAll<HTMLElement>('*'))) {
+    if (isClipped(child)) return false
+  }
+  return true
 }
 
 function isHorizontalSide(side: TipSide): boolean {
@@ -865,6 +950,7 @@ export function TooltipLayer() {
       if (s.target && !s.target.isConnected) clearHard()
       const item = (event.target as Element | null)?.closest<HTMLElement>('[data-tooltip]')
       if (!item?.dataset.tooltip || item === s.target) return
+      if (isUnclippedDuplicateTooltip(item, item.dataset.tooltip)) return
       const isFocus = event.type === 'focusin'
       if (isFocus && (performance.now() < suppressFocusUntil || !item.matches(':focus-visible'))) {
         return
@@ -883,7 +969,7 @@ export function TooltipLayer() {
         }
         if (s.target !== item) return
         const text = item.dataset.tooltip
-        if (!text) {
+        if (!text || isUnclippedDuplicateTooltip(item, text)) {
           clearHard()
           return
         }
@@ -1091,10 +1177,17 @@ export function TooltipLayer() {
         clearNowRef.current()
       }
     })
-    for (let parent: Node | null = tip.element.parentNode; parent; parent = parent.parentNode) {
+    // Observe only the closest non-root ancestors (max 2 levels) to avoid body-wide DOM mutation storms;
+    // pointermove + rAF already guard disconnected targets as a fallback.
+    let parent: Node | null = tip.element.parentNode
+    let depth = 0
+    while (parent && depth < 2) {
+      if (parent === document.body || parent === document.documentElement) break
       if (parent.nodeType === Node.ELEMENT_NODE || parent.nodeType === Node.DOCUMENT_FRAGMENT_NODE) {
         removalWatch.observe(parent, { childList: true })
+        depth += 1
       }
+      parent = parent.parentNode
     }
     return () => {
       watch.disconnect()

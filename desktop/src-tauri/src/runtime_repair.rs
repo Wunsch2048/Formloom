@@ -131,7 +131,16 @@ pub fn missing(service: &Path) -> Vec<&'static str> {
     let Ok(engine) = engine_profile::installed(service) else { return Vec::new() };
     let mut groups = Vec::new();
     for name in engine.required().lines() {
-        if !matches!(fs::symlink_metadata(app.join(name)), Err(error) if error.kind() == ErrorKind::NotFound) {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let needs_repair = match fs::symlink_metadata(app.join(name)) {
+            Err(error) if error.kind() == ErrorKind::NotFound => true,
+            Ok(meta) => !meta.is_file() || meta.len() == 0,
+            Err(_) => false,
+        };
+        if !needs_repair {
             continue;
         }
         let label = if name.contains("/python/") { "Python" }
@@ -256,4 +265,35 @@ fn run_helper(app: &AppHandle, root: &Path, data: &Path, models: bool) -> Result
         return Err(error.unwrap_or_else(|| "组件补装未完成，请重试。".into()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_detects_zero_byte_corrupted_runtime_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = temp.path();
+        let service = app.join("service");
+        fs::create_dir_all(service.join("unified/service")).unwrap();
+        fs::write(app.join("Formloom.exe"), b"exe").unwrap();
+        fs::write(service.join("start_service.py"), b"# ok").unwrap();
+        fs::write(service.join("unified/service/start_service.py"), b"# ok").unwrap();
+        fs::write(service.join("unified/service/portrait-runtime.json"), br#"{"schema":"formloom.portrait-active-slots/1"}"#).unwrap();
+
+        for rel in Engine::Cuda.required().lines() {
+            let full = app.join(rel.trim());
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&full, b"valid-bytes").unwrap();
+        }
+        assert!(missing(&service).is_empty());
+
+        // Truncate a critical CUDA DLL to 0 bytes -> must be detected as missing/damaged
+        fs::write(app.join("service/deps/cuda/bin/cudart64_12.dll"), b"").unwrap();
+        let detected = missing(&service);
+        assert!(detected.contains(&"CUDA 运行文件"), "expected CUDA group for 0-byte file, got {detected:?}");
+    }
 }

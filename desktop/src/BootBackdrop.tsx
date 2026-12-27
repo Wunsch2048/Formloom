@@ -7,6 +7,7 @@ interface BootBackdropProps {
   paused?: boolean
   centerDim?: number
   revealMs?: number
+  revealDelayMs?: number
   className?: string
 }
 
@@ -19,7 +20,7 @@ void main() {
 }
 `
 
-// Dark theme: Formloom Graphite / Silver / Crimson stipple gradient in OKLab
+// Dark theme: Formloom Graphite / Silver / Active Accent stipple gradient in OKLab
 const FRAG_STIPPLE = `
 precision highp float;
 varying vec2 vUv;
@@ -27,6 +28,7 @@ uniform float uTime;
 uniform float uReveal;
 uniform float uCenterDim;
 uniform vec2 uRes;
+uniform vec3 uAccent;
 uniform vec3 uTrail[24];
 
 vec3 srgbToLinear(vec3 c) { return pow(max(c, 0.0), vec3(2.2)); }
@@ -100,11 +102,11 @@ void main() {
   }
   vec2 f = clamp(uv + (acc - p) * 0.24, -0.2, 1.2);
 
-  // Formloom Graphite / Silver / Crimson palette
+  // Formloom Graphite / Silver / Active Accent palette (aligned with HomeSilkCorner #09090D base)
   vec3 cTL = rgbToOklab(vec3(0.165, 0.195, 0.275));
   vec3 cTR = rgbToOklab(vec3(0.66, 0.72, 0.82));
-  vec3 cBR = rgbToOklab(vec3(0.865, 0.135, 0.175));
-  vec3 cBG = rgbToOklab(vec3(0.039, 0.041, 0.048));
+  vec3 cBR = rgbToOklab(uAccent);
+  vec3 cBG = rgbToOklab(vec3(0.0353, 0.0353, 0.0510));
 
   vec3 labCol = mix(
     mix(cBG, cBR, smoothstep(0.18, 0.88, f.x)),
@@ -112,11 +114,13 @@ void main() {
     smoothstep(0.04, 0.94, f.y)
   );
 
-  // Black-to-color emergence reveal (edge0 < edge1 strictly for GLSL ES 1.0)
-  float rev = smoothstep(0.0, 1.0, uReveal);
+  // Fast ease-out black-to-color emergence reveal (edge0 < edge1 strictly for GLSL ES 1.0)
+  float revLin = clamp(uReveal, 0.0, 1.0);
+  float rev = 1.0 - pow(1.0 - revLin, 2.35);
   float front = (1.0 - f.x) * 0.52 + (1.0 - f.y) * 0.48;
-  float sweep = mix(-0.32, 1.48, rev);
-  labCol = mix(cBG, labCol, 1.0 - smoothstep(sweep - 0.42, sweep, front));
+  float sweep = mix(0.08, 1.48, rev);
+  float revGate = smoothstep(0.0, 0.08, revLin);
+  labCol = mix(cBG, labCol, (1.0 - smoothstep(sweep - 0.44, sweep, front)) * revGate);
 
   vec3 rgb = oklabToRgb(labCol);
   float centerDim = smoothstep(0.52, 0.05, length((uv - 0.5) * vec2(1.1, 1.5)));
@@ -133,6 +137,7 @@ const FRAG_WATERCOLOR = `
 precision highp float;
 varying vec2 vUv;
 uniform float uTime;
+uniform float uReveal;
 uniform vec2 uRes;
 
 vec2 hash2(vec2 p) {
@@ -151,18 +156,32 @@ float gnoise(vec2 p) {
   ) * 0.5 + 0.5;
 }
 
-float fbm(vec2 p) {
+float fbm4(vec2 p) {
   float v = 0.0;
   float a = 0.5;
   float fr = 1.0;
   mat2 rot = mat2(0.8, -0.6, 0.6, 0.8);
-  for (int i = 0; i < 6; i++) {
+  for (int i = 0; i < 4; i++) {
     v += a * gnoise(p * fr);
     p = rot * p;
     fr *= 2.4;
     a *= 0.60;
   }
-  return v / 1.21;
+  return v / 1.09;
+}
+
+float fbm5(vec2 p) {
+  float v = 0.0;
+  float a = 0.5;
+  float fr = 1.0;
+  mat2 rot = mat2(0.8, -0.6, 0.6, 0.8);
+  for (int i = 0; i < 5; i++) {
+    v += a * gnoise(p * fr);
+    p = rot * p;
+    fr *= 2.4;
+    a *= 0.60;
+  }
+  return v / 1.16;
 }
 
 void main() {
@@ -174,12 +193,12 @@ void main() {
   vec2 drift = vec2(t * 0.04, -t * 0.032);
   vec2 warpShift = vec2(-t * 0.08, t * 0.065);
 
-  vec2 q = vec2(fbm(p + drift), fbm(p + drift + vec2(5.2, 1.3)));
+  vec2 q = vec2(fbm4(p + drift), fbm4(p + drift + vec2(5.2, 1.3)));
   vec2 r = vec2(
-    fbm(p + 2.6 * q + warpShift + vec2(1.7, 9.2)),
-    fbm(p + 2.6 * q - warpShift * 0.8 + vec2(8.3, 2.8))
+    fbm4(p + 2.6 * q + warpShift + vec2(1.7, 9.2)),
+    fbm4(p + 2.6 * q - warpShift * 0.8 + vec2(8.3, 2.8))
   );
-  float f = fbm(p + 2.2 * r + drift * 0.5);
+  float f = fbm5(p + 2.2 * r + drift * 0.5);
 
   float wash = clamp(f * 1.18 + 0.03, 0.0, 1.0);
   float rings = sin(wash * 26.0 + q.x * 4.0) * 0.022
@@ -189,12 +208,45 @@ void main() {
   wash = clamp(wash + rings + centerClear * 0.32, 0.0, 1.0);
 
   vec3 col = mix(vec3(0.08, 0.08, 0.09), vec3(0.78, 0.79, 0.81), smoothstep(0.18, 0.68, wash));
-  col = mix(col, vec3(0.992, 0.992, 0.996), smoothstep(0.56, 0.88, wash));
+  col = mix(col, vec3(0.961, 0.965, 0.973), smoothstep(0.56, 0.88, wash));
+
+  // Soft ink-bloom emergence synced with wordmark unfold completion (matches HomeSilkCorner #F5F6F8 base)
+  float revLin = clamp(uReveal, 0.0, 1.0);
+  float rev = 1.0 - pow(1.0 - revLin, 2.2);
+  vec3 paper = vec3(0.961, 0.965, 0.973);
+  col = mix(paper, col, rev);
 
   float tooth = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
-  gl_FragColor = vec4(clamp(col + tooth * 0.012, 0.0, 1.0), 1.0);
+  gl_FragColor = vec4(clamp(col + tooth * 0.012 * rev, 0.0, 1.0), 1.0);
 }
 `
+
+function readCssAccentRgb(): [number, number, number] {
+  const fallback: [number, number, number] = [0.865, 0.135, 0.175]
+  if (typeof document === 'undefined') return fallback
+  const raw = getComputedStyle(document.documentElement).getPropertyValue('--nothing-red').trim()
+  if (!raw) return fallback
+  if (raw.startsWith('#')) {
+    const hex = raw.slice(1)
+    const full = hex.length === 3 ? hex.split('').map((c) => c + c).join('') : hex
+    if (/^[0-9a-fA-F]{6}$/.test(full)) {
+      return [
+        parseInt(full.slice(0, 2), 16) / 255,
+        parseInt(full.slice(2, 4), 16) / 255,
+        parseInt(full.slice(4, 6), 16) / 255,
+      ]
+    }
+  }
+  const m = raw.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/i)
+  if (m) {
+    return [
+      Math.max(0, Math.min(1, Number(m[1]) / 255)),
+      Math.max(0, Math.min(1, Number(m[2]) / 255)),
+      Math.max(0, Math.min(1, Number(m[3]) / 255)),
+    ]
+  }
+  return fallback
+}
 
 function compileProgram(gl: WebGLRenderingContext, fragSrc: string) {
   const vs = gl.createShader(gl.VERTEX_SHADER)
@@ -237,7 +289,8 @@ export function BootBackdrop({
   reducedMotion = false,
   paused = false,
   centerDim = 0.28,
-  revealMs = 1650,
+  revealMs = 760,
+  revealDelayMs = 1080,
   className = '',
 }: BootBackdropProps) {
   const [darkFallbackWebgl1, setDarkFallbackWebgl1] = useState(false)
@@ -245,8 +298,8 @@ export function BootBackdrop({
   const handleDarkSilkUnavailable = useCallback(() => setDarkFallbackWebgl1(true), [])
 
   const canvasRef = useRef<HTMLCanvasElement>(null)
-  const optsRef = useRef({ reducedMotion, paused, centerDim, revealMs })
-  optsRef.current = { reducedMotion, paused, centerDim, revealMs }
+  const optsRef = useRef({ reducedMotion, paused, centerDim, revealMs, revealDelayMs })
+  optsRef.current = { reducedMotion, paused, centerDim, revealMs, revealDelayMs }
   const syncScheduleRef = useRef<(() => void) | null>(null)
 
   useEffect(() => {
@@ -274,9 +327,11 @@ export function BootBackdrop({
     const aPos = gl.getAttribLocation(prog, 'aPos')
     const uTime = gl.getUniformLocation(prog, 'uTime')
     const uRes = gl.getUniformLocation(prog, 'uRes')
-    const uReveal = isLight ? null : gl.getUniformLocation(prog, 'uReveal')
+    const uReveal = gl.getUniformLocation(prog, 'uReveal')
     const uCenterDim = isLight ? null : gl.getUniformLocation(prog, 'uCenterDim')
+    const uAccent = isLight ? null : gl.getUniformLocation(prog, 'uAccent')
     const uTrail = isLight ? null : gl.getUniformLocation(prog, 'uTrail[0]')
+    let accentRgb = isLight ? ([0, 0, 0] as [number, number, number]) : readCssAccentRgb()
 
     const MAX_TRAIL = 24
     const trail: Array<{ x: number; y: number; t: number }> = []
@@ -291,7 +346,8 @@ export function BootBackdrop({
       const parent = canvas.parentElement
       const w = parent ? parent.clientWidth : window.innerWidth
       const h = parent ? parent.clientHeight : window.innerHeight
-      const dpr = isLight ? Math.min(window.devicePixelRatio || 1, 1.25) : 1
+      // Soft watercolor ink mist upscales smoothly via GPU bilinear filtering at 0.72x, cutting fragment load ~3x.
+      const dpr = isLight ? Math.min(window.devicePixelRatio || 1, 0.72) : 1
       canvas.width = Math.max(1, Math.round(w * dpr))
       canvas.height = Math.max(1, Math.round(h * dpr))
       gl.viewport(0, 0, canvas.width, canvas.height)
@@ -356,6 +412,14 @@ export function BootBackdrop({
       gl.uniform1f(uTime, opts.reducedMotion ? 2.4 : nowSec)
       gl.uniform2f(uRes, canvas.width, canvas.height)
 
+      if (uReveal) {
+        const rev =
+          opts.reducedMotion || opts.revealMs <= 0
+            ? 1
+            : Math.max(0, Math.min(1, (now - startMs - opts.revealDelayMs) / opts.revealMs))
+        gl.uniform1f(uReveal, rev)
+      }
+
       if (!isLight) {
         for (let i = 0; i < MAX_TRAIL; i++) {
           const pt = trail[i]
@@ -368,11 +432,8 @@ export function BootBackdrop({
             trailArr[i * 3 + 2] = 0
           }
         }
-        if (uReveal) {
-          const rev = opts.reducedMotion || opts.revealMs <= 0 ? 1 : Math.min(1, (now - startMs) / opts.revealMs)
-          gl.uniform1f(uReveal, rev)
-        }
         if (uCenterDim) gl.uniform1f(uCenterDim, opts.centerDim)
+        if (uAccent) gl.uniform3f(uAccent, accentRgb[0], accentRgb[1], accentRgb[2])
         if (uTrail) gl.uniform3fv(uTrail, trailArr)
       }
 
@@ -402,12 +463,28 @@ export function BootBackdrop({
     syncScheduleRef.current = syncSchedule
     drawReady = true
 
+    const accentObserver = !isLight
+      ? new MutationObserver(() => {
+          accentRgb = readCssAccentRgb()
+          if (drawReady && (optsRef.current.reducedMotion || optsRef.current.paused)) {
+            draw(performance.now(), true)
+          }
+        })
+      : null
+    if (accentObserver) {
+      accentObserver.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['data-accent', 'data-theme', 'style'],
+      })
+    }
+
     // Draw the very first frame synchronously; schedule rAF only when active & not reduced-motion.
     draw(startMs, optsRef.current.paused || optsRef.current.reducedMotion)
 
     return () => {
       syncScheduleRef.current = null
       stopLoop()
+      accentObserver?.disconnect()
       dprMedia?.removeEventListener('change', onDprChange)
       dprMedia = null
       ro.disconnect()
@@ -424,7 +501,7 @@ export function BootBackdrop({
 
   useEffect(() => {
     if (!useDarkSilk) syncScheduleRef.current?.()
-  }, [useDarkSilk, reducedMotion, paused, centerDim, revealMs])
+  }, [useDarkSilk, reducedMotion, paused, centerDim, revealMs, revealDelayMs])
 
   if (useDarkSilk) {
     return (
@@ -435,6 +512,7 @@ export function BootBackdrop({
         paused={paused}
         centerDim={centerDim}
         revealMs={revealMs}
+        revealDelayMs={revealDelayMs}
         openingPulse
         className={'fl-boot-backdrop is-dark' + (className ? ' ' + className : '')}
         onUnavailable={handleDarkSilkUnavailable}

@@ -6,6 +6,7 @@ export interface DarkSilkBackdropProps {
   paused?: boolean
   centerDim?: number
   revealMs?: number
+  revealDelayMs?: number
   openingPulse?: boolean
   premiumTint?: boolean
   pointerScopeRef?: RefObject<HTMLElement | null>
@@ -219,22 +220,25 @@ function createWaveField(cols: number, rows: number, cellW: number, cellH: numbe
   const invH2 = 1 / (cellH * cellH)
   const STEP = 1 / 480
   const MAX_ADV = 0.05
-  const speedNear = 980
-  const speedFar = 84
-  const falloff = 220
-  const knee = 0.9
-  const span = 0.7
+  // Keep wave speed nearly uniform across the field so acoustic impedance stays smooth
+  // (avoids the ~84% mid-field reflection caused by large near/far speed cliffs).
+  const speedNear = 420
+  const speedFar = 320
+  const falloff = 260
+  const knee = 0.85
+  const span = 0.6
   const seed = Math.random() * 900
-  const borderCells = 5
+  const borderCells = Math.max(6, Math.min(12, Math.floor(Math.min(cols, rows) * 0.24)))
 
   for (let r = 0; r < rows; r++) {
     for (let c = 0; c < cols; c++) {
       const i = r * cols + c
-      const n = vNoise((c * cellW) / 180 + seed, (r * cellH) / 180 + seed)
-      speedFac[i] = clamp(1 + 0.4 * (n - 0.5) * 3.0, 0.35, 1.38)
+      const n = vNoise((c * cellW) / 220 + seed, (r * cellH) / 220 + seed)
+      speedFac[i] = clamp(1 + 0.14 * (n - 0.5) * 2.0, 0.86, 1.14)
       const edge = Math.min(c, r, cols - 1 - c, rows - 1 - r)
       const bd = Math.max(0, 1 - edge / borderCells)
-      damp[i] = 1.12 + bd * bd * 12
+      // Wide absorbing sponge near borders so ripples dissolve cleanly without bouncing back
+      damp[i] = 2.35 + bd * bd * 34
     }
   }
 
@@ -299,11 +303,15 @@ function createWaveField(cols: number, rows: number, cellW: number, cellH: numbe
         sources[keep++] = src
         continue
       }
-      const env = Math.sin((Math.PI * src.time) / src.duration)
-      const rate = Math.cos(TAU * src.freq * src.time) * TAU * 6
-      const rad = 34 * src.radScale
+      const u = src.time / Math.max(src.duration, 1e-4)
+      const env = Math.sin(Math.PI * u)
+      // Single clean outward wave crest (no multi-cycle pumping at the origin)
+      const rate = src.skimmer
+        ? Math.cos(TAU * src.freq * src.time) * TAU * 4.2
+        : Math.cos(Math.PI * 1.15 * u) * TAU * 4.6
+      const rad = 36 * src.radScale
       const inv2r2 = 1 / (2 * rad * rad)
-      const gain = 1.38 * src.ampScale * env * rate * STEP
+      const gain = 1.18 * src.ampScale * env * rate * STEP
       const rc = Math.ceil((rad * 3) / cellW)
       const rr = Math.ceil((rad * 3) / cellH)
       const r0 = Math.max(0, src.row - rr)
@@ -340,7 +348,7 @@ function createWaveField(cols: number, rows: number, cellW: number, cellH: numbe
       const r1 = Math.min(rows - 1, actR1 + 1)
       const c0 = Math.max(0, actC0 - 1)
       const c1 = Math.min(cols - 1, actC1 + 1)
-      const decMul = 1 - 0.38 * STEP
+      const decMul = 1 - 1.15 * STEP
       for (let r = r0; r <= r1; r++) {
         const rb = r * cols
         const ha = r > 0
@@ -348,10 +356,11 @@ function createWaveField(cols: number, rows: number, cellW: number, cellH: numbe
         for (let c = c0; c <= c1; c++) {
           const i = rb + c
           const h0 = height[i]
-          const l = c > 0 ? height[i - 1] : h0
-          const ri = c < cols - 1 ? height[i + 1] : h0
-          const a = ha ? height[i - cols] : h0
-          const b = hb ? height[i + cols] : h0
+          // Zero-anchored outer boundary + wide damping sponge eliminates free-end edge rebound
+          const l = c > 0 ? height[i - 1] : 0
+          const ri = c < cols - 1 ? height[i + 1] : 0
+          const a = ha ? height[i - cols] : 0
+          const b = hb ? height[i + cols] : 0
           const lap = (l + ri - 2 * h0) * invW2 + (a + b - 2 * h0) * invH2
           vel[i] += (speedSq[i] * lap - damp[i] * vel[i]) * STEP
         }
@@ -469,7 +478,7 @@ function createWaveField(cols: number, rows: number, cellW: number, cellH: numbe
         duration: 0.11,
         radScale: 0.56,
         ampScale: amp,
-        freq: 14,
+        freq: 7.5,
         skimmer: true,
       })
       wakeLoad = Math.min(2.4, wakeLoad + 0.28)
@@ -764,11 +773,13 @@ void main() {
   float centerFloor = clamp(0.055 - uCenterDim * 0.14, 0.008, 0.06);
   float spatialMask = clamp(mix(centerFloor, 1.0, softVoid) + wEnergy * 0.28 * vBasinCore, 0.0, 1.0);
 
-  // Smooth black-to-silk startup reveal wave
-  float rev = smoothstep(0.0, 1.0, uReveal);
+  // Fast ease-out black-to-silk startup reveal wave (cleanly hidden while uReveal == 0, unfolds smoothly once triggered)
+  float revLin = clamp(uReveal, 0.0, 1.0);
+  float rev = 1.0 - pow(1.0 - revLin, 2.35);
   float revFront = (1.0 - uvGL.x) * 0.44 + uvGL.y * 0.36 + (1.0 - vBasinCore) * 0.20;
-  float revSweep = mix(-0.30, 1.45, rev);
-  float revMask = 1.0 - smoothstep(revSweep - 0.42, revSweep, revFront);
+  float revSweep = mix(0.08, 1.48, rev);
+  float revGate = smoothstep(0.0, 0.08, revLin);
+  float revMask = (1.0 - smoothstep(revSweep - 0.44, revSweep, revFront)) * revGate;
 
   // Mouse proximity aura
   float wAura = 0.0;
@@ -974,7 +985,8 @@ export function DarkSilkBackdrop({
   reducedMotion = false,
   paused = false,
   centerDim = variant === 'card' ? 0.34 : 0.28,
-  revealMs = variant === 'card' ? 420 : 1450,
+  revealMs = variant === 'card' ? 380 : 760,
+  revealDelayMs = 0,
   openingPulse = variant === 'stage',
   premiumTint = false,
   pointerScopeRef,
@@ -983,8 +995,8 @@ export function DarkSilkBackdrop({
 }: DarkSilkBackdropProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const [contextGeneration, setContextGeneration] = useState(0)
-  const optsRef = useRef({ reducedMotion, paused, centerDim, revealMs, premiumTint })
-  optsRef.current = { reducedMotion, paused, centerDim, revealMs, premiumTint }
+  const optsRef = useRef({ reducedMotion, paused, centerDim, revealMs, revealDelayMs, premiumTint })
+  optsRef.current = { reducedMotion, paused, centerDim, revealMs, revealDelayMs, premiumTint }
   const onUnavailableRef = useRef(onUnavailable)
   onUnavailableRef.current = onUnavailable
   const syncRef = useRef<(() => void) | null>(null)
@@ -998,7 +1010,7 @@ export function DarkSilkBackdrop({
       depth: false,
       stencil: false,
       preserveDrawingBuffer: false,
-      powerPreference: 'low-power',
+      powerPreference: 'default',
     })
     if (!gl) {
       onUnavailableRef.current?.()
@@ -1006,17 +1018,36 @@ export function DarkSilkBackdrop({
     }
 
     const prog3d = linkProgram(gl, VS_3D, FS_3D)
-    const progCode = linkProgram(gl, VS_FULLSCREEN, FS_CODE3D)
-    if (!prog3d || !progCode) {
-      if (prog3d) gl.deleteProgram(prog3d)
-      if (progCode) gl.deleteProgram(progCode)
+    if (!prog3d) {
       onUnavailableRef.current?.()
       return
     }
 
+    // Defer compiling progCode + glyph atlas until waves/aura actually need it so frame 1 paints fast.
+    let progCode: WebGLProgram | null = null
+    let progCodeTried = false
+    let uc: {
+      uRes: WebGLUniformLocation | null
+      uTime: WebGLUniformLocation | null
+      uDpr: WebGLUniformLocation | null
+      uIsCard: WebGLUniformLocation | null
+      uTick: WebGLUniformLocation | null
+      uGlyphCount: WebGLUniformLocation | null
+      uReveal: WebGLUniformLocation | null
+      uCellPx: WebGLUniformLocation | null
+      uSpec0: WebGLUniformLocation | null
+      uSpec1: WebGLUniformLocation | null
+      uSpec2: WebGLUniformLocation | null
+      uSpec3: WebGLUniformLocation | null
+      uAccent: WebGLUniformLocation | null
+      uAura: WebGLUniformLocation | null
+      uWaveTex: WebGLUniformLocation | null
+      uAtlasTex: WebGLUniformLocation | null
+    } | null = null
+
     const isCard = variant === 'card'
-    const meshX = isCard ? 64 : 120
-    const meshY = isCard ? 48 : 80
+    const meshX = isCard ? 56 : 84
+    const meshY = isCard ? 40 : 56
     const meshVerts = new Float32Array((meshX + 1) * (meshY + 1) * 2)
     let vp = 0
     for (let iy = 0; iy <= meshY; iy++) {
@@ -1051,7 +1082,6 @@ export function DarkSilkBackdrop({
     const atlasTex = gl.createTexture()
     if (!meshVao || !meshVbo || !meshIbo || !waveTex || !atlasTex) {
       gl.deleteProgram(prog3d)
-      gl.deleteProgram(progCode)
       onUnavailableRef.current?.()
       return
     }
@@ -1096,30 +1126,9 @@ export function DarkSilkBackdrop({
       uAura: gl.getUniformLocation(prog3d, 'uAura'),
       uWaveTex: gl.getUniformLocation(prog3d, 'uWaveTex'),
     }
-    const uc = {
-      uRes: gl.getUniformLocation(progCode, 'uRes'),
-      uTime: gl.getUniformLocation(progCode, 'uTime'),
-      uDpr: gl.getUniformLocation(progCode, 'uDpr'),
-      uIsCard: gl.getUniformLocation(progCode, 'uIsCard'),
-      uTick: gl.getUniformLocation(progCode, 'uTick'),
-      uGlyphCount: gl.getUniformLocation(progCode, 'uGlyphCount'),
-      uReveal: gl.getUniformLocation(progCode, 'uReveal'),
-      uCellPx: gl.getUniformLocation(progCode, 'uCellPx'),
-      uSpec0: gl.getUniformLocation(progCode, 'uSpec0'),
-      uSpec1: gl.getUniformLocation(progCode, 'uSpec1'),
-      uSpec2: gl.getUniformLocation(progCode, 'uSpec2'),
-      uSpec3: gl.getUniformLocation(progCode, 'uSpec3'),
-      uAccent: gl.getUniformLocation(progCode, 'uAccent'),
-      uAura: gl.getUniformLocation(progCode, 'uAura'),
-      uWaveTex: gl.getUniformLocation(progCode, 'uWaveTex'),
-      uAtlasTex: gl.getUniformLocation(progCode, 'uAtlasTex'),
-    }
 
     gl.useProgram(prog3d)
     gl.uniform1i(u3.uWaveTex, 0)
-    gl.useProgram(progCode)
-    gl.uniform1i(uc.uWaveTex, 0)
-    gl.uniform1i(uc.uAtlasTex, 1)
 
     const atlasCv = document.createElement('canvas')
     const atlasCtx = atlasCv.getContext('2d')
@@ -1145,6 +1154,36 @@ export function DarkSilkBackdrop({
       gl.activeTexture(gl.TEXTURE1)
       gl.bindTexture(gl.TEXTURE_2D, atlasTex)
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlasCv)
+    }
+
+    const ensureCodeProgram = () => {
+      if (progCodeTried) return progCode !== null
+      progCodeTried = true
+      progCode = linkProgram(gl, VS_FULLSCREEN, FS_CODE3D)
+      if (!progCode) return false
+      uc = {
+        uRes: gl.getUniformLocation(progCode, 'uRes'),
+        uTime: gl.getUniformLocation(progCode, 'uTime'),
+        uDpr: gl.getUniformLocation(progCode, 'uDpr'),
+        uIsCard: gl.getUniformLocation(progCode, 'uIsCard'),
+        uTick: gl.getUniformLocation(progCode, 'uTick'),
+        uGlyphCount: gl.getUniformLocation(progCode, 'uGlyphCount'),
+        uReveal: gl.getUniformLocation(progCode, 'uReveal'),
+        uCellPx: gl.getUniformLocation(progCode, 'uCellPx'),
+        uSpec0: gl.getUniformLocation(progCode, 'uSpec0'),
+        uSpec1: gl.getUniformLocation(progCode, 'uSpec1'),
+        uSpec2: gl.getUniformLocation(progCode, 'uSpec2'),
+        uSpec3: gl.getUniformLocation(progCode, 'uSpec3'),
+        uAccent: gl.getUniformLocation(progCode, 'uAccent'),
+        uAura: gl.getUniformLocation(progCode, 'uAura'),
+        uWaveTex: gl.getUniformLocation(progCode, 'uWaveTex'),
+        uAtlasTex: gl.getUniformLocation(progCode, 'uAtlasTex'),
+      }
+      gl.useProgram(progCode)
+      gl.uniform1i(uc.uWaveTex, 0)
+      gl.uniform1i(uc.uAtlasTex, 1)
+      rebuildAtlas(dpr)
+      return true
     }
 
     let palette = readHostSilkPalette()
@@ -1188,13 +1227,13 @@ export function DarkSilkBackdrop({
       cssW = w
       cssH = h
       const rawDpr = window.devicePixelRatio || 1
-      dpr = isCard ? Math.min(rawDpr, 1.25) : Math.min(rawDpr, w * h > 2200000 ? 1.25 : 1.5)
+      dpr = isCard ? Math.min(rawDpr, 1.15) : Math.min(rawDpr, w * h > 1800000 ? 1.05 : 1.2)
       canvas.width = Math.max(2, Math.round(w * dpr))
       canvas.height = Math.max(2, Math.round(h * dpr))
 
-      const cellTarget = isCard ? 14 : 13
-      const cols = isCard ? clamp(Math.ceil(w / cellTarget), 24, 56) : clamp(Math.ceil(w / cellTarget), 36, 140)
-      const rows = isCard ? clamp(Math.ceil(h / cellTarget), 16, 36) : clamp(Math.ceil(h / cellTarget), 22, 88)
+      const cellTarget = isCard ? 16 : 18
+      const cols = isCard ? clamp(Math.ceil(w / cellTarget), 24, 48) : clamp(Math.ceil(w / cellTarget), 32, 96)
+      const rows = isCard ? clamp(Math.ceil(h / cellTarget), 16, 32) : clamp(Math.ceil(h / cellTarget), 20, 60)
       waves = createWaveField(cols, rows, w / cols, h / rows)
       waveBuf = new Uint8Array(cols * rows * 4)
       waveBuf.fill(128)
@@ -1203,7 +1242,7 @@ export function DarkSilkBackdrop({
       gl.bindTexture(gl.TEXTURE_2D, waveTex)
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, cols, rows, 0, gl.RGBA, gl.UNSIGNED_BYTE, waveBuf)
       waveCleanUploaded = true
-      rebuildAtlas(dpr)
+      if (progCode) rebuildAtlas(dpr)
       if (drawReady) {
         if (optsRef.current.reducedMotion || optsRef.current.paused) {
           drawFrame(performance.now(), true)
@@ -1230,8 +1269,11 @@ export function DarkSilkBackdrop({
       const auraAge = aura.active ? now - aura.lastMove : 9999
       const auraAlive = !opts.reducedMotion && aura.active && auraAge < 1100
       const waveAlive = !opts.reducedMotion && waves.active()
-      const hiFps = waveAlive || auraAlive || now - startMs < opts.revealMs + 120
-      const targetFps = isCard ? (hiFps ? 45 : 16) : hiFps ? 60 : 24
+      const elapsedSinceStart = now - startMs
+      const revealEnd = opts.revealDelayMs + opts.revealMs + 180
+      const waitingForReveal = !opts.reducedMotion && elapsedSinceStart < opts.revealDelayMs
+      const hiFps = waveAlive || auraAlive || (!waitingForReveal && elapsedSinceStart < revealEnd)
+      const targetFps = waitingForReveal ? 12 : isCard ? (hiFps ? 45 : 16) : hiFps ? 60 : 24
 
       if (!singleFrame && now - lastFrame < 1000 / targetFps - 1) {
         raf = requestAnimationFrame(loop)
@@ -1262,7 +1304,9 @@ export function DarkSilkBackdrop({
       }
 
       const rev =
-        opts.reducedMotion || opts.revealMs <= 0 ? 1 : clamp((now - startMs) / opts.revealMs, 0, 1)
+        opts.reducedMotion || opts.revealMs <= 0
+          ? 1
+          : clamp((elapsedSinceStart - opts.revealDelayMs) / opts.revealMs, 0, 1)
 
       gl.viewport(0, 0, canvas.width, canvas.height)
       gl.clearColor(15 / 255, 15 / 255, 16 / 255, 1.0)
@@ -1298,7 +1342,8 @@ export function DarkSilkBackdrop({
       gl.bindVertexArray(null)
 
       // Zero-cost skip when waves & aura are asleep: pure obsidian 3D silk at rest
-      if (!opts.reducedMotion && (waveAlive || auraAlive)) {
+      if (!opts.reducedMotion && (waveAlive || auraAlive) && ensureCodeProgram() && progCode && uc) {
+        if (Math.abs(dpr - builtAtlasDpr) >= 0.02) rebuildAtlas(dpr)
         gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
         gl.useProgram(progCode)
         gl.activeTexture(gl.TEXTURE0)
@@ -1406,10 +1451,10 @@ export function DarkSilkBackdrop({
       const y = e.clientY - rect.top
       if (x < 0 || y < 0 || x > rect.width || y > rect.height) return
       waves.disturb(x / waves.cellW, y / waves.cellH, {
-        ampScale: isCard ? 0.95 : 1.18,
-        radScale: isCard ? 0.95 : 1.15,
-        duration: 0.42,
-        freq: 6.0,
+        ampScale: isCard ? 0.88 : 1.06,
+        radScale: isCard ? 0.92 : 1.15,
+        duration: 0.21,
+        freq: 2.4,
       })
     }
 
@@ -1446,27 +1491,29 @@ export function DarkSilkBackdrop({
     drawFrame(startMs, true)
 
     let pulseTimer = 0
+    let prewarmCodeTimer = 0
     if (openingPulse && !optsRef.current.reducedMotion && !optsRef.current.paused) {
+      const pulseDelay = Math.max(110, (optsRef.current.revealDelayMs || 0) + 40)
+      if (pulseDelay >= 420) {
+        // Prewarm the secondary glyph shader + atlas while the backdrop is still quietly dark
+        // so the 1120ms opening wave never stalls on shader link.
+        prewarmCodeTimer = window.setTimeout(() => {
+          if (contextLost || gl.isContextLost() || optsRef.current.reducedMotion || optsRef.current.paused) return
+          ensureCodeProgram()
+        }, Math.min(620, pulseDelay - 240))
+      }
       pulseTimer = window.setTimeout(() => {
         if (contextLost || !waves || optsRef.current.reducedMotion || optsRef.current.paused) return
         const cx = waves.cols * 0.5
         const cy = waves.rows * 0.5
         waves.disturb(cx, cy, {
-          ampScale: 1.24,
-          radScale: 1.48,
-          duration: 0.46,
-          freq: 5.8,
-          loadWeight: 0.18,
+          ampScale: 1.12,
+          radScale: 1.65,
+          duration: 0.24,
+          freq: 2.2,
+          loadWeight: 0.16,
         })
-        waves.disturb(cx, cy, {
-          ampScale: 0.96,
-          radScale: 2.15,
-          duration: 0.58,
-          freq: 4.2,
-          delay: 0.045,
-          loadWeight: 0.18,
-        })
-      }, 170)
+      }, pulseDelay)
     }
 
     const ro = new ResizeObserver(resize)
@@ -1485,6 +1532,7 @@ export function DarkSilkBackdrop({
     return () => {
       syncRef.current = null
       if (pulseTimer) window.clearTimeout(pulseTimer)
+      if (prewarmCodeTimer) window.clearTimeout(prewarmCodeTimer)
       stopLoop()
       accentObs.disconnect()
       ro.disconnect()
@@ -1501,7 +1549,7 @@ export function DarkSilkBackdrop({
         gl.deleteTexture(waveTex)
         gl.deleteTexture(atlasTex)
         gl.deleteProgram(prog3d)
-        gl.deleteProgram(progCode)
+        if (progCode) gl.deleteProgram(progCode)
         gl.getExtension('WEBGL_lose_context')?.loseContext()
       }
     }
@@ -1509,7 +1557,7 @@ export function DarkSilkBackdrop({
 
   useEffect(() => {
     syncRef.current?.()
-  }, [reducedMotion, paused, centerDim, revealMs, premiumTint])
+  }, [reducedMotion, paused, centerDim, revealMs, revealDelayMs, premiumTint])
 
   return (
     <canvas

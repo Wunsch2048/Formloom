@@ -14,7 +14,7 @@ import {
 } from './api'
 import { pageAvailable, useApp } from './store'
 import { dispatchLivery3DTransfer } from './livery3d'
-import { Icon, Seg } from './ui'
+import { Seg } from './ui'
 import type { Data, DeliveryItem } from './types'
 import { PhotoExtract } from './PhotoExtract'
 import { choices, useArtImage } from './artTools'
@@ -25,7 +25,6 @@ import {
   textAsset,
   type PosterTile,
 } from './markMedia'
-import './artPages.css'
 import { markFailure } from './errorMessages'
 import { LoadingIndicator, RollingNumber, ThoughtLine, type MicroStatus } from './motion/MicroPrimitives'
 import { ShinyText, triggerClickSpark } from './motion/MotionPrimitives'
@@ -44,7 +43,10 @@ const defaultFont = { family: 'Arial', name: '默认字库', custom: false }
 type NativeTypePreview = { available: boolean; missing?: string[]; png_base64?: string }
 const markStates: Record<string, string> = {
   queued: '排队中', running: '生成中', complete: '生成完成',
-  failed: '未生成成品', cancelled: '已中止', interrupted: '已中断',
+  failed: '未生成成品', cancelled: '已中止', interrupted: '已中断', unreachable: '状态失联',
+}
+function sanitizeText(raw: string): string {
+  return raw.replace(/[\x00-\x1F\x7F-\x9F\u2028\u2029]/g, '').trim()
 }
 function SourceFrame({
   source,
@@ -60,6 +62,13 @@ function SourceFrame({
   const ref = useRef<HTMLCanvasElement>(null)
   useEffect(() => {
     let active = true
+    const clearCanvas = () => {
+      const c = ref.current
+      if (!c) return
+      const ctx = c.getContext('2d')
+      if (ctx) ctx.clearRect(0, 0, c.width, c.height)
+    }
+    clearCanvas()
     const a = new Image(),
       b = new Image()
     a.src = source
@@ -73,13 +82,14 @@ function SourceFrame({
           a.naturalWidth,
           a.naturalHeight,
         ]
-        const factor = scale / Math.max(x1 - x, y1 - y),
+        const factor = scale / Math.max(1, x1 - x, y1 - y),
           [cx, cy] = meta.source_anchor || [(x + x1) / 2, (y + y1) / 2]
         const c = ref.current
-        c.width = b.naturalWidth
-        c.height = b.naturalHeight
+        c.width = Math.max(1, b.naturalWidth)
+        c.height = Math.max(1, b.naturalHeight)
         const ctx = c.getContext('2d')
         if (!ctx) return
+        ctx.clearRect(0, 0, c.width, c.height)
         ctx.drawImage(
           a,
           c.width / 2 - factor * cx,
@@ -88,7 +98,9 @@ function SourceFrame({
           factor * a.naturalHeight,
         )
       })
-      .catch(() => {})
+      .catch(() => {
+        if (active) clearCanvas()
+      })
     return () => {
       active = false
     }
@@ -162,6 +174,7 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
       jobs,
       trackJob,
       items,
+      removedItems,
       addItem,
       notify,
       openEditor,
@@ -169,8 +182,8 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
   const [mode, setMode] = useState('image'),
     [view, setView] = useState('preview'),
     [route, setRoute] = useState('auto')
+  const [stageBg, setStageBg] = useState<'neutral' | 'checker' | 'dark' | 'light'>('neutral')
   const [photoOpen, showPhoto] = useState(false)
-  const [historyOpen, showHistory] = useState(false)
   const [portraitWarn, setPortraitWarn] = useState<string | null>(null)
   const portraitWarnRef = useRef<HTMLDivElement>(null)
   useModalFocus(portraitWarnRef, app.page === '04' && !!portraitWarn, () => setPortraitWarn(null))
@@ -190,9 +203,13 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
     [checked, check] = useState<number[]>([])
   const tileUrls = useRef<PosterTile[]>([]),
     tileTicket = useRef(0),
+    inputTicketRef = useRef(0),
+    submitTicketRef = useRef(0),
     mountedRef = useRef(true),
     fontRef = useRef<FontFace | null>(null),
     lock = useRef(false)
+  const modeRef = useRef(mode)
+  modeRef.current = mode
   const scope = project?.id || ''
   const scopeRef = useRef(scope)
   scopeRef.current = scope
@@ -203,6 +220,8 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
   useEffect(() => {
     if (prevScopeRef.current === scope) return
     prevScopeRef.current = scope
+    inputTicketRef.current += 1
+    submitTicketRef.current += 1
     setInput(null)
     clearTiles()
     showPhoto(false)
@@ -212,19 +231,19 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
   }, [scope])
   useEffect(() => {
     if (queueSelection && queueSelection.scope === scope) {
+      inputTicketRef.current += 1
       clearTiles()
       selectJob(queueSelection.id)
       setView('preview')
-      showHistory(false)
       showPhoto(false)
+      setPortraitWarn(null)
+      setLowResWarn(null)
     }
-  }, [queueSelection])
+  }, [queueSelection, scope])
   const relevant = jobs.filter(
     (j) => j.kind === 'mark' && (j.row.uiProject || '') === scope,
   )
-  const selected =
-    relevant.find((j) => j.id === selectedId) ||
-    (!input && !text ? relevant[0] : undefined)
+  const selected = relevant.find((j) => j.id === selectedId)
   const row = selected?.row,
     deliver = row?.package_status === 'exported' && !!selected
   const canLivery3D = pageAvailable('livery3d', settings)
@@ -251,7 +270,6 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
   useEffect(() => {
     if (app.page !== '04') {
       showPhoto(false)
-      showHistory(false)
     }
   }, [app.page])
   const range = caps?.module_c?.budget
@@ -270,7 +288,7 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
   const declaredDefault = range?.default ?? caps?.module_c?.budget_default
   const defaultValue = Number.isInteger(declaredDefault) && validRange ? clamp(declaredDefault) : undefined
   const budgetLabel = budget ?? defaultValue ?? '自适应'
-  const typed = text.trim()
+  const typed = sanitizeText(text)
   const checkNativeText = app.page === '04' && mode === 'type' && !font.custom &&
     caps?.module_c?.native_text === true && !!typed
   const [nativePreview, setNativePreview] = useState<{
@@ -296,11 +314,11 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
     return () => { active = false; window.clearTimeout(timer) }
   }, [checkNativeText, typed, scope])
   const requestKey = JSON.stringify([
-    mode, mode === 'image' ? input?.asset_id : [typed, font.family], route, budget,
+    scope, mode, mode === 'image' ? input?.asset_id : [typed, font.family], route, budget,
   ])
   const currentMarkRequest = useRef(requestKey)
   currentMarkRequest.current = requestKey
-  const hasInput = tiles.length ? checked.length > 0 : mode === 'type' ? !!text.trim() : !!input
+  const hasInput = tiles.length ? checked.length > 0 : mode === 'type' ? !!typed : !!input
   const activeRequest = !tiles.length && relevant.find(({ row: job }) => {
     if (job.status !== 'queued' && job.status !== 'running') return false
     if (job.uiMarkRequest) return job.uiMarkRequest === requestKey
@@ -340,29 +358,41 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
       setBudgetDraft(budget === null ? '' : String(budget))
     }
   }
+  const [dismissedCandidateIds, setDismissedCandidateIds] = useProjectState<string[]>(scope, [])
   const filtered = items.filter(
-    (i) => i.kind === 'mark' && (i.project || '') === scope,
+    (i) =>
+      i.kind === 'mark' &&
+      (i.project || '') === scope &&
+      !removedItems.has(i.id) &&
+      !dismissedCandidateIds.includes(i.id),
   )
   const [stagedCandidates, setStagedCandidates] = useProjectState<DeliveryItem[]>(scope, [])
   const candidateList = useMemo(() => {
     const map = new Map<string, DeliveryItem>()
-    for (const item of stagedCandidates) map.set(item.id, item)
+    for (const item of stagedCandidates) {
+      if (!removedItems.has(item.id) && !dismissedCandidateIds.includes(item.id)) {
+        map.set(item.id, item)
+      }
+    }
     for (const item of filtered) map.set(item.id, item)
     return Array.from(map.values())
-  }, [stagedCandidates, filtered])
+  }, [stagedCandidates, filtered, removedItems, dismissedCandidateIds])
   const ultraActive = Boolean(settings.ultraLayers && caps?.ultra_layers?.supported)
   const effectiveSafeLimit = ultraActive ? 3000 : settings.safeLimit
   const packLimit = Math.min(3000, effectiveSafeLimit || 3000)
   const packed = candidateList.filter((i) => chosen.includes(i.id))
   const total = packed.reduce((n, i) => n + i.layers, 0)
   const currentCandidateId = selected ? 'mark-' + selected.id : ''
-  const isCurrentCandidate = Boolean(currentCandidateId && chosen.includes(currentCandidateId))
+  const isCurrentCandidate = Boolean(
+    currentCandidateId && candidateList.some((c) => c.id === currentCandidateId) && chosen.includes(currentCandidateId),
+  )
   function toggleCurrentCandidate() {
     if (!deliver || !selected || !row?.result) return
     const id = 'mark-' + selected.id
-    if (chosen.includes(id)) {
+    if (isCurrentCandidate) {
       choose((prev) => prev.filter((v) => v !== id))
       setStagedCandidates((prev) => prev.filter((v) => v.id !== id))
+      setDismissedCandidateIds((prev) => (prev.includes(id) ? prev : [...prev, id]))
       notify('已从候选合并列表移出')
       return
     }
@@ -377,7 +407,9 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
       preview: '/module-c/jobs/' + selected.id + '/readback-320.png',
       meta: { version: row.editor_revision ?? 0, needsReview: row.quality?.status === 'needs_review' },
     }
+    setDismissedCandidateIds((prev) => prev.filter((v) => v !== id))
     setStagedCandidates((prev) => [candidate, ...prev.filter((v) => v.id !== id)])
+    addItem(candidate, true)
     choose((prev) => (prev.includes(id) ? prev : [...prev, id]))
     notify(`已加入候选列表（${candidate.label} · ${candidate.layers} 层）`)
   }
@@ -389,24 +421,48 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
   const [receipts, setReceipts] = useState<Record<string, { existing?: boolean; error?: string }>>({})
   const receipt = receipts[archiveKey]
   const [archiveAttempt, retryArchive] = useState(0)
+  const exportedJobs = useMemo(
+    () => relevant.filter((j) => j.row.package_status === 'exported' && j.row.result),
+    [relevant],
+  )
   useEffect(() => {
-    if (!archiveKey || !selected || !row?.result || archiveRequests.current.has(archiveKey)) return
-    archiveRequests.current.add(archiveKey)
-    const label = String(row.uiLabel || row.label || '车标 ' + selected.id.slice(0, 6))
-    void api<{ existing?: boolean }>('/vinyl-library/save-mark-job', {
-      job_id: selected.id,
-      name: label,
-      account: archiveAccount,
-    }).then(res => {
-      setReceipts(all => ({ ...all, [archiveKey]: { existing: !!res.existing } }))
-    }).catch(error => {
-      setReceipts(all => ({ ...all, [archiveKey]: { error: String(error.message || error) } }))
-    })
-  }, [archiveAccount, archiveKey, selected?.id, row?.result, row?.uiLabel, row?.label, archiveAttempt])
+    if (!archiveAccount || !exportedJobs.length) return
+    for (const job of exportedJobs) {
+      const key = [archiveAccount, job.id, job.row.editor_revision ?? 0].join('/')
+      if (archiveRequests.current.has(key)) continue
+      archiveRequests.current.add(key)
+      const label = String(job.row.uiLabel || job.row.label || '车标 ' + job.id.slice(0, 6)).slice(0, 160)
+      void api<{ existing?: boolean }>('/vinyl-library/save-mark-job', {
+        job_id: job.id,
+        name: label,
+        account: archiveAccount,
+      }).then(res => {
+        setReceipts(all => ({ ...all, [key]: { existing: !!res.existing } }))
+      }).catch(error => {
+        setReceipts(all => ({ ...all, [key]: { error: String(error.message || error) } }))
+      })
+    }
+  }, [archiveAccount, exportedJobs, archiveAttempt])
+  function saveCurrentToLibrary() {
+    if (!deliver || !selected || !row?.result) return
+    if (!archiveAccount) {
+      notify('请先选择目标贴图库')
+      return
+    }
+    const key = [archiveAccount, selected.id, row.editor_revision ?? 0].join('/')
+    archiveRequests.current.delete(key)
+    setReceipts(all => { const next = { ...all }; delete next[key]; return next })
+    retryArchive(n => n + 1)
+  }
   const stageArt = selected ? selected.row.uiRevision : mode === 'image' ? input?.id : undefined
   const orig = useArtImage(
-    row?.result?.native_font ? '/module-c/jobs/' + selected?.id + '/versions/0/flat.png' :
-      stageArt ? '/artwork/' + stageArt + '/image' : undefined,
+    row?.result?.native_font && selected
+      ? '/module-c/jobs/' + selected.id + '/versions/0/flat.png'
+      : stageArt
+        ? '/artwork/' + stageArt + '/image'
+        : deliver && selected
+          ? '/module-c/jobs/' + selected.id + '/versions/0/flat.png'
+          : undefined,
   )
   const result = useArtImage(
     deliver
@@ -414,25 +470,61 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
       : undefined,
     row?.editor_revision || 0,
   )
+  const [docHidden, setDocHidden] = useState(() => (typeof document !== 'undefined' ? document.hidden : false))
+  useEffect(() => {
+    const onVisibility = () => setDocHidden(document.hidden)
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => document.removeEventListener('visibilitychange', onVisibility)
+  }, [])
+  const marksActive = app.page === '04' && !docHidden
   const playback = useMarkPlayback({
     jobId: selected?.id,
     status: row?.status,
     progress: row?.progress,
     deliver,
     revision: Number(row?.editor_revision || 0),
+    active: marksActive,
   })
   const [stageZoom, setStageZoom] = useState(1)
   const [stagePan, setStagePan] = useState<[number, number]>([0, 0])
   const [stageDragging, setStageDragging] = useState(false)
   const stageRef = useRef<HTMLDivElement>(null)
+  const stageZoomRef = useRef(1)
+  stageZoomRef.current = stageZoom
+  const viewRef = useRef(view)
+  viewRef.current = view
   const stageDragRef = useRef<{ x: number; y: number; px: number; py: number } | null>(null)
+  const stagePanRafRef = useRef(0)
+  const stagePanPendingRef = useRef<[number, number] | null>(null)
   const stageCanZoomRef = useRef(false)
   stageCanZoomRef.current = !tiles.length && Boolean(deliver || orig || nativeInput || playback.liveUrl)
   const [elapsedSec, setElapsedSec] = useState(0)
-  useEffect(() => {
+  const elapsedStartRef = useRef<{ key: string; start: number } | null>(null)
+  function clampStagePan(pan: [number, number], zoom: number): [number, number] {
+    if (zoom <= 1.01) return [0, 0]
+    const rect = stageRef.current?.getBoundingClientRect()
+    const halfW = rect ? (viewRef.current === 'split' ? rect.width / 2 : rect.width) : 320
+    const halfH = rect ? rect.height : 240
+    const maxX = Math.max(40, (halfW * (zoom - 1)) / 2 + halfW * 0.15)
+    const maxY = Math.max(40, (halfH * (zoom - 1)) / 2 + halfH * 0.15)
+    return [
+      Math.min(maxX, Math.max(-maxX, pan[0])),
+      Math.min(maxY, Math.max(-maxY, pan[1])),
+    ]
+  }
+  function resetStageView() {
+    cancelAnimationFrame(stagePanRafRef.current)
+    stagePanRafRef.current = 0
+    stagePanPendingRef.current = null
+    stageDragRef.current = null
+    setStageDragging(false)
+    stageZoomRef.current = 1
     setStageZoom(1)
     setStagePan([0, 0])
-  }, [selected?.id, input?.id, mode])
+  }
+  useEffect(() => {
+    resetStageView()
+  }, [selected?.id, input?.id, mode, view])
   useEffect(() => {
     if (tiles.length) return
     const el = stageRef.current
@@ -441,34 +533,40 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
       if (!stageCanZoomRef.current) return
       e.preventDefault()
       const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15
-      setStageZoom((prev) => {
-        const next = Math.min(6, Math.max(1, Number((prev * factor).toFixed(3))))
-        if (next <= 1.01) {
-          setStagePan([0, 0])
-          return 1
-        }
-        return next
-      })
+      const prev = stageZoomRef.current
+      const next = Math.min(6, Math.max(1, Number((prev * factor).toFixed(3))))
+      if (next <= 1.01) {
+        stageZoomRef.current = 1
+        setStageZoom(1)
+        setStagePan([0, 0])
+        return
+      }
+      const ratio = next / prev
+      stageZoomRef.current = next
+      setStageZoom(next)
+      setStagePan((p) => clampStagePan([p[0] * ratio, p[1] * ratio], next))
     }
     el.addEventListener('wheel', onWheel, { passive: false })
     return () => el.removeEventListener('wheel', onWheel)
   }, [tiles.length > 0])
   useEffect(() => {
     if (!playback.running) {
+      elapsedStartRef.current = null
       setElapsedSec(0)
       return
     }
-    const start = Date.now()
-    setElapsedSec(0)
+    const taskKey = selected?.id || ''
+    if (!elapsedStartRef.current || elapsedStartRef.current.key !== taskKey) {
+      elapsedStartRef.current = { key: taskKey, start: Date.now() }
+    }
+    if (!marksActive) return
+    const start = elapsedStartRef.current.start
+    setElapsedSec(Math.floor((Date.now() - start) / 1000))
     const id = window.setInterval(() => {
       setElapsedSec(Math.floor((Date.now() - start) / 1000))
     }, 1000)
     return () => window.clearInterval(id)
-  }, [playback.running, selected?.id])
-  function resetStageView() {
-    setStageZoom(1)
-    setStagePan([0, 0])
-  }
+  }, [playback.running, selected?.id, marksActive])
   function onStagePointerDown(e: React.PointerEvent<HTMLDivElement>) {
     if (stageZoom <= 1 || e.button !== 0) return
     if ((e.target as HTMLElement)?.closest('button')) return
@@ -479,10 +577,28 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
   function onStagePointerMove(e: React.PointerEvent<HTMLDivElement>) {
     const drag = stageDragRef.current
     if (!drag) return
-    setStagePan([drag.px + (e.clientX - drag.x), drag.py + (e.clientY - drag.y)])
+    stagePanPendingRef.current = clampStagePan(
+      [drag.px + (e.clientX - drag.x), drag.py + (e.clientY - drag.y)],
+      stageZoomRef.current,
+    )
+    if (!stagePanRafRef.current) {
+      stagePanRafRef.current = requestAnimationFrame(() => {
+        stagePanRafRef.current = 0
+        const next = stagePanPendingRef.current
+        stagePanPendingRef.current = null
+        if (next) setStagePan(clampStagePan(next, stageZoomRef.current))
+      })
+    }
   }
   function onStagePointerUp(e: React.PointerEvent<HTMLDivElement>) {
     if (!stageDragRef.current) return
+    const pending = stagePanPendingRef.current
+    cancelAnimationFrame(stagePanRafRef.current)
+    stagePanRafRef.current = 0
+    stagePanPendingRef.current = null
+    if (e.type === 'pointerup' && pending) {
+      setStagePan(clampStagePan(pending, stageZoomRef.current))
+    }
     stageDragRef.current = null
     setStageDragging(false)
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
@@ -499,6 +615,9 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      cancelAnimationFrame(stagePanRafRef.current)
+      stagePanRafRef.current = 0
+      stagePanPendingRef.current = null
       for (const t of tileUrls.current) URL.revokeObjectURL(t.url)
       tileUrls.current = []
       if (fontRef.current) document.fonts.delete(fontRef.current)
@@ -524,9 +643,15 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
       setBusy(false)
     }
   }
-  async function getImage(dropped?: File): Promise<Data | null> {
+  async function getImage(dropped?: File, opts?: { forPoster?: boolean }): Promise<Data | null> {
+    const ticket = ++inputTicketRef.current
     const reqScope = scopeRef.current
-    const stillActive = () => mountedRef.current && scopeRef.current === reqScope
+    const startMode = modeRef.current
+    const stillActive = () =>
+      mountedRef.current &&
+      scopeRef.current === reqScope &&
+      inputTicketRef.current === ticket &&
+      (Boolean(dropped) || Boolean(opts?.forPoster) || modeRef.current === startMode)
     const path = dropped?.name || await pickFile('image')
     if (!path || !stillActive()) return null
     const a = dropped ? await droppedImage(dropped) : await bitmapAsset(path)
@@ -551,33 +676,50 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
     selectJob('')
     setLowResWarn(null)
     let isPortrait = false
-    if (!path.toLowerCase().endsWith('.svg')) {
-      try {
-        const blob = dropped ?? new Blob([new Uint8Array(await readPickedFile(path))])
-        if (!stillActive()) return null
+    const isSvg = path.toLowerCase().endsWith('.svg')
+    if (!isSvg) {
+      const oriented = Array.isArray(photo?.oriented_size) && photo.oriented_size.length >= 2
+        ? [Number(photo.oriented_size[0]), Number(photo.oriented_size[1])]
+        : null
+      if (oriented && Number.isFinite(oriented[0]) && Number.isFinite(oriented[1]) && oriented[0] > 0 && oriented[1] > 0) {
+        if (Math.min(oriented[0], oriented[1]) < 260 || Math.max(oriented[0], oriented[1]) < 600) {
+          setLowResWarn({ width: oriented[0], height: oriented[1] })
+        }
+        isPortrait = await looksLikeComplexPortrait(dropped ?? ('/assets/' + fit + '/image'))
+      } else {
         try {
-          const bmp = await createImageBitmap(blob)
+          const blob = dropped ?? new Blob([await bytes('/assets/' + fit + '/image')])
+          if (!stillActive()) return null
           try {
-            if (stillActive() && (Math.min(bmp.width, bmp.height) < 260 || Math.max(bmp.width, bmp.height) < 600)) {
-              setLowResWarn({ width: bmp.width, height: bmp.height })
+            const bmp = await createImageBitmap(blob)
+            try {
+              if (stillActive() && (Math.min(bmp.width, bmp.height) < 260 || Math.max(bmp.width, bmp.height) < 600)) {
+                setLowResWarn({ width: bmp.width, height: bmp.height })
+              }
+            } finally {
+              bmp.close()
             }
-          } finally {
-            bmp.close()
-          }
-        } catch {}
-        if (!stillActive()) return null
-        isPortrait = await looksLikeComplexPortrait(blob)
-      } catch {
-        if (!stillActive()) return null
-        isPortrait = await looksLikeComplexPortrait('/assets/' + fit + '/image')
+          } catch {}
+          if (!stillActive()) return null
+          isPortrait = await looksLikeComplexPortrait(blob)
+        } catch {
+          if (!stillActive()) return null
+          isPortrait = await looksLikeComplexPortrait('/assets/' + fit + '/image')
+        }
       }
     }
     if (!stillActive()) return null
     if (isPortrait) {
       showPhoto(false)
       setPortraitWarn(next.label)
+      if (opts?.forPoster) return null
     } else {
-      showPhoto((!!dropped || mode === 'image') && photo?.suggested === 'extract' && !path.toLowerCase().endsWith('.svg'))
+      showPhoto(
+        !opts?.forPoster &&
+        (Boolean(dropped) || modeRef.current === 'image') &&
+        photo?.suggested === 'extract' &&
+        !isSvg,
+      )
     }
     return next
   }
@@ -592,8 +734,11 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
     showPhoto(false)
   }
   async function useDerived(asset: string) {
+    const reqScope = scopeRef.current
+    const ticket = inputTicketRef.current
     const source = input?.photo?.source_asset_id
     const revision = await api('/assets/' + asset + '/prepare', {})
+    if (!mountedRef.current || scopeRef.current !== reqScope || inputTicketRef.current !== ticket || modeRef.current !== 'image') return
     setInput(value => value && value.photo?.source_asset_id === source
       ? { ...value, ...revision, asset_id: asset }
       : value)
@@ -603,11 +748,13 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
   }
   async function importFont() {
     const path = await pickFile('font')
-    if (!path) return
+    if (!path || !mountedRef.current) return
     if (!/\.(ttf|otf)$/i.test(path)) throw Error('请选择 TTF 或 OTF 字体')
-    const raw = await readPickedFile(path),
-      family = 'FormloomUser' + crypto.randomUUID()
+    const raw = await readPickedFile(path)
+    if (!mountedRef.current) return
+    const family = 'FormloomUser' + crypto.randomUUID()
     const picked = await new FontFace(family, new Uint8Array(raw).buffer).load()
+    if (!mountedRef.current) return
     document.fonts.add(picked)
     if (fontRef.current) document.fonts.delete(fontRef.current)
     fontRef.current = picked
@@ -621,14 +768,15 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
     selectJob('')
   }
   async function specimen() {
-    const r = mode === 'image' && input ? input : await getImage()
-    if (!r || !mountedRef.current) return
+    const reqScope = scopeRef.current
+    const r = mode === 'image' && input ? input : await getImage(undefined, { forPoster: true })
+    if (!r || !mountedRef.current || scopeRef.current !== reqScope) return
     clearTiles()
     const ticket = tileTicket.current
     setTileBusy(true)
     try {
       const blocks = await posterTiles(r.id, r.asset_id)
-      if (!mountedRef.current || tileTicket.current !== ticket) {
+      if (!mountedRef.current || scopeRef.current !== reqScope || tileTicket.current !== ticket) {
         blocks.forEach((t) => URL.revokeObjectURL(t.url))
         return
       }
@@ -639,28 +787,55 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
       if (mountedRef.current) setTileBusy(false)
     }
   }
-  async function submit(a: string, label: string, revision: string, single = true, targetScope = scope) {
+  async function submit(
+    a: string,
+    label: string,
+    revision: string,
+    single = true,
+    targetScope = scope,
+    reqKey = requestKey,
+  ) {
+    const cleanLabel = label.slice(0, 160)
     const row = await api('/module-c/jobs', {
       asset_id: a,
-      label: label.slice(0, 160),
+      label: cleanLabel,
       route: routes.requireRoute(route),
       ...(budget === null ? {} : { budget }),
     })
-    showSubmitted(row, label, revision, single, targetScope)
+    showSubmitted(row, cleanLabel, revision, single, targetScope, reqKey)
   }
-  function showSubmitted(row: Data, label: string, revision?: string, single = true, targetScope = scope) {
+  function showSubmitted(
+    row: Data,
+    label: string,
+    revision?: string,
+    single = true,
+    targetScope = scope,
+    reqKey = requestKey,
+  ) {
+    const cleanLabel = label.slice(0, 160)
     trackJob('mark', {
       ...row,
-      uiLabel: label,
+      uiLabel: cleanLabel,
       uiProject: targetScope,
       uiRevision: revision,
-      ...(single ? {uiMarkRequest: requestKey} : {}),
+      ...(single ? { uiMarkRequest: reqKey } : {}),
     }, true)
-    if (scopeRef.current === targetScope && (!single || currentMarkRequest.current === requestKey)) selectJob(row.id)
+    if (mountedRef.current && scopeRef.current === targetScope && (!single || currentMarkRequest.current === reqKey)) {
+      selectJob(row.id)
+    }
   }
   async function generate() {
     if (!canGenerate || photoOpen || activeRequest) return
     const reqScope = scopeRef.current
+    const reqMode = modeRef.current
+    const reqKey = requestKey
+    const sTicket = ++submitTicketRef.current
+    const stillSameSingle = () =>
+      mountedRef.current &&
+      scopeRef.current === reqScope &&
+      modeRef.current === reqMode &&
+      submitTicketRef.current === sTicket &&
+      currentMarkRequest.current === reqKey
     if (tiles.length) {
       if (!checked.length) throw Error('请选择海报中的字块')
       const ticket = tileTicket.current
@@ -683,6 +858,7 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
           r.id,
           false,
           reqScope,
+          reqKey,
         )
         if (!mountedRef.current || scopeRef.current !== reqScope || tileTicket.current !== ticket) return
         check((old) => old.filter((v) => v !== i))
@@ -690,22 +866,34 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
       if (mountedRef.current && scopeRef.current === reqScope && tileTicket.current === ticket) clearTiles()
     } else if (mode === 'type') {
       if (checkNativeText) {
-        const preview = currentNative?.value ?? await api<NativeTypePreview>('/module-c/native-text/preview', { text: typed })
-        if (currentMarkRequest.current !== requestKey) return
+        let preview: NativeTypePreview | null = currentNative?.value ?? null
+        if (!preview) {
+          try {
+            preview = await api<NativeTypePreview>('/module-c/native-text/preview', { text: typed })
+          } catch {
+            preview = null
+          }
+        }
+        if (!stillSameSingle()) return
         setNativePreview({ text: typed, value: preview })
-        if (preview.available === true) {
+        if (preview?.available === true) {
           const nativeJob = await api('/module-c/native-text/jobs', {
             text: typed,
           })
-          showSubmitted(nativeJob, typed)
+          showSubmitted(nativeJob, typed, undefined, true, reqScope, reqKey)
           return
         }
       }
       if (!available) return
-      const asset = await textAsset(text, font.family),
-        r = await api('/assets/' + asset.asset_id + '/prepare', {})
-      await submit(asset.asset_id, text.trim(), r.id)
-    } else if (input) await submit(input.asset_id, input.label, input.id)
+      const asset = await textAsset(typed, font.family)
+      if (!stillSameSingle()) return
+      const r = await api('/assets/' + asset.asset_id + '/prepare', {})
+      if (!stillSameSingle()) return
+      await submit(asset.asset_id, typed, r.id, true, reqScope, reqKey)
+    } else if (input) {
+      if (!stillSameSingle()) return
+      await submit(input.asset_id, input.label, input.id, true, reqScope, reqKey)
+    }
   }
   async function combine(exportImmediately = false) {
     if (total > packLimit) throw Error(`合并后共 ${total} 层，超过单组 ${packLimit} 层上限`)
@@ -733,9 +921,12 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
   async function previewItem(item: DeliveryItem) {
     const id = item.source?.job
     if (!id) return
+    const reqScope = scopeRef.current
+    const ticket = ++inputTicketRef.current
     if (!relevant.some(j => j.id === id)) {
       const saved = await api('/module-c/jobs/' + encodeURIComponent(id))
-      trackJob('mark', { ...saved, uiLabel: item.label, uiProject: scope })
+      if (!mountedRef.current || scopeRef.current !== reqScope || inputTicketRef.current !== ticket) return
+      trackJob('mark', { ...saved, uiLabel: item.label, uiProject: reqScope })
     }
     clearTiles()
     setView('preview')
@@ -770,6 +961,8 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
           value={mode}
           options={modes}
           onChange={(v) => {
+            inputTicketRef.current += 1
+            submitTicketRef.current += 1
             setMode(v)
             showPhoto(false)
             clearTiles()
@@ -780,6 +973,7 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
         {mode === 'image' && (
           <div className="fl-inline">
             <button
+              type="button"
               className="btn-secondary"
               disabled={busy}
               data-tooltip="支持 PNG / JPG / WEBP / SVG"
@@ -793,6 +987,8 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                 className="btn-secondary"
                 disabled={busy}
                 onClick={() => {
+                  inputTicketRef.current += 1
+                  submitTicketRef.current += 1
                   setInput(null)
                   clearTiles()
                   selectJob('')
@@ -806,15 +1002,18 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
               </button>
             )}
             {input?.photo && mode === 'image' && (
-              <button className="btn-secondary" disabled={busy} onClick={() => showPhoto(true)}>
+              <button type="button" className="btn-secondary" disabled={busy} onClick={() => showPhoto(true)}>
                 框选提标
               </button>
             )}
           </div>
         )}
-        <button className="btn-secondary" type="button" disabled={photoOpen}
-          data-tooltip="生成的车标字标会自动归档到贴图库「车标字标」文件夹"
-          onClick={() => app.go('library')}>前往贴图库</button>
+        <button className="btn-secondary fl-toolbar-end" type="button" disabled={photoOpen}
+          onClick={() => {
+            if (!app.go('library')) {
+              notify('当前工作区模式未启用「贴图库」，可在设置中切换工作区模式')
+            }
+          }}>前往贴图库</button>
       </div>
         <div className="m04-sub active">
           <div className="m04-studio-grid">
@@ -831,6 +1030,7 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                 <div className="fl-inline">
                   <span className="badge" role="status">{badgeLabel}</span>
                   <button
+                    type="button"
                     className="btn-secondary"
                     disabled={!deliver}
                     onClick={() =>
@@ -844,13 +1044,13 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                       type="button"
                       className="btn-secondary"
                       disabled={busy}
-                      data-tooltip="将当前车标成品直接发送到涂装编辑器并盖章到车身上"
                       onClick={sendMarkToLivery3D}
                     >
                       送入 3D 涂装
                     </button>
                   )}
                   <button
+                    type="button"
                     className="btn-primary"
                     data-tooltip={!canGenerate && !routes.imageWorkerAvailable ? routes.help : undefined}
                     disabled={
@@ -878,6 +1078,7 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                 <div role="group" aria-label="海报字块" className="fl-tiles">
                   {tiles.map((t, i) => (
                     <button
+                      type="button"
                       key={i}
                       className={
                         'art-slot ' + (checked.includes(i) ? 'active' : '')
@@ -891,13 +1092,20 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                       }
                     >
                       <img src={t.url} alt={'字块 ' + (i + 1)} />
-                      <small>{i + 1}</small>
+                      <small className="dot-num">{i + 1}</small>
                     </button>
                   ))}
+                </div>
+              ) : tileBusy ? (
+                <div className="logo-stage fl-logo-stage" data-stage-bg={stageBg} role="status">
+                  <div className="fl-stage-half">
+                    <LoadingIndicator label="正在拆解海报字块…" size={18} />
+                  </div>
                 </div>
               ) : (
                 <div
                   ref={stageRef}
+                  data-stage-bg={stageBg}
                   className={
                     'logo-stage fl-logo-stage' +
                     (view === 'split' ? ' fl-mark-split' : '') +
@@ -922,6 +1130,50 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                       <button type="button" onClick={resetStageView}>重置</button>
                     </div>
                   )}
+                  <div
+                    className="fl-mark-bg-swatches"
+                    role="radiogroup"
+                    aria-label="画布底色"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onDoubleClick={(e) => e.stopPropagation()}
+                  >
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={stageBg === 'checker'}
+                      className={'fl-mark-bg-dot is-checker' + (stageBg === 'checker' ? ' active' : '')}
+                      data-tooltip="棋盘格透明底"
+                      aria-label="棋盘格透明底"
+                      onClick={() => setStageBg('checker')}
+                    />
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={stageBg === 'dark'}
+                      className={'fl-mark-bg-dot is-dark' + (stageBg === 'dark' ? ' active' : '')}
+                      data-tooltip="深色底（排查浅色毛边）"
+                      aria-label="深色底"
+                      onClick={() => setStageBg('dark')}
+                    />
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={stageBg === 'light'}
+                      className={'fl-mark-bg-dot is-light' + (stageBg === 'light' ? ' active' : '')}
+                      data-tooltip="浅色底（排查深色残留）"
+                      aria-label="浅色底"
+                      onClick={() => setStageBg('light')}
+                    />
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={stageBg === 'neutral'}
+                      className={'fl-mark-bg-dot is-neutral' + (stageBg === 'neutral' ? ' active' : '')}
+                      data-tooltip="中灰底（默认中性灰）"
+                      aria-label="中灰底"
+                      onClick={() => setStageBg('neutral')}
+                    />
+                  </div>
                   {view === 'split' && (
                     <div className="fl-stage-half">
                       {orig && result && row?.result ? (
@@ -935,13 +1187,17 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                         <img src={orig} alt="输入原图" />
                       ) : !selected && nativeInput ? (
                         <img src={nativeInput} alt="游戏原生字形预览" />
-                      ) : !selected && checkNativeText && currentNative?.value?.available !== false ? (
+                      ) : !selected && checkNativeText && !currentNative ? (
                         <span className="fl-mark-stage-status">
-                          {currentNative ? '原生字形预览未能读取' : '正在排版游戏字形…'}
+                          <LoadingIndicator label="正在排版游戏字形…" size={16} inline />
+                        </span>
+                      ) : !selected && mode === 'type' && typed ? (
+                        <span style={{ fontFamily: font.family }} className="fl-type-preview">
+                          {text}
                         </span>
                       ) : (
-                        <span style={{ fontFamily: !selected && mode === 'type' ? font.family : undefined }}>
-                          {selected ? '原图暂不可用' : mode === 'type' ? text : ''}
+                        <span className="fl-mark-stage-status">
+                          {selected ? '原图暂不可用' : '尚未输入'}
                         </span>
                       )}
                       <small>原图</small>
@@ -961,14 +1217,11 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                       <img src={playback.liveUrl} alt="实时生成预览" className="fl-mark-live-img" />
                     ) : selected && playback.running ? (
                       <div className="fl-mark-live-underlay" role="status">
-                        {orig && mode === 'image' ? (
+                        {orig ? (
                           <img src={orig} alt="输入原图" className="fl-mark-underlay-art" />
-                        ) : mode === 'type' && (text || row?.uiLabel || row?.label) ? (
-                          <span
-                            style={{ fontFamily: font.family }}
-                            className="fl-type-preview fl-mark-underlay-art"
-                          >
-                            {text || row?.uiLabel || row?.label}
+                        ) : (row?.uiLabel || row?.label) ? (
+                          <span className="fl-type-preview fl-mark-underlay-art">
+                            {row?.uiLabel || row?.label}
                           </span>
                         ) : null}
                         <div className="fl-mark-live-pill">
@@ -981,6 +1234,10 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                           )}
                         </div>
                       </div>
+                    ) : deliver ? (
+                      <span className="fl-mark-stage-status">
+                        <LoadingIndicator label="正在读取成品…" size={16} inline />
+                      </span>
                     ) : selected ? (
                       <span className="fl-mark-stage-status">{stageState}</span>
                     ) : view === 'split' ? (
@@ -989,11 +1246,11 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                       <img src={orig} alt="输入原图" />
                     ) : nativeInput ? (
                       <img src={nativeInput} alt="游戏原生字形预览" />
-                    ) : checkNativeText && currentNative?.value?.available !== false ? (
+                    ) : checkNativeText && !currentNative ? (
                       <span className="fl-mark-stage-status">
-                        {currentNative ? '原生字形预览未能读取' : '正在排版游戏字形…'}
+                        <LoadingIndicator label="正在排版游戏字形…" size={16} inline />
                       </span>
-                    ) : mode === 'type' && text ? (
+                    ) : mode === 'type' && typed ? (
                       <span
                         style={{ fontFamily: font.family }}
                         className="fl-type-preview"
@@ -1002,6 +1259,7 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                       </span>
                     ) : (
                       <button
+                        type="button"
                         className="btn-secondary"
                         disabled={busy}
                         onClick={() =>
@@ -1089,7 +1347,7 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                       <>
                         <button
                           type="button"
-                          className={'studio-play-btn' + (playback.playing ? ' is-playing' : '')}
+                          className={'play-btn' + (playback.playing ? ' is-playing' : '')}
                           aria-label={playback.playing ? '暂停图层回放' : '播放图层堆叠回放'}
                           onClick={() => {
                             if (view !== 'preview') setView('preview')
@@ -1104,6 +1362,9 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                           <div className="studio-replay-meta">
                             <span className="studio-replay-label">
                               <span>{playback.playing ? '正在逐层绘制' : playback.atEnd ? '图层堆叠回放' : '图层堆叠透视'}</span>
+                              {playback.frameError && (
+                                <span className="section-meta fl-warn">{playback.frameError}</span>
+                              )}
                               {!playback.atEnd && !playback.playing && (
                                 <button
                                   type="button"
@@ -1152,7 +1413,10 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                       selectJob('')
                     }}
                   />
-                  <span className="section-meta">{font.custom ? font.name :
+                  <span
+                    className="section-meta"
+                    data-tooltip={font.custom ? font.name : undefined}
+                  >{font.custom ? font.name :
                     currentNative?.value?.available === false ? (available ? '游戏字库缺字 · 自动转图形生成' : '游戏字库缺字 · 图形生成不可用') :
                       caps?.module_c?.native_text === true ? '游戏字形 · Arial' : font.name}</span>
                 </div>
@@ -1160,6 +1424,7 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
               {tiles.length > 0 && (
                 <div className="fl-inline">
                   <button
+                    type="button"
                     className="btn-secondary"
                     onClick={() =>
                       check(
@@ -1172,6 +1437,7 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                     {checked.length === tiles.length ? '取消全选' : '全选'}
                   </button>
                   <button
+                    type="button"
                     className="btn-secondary"
                     onClick={() =>
                       check((prev) => tiles.map((_, i) => i).filter((i) => !prev.includes(i)))
@@ -1182,84 +1448,126 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                   <span className="section-meta">
                     {checked.length} / {tiles.length}
                   </span>
-                  <button className="btn-secondary" onClick={clearTiles}>
+                  <button type="button" className="btn-secondary" onClick={clearTiles}>
                     返回
                   </button>
                 </div>
               )}
-              {deliver && (
-                <div className="fl-inline fl-readback-controls">
-                  <span role="status" className="fl-generated-status" data-tooltip={archive.target?.label}>
-                    <i aria-hidden="true"/>{receipt?.error || archive.error ? '未能入库' : receipt
-                      ? receipt.existing ? '贴图库已有相同图组' : '已自动存入贴图库'
-                      : archiveAccount ? '正在入库' : '图标已生成'}
-                  </span>
-                  <Seg
-                    value={scale}
-                    options={choices([
-                      ['96', '96px'],
-                      ['320', '320px'],
-                    ])}
-                    onChange={setScale}
-                  />
-                  {row?.quality?.status === 'rejected' && (
-                    <span className="section-meta fl-warn">画质未通过</span>
-                  )}
-                  <SelectMenu aria-label="导出文件格式" value={exportFormat} disabled={busy} onValueChange={setExportFormat}>
-                    <Choice value="json">{EXPORT_FORMAT_LABELS.json.menu}</Choice>
-                    <Choice value="fp_json">{EXPORT_FORMAT_LABELS.fp_json.menu}</Choice>
-                    <Choice value="svg">{EXPORT_FORMAT_LABELS.svg.menu}</Choice>
-                    <Choice value="zip">{EXPORT_FORMAT_LABELS.zip.menu}</Choice>
-                  </SelectMenu>
-                  <button
-                    type="button"
-                    className={isCurrentCandidate ? 'btn-primary' : 'btn-secondary'}
-                    disabled={busy}
-                    onClick={toggleCurrentCandidate}
-                    data-tooltip="将当前生成的图标暂存到右侧候选列表，便于多次生成后合并导出（上限 3000 层）"
-                  >
-                    {isCurrentCandidate ? '✓ 已在候选列表' : '+ 加入候选列表'}
-                  </button>
-                  <button
-                    className="btn-secondary"
-                    onClick={(e) => {
-                      triggerClickSpark(e)
-                      void work(async () => {
-                        const baseLabel = (row?.uiLabel || row?.label || '').trim()
-                        const saved = await saveFormattedBundle(
-                          fileName(baseLabel || ('Formloom-' + selected!.id.slice(0, 6))),
-                          await bytes(row!.export_url || ('/module-c/jobs/' + selected!.id + '/bundle.zip')),
-                          exportFormat,
-                        )
-                        if (saved.path) app.notify('已导出 ' + saved.filename)
-                      })
-                    }}
-                  >
-                    {EXPORT_FORMAT_LABELS[exportFormat].button}
-                  </button>
+              {deliver && (() => {
+                const archiveStatusTone = receipt?.error || archive.error
+                  ? 'is-error'
+                  : receipt
+                    ? 'is-ok'
+                    : archiveAccount
+                      ? 'is-pending'
+                      : 'is-ok'
+                return (
+                <div className="fl-readback-controls">
+                  <div className="fl-readback-group fl-readback-left">
+                    <span role="status" className={'fl-generated-status ' + archiveStatusTone} data-tooltip={archive.target?.label}>
+                      <i aria-hidden="true"/>{receipt?.error || archive.error ? '未能入库' : receipt
+                        ? receipt.existing ? '贴图库已有相同图组' : '已自动存入贴图库'
+                        : archiveAccount ? '正在入库' : '图标已生成'}
+                    </span>
+                    <Seg
+                      value={scale}
+                      options={choices([
+                        ['96', '96px'],
+                        ['320', '320px'],
+                      ])}
+                      onChange={setScale}
+                    />
+                    {row?.quality?.status === 'rejected' && (
+                      <span className="section-meta fl-warn">画质未通过</span>
+                    )}
+                  </div>
+                  <div className="fl-readback-group fl-readback-right">
+                    <SelectMenu aria-label="导出文件格式" value={exportFormat} disabled={busy} onValueChange={setExportFormat}>
+                      <Choice value="json">{EXPORT_FORMAT_LABELS.json.menu}</Choice>
+                      <Choice value="fp_json">{EXPORT_FORMAT_LABELS.fp_json.menu}</Choice>
+                      <Choice value="svg">{EXPORT_FORMAT_LABELS.svg.menu}</Choice>
+                      <Choice value="zip">{EXPORT_FORMAT_LABELS.zip.menu}</Choice>
+                    </SelectMenu>
+                    <button
+                      type="button"
+                      className={isCurrentCandidate ? 'btn-primary' : 'btn-secondary'}
+                      disabled={busy}
+                      onClick={toggleCurrentCandidate}
+                      data-tooltip="将当前生成的图标暂存到右侧候选列表，便于多次生成后合并导出（上限 3000 层）"
+                    >
+                      {isCurrentCandidate ? '✓ 已在候选列表' : '+ 加入候选列表'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={(e) => {
+                        triggerClickSpark(e)
+                        void work(async () => {
+                          const baseLabel = (row?.uiLabel || row?.label || '').trim()
+                          const saved = await saveFormattedBundle(
+                            fileName(baseLabel || ('Formloom-' + selected!.id.slice(0, 6))),
+                            await bytes(row!.export_url || ('/module-c/jobs/' + selected!.id + '/bundle.zip')),
+                            exportFormat,
+                          )
+                          if (saved.path) app.notify('已导出 ' + saved.filename)
+                        })
+                      }}
+                    >
+                      {EXPORT_FORMAT_LABELS[exportFormat].button}
+                    </button>
+                  </div>
                 </div>
-              )}
+                )
+              })()}
               {deliver && row?.quality?.status === 'needs_review' && (
                 <p role="status" className="section-meta fl-warn">
                   {row.quality.note || '建议放大检查预览，必要时进入编辑器微调。'}
                 </p>
               )}
-              {row?.status === 'failed' && (
-                <p role="alert">
-                  <strong>{row.uiLabel || row.label || '此项'}</strong> · {markFailure(row.error)}
-                  {row.asset_id && <button type="button" className="btn-secondary btn-compact" disabled={busy || !available}
+              {row?.status === 'failed' && (() => {
+                const retryReqKey = row.uiMarkRequest || JSON.stringify([
+                  scope,
+                  'retry',
+                  row.asset_id,
+                  row.routing?.requested || 'auto',
+                  row.budget_selection?.source === 'requested' ? row.budget : null,
+                ])
+                const retryInFlight = relevant.some(
+                  (j) =>
+                    (j.row.status === 'queued' || j.row.status === 'running') &&
+                    j.row.uiMarkRequest === retryReqKey,
+                )
+                return (
+                <div role="alert" className="fl-mark-alert">
+                  <span className="fl-mark-alert-copy">
+                    <strong>{row.uiLabel || row.label || '此项'}</strong> · {markFailure(row.error)}
+                  </span>
+                  {row.asset_id && <button type="button" className="btn-secondary btn-compact" disabled={busy || !available || retryInFlight}
                     data-tooltip="沿用此项上次的层数和执行方式"
                     onClick={() => work(async () => {
+                      const reqScope = scopeRef.current
+                      const sTicket = ++submitTicketRef.current
+                      const retryLabel = String(row.uiLabel || row.label || '此项').slice(0, 160)
                       const next = await api('/module-c/jobs', {
-                        asset_id: row.asset_id, label: row.uiLabel || row.label,
+                        asset_id: row.asset_id,
+                        label: retryLabel,
                         route: routes.requireRoute(row.routing?.requested || 'auto'),
                         ...(row.budget_selection?.source === 'requested' ? { budget: row.budget } : {}),
                       })
-                      trackJob('mark', { ...next, uiLabel: row.uiLabel || row.label, uiRevision: row.uiRevision, uiProject: scope }, true)
-                      selectJob(next.id)
+                      trackJob('mark', {
+                        ...next,
+                        uiLabel: retryLabel,
+                        uiRevision: row.uiRevision,
+                        uiProject: reqScope,
+                        uiMarkRequest: retryReqKey,
+                      }, true)
+                      if (mountedRef.current && scopeRef.current === reqScope && submitTicketRef.current === sTicket) {
+                        selectJob(next.id)
+                      }
                     })}>仅重试此项</button>}
-                </p>
-              )}
+                </div>
+                )
+              })()}
             </div>
             <aside className="panel inspector">
               <div className="fl-mark-settings">
@@ -1433,22 +1741,24 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                       {archive.accounts.map(item => <Choice key={item.account} value={item.account}>{item.label}</Choice>)}
                     </SelectMenu>
                   </> : archive.target && <span className="section-meta">贴图库 / {archive.target.label} / 车标字标</span>}
-                  {(archive.error || receipt?.error) && <>
-                    <span role="alert" className="section-meta">{archive.error || receipt?.error}</span>
+                  {(archive.error || receipt?.error) ? <>
+                    <span role="alert" className="section-meta fl-warn">{archive.error || receipt?.error}</span>
                     <button type="button" className="btn-secondary" onClick={() => {
                       if (archive.error) { archive.retry(); return }
-                      archiveRequests.current.delete(archiveKey)
-                      setReceipts(all => { const next = { ...all }; delete next[archiveKey]; return next })
-                      retryArchive(n => n + 1)
+                      saveCurrentToLibrary()
                     }}>重试入库</button>
-                  </>}
+                  </> : (!receipt && archiveAccount) ? (
+                    <button type="button" className="btn-secondary btn-compact" onClick={saveCurrentToLibrary}>
+                      存入贴图库
+                    </button>
+                  ) : null}
                 </div>
               )}
               {mode === 'image' && lowResWarn && (
                 <div className="ctrl-card" role="status">
                   <strong className="ctrl-label">原图分辨率偏低（{lowResWarn.width} × {lowResWarn.height}）</strong>
                   <span className="section-meta">
-                    含细小文字时边缘容易锯齿或失真。建议优先使用高清大图 / SVG，或用「文字」模式单独生成小字后合包。
+                    含细小文字时边缘容易锯齿或失真。建议优先使用高清大图 / SVG，或用「键盘打字」模式单独生成小字后合包。
                   </span>
                 </div>
               )}
@@ -1460,7 +1770,6 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                         type="button"
                         className="btn-secondary"
                         disabled={busy}
-                        data-tooltip="导入本地 .ttf 或 .otf 字体文件"
                         onClick={() => work(importFont)}
                       >
                         {font.custom ? '更换字体' : '导入字体 (.ttf/.otf)'}
@@ -1578,12 +1887,20 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                         </button>
                       </>
                     )}
-                    {(chosen.length > 0 || stagedCandidates.length > 0) && (
+                    {(candidateList.length > 0 || chosen.length > 0 || stagedCandidates.length > 0) && (
                       <button
                         type="button"
                         className="btn-secondary btn-mini"
                         disabled={busy}
-                        onClick={() => { choose([]); setStagedCandidates([]); setPack(null) }}
+                        onClick={() => {
+                          const toDismiss = candidateList.map((c) => c.id)
+                          if (toDismiss.length) {
+                            setDismissedCandidateIds((prev) => Array.from(new Set([...prev, ...toDismiss])))
+                          }
+                          choose([])
+                          setStagedCandidates([])
+                          setPack(null)
+                        }}
                       >
                         清空
                       </button>
@@ -1610,12 +1927,12 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                           <Check aria-label={`选择 ${i.label} ${version}`} checked={chosen.includes(i.id)}
                             onChange={on => choose(a => on ? [...a, i.id] : a.filter(v => v !== i.id))} />
                           <span className="fl-pack-identity">
-                            <span>{i.label}</span>
+                            <span data-tooltip={i.label}>{i.label}</span>
                             <small>{version}{i.meta?.needsReview && <span className="fl-review-tag">待复核</span>}</small>
                           </span>
                         </label>
                         <span className="dot-num">{i.layers} 层</span>
-                        <button type="button" className="btn-secondary fl-pack-preview" disabled={!i.source?.job || busy}
+                        <button type="button" className="btn-secondary btn-mini fl-pack-preview" disabled={!i.source?.job || busy}
                           aria-label={`预览 ${i.label} ${version}`}
                           onClick={() => work(() => previewItem(i))}>预览</button>
                       </div>
@@ -1650,6 +1967,7 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                     <Choice value="zip">{EXPORT_FORMAT_LABELS.zip.menu}</Choice>
                   </SelectMenu>
                   <button
+                    type="button"
                     className="btn-primary"
                     disabled={
                       busy || !packed.length || total > packLimit || !validName(packName.trim())
@@ -1663,6 +1981,7 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                   </button>
                 </div>
                 <button
+                  type="button"
                   className="btn-secondary"
                   disabled={
                     busy || !packed.length || total > packLimit || !validName(packName.trim())
@@ -1689,6 +2008,7 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
           role="alertdialog"
           aria-modal="true"
           aria-label="疑似人物立绘警告"
+          onClick={() => setPortraitWarn(null)}
         >
           <div className="fl-hard-alert-card" onClick={(e) => e.stopPropagation()}>
             <div className="fl-hard-alert-head">
@@ -1726,7 +2046,10 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                 type="button"
                 className="btn-primary"
                 onClick={() => {
-                  if (!app.go('03')) return
+                  if (!app.go('03')) {
+                    notify('当前工作区模式未启用「立绘生图」，可在设置中切换工作区模式')
+                    return
+                  }
                   setInput(null)
                   clearTiles()
                   selectJob('')

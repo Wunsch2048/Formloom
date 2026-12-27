@@ -293,6 +293,7 @@ function formatGameSlotPos(idx?: number | null): string | null {
 }
 
 const LIVERY_THUMB_CACHE_MAX = 1500
+const LIVERY_PAGE_SIZE = 48
 const liveryThumbCache = new Map<string, string>()
 const liveryThumbPending = new Map<string, Promise<string>>()
 const liveryThumbRefs = new Map<string, number>()
@@ -307,10 +308,11 @@ function releaseThumbUrl(url: string) {
   else liveryThumbRefs.set(url, next)
 }
 
-function evictUnusedThumbCache() {
+function evictUnusedThumbCache(protectedKey?: string) {
   if (liveryThumbCache.size <= LIVERY_THUMB_CACHE_MAX) return
   for (const [key, blobUrl] of liveryThumbCache) {
     if (liveryThumbCache.size <= LIVERY_THUMB_CACHE_MAX) break
+    if (protectedKey && key === protectedKey) continue
     if ((liveryThumbRefs.get(key) || 0) > 0) continue
     liveryThumbCache.delete(key)
     URL.revokeObjectURL(blobUrl)
@@ -330,7 +332,7 @@ function getCachedThumbBlobUrl(url: string): Promise<string> {
     .then((blob) => {
       liveryThumbPending.delete(url)
       liveryThumbCache.set(url, blob)
-      evictUnusedThumbCache()
+      evictUnusedThumbCache(url)
       return blob
     })
     .catch((err) => {
@@ -339,6 +341,34 @@ function getCachedThumbBlobUrl(url: string): Promise<string> {
     })
   liveryThumbPending.set(url, promise)
   return promise
+}
+
+const liveryThumbCallbacks = new WeakMap<Element, () => void>()
+let liveryThumbObserver: IntersectionObserver | null = null
+
+function observeLiveryThumb(el: Element, onVisible: () => void): () => void {
+  if (!liveryThumbObserver) {
+    liveryThumbObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue
+          const cb = liveryThumbCallbacks.get(entry.target)
+          if (cb) {
+            liveryThumbCallbacks.delete(entry.target)
+            liveryThumbObserver?.unobserve(entry.target)
+            cb()
+          }
+        }
+      },
+      { rootMargin: '240px' },
+    )
+  }
+  liveryThumbCallbacks.set(el, onVisible)
+  liveryThumbObserver.observe(el)
+  return () => {
+    liveryThumbCallbacks.delete(el)
+    liveryThumbObserver?.unobserve(el)
+  }
 }
 
 function LiveryThumb({ url, alt }: { url?: string | null; alt: string }) {
@@ -355,17 +385,7 @@ function LiveryThumb({ url, alt }: { url?: string | null; alt: string }) {
     }
     const el = hostRef.current
     if (!el) return
-    const io = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          setVisible(true)
-          io.disconnect()
-        }
-      },
-      { rootMargin: '240px' },
-    )
-    io.observe(el)
-    return () => io.disconnect()
+    return observeLiveryThumb(el, () => setVisible(true))
   }, [visible, url])
 
   useEffect(() => {
@@ -411,6 +431,9 @@ function LiveryThumb({ url, alt }: { url?: string | null; alt: string }) {
     retainThumbUrl(url)
     return () => {
       releaseThumbUrl(url)
+      if ((liveryThumbRefs.get(url) || 0) <= 0 && liveryThumbCache.get(url) !== src && src.startsWith('blob:')) {
+        URL.revokeObjectURL(src)
+      }
       evictUnusedThumbCache()
     }
   }, [url, src])
@@ -431,8 +454,11 @@ function LiveryThumb({ url, alt }: { url?: string | null; alt: string }) {
       src={src}
       alt={alt}
       loading="lazy"
+      decoding="async"
       onError={() => {
-        if (url) liveryThumbCache.delete(url)
+        if (url && liveryThumbCache.get(url) === src) {
+          liveryThumbCache.delete(url)
+        }
         setSrc('')
         setFailed(true)
       }}
@@ -482,27 +508,46 @@ function readLiverySnapshot(): LiveryLibrarySnapshot | null {
   }
 }
 
+let liverySnapTimer: ReturnType<typeof setTimeout> | null = null
+let pendingLiverySnap: Omit<LiveryLibrarySnapshot, 'v'> | null = null
+
 function writeLiverySnapshot(snap: Omit<LiveryLibrarySnapshot, 'v'> | null): void {
-  try {
-    if (!snap || !snap.account) {
-      localStorage.removeItem(LIVERY_SNAP_KEY)
-      return
-    }
-    localStorage.setItem(
-      LIVERY_SNAP_KEY,
-      JSON.stringify({
-        v: 1,
-        account: snap.account,
-        accounts: snap.accounts,
-        scope: snap.scope,
-        items: snap.items.slice(0, 600),
-        folders: snap.folders,
-        customOrders: snap.customOrders,
-      }),
-    )
-  } catch {
-    // ignore storage quota errors
+  if (liverySnapTimer !== null) {
+    clearTimeout(liverySnapTimer)
+    liverySnapTimer = null
   }
+  if (!snap || !snap.account) {
+    pendingLiverySnap = null
+    try {
+      localStorage.removeItem(LIVERY_SNAP_KEY)
+    } catch {
+      // ignore storage quota errors
+    }
+    return
+  }
+  pendingLiverySnap = snap
+  liverySnapTimer = setTimeout(() => {
+    liverySnapTimer = null
+    const latest = pendingLiverySnap
+    pendingLiverySnap = null
+    if (!latest || !latest.account) return
+    try {
+      localStorage.setItem(
+        LIVERY_SNAP_KEY,
+        JSON.stringify({
+          v: 1,
+          account: latest.account,
+          accounts: latest.accounts,
+          scope: latest.scope,
+          items: latest.items.slice(0, 250),
+          folders: latest.folders,
+          customOrders: latest.customOrders,
+        }),
+      )
+    } catch {
+      // ignore storage quota errors
+    }
+  }, 500)
 }
 
 export function LiveryLibrary() {
@@ -561,6 +606,10 @@ export function LiveryLibrary() {
   const [cardCtxMenu, setCardCtxMenu] = useState<{ x: number; y: number; item: LiveryLibraryItem } | null>(null)
 
   const [items, setItems] = useState<LiveryLibraryItem[]>(() => initialSnap?.items ?? [])
+  const itemsRef = useRef<LiveryLibraryItem[]>(items)
+  itemsRef.current = items
+  const [renderLimit, setRenderLimit] = useState(LIVERY_PAGE_SIZE)
+  const gridTailRef = useRef<HTMLDivElement>(null)
   const [drafts, setDrafts] = useState<LiveryDocument[]>([])
   const [loading, setLoading] = useState(false)
 
@@ -692,7 +741,11 @@ export function LiveryLibrary() {
   const queryEpochRef = useRef(0)
   const busyCountRef = useRef(0)
   const loadSeqRef = useRef(0)
+  const accountsSeqRef = useRef(0)
   const statusSeqRef = useRef(0)
+  const metaChainRef = useRef<Map<string, Promise<void>>>(new Map())
+  const metaPendingPatchRef = useRef<Map<string, { pending: number; patch: Partial<LiveryLibraryItem> }>>(new Map())
+  const inFlightOrderScopesRef = useRef<Map<string, number>>(new Map())
   const activeQueryKeyRef = useRef('')
   const inFlightKeyRef = useRef<string | null>(null)
   const pendingRefreshRef = useRef(false)
@@ -827,6 +880,16 @@ export function LiveryLibrary() {
     if (!active) {
       setFilterOpen(false)
       setViewOpen(false)
+      setCardCtxMenu(null)
+      setPreviewItem(null)
+      setDeleteConfirm(null)
+      setRenameTarget(null)
+      setNewDraftOpen(false)
+      setNewFolderOpen(false)
+      setEditFolderTarget(null)
+      setFolderDeleteConfirm(null)
+      setTransplantSource(null)
+      setDropOver(false)
       setPinCtxMenu(null)
       setEditingPins(false)
       cancelPinLongPress()
@@ -1044,12 +1107,14 @@ export function LiveryLibrary() {
   }, [])
 
   const loadAccountsAndFolders = useCallback(async () => {
+    const seq = ++accountsSeqRef.current
     void refreshGameStatus()
     try {
       const [accRes, healthRes] = await Promise.all([
         fetchLiveryAccounts(),
         fetchLiveryVaultHealth().catch(() => ({ vault_available: true })),
       ])
+      if (seq !== accountsSeqRef.current || !activeRef.current) return
       setBackendReady(true)
       setVaultHealth(healthRes)
       const list = accRes.accounts || []
@@ -1058,12 +1123,14 @@ export function LiveryLibrary() {
       if (!chosen) writeLiverySnapshot(null)
       setAccount((prev) => (prev && list.some((a) => a.key === prev) ? prev : chosen))
     } catch (err: any) {
+      if (seq !== accountsSeqRef.current || !activeRef.current) return
       if (err?.status === 404) {
         setBackendReady(false)
       }
     }
     void api<Data>('/vehicles/telemetry')
       .then((t) => {
+        if (seq !== accountsSeqRef.current || !activeRef.current) return
         const ord = Number(t?.ordinal || 0)
         setTeleOrdinal(ord > 0 ? ord : null)
       })
@@ -1169,8 +1236,23 @@ export function LiveryLibrary() {
         }
         const prevCachedFolders = listCacheRef.current.get(reqKey)?.folders
         const nextFolders = folRes !== null ? folRes.folders || [] : (prevCachedFolders ?? foldersRef.current)
-        const nextItems = livRes.items || []
-        const nextCustomOrders = normalizeCustomOrdersMap(livRes.custom_orders)
+        const rawNextItems = livRes.items || []
+        const nextItems = rawNextItems.map((it) => {
+          const itemKey = liveryItemKey(reqAccount, it)
+          const pendingMeta = metaPendingPatchRef.current.get(itemKey)
+          return pendingMeta && pendingMeta.pending > 0 ? { ...it, ...pendingMeta.patch } : it
+        })
+        const serverCustomOrders = normalizeCustomOrdersMap(livRes.custom_orders)
+        const nextCustomOrders: Record<string, string[]> = { ...serverCustomOrders }
+        const orderPrefix = `${reqAccount}|`
+        for (const [mKey, inflightCnt] of inFlightOrderScopesRef.current.entries()) {
+          if (inflightCnt > 0 && mKey.startsWith(orderPrefix)) {
+            const scopeKey = mKey.slice(orderPrefix.length)
+            if (Object.prototype.hasOwnProperty.call(latestCustomOrdersRef.current, scopeKey)) {
+              nextCustomOrders[scopeKey] = latestCustomOrdersRef.current[scopeKey]
+            }
+          }
+        }
         listCacheRef.current.set(reqKey, {
           items: nextItems,
           folders: nextFolders,
@@ -1194,24 +1276,29 @@ export function LiveryLibrary() {
           })
         }
         setItems(nextItems)
-        committedCustomOrdersRef.current = nextCustomOrders
+        committedCustomOrdersRef.current = serverCustomOrders
         latestCustomOrdersRef.current = nextCustomOrders
         setCustomOrders(nextCustomOrders)
-        setPreviewItem((prev) => {
-          if (!prev) return null
-          const prevKey = liveryItemKey(reqAccount, prev)
-          const exact = nextItems.find((x) => liveryItemKey(reqAccount, x) === prevKey)
+        const resolveMatchingItem = (target: LiveryLibraryItem): LiveryLibraryItem | null => {
+          const targetKey = liveryItemKey(reqAccount, target)
+          const exact = nextItems.find((x) => liveryItemKey(reqAccount, x) === targetKey)
           if (exact) return exact
-          if (!prev.archived) {
-            const byLiveSlot = nextItems.find((x) => !x.archived && x.slot === prev.slot)
+          if (!target.archived) {
+            const byLiveSlot = nextItems.find((x) => !x.archived && x.slot === target.slot)
             if (byLiveSlot) return byLiveSlot
           } else {
             const byArchivedRef = nextItems.find(
-              (x) => Boolean(x.archived) && x.slot === prev.slot && (x.stamp || '') === (prev.stamp || ''),
+              (x) => Boolean(x.archived) && x.slot === target.slot && (x.stamp || '') === (target.stamp || ''),
             )
             if (byArchivedRef) return byArchivedRef
           }
-          return prev
+          return null
+        }
+        setPreviewItem((prev) => (prev ? resolveMatchingItem(prev) : null))
+        setCardCtxMenu((prev) => {
+          if (!prev) return null
+          const matched = resolveMatchingItem(prev.item)
+          return matched ? { ...prev, item: matched } : null
         })
         if (folRes !== null) {
           setFolders(nextFolders)
@@ -1312,19 +1399,17 @@ export function LiveryLibrary() {
   // Hot refresh immediately whenever 3D Livery Editor writes a livery or creates a draft
   useEffect(() => {
     const onRefresh = () => {
-      if (selfDispatchingRefreshRef.current) return
+      if (selfDispatchingRefreshRef.current || !activeRef.current) return
       void loadDrafts()
-      if (activeRef.current) {
-        void loadLiveriesRef.current?.(true)
-      }
+      void loadLiveriesRef.current?.(true)
     }
     window.addEventListener(LIVERY_LIBRARY_REFRESH_EVENT, onRefresh)
     return () => window.removeEventListener(LIVERY_LIBRARY_REFRESH_EVENT, onRefresh)
   }, [loadDrafts])
 
-  // Non-overlapping 3.5-second silent hot-refresh polling while page is active and visible
+  // Non-overlapping 3.5-second silent hot-refresh polling while page is active, visible, and hot-refresh is enabled
   useEffect(() => {
-    if (!active || !account || !backendReady) return
+    if (!active || !autoRefresh || !account || !backendReady) return
     let alive = true
     let timer: number | null = null
     const schedule = () => {
@@ -1336,7 +1421,7 @@ export function LiveryLibrary() {
       }, 3500)
     }
     const tick = async () => {
-      if (!alive || document.hidden) return
+      if (!alive || document.hidden || !autoRefresh) return
       try {
         await Promise.all([loadLiveries(true), refreshGameStatus()])
       } finally {
@@ -1345,7 +1430,7 @@ export function LiveryLibrary() {
     }
     schedule()
     const onWake = () => {
-      if (!document.hidden) void tick()
+      if (!document.hidden && autoRefresh) void tick()
     }
     window.addEventListener('focus', onWake)
     document.addEventListener('visibilitychange', onWake)
@@ -1681,38 +1766,52 @@ export function LiveryLibrary() {
     clearFloatingTooltips()
   }, [])
 
-  // Group duplicate / multi-revision liveries using pHash + same-car/layer-count clustering
+  // Group duplicate / multi-revision liveries using car_id bucketing + pHash/layer/name clustering
   const duplicateGroups = useMemo(() => {
     if (!dupMode && !viewOpen) return []
-    const n = filteredItems.length
-    const parent = Array.from({ length: n }, (_, i) => i)
-    const find = (x: number): number => (parent[x] === x ? x : (parent[x] = find(parent[x])))
-    const union = (a: number, b: number) => {
-      const ra = find(a)
-      const rb = find(b)
-      if (ra !== rb) parent[ra] = rb
+    const byCar = new Map<number, LiveryLibraryItem[]>()
+    for (const item of filteredItems) {
+      const list = byCar.get(item.car_id)
+      if (list) list.push(item)
+      else byCar.set(item.car_id, [item])
     }
-    for (let i = 0; i < n; i++) {
-      for (let j = i + 1; j < n; j++) {
-        const a = filteredItems[i]
-        const b = filteredItems[j]
-        if (a.car_id !== b.car_id) continue
-        const pDist = phashHamming(a.thumb_phash, b.thumb_phash)
-        const sameLayer = a.total_layers > 0 && a.total_layers === b.total_layers
-        const sameName = a.name.trim().toLowerCase() === b.name.trim().toLowerCase() && a.name.trim() !== 'Forza Livery'
-        if (pDist <= 8 || sameLayer || sameName) {
-          union(i, j)
+    const groups: LiveryLibraryItem[][] = []
+    for (const carItems of byCar.values()) {
+      const m = carItems.length
+      if (m < 2) continue
+      const parent = Array.from({ length: m }, (_, i) => i)
+      const find = (x: number): number => (parent[x] === x ? x : (parent[x] = find(parent[x])))
+      const union = (a: number, b: number) => {
+        const ra = find(a)
+        const rb = find(b)
+        if (ra !== rb) parent[ra] = rb
+      }
+      const lowerNames = carItems.map((it) => it.name.trim().toLowerCase())
+      for (let i = 0; i < m; i++) {
+        const a = carItems[i]
+        const nameA = lowerNames[i]
+        const validNameA = nameA !== 'forza livery'
+        for (let j = i + 1; j < m; j++) {
+          const b = carItems[j]
+          const sameLayer = a.total_layers > 0 && a.total_layers === b.total_layers
+          const sameName = validNameA && nameA === lowerNames[j]
+          if (sameLayer || sameName || phashHamming(a.thumb_phash, b.thumb_phash) <= 8) {
+            union(i, j)
+          }
         }
       }
+      const buckets = new Map<number, LiveryLibraryItem[]>()
+      for (let i = 0; i < m; i++) {
+        const r = find(i)
+        const list = buckets.get(r)
+        if (list) list.push(carItems[i])
+        else buckets.set(r, [carItems[i]])
+      }
+      for (const g of buckets.values()) {
+        if (g.length >= 2) groups.push(g)
+      }
     }
-    const buckets = new Map<number, LiveryLibraryItem[]>()
-    for (let i = 0; i < n; i++) {
-      const r = find(i)
-      const list = buckets.get(r) || []
-      list.push(filteredItems[i])
-      buckets.set(r, list)
-    }
-    return [...buckets.values()].filter((g) => g.length >= 2)
+    return groups
   }, [dupMode, viewOpen, filteredItems])
 
   const getPinLabel = useCallback(
@@ -2047,9 +2146,12 @@ export function LiveryLibrary() {
   useEffect(() => {
     setSelectedKeys([])
     lastAnchorKeyRef.current = ''
+    setRenderLimit(LIVERY_PAGE_SIZE)
   }, [
+    account,
     scope,
     folderId,
+    sortBy,
     onlyApplied,
     onlySafeArchive,
     onlyFav,
@@ -2062,6 +2164,20 @@ export function LiveryLibrary() {
     dupMode,
     deferredQuery,
   ])
+
+  useEffect(() => {
+    if (!active || dupMode || groupByCar || renderLimit >= filteredItems.length || !gridTailRef.current) return
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setRenderLimit((prev) => Math.min(prev + LIVERY_PAGE_SIZE, filteredItems.length))
+        }
+      },
+      { rootMargin: '360px' },
+    )
+    observer.observe(gridTailRef.current)
+    return () => observer.disconnect()
+  }, [active, dupMode, groupByCar, renderLimit, filteredItems.length])
 
   // Unified window keydown dispatcher: Spacebar Lightbox + ArrowLeft/ArrowRight + prioritized Escape
   useEffect(() => {
@@ -2180,6 +2296,10 @@ export function LiveryLibrary() {
         !transplantSource &&
         !document.querySelector('[aria-modal="true"], dialog[open]')
       ) {
+        const interactive = targetEl instanceof Element
+          ? targetEl.closest('button, a, [role="button"], [role="switch"], [role="checkbox"], [role="tab"], [role="option"], [role="menuitem"]')
+          : null
+        if (interactive && !interactive.matches('.fl-liv-card')) return
         const target = selectedItems[0] || visibleList[0]
         if (target) {
           e.preventDefault()
@@ -2217,6 +2337,7 @@ export function LiveryLibrary() {
     targetFolderId: string,
     mode: 'add' | 'remove',
   ) => {
+    if (busyCountRef.current > 0) return
     if (!vaultHealth.vault_available) {
       notify('本地备份库暂不可用，无法调整文件夹分类')
       return
@@ -2267,6 +2388,7 @@ export function LiveryLibrary() {
     e.preventDefault()
     e.stopPropagation()
     setDragFolderTarget(null)
+    if (busyCountRef.current > 0) return
     const raw = e.dataTransfer.getData(LIVERY_DRAG_MIME)
     if (!raw) return
     try {
@@ -2299,6 +2421,7 @@ export function LiveryLibrary() {
   }
 
   const handleOpenIn3D = async (item: LiveryLibraryItem) => {
+    if (busyCountRef.current > 0) return
     if (!pageAvailable('livery3d', settings)) {
       notify('请先在设置中启用「涂装编辑器」模块')
       return
@@ -2357,10 +2480,11 @@ export function LiveryLibrary() {
     const reqAccount = account
     const reqEpoch = accountEpochRef.current
     const targetKey = liveryItemKey(reqAccount, item)
-    loadSeqRef.current += 1
-    inFlightKeyRef.current = null
-    pendingRefreshRef.current = false
-    setLoading(false)
+    const prevPending = metaPendingPatchRef.current.get(targetKey)
+    metaPendingPatchRef.current.set(targetKey, {
+      pending: (prevPending?.pending || 0) + 1,
+      patch: { ...(prevPending?.patch || {}), ...patch },
+    })
     const updater = (x: LiveryLibraryItem) => (liveryItemKey(reqAccount, x) === targetKey ? { ...x, ...patch } : x)
     patchCachedItems(reqAccount, reqEpoch, updater)
     const ownEntry = listCacheRef.current.get(`${reqAccount}|own_original`)
@@ -2386,13 +2510,29 @@ export function LiveryLibrary() {
         })
       }
     }
+    const prevChain = metaChainRef.current.get(targetKey) || Promise.resolve()
+    const run = prevChain
+      .catch(() => {})
+      .then(async () => {
+        await updateLiveryItemMeta(reqAccount, refOf(item), patch)
+        notifyExternalLibraryRefresh()
+      })
+    metaChainRef.current.set(targetKey, run)
     try {
-      await updateLiveryItemMeta(reqAccount, refOf(item), patch)
-      notifyExternalLibraryRefresh()
+      await run
     } catch {
       invalidateAccountCaches(reqAccount)
       if (isSameContext(reqAccount, reqEpoch)) {
         void loadLiveriesRef.current?.(true, { forceNew: true, expectedAccountEpoch: reqEpoch })
+      }
+    } finally {
+      const curPending = metaPendingPatchRef.current.get(targetKey)
+      if (curPending) {
+        if (curPending.pending <= 1) metaPendingPatchRef.current.delete(targetKey)
+        else metaPendingPatchRef.current.set(targetKey, { ...curPending, pending: curPending.pending - 1 })
+      }
+      if (metaChainRef.current.get(targetKey) === run) {
+        metaChainRef.current.delete(targetKey)
       }
     }
   }
@@ -2436,15 +2576,12 @@ export function LiveryLibrary() {
     const nextOrder = [...nextFull, ...extraTail]
     const nextMap = { ...prevCustomOrders, [reqScopeKey]: nextOrder }
 
-    loadSeqRef.current += 1
-    inFlightKeyRef.current = null
-    pendingRefreshRef.current = false
-    setLoading(false)
     latestCustomOrdersRef.current = nextMap
     setCustomOrders(nextMap)
     syncCachedCustomOrders(reqAccount, nextMap)
 
     const mutationKey = `${reqAccount}|${reqScopeKey}`
+    inFlightOrderScopesRef.current.set(mutationKey, (inFlightOrderScopesRef.current.get(mutationKey) || 0) + 1)
     const seq = (customOrderSeqRef.current.get(mutationKey) || 0) + 1
     customOrderSeqRef.current.set(mutationKey, seq)
     const prevChain = customOrderChainRef.current.get(mutationKey) || Promise.resolve()
@@ -2475,6 +2612,10 @@ export function LiveryLibrary() {
         setCustomOrders(rollbackMap)
         notify(err instanceof Error ? err.message : '保存自定义排序失败')
       }
+    } finally {
+      const left = (inFlightOrderScopesRef.current.get(mutationKey) || 1) - 1
+      if (left <= 0) inFlightOrderScopesRef.current.delete(mutationKey)
+      else inFlightOrderScopesRef.current.set(mutationKey, left)
     }
   }
 
@@ -2486,15 +2627,12 @@ export function LiveryLibrary() {
     const prevCustomOrders = latestCustomOrdersRef.current
     const nextMap = { ...prevCustomOrders, [reqScopeKey]: [] }
 
-    loadSeqRef.current += 1
-    inFlightKeyRef.current = null
-    pendingRefreshRef.current = false
-    setLoading(false)
     latestCustomOrdersRef.current = nextMap
     setCustomOrders(nextMap)
     syncCachedCustomOrders(reqAccount, nextMap)
 
     const mutationKey = `${reqAccount}|${reqScopeKey}`
+    inFlightOrderScopesRef.current.set(mutationKey, (inFlightOrderScopesRef.current.get(mutationKey) || 0) + 1)
     const seq = (customOrderSeqRef.current.get(mutationKey) || 0) + 1
     customOrderSeqRef.current.set(mutationKey, seq)
     const prevChain = customOrderChainRef.current.get(mutationKey) || Promise.resolve()
@@ -2529,10 +2667,15 @@ export function LiveryLibrary() {
         setCustomOrders(rollbackMap)
         notify(err instanceof Error ? err.message : '重置自定义顺序失败')
       }
+    } finally {
+      const left = (inFlightOrderScopesRef.current.get(mutationKey) || 1) - 1
+      if (left <= 0) inFlightOrderScopesRef.current.delete(mutationKey)
+      else inFlightOrderScopesRef.current.set(mutationKey, left)
     }
   }
 
   const handleArchive = async (targets: LiveryLibraryItem[], releaseSlot: boolean) => {
+    if (busyCountRef.current > 0) return
     if (!vaultHealth.vault_available) {
       notify('本地备份库暂不可用，暂无法执行归档')
       return
@@ -2582,6 +2725,7 @@ export function LiveryLibrary() {
   }
 
   const handleRestore = async (item: LiveryLibraryItem) => {
+    if (busyCountRef.current > 0) return
     if (isSlotOccupied(item)) {
       notify(SLOT_OCCUPIED_RESTORE_TIP)
       return
@@ -2613,7 +2757,7 @@ export function LiveryLibrary() {
   }
 
   const handleConfirmDelete = async () => {
-    if (!deleteConfirm?.items.length) return
+    if (busyCountRef.current > 0 || !deleteConfirm?.items.length) return
     if (!canWriteGameSave) {
       notify(writeBlockedReason)
       return
@@ -2626,18 +2770,33 @@ export function LiveryLibrary() {
       setDeleteConfirm(null)
       return
     }
+    // Re-verify against latest items before deleting game slots so stale snapshots cannot delete unexpected targets
+    const latestMap = new Map(itemsRef.current.map((it) => [liveryItemKey(reqAccount, it), it]))
+    const verifiedTargets = snapshot.items
+      .map((it) => latestMap.get(liveryItemKey(reqAccount, it)))
+      .filter((it): it is LiveryLibraryItem => Boolean(it && it.in_game && !it.archived))
+    if (verifiedTargets.length === 0) {
+      setDeleteConfirm(null)
+      notify('所选涂装状态已变更或已移出游戏，请刷新后重新选择')
+      return
+    }
+    if (verifiedTargets.length !== snapshot.items.length) {
+      setDeleteConfirm({ account: reqAccount, items: verifiedTargets })
+      notify('部分涂装状态已变化，已自动更新待清理列表，请再次核对')
+      return
+    }
     beginBusy()
     try {
       await batchDeleteLiverySlots(
         reqAccount,
-        snapshot.items.map((it) => refOf(it)),
+        verifiedTargets.map((it) => refOf(it)),
       )
       notifyExternalLibraryRefresh()
       if (!isSameContext(reqAccount, reqEpoch)) {
         invalidateAccountCaches(reqAccount)
         return
       }
-      notify(`已安全清理 ${snapshot.items.length} 个游戏涂装槽位`)
+      notify(`已安全清理 ${verifiedTargets.length} 个游戏涂装槽位`)
       setDeleteConfirm(null)
       if (scopeRef.current === reqScope) {
         setSelectedKeys([])
@@ -2655,7 +2814,7 @@ export function LiveryLibrary() {
   }
 
   const handleConfirmRename = async () => {
-    if (busy || !canWriteGameSave || !renameTarget?.name.trim()) return
+    if (busyCountRef.current > 0 || !canWriteGameSave || !renameTarget?.name.trim()) return
     const snap = renameTarget
     const reqAccount = snap.account
     const reqEpoch = accountEpochRef.current
@@ -2685,7 +2844,7 @@ export function LiveryLibrary() {
   }
 
   const handleCreateFolder = async () => {
-    if (busy || !newFolderName.trim() || !account) return
+    if (busyCountRef.current > 0 || !newFolderName.trim() || !account) return
     const reqAccount = account
     const reqEpoch = accountEpochRef.current
     const folderTitle = newFolderName.trim()
@@ -2712,7 +2871,7 @@ export function LiveryLibrary() {
   }
 
   const handleConfirmDeleteFolder = async () => {
-    if (busy || !folderDeleteConfirm || !account) return
+    if (busyCountRef.current > 0 || !folderDeleteConfirm || !account) return
     const target = folderDeleteConfirm
     const reqAccount = account
     const reqEpoch = accountEpochRef.current
@@ -2742,7 +2901,7 @@ export function LiveryLibrary() {
   }
 
   const handleSaveEditFolder = async () => {
-    if (busy || !editFolderTarget?.name.trim() || !account) return
+    if (busyCountRef.current > 0 || !editFolderTarget?.name.trim() || !account) return
     const target = editFolderTarget
     const reqAccount = account
     const reqEpoch = accountEpochRef.current
@@ -2774,7 +2933,7 @@ export function LiveryLibrary() {
   }
 
   const handleExportZip = async (item: LiveryLibraryItem) => {
-    if (busy) return
+    if (busyCountRef.current > 0) return
     if (!item.own_original) {
       notify('仅支持导出本账号原创涂装分享包')
       return
@@ -2804,7 +2963,7 @@ export function LiveryLibrary() {
   }
 
   const handleBatchExportZip = async (targets: LiveryLibraryItem[]) => {
-    if (busy) return
+    if (busyCountRef.current > 0) return
     const own = targets.filter((t) => t.own_original)
     if (!own.length) {
       notify('仅本账号原创涂装支持导出分享包')
@@ -2842,7 +3001,7 @@ export function LiveryLibrary() {
   }
 
   const handleDropFiles = async (files: FileList | null) => {
-    if (!files?.length || !account) return
+    if (busyCountRef.current > 0 || !files?.length || !account) return
     const list = Array.from(files)
     const zipFiles = list.filter((f) => f.name.toLowerCase().endsWith('.zip'))
     const rawLivery = list.find((f) => f.name === 'C_livery' || f.name.toLowerCase().endsWith('c_livery'))
@@ -2923,7 +3082,7 @@ export function LiveryLibrary() {
   }
 
   const handleCreateDraft = async () => {
-    if (busy) return
+    if (busyCountRef.current > 0) return
     if (!pageAvailable('livery3d', settings)) {
       notify('请先在设置中启用「涂装编辑器」模块')
       return
@@ -3025,17 +3184,17 @@ export function LiveryLibrary() {
           <LiveryThumb url={item.thumb_url} alt={item.name} />
           <div className="fl-liv-badges-tl">
             {item.pinned && (
-              <span className="fl-liv-badge is-pinned" data-tooltip="已置顶显示在涂装库最前">
+              <span className="fl-liv-badge is-pinned">
                 置顶
               </span>
             )}
             {item.archived && !item.in_game && (
-              <span className="fl-liv-badge is-archived" data-tooltip="仅存于本地备份库的备份版本">
+              <span className="fl-liv-badge is-archived">
                 本地备份
               </span>
             )}
             {item.applied_on_car === true && (
-              <span className="fl-liv-badge is-applied" data-tooltip="当前正喷涂在车库实车上">
+              <span className="fl-liv-badge is-applied">
                 已上车
               </span>
             )}
@@ -3136,7 +3295,7 @@ export function LiveryLibrary() {
               <button
                 type="button"
                 className="fl-liv-icon-btn"
-                style={{ color: 'var(--accent)', fontWeight: 600 }}
+                style={{ color: 'var(--nothing-red-ink, var(--accent))', fontWeight: 600 }}
                 disabled={busy}
                 data-tooltip={!canOpenLivery3D ? '需先在设置中启用「涂装编辑器」模块' : undefined}
                 onClick={() => void handleOpenIn3D(item)}
@@ -3144,7 +3303,7 @@ export function LiveryLibrary() {
                 3D 编辑
               </button>
             ) : (
-              <span style={{ fontSize: 11, color: 'var(--text-3)' }}>
+              <span className="fl-liv-card-creator" data-tooltip={item.creator || '社区作者'}>
                 {item.creator || '社区作者'}
               </span>
             )}
@@ -3240,7 +3399,6 @@ export function LiveryLibrary() {
             <button
               type="button"
               className="fl-liv-nav-btn fl-liv-nav-shortcut"
-              data-tooltip="前往「工程与草稿 → 整车涂装草稿」继续编辑或管理未发布草稿"
               onClick={() => {
                 if (!pageAvailable('projects', settings)) {
                   notify('请先在设置中启用「工程列表」模块')
@@ -3318,7 +3476,7 @@ export function LiveryLibrary() {
                         }
                       }}
                     >
-                      <span>{f.name}</span>
+                      <span className="fl-liv-nav-label" data-tooltip={f.name}>{f.name}</span>
                       <span className="fl-liv-nav-count">{rootCnt}</span>
                     </button>
                     <div className="fl-liv-folder-acts">
@@ -3389,7 +3547,7 @@ export function LiveryLibrary() {
                             }
                           }}
                         >
-                          <span>└ {ch.name}</span>
+                          <span className="fl-liv-nav-label" data-tooltip={ch.name}>└ {ch.name}</span>
                           <span className="fl-liv-nav-count">{chCnt}</span>
                         </button>
                         <div className="fl-liv-folder-acts">
@@ -3527,7 +3685,6 @@ export function LiveryLibrary() {
             className={`fl-liv-filter-trigger fl-liv-view-trigger${viewHasDisplayMode ? ' active' : ''}${viewOpen ? ' is-open' : ''}`}
             aria-expanded={viewOpen}
             aria-haspopup="dialog"
-            data-tooltip={`当前排序：${currentSortMeta.label} · 展示：${dupMode ? '按疑似重复聚组' : groupByCar ? '按车型分组折叠' : '平铺网格'}`}
             onClick={() => {
               setFilterOpen(false)
               setPinCtxMenu(null)
@@ -3768,7 +3925,6 @@ export function LiveryLibrary() {
               type="button"
               className="btn-secondary"
               disabled={busy || !account || !backendReady}
-              data-tooltip="选择整车涂装包（.zip）或原件 C_livery + header（也可直接拖入窗口）"
               onClick={() => importInputRef.current?.click()}
             >
               导入涂装
@@ -3872,13 +4028,13 @@ export function LiveryLibrary() {
                       {activeFolderParent && (
                         <>
                           <span className="fl-liv-crumb-sep">/</span>
-                          <button type="button" className="fl-liv-crumb-btn" onClick={() => setFolderId(activeFolderParent.id)}>
+                          <button type="button" className="fl-liv-crumb-btn" data-tooltip={activeFolderParent.name} onClick={() => setFolderId(activeFolderParent.id)}>
                             {activeFolderParent.name}
                           </button>
                         </>
                       )}
                       <span className="fl-liv-crumb-sep">/</span>
-                      <strong>{activeFolder.name}</strong>
+                      <strong className="fl-liv-crumb-current" data-tooltip={activeFolder.name}>{activeFolder.name}</strong>
                     </>
                   ) : (
                     <strong>文件夹货架（拖入卡片快速归类）</strong>
@@ -3922,12 +4078,14 @@ export function LiveryLibrary() {
                         tabIndex={0}
                         className={`fl-liv-folder-card${dragFolderTarget === f.id ? ' is-drop-target' : ''}`}
                         onClick={() => {
+                          if (scope !== 'all') prevNonFolderScopeRef.current = scope
                           setScope('all')
                           setFolderId(f.id)
                         }}
                         onKeyDown={(e) => {
                           if (e.key === 'Enter' || e.key === ' ') {
                             e.preventDefault()
+                            if (scope !== 'all') prevNonFolderScopeRef.current = scope
                             setScope('all')
                             setFolderId(f.id)
                           }
@@ -4074,7 +4232,7 @@ export function LiveryLibrary() {
                     >
                       <span className="fl-liv-car-group-title">
                         <span className="fl-liv-car-group-arrow" aria-hidden="true">▾</span>
-                        <strong>{group.carName}</strong>
+                        <strong className="fl-liv-car-group-name" data-tooltip={group.carName}>{group.carName}</strong>
                         {group.make && <span className="fl-liv-car-group-make">{group.make}</span>}
                       </span>
                       <span className="fl-liv-car-group-count">{group.items.length} 套</span>
@@ -4118,14 +4276,17 @@ export function LiveryLibrary() {
                   if (e.target === e.currentTarget && selectedKeys.length > 0) setSelectedKeys([])
                 }}
               >
-                {filteredItems.map(renderCard)}
+                {filteredItems.slice(0, renderLimit).map(renderCard)}
               </div>
+              {renderLimit < filteredItems.length && (
+                <div ref={gridTailRef} className="fl-vinyl-tail" aria-hidden="true" />
+              )}
             </>
           )}
         </div>
 
         {/* Floating Batch Action Bar */}
-        {selectedItems.length > 0 && (
+        {selectedItems.length > 0 && !previewItem && (
           <div className="fl-liv-float-bar" role="region" aria-label="批量操作">
             <span style={{ fontSize: 12.5, fontWeight: 600 }}>已选 {selectedItems.length} 套</span>
             {selectedItems.length === 1 && selectedItems[0].own_original && (
@@ -4143,7 +4304,6 @@ export function LiveryLibrary() {
                   type="button"
                   className="btn-secondary"
                   disabled={busy}
-                  data-tooltip="将拉花或整车涂装移植到其他车型并生成新草稿"
                   onClick={() => openTransplantFromItem(selectedItems[0])}
                 >
                   移植到其他车
@@ -4842,24 +5002,45 @@ export function LiveryLibrary() {
           <div className="fl-hard-alert-backdrop" onClick={() => setPreviewItem(null)}>
             <div
               ref={previewModalRef}
-              className="fl-hard-alert-card"
+              className="fl-hard-alert-card fl-ed3d-modal-shell"
               style={{ width: 'min(760px, 92vw)', maxWidth: 760 }}
               role="dialog"
               aria-modal="true"
               aria-label="涂装详情预览"
               onClick={(e) => e.stopPropagation()}
             >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
-                <div>
-                  <strong style={{ fontSize: 15 }}>{previewItem.name || 'Forza Livery'}</strong>
-                  <div style={{ fontSize: 12, color: 'var(--text-2)', marginTop: 2 }}>
+              <div className="fl-ed3d-modal-head">
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <strong
+                    style={{
+                      display: 'block',
+                      fontSize: 15,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                    data-tooltip={previewItem.name || 'Forza Livery'}
+                  >
+                    {previewItem.name || 'Forza Livery'}
+                  </strong>
+                  <div
+                    style={{
+                      fontSize: 12,
+                      color: 'var(--text-2)',
+                      marginTop: 2,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                    data-tooltip={`${previewItem.car_name || `车型 #${previewItem.car_id}`} · ${previewItem.total_layers} 层 · ${previewItem.own_original ? '本账号原创（可编辑）' : `只读（作者：${previewItem.creator || '未知'}）`}`}
+                  >
                     {previewItem.car_name || `车型 #${previewItem.car_id}`} · {previewItem.total_layers} 层 ·{' '}
                     {previewItem.own_original ? '本账号原创（可编辑）' : `只读（作者：${previewItem.creator || '未知'}）`}
                     {previewItem.applied_on_car === true ? ' · 已上车' : ''}
                     {previewItem.is_shared ? ' · 已上传社区' : ''}
                   </div>
                 </div>
-                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flex: 'none' }}>
                   {(() => {
                     const navItems = visibleList
                     const previewKey = itemKeyOf(previewItem)
@@ -4905,111 +5086,115 @@ export function LiveryLibrary() {
                 </div>
               </div>
 
-              <div
-                ref={previewStageRef}
-                className="fl-zoom-stage"
-                style={{ height: 360, cursor: previewZoom > 1 ? 'grab' : 'default' }}
-                onPointerDown={(e) => {
-                  if (previewZoom <= 1) return
-                  e.currentTarget.setPointerCapture(e.pointerId)
-                  panDragRef.current = { x: e.clientX, y: e.clientY, px: previewPan.x, py: previewPan.y }
-                }}
-                onPointerMove={(e) => {
-                  if (!panDragRef.current) return
-                  setPreviewPan({
-                    x: panDragRef.current.px + (e.clientX - panDragRef.current.x),
-                    y: panDragRef.current.py + (e.clientY - panDragRef.current.y),
-                  })
-                }}
-                onPointerUp={(e) => {
-                  panDragRef.current = null
-                  if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-                    e.currentTarget.releasePointerCapture(e.pointerId)
-                  }
-                }}
-                onPointerCancel={(e) => {
-                  panDragRef.current = null
-                  if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-                    e.currentTarget.releasePointerCapture(e.pointerId)
-                  }
-                }}
-                onLostPointerCapture={() => {
-                  panDragRef.current = null
-                }}
-              >
+              <div className="fl-ed3d-modal-body">
                 <div
-                  style={{
-                    width: '100%',
-                    height: '100%',
-                    transform: `translate(${previewPan.x}px, ${previewPan.y}px) scale(${previewZoom})`,
-                    transformOrigin: 'center center',
+                  ref={previewStageRef}
+                  className="fl-zoom-stage"
+                  style={{ height: 'clamp(220px, 44vh, 360px)', flex: 'none', cursor: previewZoom > 1 ? 'grab' : 'default' }}
+                  onPointerDown={(e) => {
+                    if (previewZoom <= 1) return
+                    e.currentTarget.setPointerCapture(e.pointerId)
+                    panDragRef.current = { x: e.clientX, y: e.clientY, px: previewPan.x, py: previewPan.y }
+                  }}
+                  onPointerMove={(e) => {
+                    if (!panDragRef.current) return
+                    setPreviewPan({
+                      x: panDragRef.current.px + (e.clientX - panDragRef.current.x),
+                      y: panDragRef.current.py + (e.clientY - panDragRef.current.y),
+                    })
+                  }}
+                  onPointerUp={(e) => {
+                    panDragRef.current = null
+                    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                      e.currentTarget.releasePointerCapture(e.pointerId)
+                    }
+                  }}
+                  onPointerCancel={(e) => {
+                    panDragRef.current = null
+                    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                      e.currentTarget.releasePointerCapture(e.pointerId)
+                    }
+                  }}
+                  onLostPointerCapture={() => {
+                    panDragRef.current = null
                   }}
                 >
-                  <LiveryThumb url={previewItem.thumb_url} alt={previewItem.name} />
-                </div>
-                <div className="fl-zoom-controls">
-                  <span>{Math.round(previewZoom * 100)}%</span>
-                  <button
-                    type="button"
-                    className="fl-liv-icon-btn"
-                    style={{ color: '#fff', height: 20 }}
-                    onClick={() => {
-                      setPreviewZoom(1)
-                      setPreviewPan({ x: 0, y: 0 })
+                  <div
+                    style={{
+                      width: '100%',
+                      height: '100%',
+                      transform: `translate(${previewPan.x}px, ${previewPan.y}px) scale(${previewZoom})`,
+                      transformOrigin: 'center center',
                     }}
                   >
-                    重置
-                  </button>
-                </div>
-              </div>
-
-              {previewItem.section_counts && (
-                <div className="fl-liv-section-bars">
-                  {Object.entries(previewItem.section_counts).map(([sec, cnt]) => (
-                    <div key={sec} className="fl-liv-sec-bar-row">
-                      <span>{SECTION_LABELS_ZH[sec] || sec}</span>
-                      <span className="fl-ed3d-mono">{cnt} 层</span>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 6 }}>
-                {previewItem.own_original && (
-                  <>
+                    <LiveryThumb url={previewItem.thumb_url} alt={previewItem.name} />
+                  </div>
+                  <div className="fl-zoom-controls">
+                    <span>{Math.round(previewZoom * 100)}%</span>
                     <button
                       type="button"
-                      className="btn-secondary"
-                      onClick={() => void handleExportZip(previewItem)}
-                    >
-                      导出分享包
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      disabled={busy}
-                      data-tooltip="将拉花或整车涂装移植到其他车型并生成新草稿"
+                      className="fl-liv-icon-btn"
+                      style={{ color: '#fff', height: 20 }}
                       onClick={() => {
-                        const target = previewItem
-                        setPreviewItem(null)
-                        openTransplantFromItem(target)
+                        setPreviewZoom(1)
+                        setPreviewPan({ x: 0, y: 0 })
                       }}
                     >
-                      移植到其他车
+                      重置
                     </button>
-                    <button
-                      type="button"
-                      className="btn-primary"
-                      onClick={() => {
-                        setPreviewItem(null)
-                        void handleOpenIn3D(previewItem)
-                      }}
-                    >
-                      在涂装编辑器中打开
-                    </button>
-                  </>
+                  </div>
+                </div>
+
+                {previewItem.section_counts && (
+                  <div className="fl-liv-section-bars">
+                    {Object.entries(previewItem.section_counts).map(([sec, cnt]) => (
+                      <div key={sec} className="fl-liv-sec-bar-row">
+                        <span>{SECTION_LABELS_ZH[sec] || sec}</span>
+                        <span className="fl-ed3d-mono">{cnt} 层</span>
+                      </div>
+                    ))}
+                  </div>
                 )}
               </div>
+
+              {previewItem.own_original && (
+                <div className="fl-ed3d-modal-foot">
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={busy}
+                    onClick={() => void handleExportZip(previewItem)}
+                  >
+                    导出分享包
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={busy}
+                    onClick={() => {
+                      if (busyCountRef.current > 0) return
+                      const target = previewItem
+                      setPreviewItem(null)
+                      openTransplantFromItem(target)
+                    }}
+                  >
+                    移植到其他车
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={busy}
+                    onClick={() => {
+                      if (busyCountRef.current > 0) return
+                      const target = previewItem
+                      setPreviewItem(null)
+                      void handleOpenIn3D(target)
+                    }}
+                  >
+                    在涂装编辑器中打开
+                  </button>
+                </div>
+              )}
             </div>
           </div>,
           document.body,
@@ -5021,51 +5206,54 @@ export function LiveryLibrary() {
           <div className="fl-hard-alert-backdrop" onClick={() => setDeleteConfirm(null)}>
             <div
               ref={deleteModalRef}
-              className="fl-hard-alert-card"
+              className="fl-hard-alert-card fl-ed3d-modal-shell"
               role="alertdialog"
               aria-modal="true"
               aria-label="确认清理游戏涂装槽位"
               onClick={(e) => e.stopPropagation()}
             >
-              <strong style={{ fontSize: 15 }}>确认从游戏存档清理 {deleteConfirm.items.length} 套涂装？</strong>
-              {deleteConfirm.items.some((i) => i.applied_on_car === true) && (
-                <div className="fl-persistent-receipt is-warn">
-                  <span className="fl-receipt-dot">!</span>
-                  <div className="fl-receipt-body">
-                    <strong>注意：选中项中包含当前正喷涂在实车上的涂装！</strong>
-                    <span>如果这些是你的主力车涂装，建议先取消勾选或仅归档闲置旧版。</span>
+              <div className="fl-ed3d-modal-head">
+                <strong style={{ fontSize: 15 }}>确认从游戏存档清理 {deleteConfirm.items.length} 套涂装？</strong>
+              </div>
+              <div className="fl-ed3d-modal-body">
+                {deleteConfirm.items.some((i) => i.applied_on_car === true) && (
+                  <div className="fl-persistent-receipt is-warn">
+                    <span className="fl-receipt-dot">!</span>
+                    <div className="fl-receipt-body">
+                      <strong>注意：选中项中包含当前正喷涂在实车上的涂装！</strong>
+                      <span>如果这些是你的主力车涂装，建议先取消勾选或仅归档闲置旧版。</span>
+                    </div>
                   </div>
-                </div>
-              )}
-              {deleteConfirm.items.some((i) => i.is_shared === true) && (
-                <div className="fl-persistent-receipt is-warn">
-                  <span className="fl-receipt-dot">!</span>
-                  <div className="fl-receipt-body">
-                    <strong>注意：选中项中包含已上传至游戏社区的涂装！</strong>
-                    <span>清理本地槽位后游戏「我的设计」将失去对应分享管理入口，建议优先保留或先备份进本地库。</span>
+                )}
+                {deleteConfirm.items.some((i) => i.is_shared === true) && (
+                  <div className="fl-persistent-receipt is-warn">
+                    <span className="fl-receipt-dot">!</span>
+                    <div className="fl-receipt-body">
+                      <strong>注意：选中项中包含已上传至游戏社区的涂装！</strong>
+                      <span>清理本地槽位后游戏「我的设计」将失去对应分享管理入口，建议优先保留或先备份进本地库。</span>
+                    </div>
                   </div>
-                </div>
-              )}
-              {!canWriteGameSave && (
-                <div style={{ fontSize: 12, color: 'var(--warn, #f59e0b)' }}>{writeBlockedReason}</div>
-              )}
-              <ul className="fl-hard-alert-list">
-                {deleteConfirm.items.map((it) => (
-                  <li key={liveryItemKey(deleteConfirm.account, it)}>
-                    {it.name}（{it.car_name || `#${it.car_id}`}）
-                    {it.applied_on_car === true ? ' — 【当前正喷在车上】' : ''}
-                    {it.is_shared === true ? ' — 【已上传社区】' : ''}
-                  </li>
-                ))}
-              </ul>
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                )}
+                {!canWriteGameSave && (
+                  <div style={{ fontSize: 12, color: 'var(--warn-ink, var(--warn))' }}>{writeBlockedReason}</div>
+                )}
+                <ul className="fl-hard-alert-list">
+                  {deleteConfirm.items.map((it) => (
+                    <li key={liveryItemKey(deleteConfirm.account, it)}>
+                      {it.name}（{it.car_name || `#${it.car_id}`}）
+                      {it.applied_on_car === true ? ' — 【当前正喷在车上】' : ''}
+                      {it.is_shared === true ? ' — 【已上传社区】' : ''}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+              <div className="fl-ed3d-modal-foot">
                 <button type="button" className="btn-secondary" onClick={() => setDeleteConfirm(null)}>
                   取消
                 </button>
                 <button
                   type="button"
-                  className="btn-primary"
-                  style={{ background: '#dc2626', borderColor: '#dc2626' }}
+                  className="btn-primary fl-liv-danger-solid"
                   disabled={busy || !canWriteGameSave}
                   onClick={() => void handleConfirmDelete()}
                 >
@@ -5083,57 +5271,61 @@ export function LiveryLibrary() {
           <div className="fl-hard-alert-backdrop" onClick={() => setNewDraftOpen(false)}>
             <div
               ref={newDraftModalRef}
-              className="fl-hard-alert-card"
+              className="fl-hard-alert-card fl-ed3d-modal-shell"
               style={{ width: 'min(480px, 90vw)' }}
               role="dialog"
               aria-modal="true"
               aria-label="新建整车涂装"
               onClick={(e) => e.stopPropagation()}
             >
-              <strong style={{ fontSize: 15 }}>新建 3D 整车涂装</strong>
-              <div className="fl-ed3d-field">
-                <label className="fl-ed3d-field-row">涂装名称</label>
-                <input
-                  className="fl-liv-search"
-                  style={{ width: '100%', flex: 'none' }}
-                  value={newDraftName}
-                  onChange={(e) => setNewDraftName(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !busy && newDraftCar) {
-                      e.preventDefault()
-                      void handleCreateDraft()
-                    }
-                  }}
-                />
+              <div className="fl-ed3d-modal-head">
+                <strong style={{ fontSize: 15 }}>新建 3D 整车涂装</strong>
               </div>
-              <div className="fl-ed3d-field">
-                <label className="fl-ed3d-field-row">选择车型（支持搜索名称或编号）</label>
-                <input
-                  className="fl-liv-search"
-                  style={{ width: '100%', flex: 'none', marginBottom: 6 }}
-                  placeholder="搜车型，例如 Civic / Revuelto / GT-R…"
-                  value={vehicleSearch}
-                  onChange={(e) => setVehicleSearch(e.target.value)}
-                />
-                <div className="fl-liv-veh-list" role="listbox" aria-label="车型列表">
-                  {vehicles
-                    .filter((v) => !vehicleSearch.trim() || v.name.toLowerCase().includes(vehicleSearch.toLowerCase()) || String(v.ordinal).includes(vehicleSearch))
-                    .slice(0, 150)
-                    .map((v) => (
-                      <button
-                        key={v.ordinal}
-                        type="button"
-                        role="option"
-                        aria-selected={newDraftCar === v.ordinal}
-                        className={`fl-liv-veh-opt${newDraftCar === v.ordinal ? ' active' : ''}`}
-                        onClick={() => setNewDraftCar(v.ordinal)}
-                      >
-                        <span>{v.name}</span>
-                      </button>
-                    ))}
+              <div className="fl-ed3d-modal-body">
+                <div className="fl-ed3d-field">
+                  <label className="fl-ed3d-field-row">涂装名称</label>
+                  <input
+                    className="fl-liv-search"
+                    style={{ width: '100%', flex: 'none' }}
+                    value={newDraftName}
+                    onChange={(e) => setNewDraftName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !busy && newDraftCar) {
+                        e.preventDefault()
+                        void handleCreateDraft()
+                      }
+                    }}
+                  />
+                </div>
+                <div className="fl-ed3d-field">
+                  <label className="fl-ed3d-field-row">选择车型（支持搜索名称或编号）</label>
+                  <input
+                    className="fl-liv-search"
+                    style={{ width: '100%', flex: 'none', marginBottom: 6 }}
+                    placeholder="搜车型，例如 Civic / Revuelto / GT-R…"
+                    value={vehicleSearch}
+                    onChange={(e) => setVehicleSearch(e.target.value)}
+                  />
+                  <div className="fl-liv-veh-list" role="listbox" aria-label="车型列表">
+                    {vehicles
+                      .filter((v) => !vehicleSearch.trim() || v.name.toLowerCase().includes(vehicleSearch.toLowerCase()) || String(v.ordinal).includes(vehicleSearch))
+                      .slice(0, 150)
+                      .map((v) => (
+                        <button
+                          key={v.ordinal}
+                          type="button"
+                          role="option"
+                          aria-selected={newDraftCar === v.ordinal}
+                          className={`fl-liv-veh-opt${newDraftCar === v.ordinal ? ' active' : ''}`}
+                          onClick={() => setNewDraftCar(v.ordinal)}
+                        >
+                          <span>{v.name}</span>
+                        </button>
+                      ))}
+                  </div>
                 </div>
               </div>
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <div className="fl-ed3d-modal-foot">
                 <button type="button" className="btn-secondary" onClick={() => setNewDraftOpen(false)}>
                   取消
                 </button>
@@ -5173,7 +5365,7 @@ export function LiveryLibrary() {
                 }}
               />
               {!canWriteGameSave && (
-                <div style={{ fontSize: 12, color: 'var(--warn, #f59e0b)' }}>
+                <div style={{ fontSize: 12, color: 'var(--warn-ink, var(--warn))' }}>
                   {writeBlockedReason}
                 </div>
               )}
@@ -5644,7 +5836,7 @@ export function LiveryLibrary() {
         onClose={() => setTransplantSource(null)}
         onSuccess={(res) => {
           setTransplantSource(null)
-          dispatchLiveryLibraryRefresh()
+          notifyExternalLibraryRefresh()
           void loadDrafts()
           if (pageAvailable('livery3d', settings)) {
             dispatchLivery3DTransfer({ kind: 'open_document', documentId: res.document_id })

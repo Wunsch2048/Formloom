@@ -37,13 +37,26 @@ export function viewportPreview<T extends CanvasView>(
   // covers far fewer world units than the original whole-document image.
   const limit = Math.min(density, (nativePortrait ? 1000 : 1440) / spanX,
     (nativePortrait ? 688 : 1024) / spanY)
+  const outWidth = Math.max(1, Math.round(spanX * limit))
+  const outHeight = Math.max(1, Math.round(spanY * limit))
+  const world_width = spanX * canvas.world_width / canvas.width
+  const world_height = spanY * canvas.world_height / canvas.height
+  const center_x = canvas.center_x + ((left + right) / (2 * canvas.width) - .5) * canvas.world_width
+  const center_y = canvas.center_y + (.5 - (top + bottom) / (2 * canvas.height)) * canvas.world_height
+  if (
+    !Number.isFinite(outWidth) || !Number.isFinite(outHeight) ||
+    ![world_width, world_height, center_x, center_y].every(n => Number.isFinite(n) && Math.abs(n) <= 1e7) ||
+    world_width <= 0 || world_height <= 0
+  ) {
+    return null
+  }
   return {...canvas,
-    width: Math.max(1, Math.round(spanX * limit)),
-    height: Math.max(1, Math.round(spanY * limit)),
-    world_width: spanX * canvas.world_width / canvas.width,
-    world_height: spanY * canvas.world_height / canvas.height,
-    center_x: canvas.center_x + ((left + right) / (2 * canvas.width) - .5) * canvas.world_width,
-    center_y: canvas.center_y + (.5 - (top + bottom) / (2 * canvas.height)) * canvas.world_height,
+    width: outWidth,
+    height: outHeight,
+    world_width,
+    world_height,
+    center_x,
+    center_y,
   }
 }
 

@@ -21,7 +21,7 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from 'react'
 import { createPortal } from 'react-dom'
-import { WarmPeekCard } from '../motion/MicroPrimitives'
+import { LoadingIndicator, WarmPeekCard } from '../motion/MicroPrimitives'
 import { useShredderReorder, type ShredderDropMode } from '../motion/useShredderReorder'
 import {
   type Layer,
@@ -56,19 +56,47 @@ export function isAncestorPath(ancestor: Path, descendant: Path): boolean {
   return true
 }
 
-function cloneTree(nodes: Layer[]): Layer[] {
-  return nodes.map((n) =>
-    n.type === 'group'
-      ? {
+/**
+ * Structural-sharing path clone for tree mutations:
+ * - Only clones arrays and ancestor group shells along `mutatedParentPaths`.
+ * - For each mutated parent list itself, shallow-clones its direct items so `reindex(list)`
+ *   (`item.z = idx`) never mutates prior Undo snapshots while keeping every untouched group's
+ *   exact `children` array reference intact (100% preserving `groupSpriteCache` & `groupFlattenCache`!).
+ */
+export function clonePathAncestorsForMutation(layers: Layer[], mutatedParentPaths: Path[]): Layer[] {
+  const mutatedKeys = new Set<string>()
+  const ancestorKeys = new Set<string>()
+  for (const parent of mutatedParentPaths) {
+    mutatedKeys.add(pathKey(parent))
+    for (let d = 0; d < parent.length; d++) {
+      ancestorKeys.add(pathKey(parent.slice(0, d)))
+    }
+  }
+  const walk = (nodes: Layer[], currentPath: Path): Layer[] => {
+    const curKey = pathKey(currentPath)
+    const isMutated = mutatedKeys.has(curKey)
+    const isAncestor = ancestorKeys.has(curKey)
+    if (!isMutated && !isAncestor) return nodes
+    return nodes.map((n, idx) => {
+      const childPath = [...currentPath, idx]
+      const childKey = pathKey(childPath)
+      const childNeedsWalk =
+        n.type === 'group' &&
+        Array.isArray(n.children) &&
+        (mutatedKeys.has(childKey) || ancestorKeys.has(childKey))
+      if (childNeedsWalk) {
+        return {
           ...n,
-          color: Array.isArray(n.color) ? [...n.color] : n.color,
-          children: Array.isArray(n.children) ? cloneTree(n.children) : [],
+          children: walk(n.children, childPath),
         }
-      : {
-          ...n,
-          color: Array.isArray(n.color) ? [...n.color] : n.color,
-        },
-  )
+      }
+      if (isMutated) {
+        return { ...n }
+      }
+      return n
+    })
+  }
+  return walk(layers, [])
 }
 
 export function updateLayerAtPath(
@@ -99,7 +127,6 @@ export function removeLayerPaths(layers: Layer[], rawPaths: Path[]): Layer[] {
   )
   if (!pruned.length) return layers
 
-  const root = cloneTree(layers)
   // Group removals by parent path, remove descending index order within each parent
   const byParent = new Map<string, { parent: Path; indices: number[] }>()
   for (const p of pruned) {
@@ -111,6 +138,10 @@ export function removeLayerPaths(layers: Layer[], rawPaths: Path[]): Layer[] {
   }
   // Remove deeper parents first so parent indices remain stable
   const groups = [...byParent.values()].sort((a, b) => b.parent.length - a.parent.length)
+  const root = clonePathAncestorsForMutation(
+    layers,
+    groups.map((g) => g.parent),
+  )
   for (const { parent, indices } of groups) {
     const list = parent.length === 0 ? root : lookup(root, parent)?.children
     if (!Array.isArray(list)) continue
@@ -139,7 +170,7 @@ export function groupSiblingPaths(
   const pk = pathKey(parent)
   if (!valid.every((p) => pathKey(p.slice(0, -1)) === pk)) return null
 
-  const root = cloneTree(layers)
+  const root = clonePathAncestorsForMutation(layers, [parent])
   const list = parent.length === 0 ? root : lookup(root, parent)?.children
   if (!Array.isArray(list)) return null
 
@@ -195,8 +226,8 @@ export function ungroupAtPath(
   groupPath: Path,
 ): { next: Layer[]; childPaths: Path[] } | null {
   if (!groupPath.length) return null
-  const root = cloneTree(layers)
   const parent = groupPath.slice(0, -1)
+  const root = clonePathAncestorsForMutation(layers, [parent])
   const idx = groupPath[groupPath.length - 1]
   const list = parent.length === 0 ? root : lookup(root, parent)?.children
   if (!Array.isArray(list) || idx < 0 || idx >= list.length) return null
@@ -204,14 +235,10 @@ export function ungroupAtPath(
   if (group.type !== 'group' || !Array.isArray(group.children)) return null
 
   const groupPose = localMatrix(group)
-  const groupAlpha = (group.alpha ?? 255) / 255
   const unwrapped = group.children.map((child: Layer) => {
     const nextChild = { ...child }
     setLocalMatrix(nextChild, groupPose.multiply(localMatrix(child)))
     if (group.hidden) nextChild.hidden = true
-    if (groupAlpha < 1) {
-      nextChild.alpha = Math.round(((child.alpha ?? 255) / 255) * groupAlpha * 255)
-    }
     return nextChild
   })
 
@@ -229,8 +256,8 @@ export function nudgeLayerPath(
   direction: 'up' | 'down',
 ): { next: Layer[]; nextPath: Path } | null {
   if (!path.length) return null
-  const root = cloneTree(layers)
   const parent = path.slice(0, -1)
+  const root = clonePathAncestorsForMutation(layers, [parent])
   const idx = path[path.length - 1]
   const list = parent.length === 0 ? root : lookup(root, parent)?.children
   if (!Array.isArray(list)) return null
@@ -250,8 +277,8 @@ export function moveLayerToEdge(
   edge: 'top' | 'bottom',
 ): { next: Layer[]; nextPath: Path } | null {
   if (!path.length) return null
-  const root = cloneTree(layers)
   const parent = path.slice(0, -1)
+  const root = clonePathAncestorsForMutation(layers, [parent])
   const idx = path[path.length - 1]
   const list = parent.length === 0 ? root : lookup(root, parent)?.children
   if (!Array.isArray(list) || idx < 0 || idx >= list.length) return null
@@ -263,10 +290,10 @@ export function moveLayerToEdge(
   return { next: root, nextPath: [...parent, target] }
 }
 
-function cloneTreePreservingSprites(
+export function cloneTreePreservingSprites(
   nodes: Layer[],
-  parentPath: Path,
-  mutatedParentKeys: Set<string>,
+  parentPath: Path = [],
+  mutatedParentKeys: Set<string> = new Set(),
 ): Layer[] {
   return nodes.map((n, idx) => {
     if (n.type === 'group') {
@@ -312,8 +339,10 @@ export function duplicateLayerPaths(
   }
 
   const groups = [...byParent.values()].sort((a, b) => b.parent.length - a.parent.length)
-  const mutatedParentKeys = new Set(groups.map((g) => pathKey(g.parent)))
-  const root = cloneTreePreservingSprites(layers, [], mutatedParentKeys)
+  const root = clonePathAncestorsForMutation(
+    layers,
+    groups.map((g) => g.parent),
+  )
 
   const duplicatedPaths: Path[] = []
   for (const { parent, indices } of groups) {
@@ -493,6 +522,7 @@ function NodeThumbBox({
 }
 
 interface FlatTreeRow {
+  visualIndex: number
   path: Path
   key: string
   node: Layer
@@ -559,6 +589,7 @@ export const BranchedLayerTree = memo(function BranchedLayerTree({
   const [recentExpandKey, setRecentExpandKey] = useState<string | null>(null)
   const shapeCatalogVer = useShapeCatalogVersion()
   const [scrollTop, setScrollTop] = useState(0)
+  const [viewportHeight, setViewportHeight] = useState(420)
   const [peek, setPeek] = useState<{
     node: Layer
     x: number
@@ -567,6 +598,20 @@ export const BranchedLayerTree = memo(function BranchedLayerTree({
     colors: string[]
   } | null>(null)
   const viewportRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    const el = viewportRef.current
+    if (!el) return
+    const sync = () => {
+      const h = el.clientHeight
+      if (h > 0) setViewportHeight((prev) => (prev === h ? prev : h))
+    }
+    sync()
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(sync)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
   const listContentRef = useRef<HTMLDivElement>(null)
   const collapsedDuringDragRef = useRef<string[]>([])
   const lastClickedKeyRef = useRef<string | null>(null)
@@ -679,6 +724,8 @@ export const BranchedLayerTree = memo(function BranchedLayerTree({
   useEffect(() => {
     if (prevSectionKeyRef.current === sectionKey) return
     prevSectionKeyRef.current = sectionKey
+    lastClickedKeyRef.current = null
+    setExpandedKeys(new Set())
     setEditingKey(null)
     setEditingDraft('')
     setSearchOpen(false)
@@ -791,6 +838,7 @@ export const BranchedLayerTree = memo(function BranchedLayerTree({
         const effectiveRoot = depth === 0 ? key : rootKey
 
         rows.push({
+          visualIndex: rows.length,
           path,
           key,
           node,
@@ -820,41 +868,45 @@ export const BranchedLayerTree = memo(function BranchedLayerTree({
     return rows
   }, [layers, expandedKeys, isFiltering, normalizedQuery, shapeCatalogVer])
 
-  // Precompute active visual index & exact path for O(1) Branched Menu ink trace highlighting
+  const flatByKey = useMemo(() => {
+    const map = new Map<string, FlatTreeRow>()
+    for (const r of flatRows) map.set(r.key, r)
+    return map
+  }, [flatRows])
+
+  // Precompute active visual index & exact path in O(1) via flatByKey for Branched Menu ink trace highlighting
   const activeTrace = useMemo(() => {
     if (!selectedKey) return null
-    const idx = flatRows.findIndex((r) => r.key === selectedKey)
-    if (idx < 0) return null
-    const row = flatRows[idx]
+    const row = flatByKey.get(selectedKey)
+    if (!row) return null
     return {
-      visualIndex: idx,
+      visualIndex: row.visualIndex,
       key: row.key,
       path: row.path,
       rootKey: row.rootKey,
       depth: row.depth,
       ancestorSet: new Set(row.ancestorKeys),
     }
-  }, [flatRows, selectedKey])
+  }, [flatByKey, selectedKey])
 
   const hoverTrace = useMemo(() => {
     if (!hoveredKey) return null
-    const idx = flatRows.findIndex((r) => r.key === hoveredKey)
-    if (idx < 0) return null
-    const row = flatRows[idx]
+    const row = flatByKey.get(hoveredKey)
+    if (!row) return null
     return {
-      visualIndex: idx,
+      visualIndex: row.visualIndex,
       key: row.key,
       depth: row.depth,
       rootKey: row.rootKey,
       ancestorSet: new Set(row.ancestorKeys),
     }
-  }, [flatRows, hoveredKey])
+  }, [flatByKey, hoveredKey])
 
   // Single gliding outer rail position (React Bits Micro Branched Menu signature fluid indicator)
   const activeRootVisualIndex = useMemo(() => {
     if (!activeTrace) return -1
-    return flatRows.findIndex((r) => r.key === activeTrace.rootKey)
-  }, [activeTrace, flatRows])
+    return flatByKey.get(activeTrace.rootKey)?.visualIndex ?? -1
+  }, [activeTrace, flatByKey])
 
   const hasAnyGroup = useMemo(() => layers.some((n) => n.type === 'group'), [layers])
   const selectedNode = useMemo(() => lookup(layers, selectedPath), [layers, selectedPath])
@@ -904,12 +956,6 @@ export const BranchedLayerTree = memo(function BranchedLayerTree({
     })
     setExpandedKeys(all)
   }, [expandedKeys.size, layers])
-
-  const flatByKey = useMemo(() => {
-    const map = new Map<string, FlatTreeRow>()
-    for (const r of flatRows) map.set(r.key, r)
-    return map
-  }, [flatRows])
 
   const shredderItems = useMemo(
     () =>
@@ -1013,8 +1059,8 @@ export const BranchedLayerTree = memo(function BranchedLayerTree({
       const isShift = e.shiftKey
 
       if (isShift && lastClickedKeyRef.current) {
-        const aIdx = flatRows.findIndex((r) => r.key === lastClickedKeyRef.current)
-        const bIdx = flatRows.findIndex((r) => r.key === row.key)
+        const aIdx = flatByKey.get(lastClickedKeyRef.current)?.visualIndex ?? -1
+        const bIdx = row.visualIndex
         if (aIdx >= 0 && bIdx >= 0) {
           const lo = Math.min(aIdx, bIdx)
           const hi = Math.max(aIdx, bIdx)
@@ -1046,23 +1092,23 @@ export const BranchedLayerTree = memo(function BranchedLayerTree({
       lastClickedKeyRef.current = row.key
       onSelect(row.path, [row.path])
     },
-    [editingKey, flatRows, onSelect, selectedPath, selectedPaths],
+    [editingKey, flatByKey, flatRows, onSelect, selectedPath, selectedPaths, shredder],
   )
 
   const commitRename = useCallback(() => {
     if (!editingKey) return
-    const target = flatRows.find((r) => r.key === editingKey)
+    const target = flatByKey.get(editingKey)
     const clean = editingDraft.trim().slice(0, 80)
     if (target && clean) {
       onRenamePath(target.path, clean)
     }
     setEditingKey(null)
     setEditingDraft('')
-  }, [editingDraft, editingKey, flatRows, onRenamePath])
+  }, [editingDraft, editingKey, flatByKey, onRenamePath])
 
   // Virtual window calculation
   const totalRows = flatRows.length
-  const viewH = viewportRef.current?.clientHeight || 420
+  const viewH = viewportHeight > 0 ? viewportHeight : 420
   const maxScrollTop = Math.max(0, totalRows * ROW_HEIGHT - viewH)
   const effectiveScrollTop = Math.min(scrollTop, maxScrollTop)
   const startRow = Math.max(0, Math.floor(effectiveScrollTop / ROW_HEIGHT) - 6)
@@ -1075,9 +1121,7 @@ export const BranchedLayerTree = memo(function BranchedLayerTree({
   const isReordering = Boolean(shredder.draggingKey)
   const dragSourceRow = shredder.dragPreview ? flatByKey.get(shredder.dragPreview.sourceKey) ?? null : null
   const dragSourceSrc = dragSourceRow ? getCachedNodePreview(dragSourceRow.node, false) : null
-  const dragSourceIndex = shredder.dragPreview
-    ? flatRows.findIndex((r) => r.key === shredder.dragPreview!.sourceKey)
-    : -1
+  const dragSourceIndex = dragSourceRow ? dragSourceRow.visualIndex : -1
   const showSlotGuide =
     isReordering &&
     shredder.dropIntent &&
@@ -1251,7 +1295,9 @@ export const BranchedLayerTree = memo(function BranchedLayerTree({
             onChange={(e) => setSearchQuery(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Escape') {
+                e.preventDefault()
                 e.stopPropagation()
+                e.nativeEvent.stopImmediatePropagation()
                 if (searchQuery) setSearchQuery('')
                 else setSearchOpen(false)
               }
@@ -1495,6 +1541,7 @@ export const BranchedLayerTree = memo(function BranchedLayerTree({
                           } else if (e.key === 'Escape') {
                             e.preventDefault()
                             e.stopPropagation()
+                            e.nativeEvent.stopImmediatePropagation()
                             setEditingKey(null)
                             setEditingDraft('')
                           }
@@ -1631,7 +1678,9 @@ export const BranchedLayerTree = memo(function BranchedLayerTree({
             {peek.src ? (
               <img src={peek.src} alt="" draggable={false} />
             ) : (
-              <span className="fl-bm-peek-loading">合成中…</span>
+              <span className="fl-bm-peek-loading">
+                <LoadingIndicator label="合成中…" size={14} inline />
+              </span>
             )}
           </div>
           <div className="fl-bm-peek-meta">

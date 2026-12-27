@@ -6,7 +6,7 @@ import { bitmapAsset, rasterizeSvg } from './markMedia'
 const extension = /\.(png|jpe?g|webp|bmp|svg)$/i
 const supportedMime = /^image\/(png|jpeg|webp|bmp|svg\+xml)$/i
 
-function isSupportedImageFile(file: File) {
+export function isSupportedImageFile(file: File) {
   if (extension.test(file.name)) return true
   const hasExt = /\.[a-z0-9]{1,8}$/i.test(file.name)
   return !hasExt && supportedMime.test(file.type)
@@ -60,8 +60,9 @@ export async function droppedImage(file: File) {
   } finally { bitmap.close() }
 }
 
-export async function prepareArtwork(file?: File) {
-  const path = file ? null : await pickFile('image')
+export async function prepareArtwork(source?: File | string) {
+  const file = source instanceof File ? source : undefined
+  const path = typeof source === 'string' ? source : file ? null : await pickFile('image')
   if (!file && !path) return null
   const { asset_id } = file ? await droppedImage(file) : await bitmapAsset(path!)
   const artwork = await api('/assets/' + asset_id + '/prepare', {})
@@ -73,9 +74,20 @@ export async function prepareArtwork(file?: File) {
 export function useImageDrop(active: boolean, load: (file: File) => void, onReject?: (name: string) => void) {
   const [over, setOver] = useState(false)
   useEffect(() => { if (!active) setOver(false) }, [active])
+  useEffect(() => {
+    if (!over) return
+    const reset = () => setOver(false)
+    window.addEventListener('dragend', reset, true)
+    window.addEventListener('drop', reset, true)
+    return () => {
+      window.removeEventListener('dragend', reset, true)
+      window.removeEventListener('drop', reset, true)
+    }
+  }, [over])
   const files = (event: DragEvent) => active && event.dataTransfer.types.includes('Files')
   return {
     className: over ? ' fl-file-over' : '',
+    clear: () => setOver(false),
     events: {
       onDragOver(event: DragEvent<HTMLElement>) {
         if (!files(event)) return

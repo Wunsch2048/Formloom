@@ -9,7 +9,7 @@ import { api, bytes, blobUrl, inHost, pickGroupSource } from './api'
 import { invoke } from '@tauri-apps/api/core'
 import { pageAvailable, persist, recall, useApp, type EditorSaveOptions } from './store'
 import { Icon, Seg, Switch } from './ui'
-import { RollingNumber, WarmPeekCard } from './motion/MicroPrimitives'
+import { LoadingIndicator, RollingNumber, WarmPeekCard } from './motion/MicroPrimitives'
 import { useShredderReorder, type ShredderDropMode } from './motion/useShredderReorder'
 import { clamp, colorHex, ColorPanel, ContextMenu, DEFAULT_HANDLE_PREFS, EditorColorPicker, EditorDock, editorChord, HandleStylePopover, keys, normalizeHandlePrefs, ShortcutHelp, imagePixels, KEY_SHAPES, paletteOf,
   referenceColors, relocateLayers, copyTransformTargets, rgbHex, samplePixel, snapGuides, ToolGlyph, tools, visibleSelection, visitLayers, MAX_CANVAS_ZOOM, MIN_CANVAS_ZOOM,
@@ -645,6 +645,8 @@ export function Editor() {
   const [groupScope,setGroupScope]=useState<Path|null>(null)
   const [isolation,setIsolation]=useState<Path[]|null>(null)
   const [scopePreview,setScopePreview]=useState<Readback|null>(null)
+  const activeScopePreviewRef = useRef('')
+  const [clusterOpen, setClusterOpen] = useState(false)
   const [hovered,setHovered]=useState<Path|null>(null)
   const [groupPeek, setGroupPeek] = useState<{ node: Layer; x: number; y: number; src: string | null; colors: string[] } | null>(null)
   const groupPeekTimer = useRef<number | null>(null)
@@ -807,7 +809,14 @@ export function Editor() {
     detailUrl.current = ''
     detailPendingRef.current = null
   }
-  const [marquee, setMarquee] = useState<{from: Point; to: Point; startScreen?: Point; preserveMulti?: boolean} | null>(null)
+  type MarqueeState = {from: Point; to: Point; startScreen?: Point; preserveMulti?: boolean; additive?: boolean; exitScopeOnClick?: boolean}
+  const [marquee, setMarquee] = useState<MarqueeState | null>(null)
+  const marqueeRef = useRef<MarqueeState | null>(null)
+  const setMarqueeSync = (next: MarqueeState | null | ((prev: MarqueeState | null) => MarqueeState | null)) => {
+    const resolved = typeof next === 'function' ? next(marqueeRef.current) : next
+    marqueeRef.current = resolved
+    setMarquee(resolved)
+  }
   const space = useRef(false)
   const clipboard = useRef<{ layer: Layer; world: DOMMatrix }[]>([])
   const past = useRef<Frame[]>([]),
@@ -841,7 +850,59 @@ export function Editor() {
   const scrub=useRef<{start:Frame; value:number; field:NumericProp; node:HTMLElement; pointer:number;
     prevX:number; delta:number; raf:number; changed:boolean}|null>(null)
   const [scrubValue,setScrubValue]=useState<number|null>(null)
-  const pan = useRef<{x: number; y: number; from: typeof view; middle?:boolean} | null>(null)
+  const pan = useRef<{x: number; y: number; from: typeof view; middle?:boolean; scaleX?: number; scaleY?: number} | null>(null)
+  const cachedCtmRef = useRef<{ ctm: DOMMatrix; inv: DOMMatrix } | null>(null)
+  const panRafRef = useRef(0)
+  const panPendingRef = useRef<{ clientX: number; clientY: number } | null>(null)
+  const marqueeRafRef = useRef(0)
+  const marqueePendingRef = useRef<Point | null>(null)
+  const refDragRafRef = useRef(0)
+  const refDragPendingRef = useRef<Point | null>(null)
+  const loupeRafRef = useRef(0)
+  const loupePendingRef = useRef<{ at: Point; clientX: number; clientY: number; altKey: boolean } | null>(null)
+  const draftTimerRef = useRef<number | null>(null)
+  const draftMaxWaitStartRef = useRef<number>(0)
+  const pendingDraftFlushRef = useRef<(() => void) | null>(null)
+  const cancelPendingDraft = () => {
+    if (draftTimerRef.current !== null) {
+      window.clearTimeout(draftTimerRef.current)
+      draftTimerRef.current = null
+    }
+    draftMaxWaitStartRef.current = 0
+    pendingDraftFlushRef.current = null
+  }
+  const flushPendingDraft = () => {
+    if (draftTimerRef.current !== null) {
+      window.clearTimeout(draftTimerRef.current)
+      draftTimerRef.current = null
+    }
+    draftMaxWaitStartRef.current = 0
+    const fn = pendingDraftFlushRef.current
+    pendingDraftFlushRef.current = null
+    fn?.()
+  }
+  const writeCleanDraftCache = (next: Data) => {
+    cancelPendingDraft()
+    const previous = readCache()
+    if (previous?.dirty && previous.session !== recoverySession && previous.doc !== next.id) return
+    const clean: Draft = {
+      doc: next.id,
+      revision: next.revision,
+      session: recoverySession,
+      standalone: !next.binding?.project,
+      layers: [],
+      selected: frame.current.selected,
+      dirty: false,
+      requestKey: intent.current,
+    }
+    try {
+      localStorage.setItem(draftKey, JSON.stringify(clean))
+      setDraftCached(true)
+      persistFailed.current = false
+    } catch {
+      setDraftCached(false)
+    }
+  }
   const middleClick=useRef<{x:number;y:number;when:number}|null>(null)
   const retainedMotion=useRef<Frame|null>(null)
   const rotateBurst=useRef<{base:Frame;last:Frame;total:number;center:Point;paths:Path[];timer:number;when:number}|null>(null)
@@ -938,8 +999,10 @@ export function Editor() {
     return [x+referencePose.x+w*(1-k)/2,y+referencePose.y+h*(1-k)/2,w*k,h*k] as const
   })() : null
   const count = useMemo(() => countLayers(model.layers), [model.layers])
+  const maxEditLayers = caps?.offline_editor?.max_edit_layers ?? 30000
+  const maxExportLayers = caps?.offline_editor?.max_layers ?? 3000
   const deliveryCount = useMemo(() => publish ? countLayers(model.layers, true) : 0, [publish, model.layers])
-  const layerError = deliveryCount < 3 ? '成品至少需要 3 层' : deliveryCount > 3000 ? '单个图组最多 3000 层' : ''
+  const layerError = deliveryCount < 1 ? '成品至少需要 1 层' : deliveryCount > maxExportLayers ? `单个图组最多 ${maxExportLayers} 层` : ''
   const deliveryDisabled = busy || conflict || !!layerError || !validName(name)
   const leaf = !!n && n.type !== 'group'
   const scopedRows=useMemo(()=>rows.filter(row=>(!groupScope||covers(groupScope,row.path))&&
@@ -1120,36 +1183,45 @@ export function Editor() {
   const exportShortcutRef = useRef<() => void>(() => {})
   const captureSnapshotRef = useRef<(kind: 'auto' | 'manual', labelText?: string) => Promise<void>>(async () => {})
   saveShortcutRef.current = () => {
-    const current = docRef.current
-    if (
-      !current ||
-      busy ||
-      actionLock.current ||
-      liveGeometry ||
-      scrub.current ||
-      drag.current ||
-      opacityScrub.current ||
-      stroke.current
-    ) return
-    void perform(async () => {
-      const saved = await saveCurrent()
-      try {
-        const thumb = await makeSnapshotThumb()
-        const snapRes = await saveDocSnapshot({
-          docId: saved.id,
-          kind: 'manual',
-          thumb,
-          layerCount: countLayers(frame.current.layers),
-          fingerprint: fingerprintLayers(frame.current.layers),
-          layers: structuredClone(frame.current.layers),
-          reference: { ...referenceAsset.current, ...referencePose, opacity: refAlpha, visible: referenceVisible },
-        })
-        if (!snapRes.error && docRef.current?.id === saved.id && snapRes.items.length) setSnapshots(snapRes.items)
-      } catch {
-        // IndexedDB snapshot is best-effort; backend draft already saved
-      }
-      notify('已保存草稿与快照 · r' + saved.revision)
-    })
+    const runSave = () => {
+      const current = docRef.current
+      if (
+        !current ||
+        busy ||
+        actionLock.current ||
+        liveGeometry ||
+        scrub.current ||
+        drag.current ||
+        opacityScrub.current ||
+        stroke.current
+      ) return
+      void perform(async () => {
+        const saved = await saveCurrent()
+        try {
+          const thumb = await makeSnapshotThumb()
+          const snapRes = await saveDocSnapshot({
+            docId: saved.id,
+            kind: 'manual',
+            thumb,
+            layerCount: countLayers(frame.current.layers),
+            fingerprint: fingerprintLayers(frame.current.layers),
+            layers: structuredClone(frame.current.layers),
+            reference: { ...referenceAsset.current, ...referencePose, opacity: refAlpha, visible: referenceVisible },
+          })
+          if (!snapRes.error && docRef.current?.id === saved.id && snapRes.items.length) setSnapshots(snapRes.items)
+        } catch {
+          // IndexedDB snapshot is best-effort; backend draft already saved
+        }
+        notify('已保存草稿与快照 · r' + saved.revision)
+      })
+    }
+    const activeEl = document.activeElement as HTMLElement | null
+    if (activeEl?.closest('#page-m06') && activeEl.matches('input.num-input, input.ed-row-name, input.ed-hex-input')) {
+      activeEl.blur()
+      window.setTimeout(runSave, 0)
+      return
+    }
+    runSave()
   }
   exportShortcutRef.current = () => {
     if (
@@ -1312,9 +1384,13 @@ export function Editor() {
     historyChanged()
   }
   function accept(d: Data, cached?: Draft | null) {
+    abortActiveInteractions()
     if (activePreview.current) URL.revokeObjectURL(activePreview.current)
     activePreview.current = ''
     setPreview(null)
+    if (activeScopePreviewRef.current) URL.revokeObjectURL(activeScopePreviewRef.current)
+    activeScopePreviewRef.current = ''
+    setScopePreview(null)
     setDetail(null)
     clearDetailCache()
     previewPixels.current=null
@@ -1324,15 +1400,21 @@ export function Editor() {
     closeContext()
     setFlyout(null)
     setStickyPeek(false)
+    setClusterOpen(false)
+    const nextDirty = !!cached?.dirty
+    const nextModel: Frame = {
+      layers: nextDirty ? cached!.layers : d.layers,
+      selected: cached?.selected ?? null,
+    }
+    docRef.current = d
+    dirtyRef.current = nextDirty
+    frame.current = nextModel
     setDoc(d)
     setName(d.binding?.name || (validName(d.name || '') ? d.name : 'FLedit'))
     setPreviewError('')
-    setDirty(!!cached?.dirty)
-    setConflict(!!cached?.dirty && cached.revision !== d.revision)
-    setModel({
-      layers: cached?.dirty ? cached.layers : d.layers,
-      selected: cached?.selected ?? null,
-    })
+    setDirty(nextDirty)
+    setConflict(nextDirty && cached!.revision !== d.revision)
+    setModel(nextModel)
     setFold(new Set())
     if(layerTree.current)layerTree.current.scrollTop=0
     setTreeViewport(old=>({...old,top:0}))
@@ -1495,19 +1577,19 @@ export function Editor() {
     const saved = document.views?.editor_reference
     installReference(blobUrl(image), saved?.mode === 'local' ? undefined : document.views?.reference?.rect, false)
   }
-  async function load(source: Data, cached?: Draft | null) {
+  async function loadInner(source: Data, cached?: Draft | null) {
     const seq = ++opening.current
-    setBusy(true)
     try {
       if (source.kind === 'split_reference') {
         const target = await splitDestination(source)
         if (seq === opening.current) acceptSplit(target)
-        return
+        return seq
       }
       let d: Data
       if (source.document) d = await openDocument(source.document)
       else d = await newDocument(source, true)
       if (seq === opening.current) accept(d, cached)
+      return seq
     } catch (e) {
       if (seq === opening.current) {
         if (cached && !cached.dirty && (e as Data)?.status === 404) {
@@ -1522,6 +1604,14 @@ export function Editor() {
           if (source.kind === 'split_reference') notify(message(e))
         }
       }
+      return seq
+    }
+  }
+  async function load(source: Data, cached?: Draft | null) {
+    setBusy(true)
+    let seq = -1
+    try {
+      seq = await loadInner(source, cached)
     } finally {
       if (seq === opening.current) {
         setBusy(false)
@@ -1541,7 +1631,12 @@ export function Editor() {
     setSwitchingDocument(true)
     try {
       await api('/editor/documents/' + cache.doc + '/discard-work', { revision: cache.revision })
-      if (readCache()?.doc === cache.doc) localStorage.removeItem(draftKey)
+      cancelPendingDraft()
+      if (readCache()?.doc === cache.doc) {
+        try {
+          localStorage.removeItem(draftKey)
+        } catch {}
+      }
       setSessionDraft(null)
       await load(next)
     } catch (error) {
@@ -1574,7 +1669,10 @@ export function Editor() {
       }).catch(error => {
         if (seq !== opening.current) return
         if ((error as Data)?.status === 404) void load(next)
-        else setRevisionError(message(error))
+        else {
+          setRevisionError(message(error))
+          setRestored(true)
+        }
       })
     } else {
       void load(next)
@@ -1582,6 +1680,7 @@ export function Editor() {
     return () => {
       opening.current++
       if (activePreview.current) URL.revokeObjectURL(activePreview.current)
+      if (activeScopePreviewRef.current) URL.revokeObjectURL(activeScopePreviewRef.current)
       if (activeRef.current) URL.revokeObjectURL(activeRef.current)
       clearDetailCache()
     }
@@ -1592,8 +1691,10 @@ export function Editor() {
     intent.current = editorRequest.key
     handledRequest = editorRequest
     if (editorRequest.insert) void insertGroup(editorRequest.source)
-    else if (editorRequest.recoveryRevision != null)
+    else if (editorRequest.recoveryRevision != null) {
+      flushPendingDraft()
       void load(editorRequest.source, recoveryDraft(editorRequest, readCache()))
+    }
     else if (editorRequest.source.kind === 'split_reference') {
       const source = editorRequest.source
       const current = docRef.current
@@ -1617,31 +1718,89 @@ export function Editor() {
   }, [sessionDraft])
   useEffect(() => {
     if (!doc || liveGeometry) return
-    const previous = readCache()
-    if (!dirty && previous?.dirty && previous.session !== recoverySession) return
-    const cache: Draft = {
-      doc: doc.id,
-      revision: doc.revision,
-      session: recoverySession,
-      standalone: !doc.binding?.project,
-      layers: dirty ? model.layers : [],
-      selected: model.selected,
-      dirty,
-      requestKey: intent.current,
-      reference: dirty ? { ...referenceAsset.current, ...referencePose, opacity: refAlpha, visible: referenceVisible } : undefined,
-    }
-    try {
-      localStorage.setItem(draftKey, JSON.stringify(cache))
-      setDraftCached(true)
-      persistFailed.current = false
-    } catch {
+    if (dirty && (model.layers.length > 4000 || count > 4000)) {
+      cancelPendingDraft()
+      if (readCache()?.doc === doc.id) {
+        try {
+          localStorage.removeItem(draftKey)
+        } catch {}
+      }
       setDraftCached(false)
-      if (!persistFailed.current) {
-        persistFailed.current = true
-        notify('草稿超出本机缓存，请保存文档后离开编辑器')
+      return
+    }
+    const persistDraft = () => {
+      const previous = readCache()
+      if (!dirty && previous?.dirty && previous.session !== recoverySession) return
+      const cache: Draft = {
+        doc: doc.id,
+        revision: doc.revision,
+        session: recoverySession,
+        standalone: !doc.binding?.project,
+        layers: dirty ? model.layers : [],
+        selected: frame.current.selected,
+        dirty,
+        requestKey: intent.current,
+        reference: dirty ? { ...referenceAsset.current, ...referencePose, opacity: refAlpha, visible: referenceVisible } : undefined,
+      }
+      try {
+        localStorage.setItem(draftKey, JSON.stringify(cache))
+        setDraftCached(true)
+        persistFailed.current = false
+      } catch {
+        setDraftCached(false)
+        if (!persistFailed.current) {
+          persistFailed.current = true
+          notify('草稿超出本机缓存，请保存文档后离开编辑器')
+        }
       }
     }
-  }, [doc, model, dirty, liveGeometry, referencePose, refAlpha, referenceVisible, recoverySession])
+    const now = performance.now()
+    if (!draftMaxWaitStartRef.current) draftMaxWaitStartRef.current = now
+    if (draftTimerRef.current !== null) {
+      window.clearTimeout(draftTimerRef.current)
+      draftTimerRef.current = null
+    }
+    pendingDraftFlushRef.current = persistDraft
+    if (now - draftMaxWaitStartRef.current >= 2500) {
+      draftMaxWaitStartRef.current = 0
+      pendingDraftFlushRef.current = null
+      persistDraft()
+    } else {
+      draftTimerRef.current = window.setTimeout(() => {
+        draftTimerRef.current = null
+        draftMaxWaitStartRef.current = 0
+        pendingDraftFlushRef.current = null
+        persistDraft()
+      }, 600)
+    }
+    return () => {
+      if (draftTimerRef.current !== null) {
+        window.clearTimeout(draftTimerRef.current)
+        draftTimerRef.current = null
+      }
+    }
+  }, [doc, model.layers, dirty, liveGeometry, referencePose, refAlpha, referenceVisible, recoverySession])
+  useEffect(() => {
+    const onUnload = () => flushPendingDraft()
+    const onVisibility = () => {
+      if (document.hidden) flushPendingDraft()
+    }
+    ;(window as Data).__FORMLOOM_FLUSH_EDITOR_DRAFT__ = onUnload
+    window.addEventListener('beforeunload', onUnload)
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      if ((window as Data).__FORMLOOM_FLUSH_EDITOR_DRAFT__ === onUnload) {
+        delete (window as Data).__FORMLOOM_FLUSH_EDITOR_DRAFT__
+      }
+      window.removeEventListener('beforeunload', onUnload)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [])
+  useEffect(() => {
+    return () => {
+      flushPendingDraft()
+    }
+  }, [doc?.id])
   useEffect(() => {
     const hasUnsavedWork = !!doc && (dirty || (doc.temporary && doc.source_kind !== 'blank'))
     ;(window as Data).__FORMLOOM_EDITOR_DIRTY__ = hasUnsavedWork
@@ -1889,21 +2048,40 @@ export function Editor() {
     return ()=>{active=false}
   },[refPic])
   useEffect(()=>{
-    if(!doc || !renderCanvas || liveGeometry || page!=='06' || !groupScope && !isolation) {setScopePreview(null);return}
-    let active=true, url=''
+    if(!doc || !renderCanvas || page!=='06' || (!groupScope && !isolation)) {
+      if (activeScopePreviewRef.current) {
+        URL.revokeObjectURL(activeScopePreviewRef.current)
+        activeScopePreviewRef.current = ''
+      }
+      setScopePreview(null)
+      return
+    }
+    if(liveGeometry) return
+    let active=true
     const timer=window.setTimeout(()=>{
       readbackQueue.current=readbackQueue.current.then(async()=>{
         if(!active)return
+        let u=''
         try{
           const png=await bytes('/editor/documents/'+doc.id+'/preview',
             {revision:doc.revision,layers:scopedLayers,canvas:renderCanvas})
           if(!active)return
-          url=blobUrl(png,'image/png')
-          setScopePreview({url,view:renderCanvas})
-        }catch(error){if(active)notify(message(error))}
+          u=blobUrl(png,'image/png')
+          const decoded=new Image()
+          decoded.src=u
+          await decoded.decode()
+          if(!active){URL.revokeObjectURL(u);return}
+          const old=activeScopePreviewRef.current
+          activeScopePreviewRef.current=u
+          setScopePreview({url:u,view:renderCanvas})
+          if(old && old!==u)URL.revokeObjectURL(old)
+        }catch(error){
+          if(u)URL.revokeObjectURL(u)
+          if(active)notify(message(error))
+        }
       })
     },90)
-    return ()=>{active=false;clearTimeout(timer);if(url)URL.revokeObjectURL(url);setScopePreview(null)}
+    return ()=>{active=false;clearTimeout(timer)}
   },[doc?.id,doc?.revision,scopedLayers,!!groupScope,!!isolation,liveGeometry,renderCanvas,page])
 
   function isConflict(e: unknown) {
@@ -1946,12 +2124,14 @@ export function Editor() {
     if (!pending || !current || switchingDocument) return
     setSwitchingDocument(true)
     try {
-      const target = pending.kind === 'split_reference' ? await splitDestination(pending) : null
-      if (target?.document.id === current.id) {
-        setPending(null)
-        return
+      const splitImage = pending.kind === 'split_reference' ? await loadSplitReference(pending) : null
+      if (pending.document) {
+        if (pending.document === current.id) {
+          setPending(null)
+          return
+        }
+        await openDocument(pending.document)
       }
-      if (pending.document) await openDocument(pending.document)
       const owner = current.binding?.kind === 'project_face' ? current.binding.project : undefined
       if (save) {
         if (owner) {
@@ -1960,10 +2140,15 @@ export function Editor() {
         } else if (!await saveEditor({ name: pendingName.trim() })) throw Error('编辑文档尚未打开')
       } else {
         await api('/editor/documents/' + current.id + '/discard-work', { revision: current.revision, project: owner })
+        cancelPendingDraft()
         try { localStorage.removeItem(draftKey) } catch {}
       }
-      if (target) acceptSplit(target)
-      else await load(pending)
+      if (splitImage) {
+        const document = await newDocument(pending, true)
+        acceptSplit({ document, image: splitImage })
+      } else {
+        await load(pending)
+      }
     } catch (error) { notify(message(error)) }
     finally { setSwitchingDocument(false) }
   }
@@ -2006,6 +2191,7 @@ export function Editor() {
       recordSave(next.id)
       docRef.current = next
       setDoc(next)
+      writeCleanDraftCache(next)
       return next
     }
     const next = await api('/editor/documents/' + d.id + '/layers', {
@@ -2021,6 +2207,7 @@ export function Editor() {
     setDirty(false)
     dirtyRef.current = false
     setConflict(false)
+    writeCleanDraftCache(next)
     return next
   }
   async function sendToLivery3D() {
@@ -2096,6 +2283,7 @@ export function Editor() {
       setModel(previous => ({ ...previous, layers: next.layers }))
       dirtyRef.current = false
       setDirty(false)
+      writeCleanDraftCache(next)
       return result
     }
     finally { actionLock.current=false;setBusy(false) }
@@ -2106,6 +2294,11 @@ export function Editor() {
   },[registerEditorSave])
   const discardEditor = useRef<(removed: boolean) => Promise<void>>(async () => {})
   discardEditor.current = async (removed) => {
+    cancelPendingDraft()
+    const currentId = docRef.current?.id
+    if (currentId && readCache()?.doc === currentId) {
+      try { localStorage.removeItem(draftKey) } catch {}
+    }
     const seq = ++opening.current
     if (removed) {
       const fresh = await newDocument(emptySource, true)
@@ -2162,28 +2355,36 @@ export function Editor() {
     }
   }
   async function insertGroup(source:Data) {
-    const doc=docRef.current
-    if(!doc) return
-    setBusy(true);setInsertMenu(false)
-    try {
-      const imported=await api('/editor/documents/imports',{source})
-      if(docRef.current?.id!==doc.id)return
-      if(!imported.layers.length)return
-      const base=frame.current
-      if(countLayers(base.layers)+countLayers(imported.layers)>(caps?.offline_editor?.max_layers??3000)){
-        notify('插入会超过可编辑层数上限');return
-      }
-      const nodes=structuredClone(base.layers)
-      const from=imported.canvas,to=doc.canvas
-      const scale=Math.min(1,to.world_width*.65/from.world_width,to.world_height*.65/from.world_height)
-      const children=imported.layers as Layer[]
-      for(const node of children){delete node.wire_compression_level;delete node.root}
-      const group={type:'group',name:'插入图组',x:to.center_x-from.center_x*scale,
-        y:to.center_y-from.center_y*scale,sx:scale,sy:scale,rot:0,z:nextZ(nodes),children}
-      nodes.push(group)
-      change({layers:nodes,selected:[nodes.length-1]})
-    }catch(error){notify(message(error))}
-    finally{setBusy(false)}
+    if(!docRef.current || actionLock.current || busy) return
+    setInsertMenu(false)
+    await perform(async () => {
+      const targetDoc = docRef.current
+      if(!targetDoc) return
+      try {
+        const imported=await api('/editor/documents/imports',{source})
+        if(docRef.current?.id!==targetDoc.id)return
+        if(!imported.layers.length)return
+        const base=frame.current
+        if(countLayers(base.layers)+countLayers(imported.layers)>maxEditLayers){
+          notify('插入会超过可编辑层数上限');return
+        }
+        const nodes=structuredClone(base.layers)
+        const from=imported.canvas,to=targetDoc.canvas
+        const scale=Math.min(1,to.world_width*.65/from.world_width,to.world_height*.65/from.world_height)
+        const children=imported.layers as Layer[]
+        for(const node of children){delete node.wire_compression_level;delete node.root}
+        const group={type:'group',name:'插入图组',x:to.center_x-from.center_x*scale,
+          y:to.center_y-from.center_y*scale,sx:scale,sy:scale,rot:0,z:nextZ(nodes),children}
+        nodes.push(group)
+        const nextFrame: Frame = {layers:nodes,selected:[nodes.length-1]}
+        endWheelRotation()
+        retainedMotion.current=null
+        rememberEdit(base)
+        frame.current=nextFrame
+        setModel(nextFrame)
+        setDirty(true)
+      }catch(error){notify(message(error))}
+    })
   }
   function chooseShape(type:number) {
     setWord(type)
@@ -2250,7 +2451,7 @@ export function Editor() {
     if (!(type in catalog)) return
     if (
       !canvas ||
-      count + (sym ? 2 : 1) > (caps?.offline_editor?.max_layers ?? 3000)
+      count + (sym ? 2 : 1) > maxEditLayers
     ) {
       notify('已到可编辑层数上限')
       return
@@ -2513,7 +2714,10 @@ export function Editor() {
   }
   function editRow(path:Path,fields:Data){
     const base=frame.current,previous=lookup(base.layers,path)
-    if(!previous||Object.entries(fields).every(([key,value])=>previous[key]===value))return
+    if(!previous)return
+    if(path.length>1 && lockedPath(base.layers,path.slice(0,-1)))return
+    if(!('hidden' in fields) && !('locked' in fields) && lockedPath(base.layers,path))return
+    if(Object.entries(fields).every(([key,value])=>previous[key]===value))return
     const nodes=copyTransformTargets(base.layers,[path],false)
     Object.assign(lookup(nodes,path)!,fields)
     change({...base,layers:nodes})
@@ -2691,9 +2895,8 @@ export function Editor() {
         world: DOMMatrix.fromMatrix(entry.world),
       }
     })
-    const maxLayers = caps?.offline_editor?.max_layers ?? 3000
-    if (count + countLayers(copies.map(c => c.layer)) > maxLayers) {
-      notify(`超出最大层数上限（${maxLayers} 层），无法${overflowVerb}`)
+    if (count + countLayers(copies.map(c => c.layer)) > maxEditLayers) {
+      notify(`超出最大层数上限（${maxEditLayers} 层），无法${overflowVerb}`)
       return
     }
     const base = frame.current, nodes = structuredClone(base.layers)
@@ -2815,7 +3018,7 @@ export function Editor() {
       const node = lookup(nodes, p)
       return sum + (node ? countLayers([node]) : 0)
     }, 0)
-    if (count + adding > (caps?.offline_editor?.max_layers ?? 3000)) {
+    if (count + adding > maxEditLayers) {
       notify('超出最大层数上限，无法镜像复制')
       return
     }
@@ -2877,10 +3080,19 @@ export function Editor() {
     if(ordered[0])revealRow(ordered[0])
     change({...base,layers:nodes,selected:ordered[0]??null,extra:ordered.slice(1)})
   }
+  function clampView(next: { zoom: number; x: number; y: number }) {
+    const zoom = clamp(Number.isFinite(next.zoom) ? next.zoom : 1, MIN_CANVAS_ZOOM, MAX_CANVAS_ZOOM)
+    if (!canvas) return { zoom, x: 0, y: 0 }
+    const limitX = Math.min(canvas.width * 8, (5e6 * canvas.width) / Math.max(1, canvas.world_width))
+    const limitY = Math.min(canvas.height * 8, (5e6 * canvas.height) / Math.max(1, canvas.world_height))
+    const x = Number.isFinite(next.x) ? clamp(next.x, -limitX, limitX) : 0
+    const y = Number.isFinite(next.y) ? clamp(next.y, -limitY, limitY) : 0
+    return { zoom, x, y }
+  }
   function zoomTo(zoom:number) {
     if(!canvas)return
     zoom=clamp(zoom,MIN_CANVAS_ZOOM,MAX_CANVAS_ZOOM)
-    setView(previous=>({zoom,x:previous.x+canvas.width/2*(1/previous.zoom-1/zoom),
+    setView(previous=>clampView({zoom,x:previous.x+canvas.width/2*(1/previous.zoom-1/zoom),
       y:previous.y+canvas.height/2*(1/previous.zoom-1/zoom)}))
   }
   function fitCanvas() {setView({zoom:1,x:0,y:0})}
@@ -2890,7 +3102,7 @@ export function Editor() {
     const zoom=clamp(.82/Math.max((r-l)/canvas.world_width,(t-b)/canvas.world_height),MIN_CANVAS_ZOOM,MAX_CANVAS_ZOOM)
     const x=canvas.width*((l+r)/2-canvas.center_x)/canvas.world_width+canvas.width/2
     const y=canvas.height*(canvas.center_y-(b+t)/2)/canvas.world_height+canvas.height/2
-    setView({zoom,x:x-canvas.width/(2*zoom),y:y-canvas.height/(2*zoom)})
+    setView(clampView({zoom,x:x-canvas.width/(2*zoom),y:y-canvas.height/(2*zoom)}))
   }
   function chooseGroup(path:Path) {
     if(lookup(frame.current.layers,path)?.type!=='group'||lockedPath(frame.current.layers,path))return
@@ -2993,7 +3205,7 @@ export function Editor() {
       else if(k==='h'&&e.shiftKey)action=()=>toggleSelected('hidden')
       else if(k==='l'&&e.shiftKey)action=()=>toggleSelected('locked')
       else if(k==='='||k==='+'||k==='-')action=()=>zoomTo(view.zoom*(k==='-' ? .8 : 1.25))
-    }else if(e.altKey){
+    }else if(e.altKey && !ctrl){
       const alignment=alignments.find(([, ,key])=>key===k)
       if(k==='l'&&!e.shiftKey)action=collapseAll
       else if(k==='d'&&e.shiftKey)action=()=>duplicate(true)
@@ -3038,6 +3250,60 @@ export function Editor() {
     }
     if(action){e.preventDefault();endWheelRotation();action()}
   }
+  function abortActiveInteractions() {
+    cancelAnimationFrame(paintFrame.current)
+    cancelAnimationFrame(hoverFrame.current)
+    cancelInteractionRafs()
+    cachedCtmRef.current = null
+    clearCanvasHover()
+    endWheelRotation()
+    middleClick.current = null
+    if (drag.current) {
+      const pendingDrag = drag.current
+      drag.current = null
+      if (pendingDrag.moved) {
+        frame.current = pendingDrag.undo ?? pendingDrag.start
+        setModel(frame.current)
+      }
+    }
+    setDraggingHandle(false)
+    if (stroke.current) {
+      stroke.current = null
+      showBrush(null)
+    }
+    pan.current = null
+    refDrag.current = null
+    altPress.current = null
+    if (marqueeRef.current) setMarqueeSync(null)
+    if (opacityScrub.current) finishOpacityScrub(true)
+    if (flagSweep.current) finishFlagSweep(false)
+    clearDrop()
+    const pendingScrub = scrub.current
+    if (pendingScrub) {
+      scrub.current = null
+      cancelAnimationFrame(pendingScrub.raf)
+      if (pendingScrub.node.hasPointerCapture(pendingScrub.pointer)) {
+        pendingScrub.node.releasePointerCapture(pendingScrub.pointer)
+      }
+      if (pendingScrub.changed) {
+        frame.current = pendingScrub.start
+        setModel(pendingScrub.start)
+      }
+      setScrubValue(null)
+    }
+    if (hotbarDrag.current) {
+      hotbarDrag.current = null
+      setHotbarFloat(null)
+      setHotbarLanding(null)
+    }
+    refFloatDrag.current = null
+    setLiveGeometry(false)
+    setGuides({})
+    setHint(null)
+    setLoupe(null)
+    clearGroupPeekNow()
+    setColorPreview(null)
+  }
   // The editor handles shortcuts only while its page owns the canvas.
   useEffect(() => {
     if (page !== '06') return
@@ -3054,26 +3320,57 @@ export function Editor() {
       window.removeEventListener('keydown', f)
       window.removeEventListener('keyup',release)
       window.removeEventListener('blur',resetSpace)
-      cancelAnimationFrame(paintFrame.current)
-      cancelAnimationFrame(hoverFrame.current)
-      endWheelRotation()
-      middleClick.current=null
-      if(flagSweep.current)finishFlagSweep(false)
-      clearDrop()
-      const pendingScrub=scrub.current
-      if(pendingScrub){
-        scrub.current=null
-        cancelAnimationFrame(pendingScrub.raf)
-        frame.current=pendingScrub.start;setModel(pendingScrub.start)
-        setScrubValue(null);setLiveGeometry(false)
-      }
+      abortActiveInteractions()
       resetSpace()
     }
   }, [page])
-  function pointer(e: { clientX: number; clientY: number }): Point | null {
-    const m = svg.current?.getScreenCTM()
-    if (!m || !canvas) return null
-    const p = new DOMPoint(e.clientX, e.clientY).matrixTransform(m.inverse())
+  useLayoutEffect(() => {
+    cachedCtmRef.current = null
+  }, [view.x, view.y, view.zoom, viewport.width, viewport.height, canvas, page])
+  function readStageCtm(refresh = false): { ctm: DOMMatrix; inv: DOMMatrix } | null {
+    if (!refresh && cachedCtmRef.current) return cachedCtmRef.current
+    const ctm = svg.current?.getScreenCTM()
+    if (!ctm) return null
+    try {
+      const entry = { ctm, inv: ctm.inverse() }
+      cachedCtmRef.current = entry
+      return entry
+    } catch {
+      return null
+    }
+  }
+  function cancelLoupeRaf() {
+    cancelAnimationFrame(loupeRafRef.current)
+    loupeRafRef.current = 0
+    loupePendingRef.current = null
+  }
+  function scheduleLoupe(at: Point, event: { clientX: number; clientY: number; altKey?: boolean }) {
+    loupePendingRef.current = { at, clientX: event.clientX, clientY: event.clientY, altKey: Boolean(event.altKey) }
+    if (!loupeRafRef.current) {
+      loupeRafRef.current = requestAnimationFrame(() => {
+        loupeRafRef.current = 0
+        const pending = loupePendingRef.current
+        loupePendingRef.current = null
+        if (pending) showLoupe(pending.at, pending)
+      })
+    }
+  }
+  function cancelInteractionRafs() {
+    cancelAnimationFrame(panRafRef.current)
+    panRafRef.current = 0
+    panPendingRef.current = null
+    cancelAnimationFrame(marqueeRafRef.current)
+    marqueeRafRef.current = 0
+    marqueePendingRef.current = null
+    cancelAnimationFrame(refDragRafRef.current)
+    refDragRafRef.current = 0
+    refDragPendingRef.current = null
+    cancelLoupeRaf()
+  }
+  function pointer(e: { clientX: number; clientY: number }, refreshCtm = false): Point | null {
+    const entry = readStageCtm(refreshCtm)
+    if (!entry || !canvas) return null
+    const p = new DOMPoint(e.clientX, e.clientY).matrixTransform(entry.inv)
     return {
       x: (p.x / canvas.width - 0.5) * canvas.world_width + canvas.center_x,
       y: (0.5 - p.y / canvas.height) * canvas.world_height + canvas.center_y,
@@ -3108,7 +3405,7 @@ export function Editor() {
     const paths=independent(selections(before).some(p=>covers(p,path))?selections(before):[path])
       .filter(p=>!lockedPath(before.layers,p))
     const objects=paths.map(p=>lookup(before.layers,p)!).filter(n=>n&&!n.root)
-    if(!objects.length||count+countLayers(objects)>(caps?.offline_editor?.max_layers??3000))return false
+    if(!objects.length||count+countLayers(objects)>maxEditLayers)return false
     const nodes=structuredClone(before.layers),copies:Path[]=[]
     for(const p of paths) {
       const original=lookup(nodes,p)!
@@ -3188,12 +3485,13 @@ export function Editor() {
     }else middleClick.current=null
     if (e.button === 1 || e.button === 0 && (tool==='hand'||tool==='select'&&space.current)) {
       e.preventDefault()
-      pan.current={x:e.clientX,y:e.clientY,from:view,middle:e.button===1}
+      const ctm = readStageCtm(true)?.ctm
+      pan.current={x:e.clientX,y:e.clientY,from:view,middle:e.button===1,scaleX:ctm?.a,scaleY:ctm?.d}
       e.currentTarget.setPointerCapture(e.pointerId)
       return
     }
     if (e.button !== 0 || busy || actionLock.current) return
-    const pt = pointer(e)
+    const pt = pointer(e, true)
     if (!pt) return
     if(tool==='reference'){
       if(refPic)refDrag.current={from:pt,pose:referencePose}
@@ -3227,13 +3525,12 @@ export function Editor() {
       }
       return
     }
-    if(!path&&groupScope){setGroupScope(null);choose(null);return}
     if (e.shiftKey || e.ctrlKey || e.metaKey) {
       if (path) {
         choose(path,true)
         revealRow(path, false)
       } else {
-        setMarquee({from:pt,to:pt})
+        setMarqueeSync({from:pt,to:pt,startScreen:{x:e.clientX,y:e.clientY},additive:true})
         e.currentTarget.setPointerCapture(e.pointerId)
       }
       return
@@ -3264,9 +3561,10 @@ export function Editor() {
       }
       e.currentTarget.setPointerCapture(e.pointerId)
     } else {
-      const preserveMulti = curSel.length > 1
-      if (!preserveMulti) choose(null)
-      setMarquee({from:pt,to:pt,startScreen:{x:e.clientX,y:e.clientY},preserveMulti})
+      const exitScopeOnClick = Boolean(groupScope)
+      const preserveMulti = !exitScopeOnClick && curSel.length > 1
+      if (!preserveMulti && !exitScopeOnClick) choose(null)
+      setMarqueeSync({from:pt,to:pt,startScreen:{x:e.clientX,y:e.clientY},preserveMulti,exitScopeOnClick})
       e.currentTarget.setPointerCapture(e.pointerId)
     }
   }
@@ -3282,7 +3580,7 @@ export function Editor() {
   function handleDown(e: React.PointerEvent<SVGElement>, x:number,y:number, spin=false) {
     if (e.button!==0 || busy || !model.selected || tool!=='select') return
     endWheelRotation()
-    const from=pointer(e)
+    const from=pointer(e, true)
     if (!from) return
     e.stopPropagation()
     svg.current?.setPointerCapture(e.pointerId)
@@ -3323,7 +3621,7 @@ export function Editor() {
     }
     const {x,y}=burst.center,total=burst.total+angle
     const delta=new DOMMatrix().translate(x,y).rotate(total).translate(-x,-y)
-    const nodes=copyTransformTargets(burst.base.layers,burst.paths,true)
+    const nodes=copyTransformTargets(burst.base.layers,burst.paths,false)
     for(const path of burst.paths){
       const parent=parentMatrix(nodes,path), node=lookup(nodes,path)!
       if(!setLocalMatrix(node,parent.inverse().multiply(delta).multiply(parent).multiply(localMatrix(node))))return false
@@ -3351,7 +3649,7 @@ export function Editor() {
     if((event.shiftKey&&!(tool==='reference'&&ctrl))||(!ctrl&&!event.shiftKey&&!event.altKey&&Math.abs(event.deltaX)>0)){
       const movement=new DOMPoint(event.shiftKey?(delta.y||delta.x):delta.x,event.shiftKey?0:delta.y,0,0)
         .matrixTransform(matrix.inverse())
-      setView(previous=>({...previous,x:previous.x+movement.x,y:previous.y+movement.y}))
+      setView(previous=>clampView({...previous,x:previous.x+movement.x,y:previous.y+movement.y}))
       return
     }
     if(tool==='reference'&&refPic&&!ctrl){
@@ -3371,7 +3669,7 @@ export function Editor() {
     setView(previous=>{
       const zoom=clamp(previous.zoom*Math.exp(-delta.y*.002),MIN_CANVAS_ZOOM,MAX_CANVAS_ZOOM)
       const factor=previous.zoom/zoom
-      return {zoom,x:at.x+(previous.x-at.x)*factor,y:at.y+(previous.y-at.y)*factor}
+      return clampView({zoom,x:at.x+(previous.x-at.x)*factor,y:at.y+(previous.y-at.y)*factor})
     })
   }
   useEffect(()=>{
@@ -3384,8 +3682,21 @@ export function Editor() {
     const moving = pan.current
     if (moving) {
       if(moving.middle&&Math.hypot(e.clientX-moving.x,e.clientY-moving.y)>6)middleClick.current=null
-      const m=svg.current?.getScreenCTM()
-      if (m) setView({...moving.from,x:moving.from.x-(e.clientX-moving.x)/m.a,y:moving.from.y-(e.clientY-moving.y)/m.d})
+      panPendingRef.current = { clientX: e.clientX, clientY: e.clientY }
+      if (!panRafRef.current) {
+        panRafRef.current = requestAnimationFrame(() => {
+          panRafRef.current = 0
+          const cur = pan.current
+          const next = panPendingRef.current
+          panPendingRef.current = null
+          if (!cur || !next) return
+          const sx = cur.scaleX || svg.current?.getScreenCTM()?.a
+          const sy = cur.scaleY || svg.current?.getScreenCTM()?.d
+          if (sx && sy) {
+            setView(clampView({ ...cur.from, x: cur.from.x - (next.clientX - cur.x) / sx, y: cur.from.y - (next.clientY - cur.y) / sy }))
+          }
+        })
+      }
       return
     }
     const p=pointer(e)
@@ -3394,21 +3705,42 @@ export function Editor() {
       return
     }
     if(refDrag.current&&p){
-      const ref=refDrag.current
-      setReferencePose({...ref.pose,x:ref.pose.x+p.x-ref.from.x,y:ref.pose.y+p.y-ref.from.y})
-      touchReference()
+      refDragPendingRef.current = p
+      if (!refDragRafRef.current) {
+        refDragRafRef.current = requestAnimationFrame(() => {
+          refDragRafRef.current = 0
+          const ref = refDrag.current
+          const pt = refDragPendingRef.current
+          refDragPendingRef.current = null
+          if (!ref || !pt) return
+          setReferencePose({ ...ref.pose, x: ref.pose.x + pt.x - ref.from.x, y: ref.pose.y + pt.y - ref.from.y })
+          touchReference()
+        })
+      }
       return
     }
     const press=altPress.current
     if(press&&p){
       if(press.path && Math.hypot(e.clientX-press.screen.x,e.clientY-press.screen.y)>=4){
-        altPress.current=null;setLoupe(null)
+        altPress.current=null;cancelLoupeRaf();setLoupe(null)
         duplicateAtDrag(press.point,press.path)
-      }else{showLoupe(p,e);return}
-    }else if(p&&(tool==='sample'||tool==='select'&&e.altKey)&&!drag.current){showLoupe(p,e);return}
-    else if(loupe)setLoupe(null)
+      }else{scheduleLoupe(p,e);return}
+    }else if(p&&(tool==='sample'||tool==='select'&&e.altKey)&&!drag.current){scheduleLoupe(p,e);return}
+    else if(loupe||loupeRafRef.current){cancelLoupeRaf();if(loupe)setLoupe(null)}
     const d = drag.current
-    if (marquee && p) { setMarquee({...marquee,to:p}); return }
+    if (marqueeRef.current && p) {
+      marqueePendingRef.current = p
+      if (!marqueeRafRef.current) {
+        marqueeRafRef.current = requestAnimationFrame(() => {
+          marqueeRafRef.current = 0
+          const pt = marqueePendingRef.current
+          marqueePendingRef.current = null
+          if (!pt) return
+          setMarqueeSync(prev => (prev ? { ...prev, to: pt } : null))
+        })
+      }
+      return
+    }
     if (!d) {
       if (p && tool === 'select' && !busy && !context && !liveGeometry && !seeReferenceOnly && !selectionLocked && !space.current) {
         cancelAnimationFrame(hoverFrame.current)
@@ -3475,7 +3807,7 @@ export function Editor() {
     }
     if (!d.moved && Math.abs(dx) + Math.abs(dy) < 0.001) return
     if(!d.handle&&d.bounds&&d.guides&&!event.altKey) {
-      const units=svg.current?.getScreenCTM()
+      const units=readStageCtm()?.ctm
       const tolerance={x:6*canvas!.world_width/(canvas!.width*(Math.abs(units?.a??1)||1)),
         y:6*canvas!.world_height/(canvas!.height*(Math.abs(units?.d??1)||1))}
       const matched=snapGuides(d.bounds,d.guides,dx,dy,tolerance)
@@ -3483,7 +3815,7 @@ export function Editor() {
     } else setGuides({})
     const paths = independent(selections(d.start)).filter(path => !lockedPath(d.start.layers,path))
     if (!paths.length) return
-    const nodes = copyTransformTargets(d.start.layers,paths,!!d.handle)
+    const nodes = copyTransformTargets(d.start.layers,paths,false)
     if (d.handle) {
       const box = d.handle.obb ?? d.bounds
       if(!box)return
@@ -3553,19 +3885,40 @@ export function Editor() {
       return
     }
     cancelAnimationFrame(paintFrame.current)
+    const pendingPan = panPendingRef.current
+    const pendingRef = refDragPendingRef.current
+    const pendingMarquee = marqueePendingRef.current
+    cancelInteractionRafs()
     const at = pointer(e)
+    cachedCtmRef.current = null
+    if (e.type === 'pointerup' && pan.current && pendingPan) {
+      const cur = pan.current
+      const sx = cur.scaleX || svg.current?.getScreenCTM()?.a
+      const sy = cur.scaleY || svg.current?.getScreenCTM()?.d
+      if (sx && sy) {
+        setView(clampView({ ...cur.from, x: cur.from.x - (pendingPan.clientX - cur.x) / sx, y: cur.from.y - (pendingPan.clientY - cur.y) / sy }))
+      }
+    }
     if(altPress.current){
       if(e.type==='pointerup'&&at){const color=sampleCanvas(at,tool==='sample'&&Boolean(e.altKey));if(color)applyColor(color)}
       altPress.current=null;setLoupe(null);return
     }
+    if (e.type === 'pointerup' && refDrag.current && (at || pendingRef)) {
+      const ref = refDrag.current
+      const pt = at ?? pendingRef!
+      setReferencePose({ ...ref.pose, x: ref.pose.x + pt.x - ref.from.x, y: ref.pose.y + pt.y - ref.from.y })
+      touchReference()
+    }
     refDrag.current=null
-    if (e.type === 'pointerup' && drag.current && at) {
-      if (drag.current.moved || drag.current.handle) {
-        moveLayers(drag.current, at, e)
-      } else if (drag.current.pendingSwitch) {
-        const target = drag.current.pendingSwitch
-        choose(target)
-        revealRow(target, false)
+    if (e.type === 'pointerup' && drag.current) {
+      if (at) {
+        if (drag.current.moved || drag.current.handle) {
+          moveLayers(drag.current, at, e)
+        } else if (drag.current.pendingSwitch) {
+          const target = drag.current.pendingSwitch
+          choose(target)
+          revealRow(target, false)
+        }
       }
     }
     else if(drag.current){if(drag.current.moved){frame.current=drag.current.undo??drag.current.start;setModel(frame.current)}drag.current=null}
@@ -3573,23 +3926,59 @@ export function Editor() {
     setLiveGeometry(false);setGuides({});setHint(null)
     pan.current=null
     if(e.type==='pointercancel')middleClick.current=null
-    if (marquee) {
-      const {from,to,startScreen,preserveMulti}=marquee
+    const activeMarquee = marqueeRef.current
+    if (activeMarquee) {
+      const {from,startScreen,preserveMulti,additive,exitScopeOnClick}=activeMarquee
+      const to = at ?? pendingMarquee ?? activeMarquee.to
       const movedMarquee = !startScreen || Math.hypot(e.clientX - startScreen.x, e.clientY - startScreen.y) >= 4
-      if (movedMarquee) {
-        const paths=scopedRows.filter(({box,locked})=>!locked && Math.min(from.x,to.x)<=box[0]
-          && Math.max(from.x,to.x)>=box[2] && Math.min(from.y,to.y)<=box[1]
-          && Math.max(from.y,to.y)>=box[3]).map(row=>row.path)
-        if (paths.length) {
-          const next={...frame.current,selected:paths.at(-1)!,extra:paths.slice(0,-1)}
-          frame.current=next
-          setModel(next)
+      if (e.type === 'pointerup' && movedMarquee) {
+        const hitPaths: Path[] = []
+        const seen = new Set<string>()
+        for (const row of scopedRows) {
+          const { box, locked } = row
+          if (
+            locked ||
+            Math.min(from.x, to.x) > box[0] ||
+            Math.max(from.x, to.x) < box[2] ||
+            Math.min(from.y, to.y) > box[1] ||
+            Math.max(from.y, to.y) < box[3]
+          ) continue
+          const target = isolation ? row.path : row.path.slice(0, (groupScope?.length ?? 0) + 1)
+          const key = target.join('.')
+          if (!seen.has(key)) {
+            seen.add(key)
+            hitPaths.push(target)
+          }
         }
-      } else if (preserveMulti && e.type === 'pointerup') {
+        if (hitPaths.length) {
+          let merged = hitPaths
+          if (additive) {
+            const existing = selections(frame.current)
+            const mergedSeen = new Set<string>()
+            const combined: Path[] = []
+            for (const p of [...existing, ...hitPaths]) {
+              const k = p.join('.')
+              if (!mergedSeen.has(k)) {
+                mergedSeen.add(k)
+                combined.push(p)
+              }
+            }
+            merged = combined
+          }
+          const next = { ...frame.current, selected: merged.at(-1)!, extra: merged.slice(0, -1) }
+          frame.current = next
+          setModel(next)
+        } else if (exitScopeOnClick && !additive && selections(frame.current).length <= 1) {
+          choose(null)
+        }
+      } else if (e.type === 'pointerup' && exitScopeOnClick) {
+        setGroupScope(null)
+        choose(null)
+      } else if (e.type === 'pointerup' && preserveMulti) {
         const total = selections(frame.current).length
         if (total > 1) notify(`多选保护：已保留 ${total} 个选中图层（按 Esc 取消多选）`)
       }
-      setMarquee(null)
+      setMarqueeSync(null)
     }
     const d = drag.current
     drag.current = null
@@ -4055,7 +4444,9 @@ export function Editor() {
               {group ? (
                 <span className="ed-group-lead">
                   <button
+                    type="button"
                     className={'ed-twisty' + (!closed ? ' is-open' : '')}
+                    aria-label={closed ? '展开子组' : '收起子组'}
                     data-tooltip={closed ? '展开子组' : '收起子组'}
                     onClick={(e) => {
                       e.stopPropagation()
@@ -4223,7 +4614,7 @@ export function Editor() {
             download: row.export_url || '/module-c/jobs/' + id + '/bundle.zip',
             preview: '/module-c/jobs/' + id + '/readback-320.png',
             meta: { version: row.editor_revision ?? 0 },
-          })
+          }, true)
         }
         notify('已保存并检查通过')
       } else {
@@ -4352,7 +4743,7 @@ export function Editor() {
     (name) => notify(`不支持的图片格式：${name}（支持 PNG / JPG / WEBP / BMP / SVG）`),
   )
   useEffect(()=>{closeContext();setFlyout(null);setDraggingHandle(false)},[doc?.id,doc?.revision,page])
-  const limit = caps?.offline_editor?.max_layers ?? 3000,
+  const limit = count > maxExportLayers ? maxEditLayers : maxExportLayers,
     sourceLabels: Record<string, string> = {
       blank: '空白画布',
       module_c: '车标成品',
@@ -4381,7 +4772,7 @@ export function Editor() {
     const hit = rows.find((r) => r.path.join('.') === pathKey)
     if (!hit || hit.node.type === 'group') return null
     const entry = catalog[String(hit.node.type)]
-    const [x0, y0, x1, y1] = entry ? [entry[0], entry[1], entry[2], entry[3]] : [-64, -64, 64, 64]
+    const [x0, y0, x1, y1] = entry?.[5] ?? entry ?? [-64, -64, 64, 64]
     const pose = hit.pose
     const rotDeg = (Math.atan2(pose.b, pose.a) * 180) / Math.PI
     const pivot = { x: pose.e, y: pose.f }
@@ -4471,7 +4862,7 @@ export function Editor() {
     })
   },[page,seeReferenceOnly,liveGeometry,selectedKeys,scopedRows])
   const canvasHoverKey = canvasHover?.path ? canvasHover.key : ''
-  const treeBody=useMemo(()=>tree(),[treeRows,treeStart,treeEnd,selectedKeys,catalog,rename,groupScope,busy,dropMark,sweeping,canvasHoverKey,treeIsReordering,treeDraggedKeySet,treeShredder.dropIntent])
+  const treeBody=useMemo(()=>tree(),[treeRows,treeStart,treeEnd,selectedKeys,catalog,rename,groupScope,busy,dropMark,sweeping,canvasHoverKey,treeIsReordering,treeDraggedKeySet,treeShredder.dropIntent,hoveredTreeTrace,activeTreeTrace,vectors])
   function shortcutLabel(key:string) {return bindings[key]||key}
   function viewToggle(label:string,path:string,on:boolean,action:()=>void,disabled=false,shortcut?:string) {
     return <button type="button" aria-label={label} aria-pressed={on} data-tooltip={shortcut?label+" · "+shortcutLabel(shortcut):label}
@@ -4549,9 +4940,10 @@ export function Editor() {
             confirmLabel: '确认删除',
             onConfirm: () => {
               void perform(async () => {
-                await api('/editor/documents/' + targetId + '/delete', {}).catch(() => {})
+                await api('/editor/documents/' + targetId + '/delete', {})
+                cancelPendingDraft()
                 try { localStorage.removeItem(draftKey) } catch {}
-                await load(emptySource)
+                await loadInner(emptySource)
                 notify('已删除当前编辑工程')
               })
             },
@@ -4850,13 +5242,13 @@ export function Editor() {
                 document.body,
               )
             })()}
-            {groupPeek && (
+            {page === '06' && groupPeek && (
               <WarmPeekCard x={groupPeek.x} y={groupPeek.y} className="ed-bm-peek-pop">
                 <div className="ed-bm-peek-stage">
                   {groupPeek.src ? (
                     <img src={groupPeek.src} alt="" draggable={false} />
                   ) : (
-                    <span className="section-meta">合成中…</span>
+                    <LoadingIndicator label="合成中…" size={14} inline />
                   )}
                 </div>
                 <div className="ed-bm-peek-meta">
@@ -4915,13 +5307,12 @@ export function Editor() {
             {canLivery3D && (
               <Button
                 disabled={!doc || busy || !count}
-                data-tooltip="自动保存当前草稿并直接贴到 3D 涂装编辑器"
                 onClick={() => void sendToLivery3D()}
               >
                 贴到 3D 涂装
               </Button>
             )}
-            <button className="btn-primary" disabled={!doc||busy} data-tooltip="打开导出、入库与写回游戏面板 · Ctrl+Shift+S" onClick={openDelivery}>导出与采用</button>
+            <button type="button" className="btn-primary" disabled={!doc||busy} data-tooltip="Ctrl+Shift+S" onClick={openDelivery}>导出与采用</button>
           </div>
         </div>
         <div className={'ed-canvas-wrap fl-file-drop' + (grid ? ' show-grid' : '') + drop.className} {...drop.events}>
@@ -4944,7 +5335,16 @@ export function Editor() {
           )}
           <div className="stage-corner tl ed-source-badge">
             <i className="stage-live-dot" />
-            {doc ? doc.name || sourceLabels[doc.source_kind] : '载入中'}
+            {doc ? (
+              <span
+                className="ed-source-badge-name"
+                data-tooltip={doc.name || sourceLabels[doc.source_kind]}
+              >
+                {doc.name || sourceLabels[doc.source_kind]}
+              </span>
+            ) : (
+              <LoadingIndicator label="载入中…" size={12} inline />
+            )}
             {refPic && <button type="button" aria-label="显示参考底图" aria-pressed={refShown}
               data-tooltip={refShown ? '隐藏底图，查看实际图层' : '显示参考底图'}
               onClick={() => {
@@ -4991,7 +5391,7 @@ export function Editor() {
                 <path d="M3 4.5 6 7.5 9 4.5" />
               </svg>
             </button>
-            {rendering&&<span role="status">渲染中</span>}
+            {rendering&&<span role="status" className="ed-stage-rendering"><LoadingIndicator label="渲染中" size={12} inline /></span>}
           </div>}
           {canvas && (
             <svg
@@ -5003,11 +5403,22 @@ export function Editor() {
               onPointerMove={pointerMove}
               onPointerUp={finishDrag}
               onPointerCancel={finishDrag}
-              onLostPointerCapture={event=>{if(stroke.current?.id===event.pointerId||drag.current)finishDrag(event)}}
+              onLostPointerCapture={event=>{
+                if (
+                  stroke.current?.id === event.pointerId ||
+                  drag.current ||
+                  pan.current ||
+                  refDrag.current ||
+                  altPress.current ||
+                  marqueeRef.current
+                ) {
+                  finishDrag(event)
+                }
+              }}
               onDoubleClick={enterGroup}
               onAuxClick={event=>{if(event.button===1)event.preventDefault()}}
               shapeRendering="geometricPrecision"
-              onPointerLeave={()=>{clearCanvasHover();if(!altPress.current)setLoupe(null);if(!stroke.current)showBrush(null)}}
+              onPointerLeave={()=>{clearCanvasHover();cancelLoupeRaf();cachedCtmRef.current=null;if(!altPress.current)setLoupe(null);if(!stroke.current)showBrush(null)}}
               data-tool={tool}
               style={{isolation:'isolate'}}
               onContextMenu={pickOnCanvas}
@@ -5050,7 +5461,7 @@ export function Editor() {
               {!seeReferenceOnly&&(tool==='draw'||tool==='mask')&&
                 <g transform={worldTransform} pointerEvents="none">
                   <g ref={brushGhost} data-editor-brush="" visibility="hidden" opacity=".45"
-                    fill={tool==='mask'?'var(--nothing-red)':colorHex(pen)}>
+                    fill={tool==='mask'?'var(--nothing-red-ink, var(--nothing-red))':colorHex(pen)}>
                     <use href={'#'+vectorPrefix+'-path-'+word}/>
                     {sym&&<use href={'#'+vectorPrefix+'-path-'+word}/>}
                   </g>
@@ -5080,7 +5491,7 @@ export function Editor() {
               {sym && (
                 <path
                   d={'M' + canvas.width / 2 + ' 0v' + canvas.height}
-                  stroke="var(--nothing-red)"
+                  stroke="var(--nothing-red-ink, var(--nothing-red))"
                   strokeDasharray="4 4"
                   vectorEffect="non-scaling-stroke"
                 />
@@ -5098,7 +5509,7 @@ export function Editor() {
                 <rect
                   {...rect}
                   fill="none"
-                  stroke="var(--nothing-red)"
+                  stroke="var(--nothing-red-ink, var(--nothing-red))"
                   strokeOpacity={boxOpacity}
                   vectorEffect="non-scaling-stroke"
                   strokeDasharray="4 3"
@@ -5318,6 +5729,12 @@ export function Editor() {
                   setHotbarFloat(null)
                   setHotbarLanding(null)
                 }}
+                onLostPointerCapture={() => {
+                  if (!hotbarDrag.current) return
+                  hotbarDrag.current = null
+                  setHotbarFloat(null)
+                  setHotbarLanding(null)
+                }}
                 onDoubleClick={() => {
                   const prevRect = hotbarEl.current?.getBoundingClientRect()
                   if (prevRect) {
@@ -5492,7 +5909,6 @@ export function Editor() {
               <Button
                 disabled={!refPic}
                 className={refFloatOpen ? 'active' : undefined}
-                data-tooltip="把当前参考底图弹出为可拖拽缩放的独立悬浮小窗"
                 onClick={toggleRefFloat}
               >
                 {refFloatOpen ? '关闭悬浮窗' : '悬浮参考窗'}
@@ -5646,13 +6062,20 @@ export function Editor() {
           </label>}
         </>}
         {doc && (
-          <details className="ed-fold-section" key={doc.id}>
+          <details
+            className="ed-fold-section"
+            key={doc.id}
+            open={clusterOpen}
+            onToggle={(e) => setClusterOpen(e.currentTarget.open)}
+          >
             <summary className="ed-fold-summary">
               <span>色彩聚类调色</span>
-              <span className="section-meta">批量校色</span>
+              <span className="section-meta">{chosenPaths.length ? '当前选区' : '整图'}</span>
             </summary>
             <ColorClusterPanel
               key={doc.id}
+              embedded
+              active={clusterOpen}
               layers={stableLayers}
               selectedPaths={chosenPaths}
               disabled={busy}
@@ -5669,7 +6092,8 @@ export function Editor() {
               <button
                 type="button"
                 className="ed-quick-chip"
-                data-tooltip="切换落笔默认色"
+                aria-haspopup="dialog"
+                aria-expanded={pickerVisible && colorPicker?.mode === 'pen'}
                 onClick={(e) => toggleColorPicker(e.currentTarget, 'pen')}
               >
                 <span className="ed-hit-swatch" style={{ background: colorHex(pen) }} aria-hidden="true" />
@@ -5679,7 +6103,6 @@ export function Editor() {
                 <button
                   type="button"
                   className="ed-quick-chip"
-                  data-tooltip="导入图片作为临摹参考底图"
                   onClick={() => refInput.current?.click()}
                 >
                   <span>导入底图</span>
@@ -5688,7 +6111,6 @@ export function Editor() {
                 <button
                   type="button"
                   className={'ed-quick-chip' + (refFloatOpen ? ' is-active' : '')}
-                  data-tooltip="开关独立悬浮参考窗"
                   onClick={toggleRefFloat}
                 >
                   <span>{refFloatOpen ? '关悬浮窗' : '悬浮参考'}</span>
@@ -5697,7 +6119,6 @@ export function Editor() {
               <button
                 type="button"
                 className="ed-quick-chip"
-                data-tooltip="打开画布参考、分片底图与色彩聚类"
                 onClick={() => setRightTab('props')}
               >
                 <span>更多设置</span>
@@ -5721,9 +6142,9 @@ export function Editor() {
       </aside>
       <input type="file" accept="image/*" hidden ref={refInput}
         onChange={event=>{pickReference(event.target.files?.[0]);event.target.value=''}}/>
-      {hint&&createPortal(<div className="ed-pointer-badge dot-num"
+      {page==='06'&&hint&&createPortal(<div className="ed-pointer-badge dot-num"
         style={{left:Math.min(window.innerWidth-118,hint.at.x+13),top:Math.min(window.innerHeight-32,hint.at.y+15)}}>{hint.text}</div>,document.body)}
-      {loupe&&createPortal(<div className="ed-pointer-badge ed-loupe"
+      {page==='06'&&loupe&&createPortal(<div className="ed-pointer-badge ed-loupe"
         style={{left:Math.min(window.innerWidth-95,loupe.at.x+18),top:Math.min(window.innerHeight-110,loupe.at.y+16)}}>
         <div>{loupe.pixels.map((px,i)=><i key={i} style={{background:px}}/>)}</div>
         <span className="dot-num">{colorHex(loupe.rgb).toUpperCase()}</span>
@@ -5757,7 +6178,7 @@ export function Editor() {
         groups={context.kind==='picking'||context.kind==='pick_only'?[]:context.kind==='layer'?layerMenu:canvasMenu}
         footer={context.kind==='layer'&&<label className="ed-menu-tolerance">近色容差 <Range min="0" max="80"
           aria-label="近色容差" value={colorTolerance} onChange={e=>setColorTolerance(+e.target.value)}/><kbd>{colorTolerance}</kbd></label>}>
-        {context.kind==='picking'&&<div className="ed-menu-status" role="status">正在查找图层…</div>}
+        {context.kind==='picking'&&<div className="ed-menu-status" role="status"><LoadingIndicator label="正在查找图层…" size={14} inline /></div>}
         {context.error&&<div className="ed-menu-status" role="alert">{context.error}</div>}
         {context.kind==='pick_only'&&!context.error&&(
           <div className="ed-menu-group">
@@ -5774,7 +6195,7 @@ export function Editor() {
                       aria-label={'第 '+ordinal+' 层 '+label(node)} onClick={()=>{setHovered(null);selectCanvasHit(path)}}>
                       {node.type!=='group'&&!node.is_mask&&<span className="ed-hit-swatch" style={{background:colorHex(node.color)}} aria-hidden="true"/>}
                       <LayerSilhouette node={node} catalog={catalog} vector={vectors[node.type]?.d}
-                        soft={vectors[node.type]?.coverage?vectorPrefix+'-soft-'+node.type:undefined}/><span>{label(node)}</span><kbd>#{ordinal}</kbd>
+                        soft={vectors[node.type]?.coverage?vectorPrefix+'-soft-'+node.type:undefined}/><span data-tooltip={label(node)}>{label(node)}</span><kbd>#{ordinal}</kbd>
                     </button>
                     <button type="button" className="ed-hit-quick" aria-label={node.hidden?'显示图层':'隐藏图层'}
                       data-tooltip={node.hidden?'显示':'隐藏'} onClick={()=>{editRow(path,{hidden:!node.hidden})}}>
@@ -5806,7 +6227,7 @@ export function Editor() {
                   aria-label={'第 '+ordinal+' 层 '+label(node)} onClick={()=>{setHovered(null);selectCanvasHit(path)}}>
                   {node.type!=='group'&&!node.is_mask&&<span className="ed-hit-swatch" style={{background:colorHex(node.color)}} aria-hidden="true"/>}
                   <LayerSilhouette node={node} catalog={catalog} vector={vectors[node.type]?.d}
-                    soft={vectors[node.type]?.coverage?vectorPrefix+'-soft-'+node.type:undefined}/><span>{label(node)}</span><kbd>#{ordinal}</kbd>
+                    soft={vectors[node.type]?.coverage?vectorPrefix+'-soft-'+node.type:undefined}/><span data-tooltip={label(node)}>{label(node)}</span><kbd>#{ordinal}</kbd>
                 </button>
                 <button type="button" className="ed-hit-quick" aria-label={node.hidden?'显示图层':'隐藏图层'}
                   data-tooltip={node.hidden?'显示':'隐藏'} onClick={()=>{editRow(path,{hidden:!node.hidden})}}>
@@ -5964,13 +6385,19 @@ export function Editor() {
           setBindings(next);persist('editor.keyBindings',next)
         }}/>}
       {page === '06' && (publish || pending || sessionDraft) && createPortal(
-        <div className="fl-ed-scrim">
+        <div
+          className="fl-ed-scrim"
+          onClick={() => {
+            if (publish && !pending && !sessionDraft && !busy) setPublish(false)
+          }}
+        >
           <div
             ref={saveDialog}
             className="panel fl-ed-modal"
             role="dialog"
             aria-modal="true"
             aria-label={sessionDraft ? '恢复未保存的贴图' : pendingSplitReference ? '裁切参考底图' : pending ? '切换文档' : '导出与采用'}
+            onClick={(e) => e.stopPropagation()}
           >
             {sessionDraft ? (
               <>
@@ -6014,132 +6441,134 @@ export function Editor() {
               </>
             ) : (
               <>
-                <div className="section-head">
+                <div className="section-head fl-ed-modal-head">
                   <span className="section-title">导出与采用</span>
                   <Button onClick={() => setPublish(false)}>关闭</Button>
                 </div>
-                <span className="section-meta">采用会更新对应工程或成品，另存会新增图库副本，覆盖会替换原贴图。</span>
-                <label className="fl-ed-field">
-                  容器名称
-                  <input
-                    data-modal-initial-focus
-                    className="text-input"
-                    value={name}
-                    onChange={(e) => {
-                      setName(e.target.value)
-                      setNameError('')
-                    }}
-                  />
-                </label>
-                <label className="fl-ed-field">
-                  导出格式
-                  <SelectMenu aria-label="导出文件格式" value={exportFormat} disabled={busy} onValueChange={setExportFormat}>
-                    <Choice value="json">{EXPORT_FORMAT_LABELS.json.menu}</Choice>
-                    <Choice value="fp_json">{EXPORT_FORMAT_LABELS.fp_json.menu}</Choice>
-                    <Choice value="svg">{EXPORT_FORMAT_LABELS.svg.menu}</Choice>
-                    <Choice value="zip">{EXPORT_FORMAT_LABELS.zip.menu}</Choice>
-                  </SelectMenu>
-                </label>
-                {exportFormat === 'fp_json' && (
-                  <span className="section-meta">
-                    可直接拖入 FH4 / FH5 原版 forza-painter.exe 导入；已自动居中并保留镜像、斜切与蒙版
-                  </span>
-                )}
-                <span className="section-meta">导出 {deliveryCount} 层{deliveryCount !== count && `（文档共 ${count} 层）`} · {name.length}/11</span>
-                {(nameError || revisionError || layerError || !validName(name)) && (
-                  <div className="fl-ed-note" role="alert">
-                    {nameError || revisionError || layerError || '名称须为 1–11 个字符'}
-                  </div>
-                )}
-                {doc && (
-                  <div className="ctrl-card" style={{ display: 'grid', gap: 8, padding: '10px 12px' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                      <strong className="ctrl-label">
-                        {doc.source_kind === 'vinyl_library' && doc.binding?.slot ? '保存到贴图库 / 游戏' : '直接存入贴图库'}
-                      </strong>
-                      {doc.source_kind === 'vinyl_library' && doc.binding?.slot && (
-                        <span className="section-meta">
-                          原贴图：{doc.binding.name || doc.binding.slot}（{doc.binding.in_game ? '在游戏存档内' : '本地归档'}）
-                        </span>
+                <div className="fl-ed-modal-body">
+                  <span className="section-meta">采用会更新对应工程或成品，另存会新增图库副本，覆盖会替换原贴图。</span>
+                  <label className="fl-ed-field">
+                    容器名称
+                    <input
+                      data-modal-initial-focus
+                      className="text-input"
+                      value={name}
+                      onChange={(e) => {
+                        setName(e.target.value)
+                        setNameError('')
+                      }}
+                    />
+                  </label>
+                  <label className="fl-ed-field">
+                    导出格式
+                    <SelectMenu aria-label="导出文件格式" value={exportFormat} disabled={busy} onValueChange={setExportFormat}>
+                      <Choice value="json">{EXPORT_FORMAT_LABELS.json.menu}</Choice>
+                      <Choice value="fp_json">{EXPORT_FORMAT_LABELS.fp_json.menu}</Choice>
+                      <Choice value="svg">{EXPORT_FORMAT_LABELS.svg.menu}</Choice>
+                      <Choice value="zip">{EXPORT_FORMAT_LABELS.zip.menu}</Choice>
+                    </SelectMenu>
+                  </label>
+                  {exportFormat === 'fp_json' && (
+                    <span className="section-meta">
+                      可直接拖入 FH4 / FH5 原版 forza-painter.exe 导入；已自动居中并保留镜像、斜切与蒙版
+                    </span>
+                  )}
+                  <span className="section-meta">导出 {deliveryCount} 层{deliveryCount !== count && `（文档共 ${count} 层）`} · {name.length}/11</span>
+                  {(nameError || revisionError || layerError || !validName(name)) && (
+                    <div className="fl-ed-note" role="alert">
+                      {nameError || revisionError || layerError || '名称须为 1–11 个字符'}
+                    </div>
+                  )}
+                  {doc && (
+                    <div className="ctrl-card" style={{ display: 'grid', gap: 8, padding: '10px 12px' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                        <strong className="ctrl-label">
+                          {doc.source_kind === 'vinyl_library' && doc.binding?.slot ? '保存到贴图库 / 游戏' : '直接存入贴图库'}
+                        </strong>
+                        {doc.source_kind === 'vinyl_library' && doc.binding?.slot && (
+                          <span className="section-meta">
+                            原贴图：{doc.binding.name || doc.binding.slot}（{doc.binding.in_game ? '在游戏存档内' : '本地归档'}）
+                          </span>
+                        )}
+                      </div>
+                      {!boundAccount && library.accounts.length > 1 ? (
+                        <label className="fl-ed-export-format">
+                          <span className="section-meta">贴图库</span>
+                          <SelectMenu aria-label="保存到贴图库账号" value={saveAccount || ''} disabled={busy} onValueChange={library.select}>
+                            <Choice value="" disabled>请选择贴图库</Choice>
+                            {library.accounts.map(item => <Choice key={item.account} value={item.account}>{item.label}</Choice>)}
+                          </SelectMenu>
+                        </label>
+                      ) : library.target && (
+                        <span className="section-meta">保存位置　{library.target.label}</span>
+                      )}
+                      {(library.error || folderState?.error) && (
+                        <div className="fl-ed-library-action" role="alert">
+                          <span className="section-meta">{library.error || folderState?.error}</span>
+                          <button type="button" className="btn-secondary" disabled={busy} onClick={library.retry}>重试</button>
+                        </div>
+                      )}
+                      {libraryFolders.length > 0 && (
+                        <label className="fl-ed-export-format">
+                          <span className="section-meta">存入文件夹</span>
+                          <SelectMenu
+                            aria-label="存入文件夹"
+                            value={saveFolderId}
+                            disabled={busy}
+                            onValueChange={(next) => {
+                              setSaveFolderId(next)
+                              persist(folderKey, next)
+                            }}
+                          >
+                            <Choice value="">不归入文件夹（根目录）</Choice>
+                            {(() => {
+                              const tops = libraryFolders.filter(f => !f.parent_id)
+                              const ordered: Array<{ id: string; label: string }> = []
+                              for (const p of tops) {
+                                ordered.push({ id: p.id, label: p.name })
+                                for (const c of libraryFolders) {
+                                  if (c.parent_id === p.id) ordered.push({ id: c.id, label: `└ ${c.name}` })
+                                }
+                              }
+                              const seen = new Set(ordered.map(x => x.id))
+                              for (const f of libraryFolders) {
+                                if (!seen.has(f.id)) ordered.push({ id: f.id, label: f.name })
+                              }
+                              return ordered.map(f => <Choice key={f.id} value={f.id}>{f.label}</Choice>)
+                            })()}
+                          </SelectMenu>
+                        </label>
+                      )}
+                      {doc.source_kind === 'vinyl_library' && doc.binding?.slot ? (
+                        (['overwrite', 'save_as'] as const).map(mode => {
+                          const action = mode === 'overwrite' ? '覆盖原贴图' : '另存为新贴图'
+                          return <div key={mode} className="fl-ed-library-action">
+                            <button type="button" className={mode === 'overwrite' ? 'btn-primary' : 'btn-secondary'}
+                              disabled={deliveryDisabled || !libraryReady} onClick={() => void saveToLibrary(mode)}>{action}</button>
+                            <label className="section-meta" data-tooltip={library.target?.local_available ? '写入前需先退出游戏' : '未连接该账号的游戏存档'}>
+                              同步到游戏
+                              <Switch label={action + '时同步到游戏'} checked={librarySync[mode]} disabled={busy || !library.target?.local_available}
+                                onChange={checked => setLibrarySync(prev => ({...prev, [mode]: checked}))} />
+                            </label>
+                          </div>
+                        })
+                      ) : (
+                        <div className="fl-ed-library-action">
+                          <button
+                            type="button"
+                            className="btn-primary"
+                            disabled={deliveryDisabled || !libraryReady}
+                            onClick={() => void saveToLibrary('save_as')}
+                          >
+                            存入贴图库
+                          </button>
+                          <span className="section-meta">保存后可在贴图库统一管理或写入游戏</span>
+                        </div>
                       )}
                     </div>
-                    {!boundAccount && library.accounts.length > 1 ? (
-                      <label className="fl-ed-export-format">
-                        <span className="section-meta">贴图库</span>
-                        <SelectMenu aria-label="保存到贴图库账号" value={saveAccount || ''} disabled={busy} onValueChange={library.select}>
-                          <Choice value="" disabled>请选择贴图库</Choice>
-                          {library.accounts.map(item => <Choice key={item.account} value={item.account}>{item.label}</Choice>)}
-                        </SelectMenu>
-                      </label>
-                    ) : library.target && (
-                      <span className="section-meta">保存位置　{library.target.label}</span>
-                    )}
-                    {(library.error || folderState?.error) && (
-                      <div className="fl-ed-library-action" role="alert">
-                        <span className="section-meta">{library.error || folderState?.error}</span>
-                        <button type="button" className="btn-secondary" disabled={busy} onClick={library.retry}>重试</button>
-                      </div>
-                    )}
-                    {libraryFolders.length > 0 && (
-                      <label className="fl-ed-export-format">
-                        <span className="section-meta">存入文件夹</span>
-                        <SelectMenu
-                          aria-label="存入文件夹"
-                          value={saveFolderId}
-                          disabled={busy}
-                          onValueChange={(next) => {
-                            setSaveFolderId(next)
-                            persist(folderKey, next)
-                          }}
-                        >
-                          <Choice value="">不归入文件夹（根目录）</Choice>
-                          {(() => {
-                            const tops = libraryFolders.filter(f => !f.parent_id)
-                            const ordered: Array<{ id: string; label: string }> = []
-                            for (const p of tops) {
-                              ordered.push({ id: p.id, label: p.name })
-                              for (const c of libraryFolders) {
-                                if (c.parent_id === p.id) ordered.push({ id: c.id, label: `└ ${c.name}` })
-                              }
-                            }
-                            const seen = new Set(ordered.map(x => x.id))
-                            for (const f of libraryFolders) {
-                              if (!seen.has(f.id)) ordered.push({ id: f.id, label: f.name })
-                            }
-                            return ordered.map(f => <Choice key={f.id} value={f.id}>{f.label}</Choice>)
-                          })()}
-                        </SelectMenu>
-                      </label>
-                    )}
-                    {doc.source_kind === 'vinyl_library' && doc.binding?.slot ? (
-                      (['overwrite', 'save_as'] as const).map(mode => {
-                        const action = mode === 'overwrite' ? '覆盖原贴图' : '另存为新贴图'
-                        return <div key={mode} className="fl-ed-library-action">
-                          <button type="button" className={mode === 'overwrite' ? 'btn-primary' : 'btn-secondary'}
-                            disabled={deliveryDisabled || !libraryReady} onClick={() => void saveToLibrary(mode)}>{action}</button>
-                          <label className="section-meta" data-tooltip={library.target?.local_available ? '写入前需先退出游戏' : '未连接该账号的游戏存档'}>
-                            同步到游戏
-                            <Switch label={action + '时同步到游戏'} checked={librarySync[mode]} disabled={busy || !library.target?.local_available}
-                              onChange={checked => setLibrarySync(prev => ({...prev, [mode]: checked}))} />
-                          </label>
-                        </div>
-                      })
-                    ) : (
-                      <div className="fl-ed-library-action">
-                        <button
-                          type="button"
-                          className="btn-primary"
-                          disabled={deliveryDisabled || !libraryReady}
-                          onClick={() => void saveToLibrary('save_as')}
-                        >
-                          存入贴图库
-                        </button>
-                        <span className="section-meta">保存后可在贴图库统一管理或写入游戏</span>
-                      </div>
-                    )}
-                  </div>
-                )}
-                <div className="fl-ed-actions">
+                  )}
+                </div>
+                <div className="fl-ed-actions fl-ed-modal-foot">
                   <Button
                     disabled={deliveryDisabled}
                     onClick={() => void deliver(false)}
@@ -6150,6 +6579,7 @@ export function Editor() {
                     doc?.source_kind === 'module_c' ||
                     doc?.source_kind === 'livery_layers') && (
                     <button
+                      type="button"
                       disabled={deliveryDisabled}
                       className="btn-primary"
                       onClick={() => void deliver(true)}
@@ -6181,12 +6611,16 @@ export function Editor() {
           return (
             <div
               className="fl-hard-alert-backdrop"
-              role="dialog"
-              aria-modal="true"
-              aria-label="历史快照与进程恢复"
               onClick={() => setSnapshotsOpen(false)}
             >
-              <div ref={snapshotsDialog} className="fl-ed-snap-modal" onClick={(e) => e.stopPropagation()}>
+              <div
+                ref={snapshotsDialog}
+                className="fl-ed-snap-modal"
+                role="dialog"
+                aria-modal="true"
+                aria-label="历史快照与进程恢复"
+                onClick={(e) => e.stopPropagation()}
+              >
                 <div className="fl-ed-snap-head">
                   <div className="fl-ed-snap-head-text">
                     <div className="fl-ed-snap-title-row">
@@ -6194,7 +6628,7 @@ export function Editor() {
                       <span className="fl-ed-snap-quota dot-num">{snapshots.length} / 20</span>
                     </div>
                     <span className="section-meta">
-                      每 5 分钟自动留档，Ctrl+S 同步留档 · 恢复后可随时 Ctrl+Z 撤回
+                      每 5 分钟自动留档，Ctrl+S 同步留档 · 图层变更可随时 Ctrl+Z 撤回
                     </span>
                   </div>
                   <button
@@ -6257,7 +6691,10 @@ export function Editor() {
                           </div>
                           <div className="fl-ed-snap-body">
                             <div className="fl-ed-snap-primary">
-                              <span className="fl-ed-snap-name">
+                              <span
+                                className="fl-ed-snap-name"
+                                data-tooltip={snap.label || (snap.kind === 'manual' ? '手动存档' : '自动快照')}
+                              >
                                 {snap.label || (snap.kind === 'manual' ? '手动存档' : '自动快照')}
                               </span>
                               <span className={'fl-ed-snap-tag' + (snap.kind === 'manual' ? ' is-manual' : '')}>
@@ -6313,7 +6750,7 @@ export function Editor() {
                                   touchReference()
                                 }
                                 setSnapshotsOpen(false)
-                                notify(`已恢复至「${snap.label || time}」（可 Ctrl+Z 撤回）`)
+                                notify(`已恢复至「${snap.label || time}」（图层变更可 Ctrl+Z 撤回）`)
                               }}
                             >
                               {isCurrent ? '当前' : '恢复'}

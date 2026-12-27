@@ -12,11 +12,14 @@ const isTauriEnv = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' 
 
 interface OnboardingProps {
   active?: boolean
+  initialStep?: 1 | 2 | 3 | 4
+  isReplay?: boolean
   tone: 'dark' | 'light'
   reducedMotion: boolean
   changeTheme: (theme: ThemeMode) => void
   onAcceptTerms: () => Promise<boolean>
   onExit: () => void
+  onCancelReplay?: () => void
   onFinish: () => void
 }
 
@@ -24,47 +27,71 @@ type FlowCard = { id: Page; title: string; desc: string }
 type PgsLocation = { path: string; configured: boolean; available: boolean; next_path?: string | null; error?: string }
 
 const WORKFLOW_STEPS: FlowCard[] = [
-  { id: '01', title: '选车排雷', desc: '绑定 3D 车壳与改件，提前标出高畸变区域' },
+  { id: '01', title: '选车排雷', desc: '绑定 3D 实车与原厂改件，提前标出高畸变区域' },
   { id: '02', title: '抠图配色', desc: 'AI 粗抠与笔刷精修，整理主色与轮廓' },
-  { id: '03', title: '立绘生图', desc: '本地生成高精度痛车立绘，精准控制层数上限' },
+  { id: '03', title: '立绘生图', desc: '本地生成高精度痛车立绘，支持标准与 MAX | 30K 模式' },
   { id: '04', title: '车标字标', desc: '游戏字形打字或图片转贴图，生成后自动入库' },
   { id: '05', title: '导入游戏', desc: '支持拖入贴图包或汇总成品，自定义名称直写 FH6 存档' },
 ]
 
 const STANDALONE_TOOLS: FlowCard[] = [
-  { id: 'library', title: '贴图库', desc: '统一管理游戏内外贴图、批量整理备份并一键同步回存档' },
+  { id: 'library', title: '贴图库', desc: '统一管理与备份游戏内外贴图，支持一键同步与自定义快捷顶栏' },
   { id: '06', title: '贴图编辑器', desc: '全量游戏形状、参考底图临摹、局部精修与历史快照' },
-  { id: 'liveries', title: '涂装库', desc: '浏览与备份 FH6 游戏内整车涂装，支持安全归档与一键恢复' },
-  { id: 'livery3d', title: '涂装编辑器', desc: '实时 3D 展厅预览，自由调整全车 11 面贴图与车漆质感' },
+  { id: 'liveries', title: '涂装库', desc: '浏览与备份游戏内整车涂装，支持顶替上车与跨车移植拉花' },
+  { id: 'livery3d', title: '涂装编辑器', desc: '实时 3D 展厅预览，支持改件热换、多选框选与全系车漆目录' },
+  { id: 'telemetry', title: '车库仪表盘', desc: '总览车库涂装与贴图资产、色盘 DNA、12 级执照与成就铭牌墙' },
 ]
 
 const MINIMAL_STEPS: FlowCard[] = [
   { id: '03', title: '立绘生图', desc: '直接拖入图片，本地生成高精度痛车贴纸图层' },
   { id: '04', title: '车标字标', desc: '游戏字形打字或图片转贴图，自动入库管理' },
   { id: '05', title: '导入游戏', desc: '支持拖入贴图包或汇总成品，自定义名称直写 FH6 存档' },
+]
+
+const MINIMAL_TOOLS: FlowCard[] = [
   { id: 'library', title: '贴图库', desc: '统一管理、备份与批量整理游戏内外贴图' },
+  { id: 'liveries', title: '涂装库', desc: '浏览与备份整车涂装，支持跨车移植拉花' },
+  { id: 'livery3d', title: '涂装编辑器', desc: '实时 3D 展厅预览，自由调整 11 面贴图与车漆' },
+  { id: 'telemetry', title: '车库仪表盘', desc: '总览车库资产、色盘 DNA、执照等级与成就墙' },
 ]
 
 const HANDDRAW_STEPS: FlowCard[] = [
   { id: '06', title: '贴图编辑器', desc: '全量游戏形状、参考底图临摹与历史快照' },
   { id: 'library', title: '贴图库', desc: '统一管理游戏内外贴图分组并一键同步回存档' },
-  { id: 'livery3d', title: '涂装编辑器', desc: '实时 3D 展厅预览，自由贴合全车 11 面贴图与车漆' },
-  { id: 'liveries', title: '涂装库', desc: '统一管理与安全备份游戏内整车涂装方案' },
+  { id: 'livery3d', title: '涂装编辑器', desc: '实时 3D 展厅预览，支持改件热换、多选框选与全系车漆' },
+  { id: 'liveries', title: '涂装库', desc: '统一管理与安全备份整车涂装，支持跨车移植拉花' },
+  { id: 'telemetry', title: '车库仪表盘', desc: '总览车库涂装与贴图资产、色盘 DNA、执照与成就墙' },
 ]
+
+const PROJECTS_CARD: FlowCard = {
+  id: 'projects',
+  title: '工程列表',
+  desc: '集中收纳痛车工程、整车涂装草稿与贴图草稿，随时按名称或车型检索接续',
+}
 
 export function Onboarding({
   active = true,
+  initialStep,
+  isReplay = false,
   tone,
   reducedMotion,
   changeTheme,
   onAcceptTerms,
   onExit,
+  onCancelReplay,
   onFinish,
 }: OnboardingProps) {
   const { caps, settings, setSettings, notify, go } = useApp()
   const dialogRef = useRef<HTMLDivElement>(null)
-  useModalFocus(dialogRef, active, () => {})
-  const [step, setStep] = useState<1 | 2 | 3 | 4>(1)
+  useModalFocus(dialogRef, active, () => {
+    if (isReplay) onCancelReplay?.()
+  })
+  const [step, setStep] = useState<1 | 2 | 3 | 4>(() => initialStep ?? 1)
+  useEffect(() => {
+    if (initialStep && initialStep > step) {
+      setStep(initialStep)
+    }
+  }, [initialStep])
   const [handoffDone, setHandoffDone] = useState(false)
   const [modeChoice, setModeChoice] = useState<WorkspaceMode>(() => resolveWorkspaceMode(settings))
   const [userPickedMode, setUserPickedMode] = useState(false)
@@ -102,6 +129,11 @@ export function Onboarding({
     return () => window.clearTimeout(t)
   }, [active, reducedMotion, handoffDone])
 
+  const needsMedia =
+    modeChoice === 'custom'
+      ? pageAvailable('01', settings) || pageAvailable('livery3d', settings)
+      : pageAvailable('01', modeChoice) || pageAvailable('livery3d', modeChoice)
+
   useEffect(() => {
     if (step !== 3) return
     let alive = true
@@ -117,8 +149,6 @@ export function Onboarding({
         if (alive) setCheckingPgs(false)
       })
 
-    const needsMedia =
-      modeChoice === 'full' || (modeChoice === 'custom' && pageAvailable('01', settings))
     if (needsMedia) {
       setCheckingMedia(true)
       void api<{ sources?: Data[] }>('/vehicles/sources')
@@ -138,7 +168,7 @@ export function Onboarding({
       setCheckingMedia(false)
     }
     return () => { alive = false }
-  }, [step, modeChoice, settings.workspaceMode, settings.simpleMode, settings.customPages, setSettings])
+  }, [step, needsMedia, setSettings])
 
   const handleAgreeTerms = async () => {
     if (termsBusy) return
@@ -241,19 +271,59 @@ export function Onboarding({
           <span>FORMLOOM · 织形</span>
         </div>
 
-        <div className="fl-onboard-steps" aria-label="引导步骤">
-          {[1, 2, 3, 4].map((idx) => (
-            <span
-              key={idx}
-              className={
-                'fl-onboard-step-dot' +
-                (step === idx ? ' is-current' : step > idx ? ' is-done' : '')
-              }
-            />
-          ))}
-        </div>
+        <nav className="fl-onboard-stepper" aria-label="引导步骤">
+          {(
+            [
+              [1, '欢迎'],
+              [2, '约定'],
+              [3, '目录'],
+              [4, '就绪'],
+            ] as const
+          ).map(([idx, label]) => {
+            const isDone = step > idx || (step === 4 && idx === 4)
+            const isCurrent = step === idx
+            const canJump = idx < step && !termsBusy && picking === null
+            return (
+              <button
+                key={idx}
+                type="button"
+                className={
+                  'fl-onboard-stepper-item' +
+                  (isCurrent ? ' is-current' : '') +
+                  (isDone ? ' is-done' : '')
+                }
+                disabled={!canJump}
+                aria-current={isCurrent ? 'step' : undefined}
+                onClick={() => {
+                  if (canJump) setStep(idx)
+                }}
+              >
+                <span className="fl-onboard-stepper-badge" aria-hidden="true">
+                  {isDone ? (
+                    <svg viewBox="0 0 14 14" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+                      <path className="fl-onboard-stepper-tick" d="M3 7.4 5.8 10.1 11 4.4" />
+                    </svg>
+                  ) : (
+                    <span className="fl-onboard-stepper-num dot-num">{idx}</span>
+                  )}
+                </span>
+                <span className="fl-onboard-stepper-label">{label}</span>
+              </button>
+            )
+          })}
+        </nav>
 
         <div className="fl-onboard-bar-right">
+          {isReplay && onCancelReplay && (
+            <button
+              type="button"
+              className="btn-secondary"
+              style={{ height: 28, padding: '0 11px', fontSize: 12 }}
+              onClick={onCancelReplay}
+            >
+              返回工作区
+            </button>
+          )}
           <button
             type="button"
             className="theme-switch"
@@ -309,7 +379,7 @@ export function Onboarding({
             </div>
             <h1 className="fl-onboard-headline">更快，更细，更少层数。</h1>
             <p className="fl-onboard-sub">
-              本地离线运行，集 3D 车壳排雷、立绘与车标矢量生成、3D 整车涂装、贴图库管理及离线手绘于一体，支持直写 FH6 存档。
+              本地离线运行，集 3D 车壳排雷、立绘与车标矢量生成、3D 整车涂装、贴图与涂装双库管理、离线手绘及车库仪表盘于一体，支持直写 FH6 存档。
             </p>
             <div className="fl-onboard-hero-actions">
               <button
@@ -388,12 +458,12 @@ export function Onboarding({
               <h2>本机环境与游戏目录</h2>
               <p>
                 {modeChoice === 'handdraw'
-                  ? '纯手绘模式仅需定位 FH6 本地存档目录，未配置时也可先离线创作。'
+                  ? '纯手绘模式无需 GPU 生图引擎；配置游戏与存档目录后即可畅用 3D 涂装预览与存档读写，未配置也可先离线手绘。'
                   : '已自动检查常用路径与硬件状态，缺项可现在指定，也可以稍后在设置里补充。'}
               </p>
             </div>
             <div className="fl-onboard-env-list">
-              {(modeChoice === 'full' || (modeChoice === 'custom' && pageAvailable('01', settings))) && (
+              {needsMedia && (
                 <div className="fl-onboard-env-row">
                   <div className="fl-onboard-env-info">
                     <div className="fl-onboard-env-title">
@@ -403,7 +473,7 @@ export function Onboarding({
                       </span>
                     </div>
                     <div className="fl-onboard-env-path">
-                      {mediaDir || '用于「选车排雷」加载 3D 车壳模型；未配置仍可制作通用平面贴纸。'}
+                      {mediaDir || '用于「选车排雷」与「涂装编辑器」加载 3D 实车模型及原厂改件；未配置仍可制作通用平面贴纸。'}
                     </div>
                   </div>
                   <button
@@ -466,10 +536,20 @@ export function Onboarding({
               )}
             </div>
             <div className="fl-onboard-card-actions">
-              <button type="button" className="fl-onboard-ghost" onClick={() => setStep(4)}>
+              <button
+                type="button"
+                className="fl-onboard-ghost"
+                disabled={picking !== null}
+                onClick={() => setStep(4)}
+              >
                 稍后配置
               </button>
-              <button type="button" className="fl-onboard-cta is-sm" onClick={() => setStep(4)}>
+              <button
+                type="button"
+                className="fl-onboard-cta is-sm"
+                disabled={picking !== null}
+                onClick={() => setStep(4)}
+              >
                 下一步 →
               </button>
             </div>
@@ -478,61 +558,112 @@ export function Onboarding({
 
         {step === 4 && (
           <section className="fl-onboard-card is-wide">
-            <div className="fl-onboard-card-head">
-              <span className="fl-onboard-badge">STEP 04 · 准备就绪</span>
-              <h2>
-                {modeChoice === 'handdraw'
-                  ? '专注手绘与贴图库管理'
-                  : modeChoice === 'minimal'
-                    ? '轻量完成生图、车标与导出'
-                    : modeChoice === 'custom'
-                      ? '已保留你的自定义工作区'
-                      : '五步完成一张痛车贴图'}
-              </h2>
-              <p>
-                {modeChoice === 'handdraw'
-                  ? '当前已启用纯手绘模式，保留贴图库、涂装库与双编辑器；随时可在「设置」切换完整工作站。'
-                  : modeChoice === 'minimal'
-                    ? '当前已启用极简模式，保留立绘生图、车标字标、导入游戏与贴图库；随时可在「设置」补装模型或切回完整工作站。'
-                    : modeChoice === 'custom'
-                      ? '已保留你在设置中手动配置的侧栏模块与启动页；随时可在「设置」继续调整。'
-                      : '左侧导航栏随时可切换模块，也可以跳过选车直接制作通用贴纸；随时可在「设置」切换极简或纯手绘模式。'}
-              </p>
+            <div className="fl-onboard-ready-banner">
+              <span className="fl-onboard-ready-icon" aria-hidden="true">
+                <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+                  <circle cx="10" cy="10" r="7.4" />
+                  <path className="fl-onboard-stepper-tick" d="M6.8 10.2 9.1 12.4 13.5 7.8" />
+                </svg>
+              </span>
+              <div className="fl-onboard-ready-copy">
+                <strong>
+                  {modeChoice === 'handdraw'
+                    ? '工作台已就绪 · 纯手绘与双库模式'
+                    : modeChoice === 'minimal'
+                      ? '工作台已就绪 · 极简创作模式'
+                      : modeChoice === 'custom'
+                        ? '工作台已就绪 · 自定义工作区'
+                        : '工作台已就绪 · 完整痛车工作站'}
+                </strong>
+                <span>
+                  {modeChoice === 'handdraw'
+                    ? '已准备好贴图库、涂装库、双编辑器与车库仪表盘；随时可在「设置」切回完整模式。'
+                    : modeChoice === 'minimal'
+                      ? '已准备好立绘生图、车标字标、导入游戏、双库、3D 涂装与仪表盘；随时可在「设置」调整。'
+                      : modeChoice === 'custom'
+                        ? '已保留你在设置中手动勾选的侧栏模块与启动页；随时可在「设置」继续微调。'
+                        : `${portrait.ready ? `${engine.shortLabel}已就绪` : '本地环境检查完成'} · 左侧栏随时可切换任意模块，也可以在「设置」切换工作区模式。`}
+                </span>
+              </div>
             </div>
             <div className="fl-onboard-flow-wrap">
-              <div className={'fl-onboard-flow' + (modeChoice !== 'full' ? ' is-simple' : '')}>
-                {(modeChoice === 'handdraw'
-                  ? HANDDRAW_STEPS
-                  : modeChoice === 'minimal'
-                    ? MINIMAL_STEPS
-                    : modeChoice === 'custom'
-                      ? [...WORKFLOW_STEPS, ...STANDALONE_TOOLS].filter((item) => pageAvailable(item.id, settings))
-                      : WORKFLOW_STEPS
-                ).map((item) => (
-                  <div key={item.id} className="fl-onboard-flow-item">
-                    <span className="fl-onboard-flow-icon" aria-hidden="true">
-                      <RailGlyph id={item.id} size={18} />
-                    </span>
-                    <strong>{item.title}</strong>
-                    <p>{item.desc}</p>
-                  </div>
-                ))}
-              </div>
-              {modeChoice === 'full' && (
-                <div className="fl-onboard-tools" aria-label="常驻独立工具">
-                  {STANDALONE_TOOLS.map((item) => (
-                    <div key={item.id} className="fl-onboard-tool-item">
-                      <span className="fl-onboard-flow-icon" aria-hidden="true">
-                        <RailGlyph id={item.id} size={17} />
-                      </span>
-                      <div className="fl-onboard-tool-body">
-                        <strong>{item.title}</strong>
-                        <p>{item.desc}</p>
-                      </div>
+              {(() => {
+                const flowItems =
+                  modeChoice === 'handdraw'
+                    ? HANDDRAW_STEPS
+                    : modeChoice === 'minimal'
+                      ? MINIMAL_STEPS
+                      : modeChoice === 'custom'
+                        ? [...WORKFLOW_STEPS, ...STANDALONE_TOOLS, PROJECTS_CARD].filter((item) => pageAvailable(item.id, settings))
+                        : WORKFLOW_STEPS
+                const toolItems =
+                  modeChoice === 'full'
+                    ? STANDALONE_TOOLS
+                    : modeChoice === 'minimal'
+                      ? MINIMAL_TOOLS
+                      : []
+                const flowClass =
+                  modeChoice === 'minimal'
+                    ? 'fl-onboard-flow is-trio'
+                    : modeChoice !== 'full'
+                      ? 'fl-onboard-flow is-simple'
+                      : 'fl-onboard-flow'
+                return (
+                  <>
+                    <div className={flowClass}>
+                      {flowItems.map((item, idx) => {
+                        const fullSpan =
+                          modeChoice !== 'full' &&
+                          modeChoice !== 'minimal' &&
+                          flowItems.length % 2 === 1 &&
+                          idx === flowItems.length - 1
+                        return (
+                          <div
+                            key={item.id}
+                            className={'fl-onboard-flow-item' + (fullSpan ? ' is-full-span' : '')}
+                          >
+                            <span className="fl-onboard-flow-icon" aria-hidden="true">
+                              <RailGlyph id={item.id} size={18} />
+                            </span>
+                            {fullSpan ? (
+                              <div className="fl-onboard-tool-body">
+                                <strong>{item.title}</strong>
+                                <p>{item.desc}</p>
+                              </div>
+                            ) : (
+                              <>
+                                <strong>{item.title}</strong>
+                                <p>{item.desc}</p>
+                              </>
+                            )}
+                          </div>
+                        )
+                      })}
                     </div>
-                  ))}
-                </div>
-              )}
+                    {toolItems.length > 0 && (
+                      <div className="fl-onboard-tools" aria-label="常驻独立工具">
+                        {toolItems.map((item, idx) => (
+                          <div
+                            key={item.id}
+                            className={
+                              'fl-onboard-tool-item' +
+                              (toolItems.length % 2 === 1 && idx === toolItems.length - 1 ? ' is-full-span' : '')
+                            }
+                          >
+                            <span className="fl-onboard-flow-icon" aria-hidden="true">
+                              <RailGlyph id={item.id} size={17} />
+                            </span>
+                            <div className="fl-onboard-tool-body">
+                              <strong>{item.title}</strong>
+                              <p>{item.desc}</p>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                )
+              })()}
             </div>
             <div className="fl-onboard-card-actions">
               <button type="button" className="fl-onboard-ghost" onClick={() => setStep(3)}>

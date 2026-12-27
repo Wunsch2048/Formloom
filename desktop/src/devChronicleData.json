@@ -1,0 +1,328 @@
+{
+  "meta": {
+    "rangeRobo": "V0 - V2.3",
+    "daysSpan": 74,
+    "livePill": "74 天迭代实录 · 永久开源免费",
+    "totalTokensLabel": "38.2B+ Token",
+    "totalTokensSub": "33.4B 实录 + ~4.8B 双订阅",
+    "equivUsd": 11406,
+    "equivUsdLabel": "~$11,406",
+    "equivSub": "约 ¥8.3 万 · 实付 ¥5,800+",
+    "paidUsd": 796,
+    "paidCnyFloor": 5800,
+    "leverage": 14.3,
+    "axisMaxB": 38.3,
+    "axisMaxKUsd": 11.5,
+    "footnote": "口径：全员一期正价实付约 ¥5,800+（14.3× 杠杆；GPT $640 + Gemini $120 + DeepSeek 官账 ¥263.54）；Codex 156 线程与 Antigravity 218 会话按项目隔离，DeepSeek 含官方导出与早期双订阅估算。"
+  },
+  "platforms": [
+    {
+      "id": "codex",
+      "name": "Codex (GPT)",
+      "tokensB": 25.22,
+      "pct": 66.0,
+      "costText": "实付 $640 · ~$9,018 等效",
+      "sub": "156 线程 · 2×Plus + Pro 100/500",
+      "tone": "accent"
+    },
+    {
+      "id": "ds",
+      "name": "DeepSeek (DSH)",
+      "tokensB": 7.93,
+      "pct": 20.8,
+      "costText": "官付 ¥263.5 + 2×订阅",
+      "sub": "3.14B 官账 + ~4.8B 双订阅",
+      "tone": "subtle"
+    },
+    {
+      "id": "ag",
+      "name": "Antigravity",
+      "tokensB": 5.07,
+      "pct": 13.3,
+      "costText": "实付 $120 · ~$2,297 等效",
+      "sub": "218 会话 · Ultra 5× + Pro",
+      "tone": "secondary"
+    }
+  ],
+  "sankey": {
+    "totalExperiments": 687,
+    "totalDocuments": 3652,
+    "routesTotal": 29,
+    "routesAdopted": 10,
+    "routesFalsified": 15,
+    "evalGateCount": 558,
+    "auditGateCount": 129,
+    "domains": [
+      {
+        "id": "portrait",
+        "label": "立绘拟合引擎",
+        "short": "立绘引擎",
+        "count": 340,
+        "mid": "eval",
+        "note": "340 项实测实验，盲审直接淘汰 208 条路线，最终 21 项优胜方案沉淀为 Tile16 + R5 主力引擎。",
+        "flows": {
+          "falsified": 208,
+          "diagnostic": 110,
+          "audit": 0,
+          "adopted": 21,
+          "shelved": 1
+        }
+      },
+      {
+        "id": "foundation",
+        "label": "前置探索与管线",
+        "short": "基础管线",
+        "count": 96,
+        "mid": "eval",
+        "note": "96 项早期可行性验证与管线探路，砍掉 58 条死胡同，提炼出 3 套奠基架构。",
+        "flows": {
+          "falsified": 58,
+          "diagnostic": 35,
+          "audit": 0,
+          "adopted": 3,
+          "shelved": 0
+        }
+      },
+      {
+        "id": "visual3d",
+        "label": "抠图 · 3D · Vulkan",
+        "short": "抠图3D",
+        "count": 48,
+        "mid": "eval",
+        "note": "覆盖 26 项抠图边缘、16 项实车 3D 分区与 6 项 Vulkan H2 双引擎专项诊断与对齐验证。",
+        "flows": {
+          "falsified": 9,
+          "diagnostic": 38,
+          "audit": 0,
+          "adopted": 0,
+          "shelved": 1
+        }
+      },
+      {
+        "id": "marks",
+        "label": "车标与字标引擎",
+        "short": "车标字标",
+        "count": 43,
+        "mid": "eval",
+        "note": "43 项车标与字标求解实验，否证 25 条低精度分支，2 条核心路线落地为 Mark 2.1 并推进 3.0。",
+        "flows": {
+          "falsified": 25,
+          "diagnostic": 16,
+          "audit": 0,
+          "adopted": 2,
+          "shelved": 0
+        }
+      },
+      {
+        "id": "editor",
+        "label": "编辑器与导入导出",
+        "short": "编辑导出",
+        "count": 31,
+        "mid": "eval",
+        "note": "31 项读写档、SVG 展开与双编辑器交互实验，淘汰 10 项不稳定实现，4 项优胜合入主线。",
+        "flows": {
+          "falsified": 10,
+          "diagnostic": 17,
+          "audit": 0,
+          "adopted": 4,
+          "shelved": 0
+        }
+      },
+      {
+        "id": "audit",
+        "label": "质量审计与发版",
+        "short": "质量审计",
+        "count": 129,
+        "mid": "audit",
+        "note": "129 次发版前全链路体检、双引擎真机实启冒烟与零泄露复核，全部走完工程审计闭环。",
+        "flows": {
+          "falsified": 0,
+          "diagnostic": 0,
+          "audit": 129,
+          "adopted": 0,
+          "shelved": 0
+        }
+      }
+    ],
+    "outcomes": [
+      {
+        "id": "falsified",
+        "label": "否证淘汰",
+        "count": 310,
+        "pct": "45.1%",
+        "tone": "muted",
+        "note": "严格盲审与基准直接否证的 310 次探索（对应 29 条核心路线中 15 条明确判死刑），避免把弯路带进正式版。"
+      },
+      {
+        "id": "diagnostic",
+        "label": "机理诊断",
+        "count": 216,
+        "pct": "31.4%",
+        "tone": "mid",
+        "note": "216 次对照排查、性能剖析与实车采样基准，为后续版本修缮与提速提供可复现的真值底座。"
+      },
+      {
+        "id": "adopted",
+        "label": "合入正式版",
+        "count": 30,
+        "pct": "4.4%",
+        "tone": "accent",
+        "note": "687 进 30 的优胜沉淀（对应 10 条权威采纳路线），构成了今天织形的核心算法与引擎能力。"
+      },
+      {
+        "id": "shelved",
+        "label": "阶段搁置",
+        "count": 2,
+        "pct": "0.3%",
+        "tone": "faint",
+        "note": "2 项收益与复杂度暂未打平的实验分支，留档备查、暂不合入主线。"
+      },
+      {
+        "id": "audit",
+        "label": "审计闭环",
+        "count": 129,
+        "pct": "18.8%",
+        "tone": "slate",
+        "note": "129 轮发版前跨模块回归、安装包校验与双引擎真机实启，确保每个正式版上线稳健可靠。"
+      }
+    ]
+  },
+  "versions": [
+    {
+      "id": "v0",
+      "label": "v0 探索",
+      "dateRange": "10/15 – 12/03",
+      "stage": "引擎奠基",
+      "title": "算法立项与底层攻坚",
+      "highlight": "立绘 Tile16 原型、车标矢量求解、3D 分区探索与 151/基准盲审评测体系从零搭台，77% 的总算力沉淀在这里。",
+      "commits": 0,
+      "insertionsK": 0,
+      "codexB": 20.82,
+      "agB": 0.87,
+      "dsB": 7.64,
+      "totalB": 29.32,
+      "equivUsd": 8032,
+      "dsCny": 230.63,
+      "leadNote": "Codex + DeepSeek（官账 + 双路订阅）主力攻坚"
+    },
+    {
+      "id": "v1.2",
+      "label": "v1.2–1.7",
+      "dateRange": "12/03 – 12/07",
+      "stage": "桌面首发",
+      "title": "桌面端成型与一键写档",
+      "highlight": "Tauri 桌面端正式立壳，打通 3D 裁切对齐、孔洞清理、自由分块拖拽、增量自升级框架与游戏直接写档。",
+      "commits": 72,
+      "insertionsK": 150,
+      "codexB": 1.54,
+      "agB": 0.44,
+      "dsB": 0.24,
+      "totalB": 2.22,
+      "equivUsd": 650,
+      "dsCny": 29.25,
+      "leadNote": "三平台首次齐发力 · 72 次高频提交"
+    },
+    {
+      "id": "v1.12",
+      "label": "v1.12.x",
+      "dateRange": "12/08 – 12/17",
+      "stage": "全库修缮",
+      "title": "全库排雷与工程加固",
+      "highlight": "逐台修缮 705 台 FH6 实车玻璃/车漆识别，解锁 5 面 5 张立绘，补齐 FH6 UDP 识车、SVG 展开与 Win11 路径防呆。",
+      "commits": 8,
+      "insertionsK": 40,
+      "codexB": 2.37,
+      "agB": 1.05,
+      "dsB": 0.05,
+      "totalB": 3.47,
+      "equivUsd": 1274,
+      "dsCny": 3.66,
+      "leadNote": "Codex + Antigravity 双线拉通全库"
+    },
+    {
+      "id": "v1.13",
+      "label": "v1.13",
+      "dateRange": "12/17 – 12/18",
+      "stage": "手感打磨",
+      "title": "Mark 2.1 与四画布统一",
+      "highlight": "车标求解引擎升级 Mark 2.1，重构选框控点与全站四画布缩放拖拽手感，同步完善应用内阅读弹窗与分轨更新说明。",
+      "commits": 1,
+      "insertionsK": 5,
+      "codexB": 0.03,
+      "agB": 0.13,
+      "dsB": 0.0,
+      "totalB": 0.16,
+      "equivUsd": 58,
+      "dsCny": 0,
+      "leadNote": "Antigravity 接手前端手感精修"
+    },
+    {
+      "id": "v2.0",
+      "label": "v2.0",
+      "dateRange": "12/18 – 12/23",
+      "stage": "2.0 大改",
+      "title": "3D 涂装与双库革命",
+      "highlight": "全新 11 分区 3D 涂装编辑器、涂装库 & 贴图库双库直管、车库仪表盘与成就墙、MAX 30K 超限切片及 Vulkan H2 正式转正。",
+      "commits": 3,
+      "insertionsK": 54,
+      "codexB": 0.39,
+      "agB": 0.95,
+      "dsB": 0.0,
+      "totalB": 1.34,
+      "equivUsd": 613,
+      "dsCny": 0,
+      "leadNote": "Antigravity 主导 2.0 架构跃迁"
+    },
+    {
+      "id": "v2.1",
+      "label": "v2.1",
+      "dateRange": "12/23 – 12/24",
+      "stage": "材质飞跃",
+      "title": "4K 实车材质与 7× 提速",
+      "highlight": "接入 691 台实车原生材质与外观改件无感热换，单面升级 4K 通道并实现 7× 提速，880 字形矢量根修与跨面 Ctrl+X。",
+      "commits": 1,
+      "insertionsK": 12,
+      "codexB": 0.02,
+      "agB": 0.37,
+      "dsB": 0.0,
+      "totalB": 0.39,
+      "equivUsd": 162,
+      "dsCny": 0,
+      "leadNote": "单日高效交付 4K 与全库材质"
+    },
+    {
+      "id": "v2.2",
+      "label": "v2.2",
+      "dateRange": "12/24 – 12/25",
+      "stage": "视觉精修",
+      "title": "跨车移植与双主题丝绸",
+      "highlight": "上线跨车拉花/整车移植、3D 多选框选与编组穿透、双主题丝绸/水墨 0ms 瞬切背景、60 格点阵仪表环与新安装器。",
+      "commits": 1,
+      "insertionsK": 34,
+      "codexB": 0.02,
+      "agB": 0.5,
+      "dsB": 0.0,
+      "totalB": 0.53,
+      "equivUsd": 243,
+      "dsCny": 0,
+      "leadNote": "跨车移植与全站动效视觉拉满"
+    },
+    {
+      "id": "v2.3",
+      "label": "v2.3",
+      "dateRange": "12/25 – 12/27",
+      "stage": "深度打磨",
+      "title": "R5 确定性提速与全站清扫",
+      "highlight": "合入 R5 确定性归约再提速 +12.5%–24.2%，全站 10 大模块累计清扫 533 项缺陷与过严判定，实装 Solar Bold 图标、演进档案与研发纪事。",
+      "commits": 0,
+      "insertionsK": 30,
+      "codexB": 0.03,
+      "agB": 0.76,
+      "dsB": 0.0,
+      "totalB": 0.79,
+      "equivUsd": 374,
+      "dsCny": 0,
+      "leadNote": "全站深度清扫 + 独立回归审计清零"
+    }
+  ]
+}

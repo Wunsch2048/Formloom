@@ -1,7 +1,7 @@
 import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { api, fileToBase64, pickVinylImportSource } from './api'
-import { ArtImage, faces } from './artTools'
+import { faces, useArtImageStatus } from './artTools'
 import { Choice, Info, SelectMenu } from './controls'
 import { FolderFloat, LatticeLoader, MorphHeight } from './motion/MicroPrimitives'
 import { pageAvailable, resolveWorkspaceMode, useApp } from './store'
@@ -78,17 +78,39 @@ function writePinnedControls(pins: MarkPinId[]): void {
   }
 }
 
+function LibraryArtImage({
+  path,
+  version,
+  alt,
+  fallbackSize = 24,
+}: {
+  path?: string
+  version?: number | string
+  alt: string
+  fallbackSize?: number
+}) {
+  const { url, status } = useArtImageStatus(path, version)
+  if (url) return <img draggable="false" decoding="async" src={url} alt={alt} />
+  if (status === 'error') {
+    return (
+      <span className="fl-lib-img-fallback" aria-hidden="true">
+        <Icon name="image" size={fallbackSize} />
+      </span>
+    )
+  }
+  return null
+}
+
 function PinGlyph({ filled = false }: { filled?: boolean }) {
   return (
     <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
       <path
-        d="M9.5 2.3 13.7 6.5l-1.2 1.2-1.4-.4-2.4 2.4.3 1.7-1.1 1.1-4.4-4.4 1.1-1.1 1.7.3 2.4-2.4-.4-1.4 1.2-1.2Z"
+        d="M5.5 2.5h5l-.6 3.6 2.1 2.2v1.2H8.7V14l-.7.8-.7-.8V9.5H4V8.3l2.1-2.2-.6-3.6Z"
         fill={filled ? 'currentColor' : 'none'}
         stroke="currentColor"
-        strokeWidth="1.35"
+        strokeWidth="1.4"
         strokeLinejoin="round"
       />
-      <path d="M5.7 10.3 2.5 13.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
     </svg>
   )
 }
@@ -97,11 +119,13 @@ function ViewportMenu({
   x,
   y,
   label,
+  onClose,
   children,
 }: {
   x: number
   y: number
   label: string
+  onClose: () => void
   children: ReactNode
 }) {
   const ref = useRef<HTMLDivElement>(null)
@@ -126,15 +150,25 @@ function ViewportMenu({
     setPos({ left, top })
   }, [x, y])
   return createPortal(
-    <div
-      ref={ref}
-      className="fl-vinyl-menu"
-      role="group"
-      aria-label={label}
-      style={{ left: pos.left, top: pos.top, maxHeight: 'calc(100vh - 24px)', overflowY: 'auto' }}
-    >
-      {children}
-    </div>,
+    <>
+      <div
+        className="fl-vinyl-menu-scrim"
+        onClick={onClose}
+        onContextMenu={(e) => {
+          e.preventDefault()
+          onClose()
+        }}
+      />
+      <div
+        ref={ref}
+        className="fl-vinyl-menu"
+        role="menu"
+        aria-label={label}
+        style={{ left: pos.left, top: pos.top, maxHeight: 'calc(100vh - 24px)', overflowY: 'auto' }}
+      >
+        {children}
+      </div>
+    </>,
     document.body,
   )
 }
@@ -194,25 +228,44 @@ function readVinylSnapshot(): VinylLibrarySnapshot | null {
   }
 }
 
+let vinylSnapTimer: ReturnType<typeof setTimeout> | null = null
+let pendingVinylSnap: Omit<VinylLibrarySnapshot, 'v'> | null = null
+
 function writeVinylSnapshot(snap: Omit<VinylLibrarySnapshot, 'v'> | null): void {
-  try {
-    if (!snap || !snap.account) {
-      localStorage.removeItem(VINYL_SNAP_KEY)
-      return
-    }
-    localStorage.setItem(
-      VINYL_SNAP_KEY,
-      JSON.stringify({
-        v: 1,
-        account: snap.account,
-        accounts: snap.accounts,
-        rows: snap.rows.slice(0, 1000),
-        folders: snap.folders,
-      }),
-    )
-  } catch {
-    // ignore storage quota errors
+  if (vinylSnapTimer !== null) {
+    clearTimeout(vinylSnapTimer)
+    vinylSnapTimer = null
   }
+  if (!snap || !snap.account) {
+    pendingVinylSnap = null
+    try {
+      localStorage.removeItem(VINYL_SNAP_KEY)
+    } catch {
+      // ignore storage quota errors
+    }
+    return
+  }
+  pendingVinylSnap = snap
+  vinylSnapTimer = setTimeout(() => {
+    vinylSnapTimer = null
+    const latest = pendingVinylSnap
+    pendingVinylSnap = null
+    if (!latest || !latest.account) return
+    try {
+      localStorage.setItem(
+        VINYL_SNAP_KEY,
+        JSON.stringify({
+          v: 1,
+          account: latest.account,
+          accounts: latest.accounts,
+          rows: latest.rows.slice(0, 300),
+          folders: latest.folders,
+        }),
+      )
+    } catch {
+      // ignore storage quota errors
+    }
+  }, 500)
 }
 const keyOf = (row: Data) => row.slot + ':' + (row.revision || row.live_revision || row.thumbnail_revision || '')
 const eligible = (row: Data) => Boolean(row.revision || row.live_revision)
@@ -237,23 +290,45 @@ const canDo = (action: Action, row: Data) => {
   return Boolean(row.can_write && row.in_game && (row.revision || row.live_revision))
 }
 
+const tileImageCallbacks = new WeakMap<Element, () => void>()
+let tileImageObserver: IntersectionObserver | null = null
+
+function observeTileImage(el: Element, onVisible: () => void): () => void {
+  if (!tileImageObserver) {
+    tileImageObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue
+          const cb = tileImageCallbacks.get(entry.target)
+          if (cb) {
+            tileImageCallbacks.delete(entry.target)
+            tileImageObserver?.unobserve(entry.target)
+            cb()
+          }
+        }
+      },
+      { rootMargin: '250px' },
+    )
+  }
+  tileImageCallbacks.set(el, onVisible)
+  tileImageObserver.observe(el)
+  return () => {
+    tileImageCallbacks.delete(el)
+    tileImageObserver?.unobserve(el)
+  }
+}
+
 function TileImage({ account, row }: { account: string; row: Data }) {
   const ref = useRef<HTMLSpanElement>(null)
   const [visible, setVisible] = useState(false)
   useEffect(() => {
-    const observer = new IntersectionObserver(entries => {
-      if (entries.some(entry => entry.isIntersecting)) {
-        setVisible(true)
-        observer.disconnect()
-      }
-    }, { rootMargin: '250px' })
-    if (ref.current) observer.observe(ref.current)
-    return () => observer.disconnect()
-  }, [])
+    if (visible || !ref.current) return
+    return observeTileImage(ref.current, () => setVisible(true))
+  }, [visible])
   const version = row.revision || row.thumbnail_revision
   return <span className="art-slot-img" ref={ref}>
-    {version ? visible && <ArtImage path={pathOf(account, row, version) + (row.revision ? '/thumbnail' : '/local-thumbnail')}
-      version={version} alt="" /> : <Icon name="image" size={28} />}
+    {version ? visible && <LibraryArtImage path={pathOf(account, row, version) + (row.revision ? '/thumbnail' : '/local-thumbnail')}
+      version={version} alt="" fallbackSize={26} /> : <span className="fl-lib-img-fallback" aria-hidden="true"><Icon name="image" size={26} /></span>}
   </span>
 }
 
@@ -261,16 +336,17 @@ function PeekThumb({ account, row }: { account: string; row: Data }) {
   const version = row.revision || row.thumbnail_revision
   if (!version || !account) return <Icon name="image" size={18} />
   return (
-    <ArtImage
+    <LibraryArtImage
       path={pathOf(account, row, version) + (row.revision ? '/thumbnail' : '/local-thumbnail')}
       version={version}
       alt=""
+      fallbackSize={18}
     />
   )
 }
 
 export function MarkLibrary() {
-  const { project, side, jobs, items, settings, mutateProject, notify, openEditor, libraryPicker, closeLibraryPicker, librarySavedRequest, page, go } = useApp()
+  const { project, side, jobs, items, settings, mutateProject, notify, openEditor, libraryPicker, closeLibraryPicker, page, go } = useApp()
   const canAddToFace = pageAvailable('05', settings)
   const canEditor = pageAvailable('06', settings)
   const canLivery3D = pageAvailable('livery3d', settings)
@@ -286,7 +362,7 @@ export function MarkLibrary() {
   const accountsRef = useRef<Data[]>(accounts)
   accountsRef.current = accounts
   const [account, setAccount] = useState(() => initialVinylSnap?.account ?? '')
-  const [scope, setScope] = useState(librarySavedRequest ? 'editor' : 'all')
+  const [scope, setScope] = useState('all')
   const [query, setQuery] = useState('')
   const deferredQuery = useDeferredValue(query)
   const [sortBy, setSortBy] = useState<'name' | 'recent' | 'layers'>(() => {
@@ -371,6 +447,7 @@ export function MarkLibrary() {
   draggingPinRef.current = draggingPin
   const [pinZoneOver, setPinZoneOver] = useState(false)
   const [pinReorderOver, setPinReorderOver] = useState<{ id: MarkPinId; edge: 'before' | 'after' } | null>(null)
+  const [pinCtxMenu, setPinCtxMenu] = useState<{ x: number; y: number; id: MarkPinId } | null>(null)
 
   const cancelPinLongPress = useCallback(() => {
     if (pinLongPressRef.current !== null) {
@@ -458,15 +535,35 @@ export function MarkLibrary() {
     }
   }, [draggingPin])
 
-  const pinControl = useCallback((id: MarkPinId) => {
+  const pinControl = useCallback((id: MarkPinId, insertAt?: { targetId: MarkPinId; edge: 'before' | 'after' }) => {
     const cur = pinnedControlsRef.current
-    if (cur.includes(id)) return
+    if (cur.includes(id)) {
+      if (insertAt && insertAt.targetId !== id && cur.includes(insertAt.targetId)) {
+        setPinnedControls((prev) => {
+          if (!prev.includes(id) || !prev.includes(insertAt.targetId)) return prev
+          const without = prev.filter((item) => item !== id)
+          const idx = without.indexOf(insertAt.targetId)
+          if (idx < 0) return prev
+          without.splice(insertAt.edge === 'after' ? idx + 1 : idx, 0, id)
+          return without
+        })
+      }
+      return
+    }
     if (cur.length >= MAX_PINNED) {
       notify('顶栏最多固定 3 个快捷项，请先移除一项再固定')
       return
     }
     setPinnedControls((prev) => {
       if (prev.includes(id) || prev.length >= MAX_PINNED) return prev
+      if (insertAt) {
+        const idx = prev.indexOf(insertAt.targetId)
+        if (idx >= 0) {
+          const next = [...prev]
+          next.splice(insertAt.edge === 'after' ? idx + 1 : idx, 0, id)
+          return next
+        }
+      }
       return [...prev, id]
     })
   }, [notify])
@@ -657,11 +754,16 @@ export function MarkLibrary() {
   const [limit, setLimit] = useState(pageSize), [multiple, setMultiple] = useState(false)
   const [busy, setBusy] = useState(false), [reading, setReading] = useState(() => !initialVinylSnap), [error, setError] = useState('')
   const [vaultStatus, setVaultStatus] = useState<{ available: boolean; directory: string; custom: boolean; error?: string | null } | null>(null)
+  const [gameStatus, setGameStatus] = useState<{ running: boolean | null; message: string }>({ running: null, message: '' })
+  const gameRunning = gameStatus.running === true
+  const gameWriteBlockedReason = gameStatus.message || '检测到 FH6 正在运行，已暂停修改或删除游戏存档；只读浏览与本地备份不受影响'
   const vaultUnavailable = vaultStatus?.available === false
   const vaultWritable = vaultStatus?.available === true
   const refreshSequence = useRef(0)
+  const gameStatusSeqRef = useRef(0)
   const reconcileSeqRef = useRef(0)
   const reconcileInFlightRef = useRef(false)
+  const reconcileFnRef = useRef<((silent?: boolean) => Promise<void>) | null>(null)
   const currentVault = useRef({ vaultWritable, rows })
   useLayoutEffect(() => {
     currentVault.current = { vaultWritable, rows }
@@ -708,18 +810,21 @@ export function MarkLibrary() {
   accountRef.current = account
   const listEpochs = useRef(new Map<string, number>())
   const draftEpoch = useRef(0)
-  const tail = useRef<HTMLDivElement>(null), dialog = useRef<HTMLDialogElement>(null)
+  const tail = useRef<HTMLDivElement>(null), confirmModalRef = useRef<HTMLDivElement>(null)
   const menuButton = useRef<HTMLButtonElement>(null)
   const folderMenuButton = useRef<HTMLButtonElement>(null)
   const folderMenuAnchor = useRef<HTMLElement | null>(null)
   const multi = multiple || Boolean(libraryPicker)
+  const hasConfirmModal = Boolean(confirm || confirmDraft || confirmBatchDrafts)
+  useModalFocus(confirmModalRef, page === 'library' && hasConfirmModal, () => {
+    if (!busyRef.current) {
+      setConfirm(null)
+      setConfirmDraft(null)
+      setConfirmBatchDrafts(null)
+    }
+  })
 
   useEffect(() => { setFace(side) }, [side])
-  useEffect(() => {
-    if (librarySavedRequest) {
-      setScope('editor')
-    }
-  }, [librarySavedRequest])
   useEffect(() => {
     if (!libraryPicker) return
     if (scope === 'editor') setScope('all')
@@ -790,18 +895,25 @@ export function MarkLibrary() {
     setPreviewRow(null)
   }, [page, account])
 
+  const refreshGameStatus = useCallback(async () => {
+    const seq = ++gameStatusSeqRef.current
+    try {
+      const res = await api<{ running?: boolean | null; message?: string }>('/vinyl-library/game-status')
+      if (seq !== gameStatusSeqRef.current) return
+      setGameStatus({
+        running: typeof res?.running === 'boolean' ? res.running : null,
+        message: typeof res?.message === 'string' ? res.message : '',
+      })
+    } catch {
+      if (seq !== gameStatusSeqRef.current) return
+      setGameStatus({ running: null, message: '' })
+    }
+  }, [])
+
+  // Primary data load / manual refresh (independent of hotRefresh toggle)
   useEffect(() => {
     if (page !== 'library') return
     let activeEffect = true
-    let timer: number | null = null
-    const scheduleNext = () => {
-      if (!activeEffect || !hotRefresh) return
-      if (timer !== null) window.clearTimeout(timer)
-      timer = window.setTimeout(() => {
-        timer = null
-        void reconcile(true)
-      }, 5000)
-    }
     const reconcile = async (silent = false) => {
       if (!activeEffect || document.hidden) return
       // Never cancel or pile up behind an already running scan (prevents >3.5s livelock!)
@@ -816,6 +928,7 @@ export function MarkLibrary() {
         epoch === listEpochs.current.get(account)
       reconcileInFlightRef.current = true
       if (!silent) setReading(!listCache.has(account))
+      void refreshGameStatus()
       let status: typeof vaultStatus = null
       try {
         const loc = await api<NonNullable<typeof vaultStatus>>('/vinyl-library/location')
@@ -862,29 +975,58 @@ export function MarkLibrary() {
           reconcileInFlightRef.current = false
           setReading(false)
         }
-        scheduleNext()
       }
     }
+    reconcileFnRef.current = reconcile
     if (document.hidden) {
       setReading(false)
     } else {
       void reconcile(false)
     }
+    return () => {
+      activeEffect = false
+      if (reconcileFnRef.current === reconcile) reconcileFnRef.current = null
+      refreshSequence.current++
+      gameStatusSeqRef.current++
+      reconcileSeqRef.current = 0
+      reconcileInFlightRef.current = false
+    }
+  }, [account, page, refresh, refreshGameStatus])
+
+  // Separate non-overlapping 5-second hot-refresh polling & window-wake listener (strictly gated by hotRefresh)
+  useEffect(() => {
+    if (page !== 'library' || !hotRefresh) return
+    let activeEffect = true
+    let timer: number | null = null
+    const scheduleNext = () => {
+      if (!activeEffect) return
+      if (timer !== null) window.clearTimeout(timer)
+      timer = window.setTimeout(() => {
+        timer = null
+        void tick()
+      }, 5000)
+    }
+    const tick = async () => {
+      if (!activeEffect || document.hidden) return
+      try {
+        await reconcileFnRef.current?.(true)
+      } finally {
+        scheduleNext()
+      }
+    }
+    scheduleNext()
     const onWake = () => {
-      if (!document.hidden) void reconcile(true)
+      if (!document.hidden && activeEffect) void tick()
     }
     window.addEventListener('focus', onWake)
     document.addEventListener('visibilitychange', onWake)
     return () => {
       activeEffect = false
-      refreshSequence.current++
-      reconcileSeqRef.current = 0
-      reconcileInFlightRef.current = false
       if (timer !== null) window.clearTimeout(timer)
       window.removeEventListener('focus', onWake)
       document.removeEventListener('visibilitychange', onWake)
     }
-  }, [account, page, refresh, hotRefresh])
+  }, [account, page, hotRefresh])
 
   useLayoutEffect(() => {
     const latest = new Map(rows.map(row => [keyOf(row), row]))
@@ -900,6 +1042,7 @@ export function MarkLibrary() {
     if (page !== 'library' || scope === 'editor') {
       setFilterOpen(false)
       setViewOpen(false)
+      setPinCtxMenu(null)
       setEditingPins(false)
       cancelPinLongPress()
       clearPinSuppress()
@@ -1045,6 +1188,22 @@ export function MarkLibrary() {
     }
   }, [viewOpen])
   useLayoutEffect(() => {
+    setRenamingVinyl(null)
+    setMenu(null)
+    setFolderMenu(null)
+    setDraftMenu(null)
+    setPinCtxMenu(null)
+    setCreatingFolder(false)
+    setRenamingFolder(null)
+    setConfirmDeleteFolder(null)
+    setNewFolderName('')
+    setConfirm(null)
+    setConfirmDraft(null)
+    setConfirmBatchDrafts(null)
+    setDuplicateAlert(null)
+    setDuplicateImport(false)
+  }, [account, page])
+  useLayoutEffect(() => {
     if (vaultWritable) return
     setRenamingVinyl(null)
     setMenu(null)
@@ -1056,7 +1215,7 @@ export function MarkLibrary() {
     setConfirm(null)
     setDuplicateAlert(null)
     setDuplicateImport(false)
-  }, [account, vaultWritable, page])
+  }, [vaultWritable])
   useEffect(() => {
     if (!failures.length) return
     const timer = window.setTimeout(() => setFailures([]), 6000)
@@ -1067,26 +1226,10 @@ export function MarkLibrary() {
     setRenamingFolder(null)
   }, [account, scope])
   useEffect(() => {
-    if ((!confirm && !confirmDraft && !confirmBatchDrafts) || !dialog.current) return
-    dialog.current.showModal()
-    return () => dialog.current?.close()
-  }, [confirm, confirmDraft, confirmBatchDrafts])
-  useEffect(() => {
     if (!menu && !folderMenu && !draftMenu) return
     window.dispatchEvent(new CustomEvent('formloom:clear-tooltip'))
     if (menu) menuButton.current?.focus({ preventScroll: true })
     if (folderMenu) folderMenuButton.current?.focus({ preventScroll: true })
-    const dismiss = (event: PointerEvent) => {
-      if (!(event.target as Element).closest('.fl-vinyl-menu')) {
-        setMenu(null)
-        setFolderMenu(null)
-        setDraftMenu(null)
-      }
-    }
-    window.addEventListener('pointerdown', dismiss)
-    return () => {
-      window.removeEventListener('pointerdown', dismiss)
-    }
   }, [menu, folderMenu, draftMenu])
 
   const baseRows = useMemo(() => rows.filter(row => {
@@ -1122,11 +1265,12 @@ export function MarkLibrary() {
 
   const editorPeeks = useMemo(() =>
     editorDocs.slice(0, 3).map(doc => (
-      <ArtImage
+      <LibraryArtImage
         key={doc.id}
         path={'/editor/documents/' + encodeURIComponent(doc.id) + '/thumbnail'}
         version={'r' + doc.revision}
         alt=""
+        fallbackSize={18}
       />
     )),
   [editorDocs])
@@ -1223,7 +1367,11 @@ export function MarkLibrary() {
     return map
   }, [rows])
 
+  const needDupCluster = dupOnly || viewOpen || pinnedControls.includes('dup')
   const { duplicateKeys, duplicateGroupCount } = useMemo(() => {
+    if (!needDupCluster) {
+      return { duplicateKeys: new Set<string>(), duplicateGroupCount: 0 }
+    }
     const groups = new Map<string, string[]>()
     for (const r of scopeRows) {
       const k = keyOf(r)
@@ -1242,7 +1390,7 @@ export function MarkLibrary() {
       }
     }
     return { duplicateKeys: set, duplicateGroupCount: groupCount }
-  }, [scopeRows])
+  }, [needDupCluster, scopeRows])
 
   const needle = deferredQuery.toLocaleLowerCase().replace(/\s/g, '')
   const filtered = useMemo(() => {
@@ -1282,34 +1430,43 @@ export function MarkLibrary() {
       return String(a.name || '').localeCompare(String(b.name || ''), 'zh-CN')
     })
   }, [scopeRows, needle, sortBy, folderNamesBySlot, getVinylMeta, isRowFavorited, onlyFav, onlyTrash, dupOnly, duplicateKeys, layerBand])
-  const selected = filtered.filter(row => checked.includes(keyOf(row)))
+  const checkedSet = useMemo(() => new Set(checked), [checked])
+  const selected = useMemo(
+    () => filtered.filter(row => checkedSet.has(keyOf(row))),
+    [filtered, checkedSet],
+  )
   const count = filtered.length
 
   const pureFilterCount = (onlyFav ? 1 : 0) + (onlyTrash ? 1 : 0) + (layerBand !== 'all' ? 1 : 0)
   const viewNonDefault = sortBy !== 'name' || dupOnly || foldersCollapsed
+  const pinnedSet = useMemo(() => new Set<MarkPinId>(pinnedControls), [pinnedControls])
 
   const activeFilterChips = useMemo(() => {
-    const chips: Array<{ id: string; label: string; tone?: 'amber' | 'warn'; onRemove: () => void }> = []
+    const chips: Array<{ id: string; pinId?: MarkPinId; label: string; tone?: 'amber' | 'warn'; onRemove: () => void }> = []
     if (onlyFav) {
-      chips.push({ id: 'fav', label: '★ 收藏', tone: 'amber', onRemove: () => setOnlyFav(false) })
+      chips.push({ id: 'fav', pinId: 'fav', label: '★ 收藏', tone: 'amber', onRemove: () => setOnlyFav(false) })
     }
     if (layerBand === 'light') {
-      chips.push({ id: 'layer_light', label: '轻标 (<100)', onRemove: () => setLayerBand('all') })
+      chips.push({ id: 'layer_light', pinId: 'size_light', label: '轻标 (<100)', onRemove: () => setLayerBand('all') })
     } else if (layerBand === 'mid') {
-      chips.push({ id: 'layer_mid', label: '中等 (100–600)', onRemove: () => setLayerBand('all') })
+      chips.push({ id: 'layer_mid', pinId: 'size_mid', label: '中等 (100–600)', onRemove: () => setLayerBand('all') })
     } else if (layerBand === 'heavy') {
-      chips.push({ id: 'layer_heavy', label: '立绘 (>600)', onRemove: () => setLayerBand('all') })
+      chips.push({ id: 'layer_heavy', pinId: 'size_portrait', label: '立绘 (>600)', onRemove: () => setLayerBand('all') })
     }
     if (onlyTrash) {
-      chips.push({ id: 'trash', label: '待清理', tone: 'warn', onRemove: () => setOnlyTrash(false) })
+      chips.push({ id: 'trash', pinId: 'trash', label: '待清理', tone: 'warn', onRemove: () => setOnlyTrash(false) })
     }
     if (dupOnly) {
-      chips.push({ id: 'dup', label: '按疑似重复聚组', onRemove: () => setDupOnly(false) })
+      chips.push({ id: 'dup', pinId: 'dup', label: '按疑似重复聚组', onRemove: () => setDupOnly(false) })
     }
     return chips
   }, [onlyFav, layerBand, onlyTrash, dupOnly])
 
   const activeFilterCount = activeFilterChips.length
+  const visibleActiveFilterChips = useMemo(
+    () => activeFilterChips.filter((chip) => !chip.pinId || !pinnedSet.has(chip.pinId)),
+    [activeFilterChips, pinnedSet],
+  )
 
   const resetPureFilters = useCallback(() => {
     setOnlyFav(false)
@@ -1410,7 +1567,7 @@ export function MarkLibrary() {
           return
         }
         // Priority 1: Context menus
-        if (menu || folderMenu || draftMenu) {
+        if (menu || folderMenu || draftMenu || pinCtxMenu) {
           e.preventDefault()
           e.stopImmediatePropagation()
           if (folderMenu) {
@@ -1420,6 +1577,7 @@ export function MarkLibrary() {
           setMenu(null)
           setFolderMenu(null)
           setDraftMenu(null)
+          setPinCtxMenu(null)
           return
         }
         // Priority 2: Filter / View popovers
@@ -1447,11 +1605,13 @@ export function MarkLibrary() {
           clearMarkTooltips()
           return
         }
-        // Priority 4: Clear single selection
-        if (!inInput && !libraryPicker && !multiple && checked.length > 0) {
+        // Priority 4: Clear selection or exit multi-select mode
+        if (!inInput && !libraryPicker && (checked.length > 0 || multiple)) {
           e.preventDefault()
           e.stopImmediatePropagation()
           setChecked([])
+          setCheckedDrafts([])
+          setMultiple(false)
         }
         return
       }
@@ -1463,6 +1623,7 @@ export function MarkLibrary() {
         menu ||
         folderMenu ||
         draftMenu ||
+        pinCtxMenu ||
         confirm ||
         confirmDraft ||
         confirmBatchDrafts ||
@@ -1474,13 +1635,17 @@ export function MarkLibrary() {
         return
       }
       if (e.key === ' ' && !multiple && selected.length === 1 && scope !== 'editor') {
+        const interactive = target instanceof Element
+          ? target.closest('button, a, [role="button"], [role="switch"], [role="checkbox"], [role="tab"], [role="option"], [role="menuitem"]')
+          : null
+        if (interactive && !interactive.matches('.fl-lib-card, .art-slot')) return
         e.preventDefault()
         setPreviewRow(selected[0])
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [page, libraryPicker, previewRow, filtered, filterOpen, viewOpen, editingPins, menu, folderMenu, draftMenu, confirm, confirmDraft, confirmBatchDrafts, confirmDeleteFolder, renamingVinyl, duplicateAlert, multiple, selected, scope, checked.length])
+  }, [page, libraryPicker, previewRow, filtered, filterOpen, viewOpen, editingPins, menu, folderMenu, draftMenu, pinCtxMenu, confirm, confirmDraft, confirmBatchDrafts, confirmDeleteFolder, renamingVinyl, duplicateAlert, multiple, selected, scope, checked.length])
 
   function edit(targets: Data[]) {
     const refs = targets.map(row => groupRef(account, row))
@@ -1515,7 +1680,14 @@ export function MarkLibrary() {
         catch (error) { errors.push((row.name || row.label) + '：' + (error as Error).message) }
       }
       if (accountRef.current === account) setFailures(errors)
-      notify(verb + ' ' + (targets.length - errors.length) + ' 组')
+      const okCount = targets.length - errors.length
+      if (errors.length === 0) {
+        notify(`${verb} ${okCount} 组`)
+      } else if (okCount === 0) {
+        notify(`${verb}失败（共 ${errors.length} 组未完成）`)
+      } else {
+        notify(`${verb} ${okCount} 组，另有 ${errors.length} 组失败`)
+      }
     } finally {
       busyRef.current = false
       setBusy(false)
@@ -1573,6 +1745,7 @@ export function MarkLibrary() {
       return
     }
     const nextRows = listCache.get(acct) ?? transform(currentVault.current.rows)
+    currentVault.current = { ...currentVault.current, rows: nextRows }
     setRows(nextRows)
     const valid = new Set(nextRows.map(keyOf))
     setChecked(keys => keys.filter(key => valid.has(key)))
@@ -1590,8 +1763,20 @@ export function MarkLibrary() {
     notify('贴图库暂不可写或账号已切换，请刷新后重试')
     return false
   }
-  function checkedTargets(action: Action, targets: Data[], owner = account) {
+  function requiresGameWrite(action: Action, targets: Data[], deletion?: DeleteTarget): boolean {
+    if (action === 'restore' || action === 'archive-delete') return true
+    if (action === 'delete') {
+      if (deletion === 'local') return false
+      return targets.some(row => Boolean(row.in_game))
+    }
+    return false
+  }
+  function checkedTargets(action: Action, targets: Data[], owner = account, deletion?: DeleteTarget) {
     if (owner !== account || !canWrite()) return null
+    if (gameRunning && requiresGameWrite(action, targets, deletion)) {
+      notify(gameWriteBlockedReason)
+      return null
+    }
     const latest = new Map(currentVault.current.rows.map(row => [keyOf(row), row]))
     const result: Data[] = []
     for (const row of targets) {
@@ -1615,7 +1800,7 @@ export function MarkLibrary() {
     void execute(action, targets)
   }
   async function execute(action: Action, targets: Data[], deletion?: DeleteTarget) {
-    const fresh = checkedTargets(action, targets)
+    const fresh = checkedTargets(action, targets, account, deletion)
     if (!fresh) return
     targets = fresh
     if (action === 'delete') {
@@ -1625,7 +1810,7 @@ export function MarkLibrary() {
       if (!targets.length) return
     }
     await perform(targets, async row => {
-      if (!checkedTargets(action, [row])) throw Error('贴图已变化，操作已停止')
+      if (!checkedTargets(action, [row], account, deletion)) throw Error('贴图已变化，操作已停止')
       const fullRevision = typeof row.revision === 'string' && row.revision.trim() ? row.revision.trim() : ''
       const path = fullRevision ? pathOf(account, row, fullRevision) : ''
       if (action === 'archive' || action === 'archive-delete') {
@@ -1775,13 +1960,18 @@ export function MarkLibrary() {
 
   async function handleRenameVinyl() {
     if (!canWrite()) return
-    if (!renamingVinyl || busyRef.current || !account) return
+    const reqAccount = account
+    if (!renamingVinyl || busyRef.current || !reqAccount) return
+    const row = renamingVinyl.row
+    if (row.in_game && gameRunning) {
+      notify(gameWriteBlockedReason)
+      return
+    }
     const clean = renamingVinyl.name.trim()
     if (!clean || clean.length > 11) {
       notify('贴图名称须为 1–11 个字符')
       return
     }
-    const row = renamingVinyl.row
     const rev = row.revision
     if (!rev) {
       notify('当前贴图尚未完成原创校验，无法重命名')
@@ -1789,9 +1979,10 @@ export function MarkLibrary() {
     }
     busyRef.current = true
     setBusy(true)
+    bumpAccountEpoch(reqAccount)
     try {
       const res = await api<{ slot: string; name: string; revision: string; in_game_updated?: boolean; unchanged?: boolean }>(
-        pathOf(account, row, rev) + '/rename',
+        pathOf(reqAccount, row, rev) + '/rename',
         { name: clean },
       )
       setRenamingVinyl(null)
@@ -1799,10 +1990,14 @@ export function MarkLibrary() {
         notify('名称未改变')
         return
       }
+      bumpAccountEpoch(reqAccount)
+      listCache.delete(reqAccount)
       const existingSnap = readVinylSnapshot()
-      if (existingSnap?.account === account) writeVinylSnapshot(null)
-      setChecked([])
-      setRefresh(n => n + 1)
+      if (existingSnap?.account === reqAccount) writeVinylSnapshot(null)
+      if (accountRef.current === reqAccount) {
+        setChecked([])
+        setRefresh(n => n + 1)
+      }
       notify(res.in_game_updated ? `已重命名为「${res.name}」（已同步游戏存档）` : `已重命名为「${res.name}」`)
     } catch (err) {
       notify('重命名失败 · ' + ((err as Error).message || String(err)))
@@ -1933,119 +2128,175 @@ export function MarkLibrary() {
     }
   }
 
-  async function handleImportPayload(
+  async function importSinglePayload(
+    reqAccount: string,
     payload: VinylImportPayload,
     duplicate = false,
-    opts?: { suppressDuplicateAlert?: boolean },
   ): Promise<{
+    resolvedAccount: string
+    targetFolderId?: string
     addedCount: number
     existingCount: number
     existingItems: Data[]
+    name?: string
+    format?: string
+    layers?: number
     duplicatePayload?: VinylImportPayload
-  } | null> {
-    if (busyRef.current) return null
-    if (!canWrite()) return null
-    if (!account || account !== accountRef.current) { notify('请先选择要导入的贴图库'); return null }
+  }> {
     const targetFolderId = payload.folder_id ?? (activeFolder ? activeFolder.id : undefined)
+    const res = await api<Data>('/vinyl-library/import', {
+      ...payload,
+      account: reqAccount,
+      folder_id: targetFolderId,
+      deduplicate: !duplicate,
+    })
+    const resolvedAccount = String(res.account || reqAccount)
+    const addedCount = Number(res.count || 0)
+    const existingCount = Number(res.existing_count || 0)
+    const existingItems = Array.isArray(res.existing) ? res.existing : []
+    const dupPayload: VinylImportPayload | undefined = existingCount > 0 ? { ...payload, folder_id: targetFolderId } : undefined
+    return {
+      resolvedAccount,
+      targetFolderId,
+      addedCount,
+      existingCount,
+      existingItems,
+      name: res.name ? String(res.name) : undefined,
+      format: res.format ? String(res.format) : undefined,
+      layers: typeof res.layers === 'number' ? res.layers : undefined,
+      duplicatePayload: dupPayload,
+    }
+  }
+
+  async function runImportBatch(
+    payloads: VinylImportPayload[],
+    duplicate = false,
+    opts?: { targetFolderId?: string },
+  ) {
+    if (busyRef.current || !payloads.length) return
+    if (!canWrite()) return
+    const reqAccount = account
+    if (!reqAccount || reqAccount !== accountRef.current) {
+      notify('请先选择要导入的贴图库')
+      return
+    }
     busyRef.current = true
     setBusy(true)
+    bumpAccountEpoch(reqAccount)
+    let totalAdded = 0
+    let totalExisting = 0
+    let totalLayers = 0
+    let lastSingle: { name?: string; format?: string; layers?: number } | null = null
+    let lastResolvedAccount = reqAccount
+    let lastFolderId = opts?.targetFolderId ?? payloads[0]?.folder_id ?? (activeFolder ? activeFolder.id : undefined)
+    const allExistingItems: Data[] = []
+    const dupPayloads: VinylImportPayload[] = []
+    const failedNames: string[] = []
+    const touchedAccounts = new Set<string>([reqAccount])
     try {
-      const res = await api<Data>('/vinyl-library/import', {
-        ...payload,
-        account,
-        folder_id: targetFolderId,
-        deduplicate: !duplicate,
-      })
-      const resolvedAccount = String(res.account || account)
-      listCache.delete(resolvedAccount)
-      const existingSnap = readVinylSnapshot()
-      if (existingSnap?.account === resolvedAccount) writeVinylSnapshot(null)
-      if (res.account && res.account !== account) setAccount(res.account)
-      if (targetFolderId) setScope('folder:' + targetFolderId)
-      else if (scope === 'in_game' || scope === 'editor') setScope('archived')
-      setRefresh((n) => n + 1)
-      const addedCount = Number(res.count || 0)
-      const existingCount = Number(res.existing_count || 0)
-      const existingItems = Array.isArray(res.existing) ? res.existing : []
-      setDuplicateImport(existingCount > 0)
-      const clock = new Date().toLocaleTimeString('zh-CN', { hour12: false })
-      if (existingCount > 0) {
-        const status = addedCount ? `已导入 ${addedCount} 个，另有 ${existingCount} 个已存在并跳过` : `检测到 ${existingCount} 个重复图组，未重复导入`
-        notify(status)
-        saveImportReceipt({
-          account: resolvedAccount,
-          time: clock,
-          summary: addedCount ? `部分导入成功：新增 ${addedCount} 个，跳过 ${existingCount} 个重复项` : `未新增：${existingCount} 个图组已在贴图库中存在`,
-          detail: payload.filename,
-          tone: 'warn',
-        })
-        const dupPayload: VinylImportPayload = { ...payload, folder_id: targetFolderId }
-        if (!opts?.suppressDuplicateAlert) {
-          setDuplicateAlert({
-            payloads: [dupPayload],
-            addedCount,
-            existingCount,
-            existingItems,
-          })
+      for (const payload of payloads) {
+        try {
+          const itemPayload = opts?.targetFolderId && !payload.folder_id
+            ? { ...payload, folder_id: opts.targetFolderId }
+            : payload
+          const result = await importSinglePayload(reqAccount, itemPayload, duplicate)
+          touchedAccounts.add(result.resolvedAccount)
+          lastResolvedAccount = result.resolvedAccount
+          if (result.targetFolderId) lastFolderId = result.targetFolderId
+          totalAdded += result.addedCount
+          totalExisting += result.existingCount
+          if (typeof result.layers === 'number') totalLayers += result.layers
+          lastSingle = { name: result.name, format: result.format, layers: result.layers }
+          if (result.existingItems.length) allExistingItems.push(...result.existingItems)
+          if (result.duplicatePayload) dupPayloads.push(result.duplicatePayload)
+        } catch (err) {
+          failedNames.push(`${payload.filename}：${(err as Error).message || String(err)}`)
         }
-        return { addedCount, existingCount, existingItems, duplicatePayload: dupPayload }
       }
-      const summary = addedCount > 1
-        ? `导入成功：已导入 ${addedCount} 个图组（共 ${res.layers} 层）`
-        : `导入成功：「${res.name}」（${res.format} · ${res.layers} 层）`
-      notify(summary)
-      saveImportReceipt({
-        account: resolvedAccount,
-        time: clock,
-        summary,
-        detail: payload.filename,
-        tone: 'ok',
-      })
-      return { addedCount, existingCount: 0, existingItems: [] }
-    } catch (err) {
-      notify('导入贴图失败 · ' + ((err as Error).message || String(err)))
-      return null
+      for (const acct of touchedAccounts) {
+        bumpAccountEpoch(acct)
+        listCache.delete(acct)
+        const existingSnap = readVinylSnapshot()
+        if (existingSnap?.account === acct) writeVinylSnapshot(null)
+      }
+      if (accountRef.current === reqAccount) {
+        if (lastResolvedAccount && lastResolvedAccount !== reqAccount) setAccount(lastResolvedAccount)
+        if (totalAdded > 0) {
+          if (lastFolderId) setScope('folder:' + lastFolderId)
+          else if (scope === 'in_game' || scope === 'editor') setScope('archived')
+        }
+        if (totalAdded > 0 || totalExisting > 0) {
+          setRefresh((n) => n + 1)
+        }
+        setDuplicateImport(totalExisting > 0)
+        if (failedNames.length > 0) setFailures(failedNames)
+        const clock = new Date().toLocaleTimeString('zh-CN', { hour12: false })
+        const detailLabel = payloads.length === 1 ? payloads[0].filename : `${payloads.length} 个文件`
+        if (totalExisting > 0) {
+          const status = totalAdded > 0
+            ? `已导入 ${totalAdded} 个，另有 ${totalExisting} 个已存在并跳过`
+            : `检测到 ${totalExisting} 个重复图组，未重复导入`
+          notify(status)
+          saveImportReceipt({
+            account: lastResolvedAccount,
+            time: clock,
+            summary: totalAdded > 0
+              ? `部分导入成功：新增 ${totalAdded} 个，跳过 ${totalExisting} 个重复项`
+              : `未新增：${totalExisting} 个图组已在贴图库中存在`,
+            detail: detailLabel,
+            tone: 'warn',
+          })
+          if (dupPayloads.length > 0) {
+            setDuplicateAlert({
+              payloads: dupPayloads,
+              addedCount: totalAdded,
+              existingCount: totalExisting,
+              existingItems: allExistingItems,
+            })
+          }
+        } else if (totalAdded > 0) {
+          const summary = totalAdded === 1 && payloads.length === 1 && lastSingle?.name
+            ? `导入成功：「${lastSingle.name}」（${lastSingle.format || '图组'} · ${lastSingle.layers ?? totalLayers} 层）`
+            : `导入成功：已导入 ${totalAdded} 个图组${totalLayers > 0 ? `（共 ${totalLayers} 层）` : ''}`
+          notify(failedNames.length ? `${summary}，另有 ${failedNames.length} 个文件失败` : summary)
+          saveImportReceipt({
+            account: lastResolvedAccount,
+            time: clock,
+            summary,
+            detail: detailLabel,
+            tone: failedNames.length ? 'warn' : 'ok',
+          })
+        } else if (failedNames.length > 0) {
+          notify('导入贴图失败 · ' + failedNames[0])
+        }
+        if (opts?.targetFolderId && (totalAdded > 0 || totalExisting > 0)) {
+          pulseFolderDrop(opts.targetFolderId)
+        }
+      }
     } finally {
       busyRef.current = false
       setBusy(false)
     }
   }
+
+  async function handleImportPayload(payload: VinylImportPayload, duplicate = false) {
+    await runImportBatch([payload], duplicate)
+  }
+
   async function handleBatchDropImport(fileList: FileList | File[], targetFolderId?: string) {
     if (!canWrite()) return
     const files = Array.from(fileList || []).filter((f) => Boolean(f))
     if (!files.length || busyRef.current) return
-    let totalAdded = 0
-    let totalExisting = 0
-    const allExistingItems: Data[] = []
-    const dupPayloads: VinylImportPayload[] = []
+    const payloads: VinylImportPayload[] = []
     for (const f of files) {
       const buf = new Uint8Array(await f.arrayBuffer())
-      const result = await handleImportPayload(
-        {
-          data_base64: fileToBase64(buf),
-          filename: f.name,
-          ...(targetFolderId ? { folder_id: targetFolderId } : {}),
-        },
-        false,
-        { suppressDuplicateAlert: files.length > 1 },
-      )
-      if (!result) continue
-      totalAdded += result.addedCount
-      totalExisting += result.existingCount
-      if (result.existingItems.length) allExistingItems.push(...result.existingItems)
-      if (result.duplicatePayload) dupPayloads.push(result.duplicatePayload)
-    }
-    if (files.length > 1 && totalExisting > 0 && dupPayloads.length > 0) {
-      setDuplicateAlert({
-        payloads: dupPayloads,
-        addedCount: totalAdded,
-        existingCount: totalExisting,
-        existingItems: allExistingItems,
+      payloads.push({
+        data_base64: fileToBase64(buf),
+        filename: f.name,
+        ...(targetFolderId ? { folder_id: targetFolderId } : {}),
       })
     }
-    if (targetFolderId && (totalAdded > 0 || totalExisting > 0)) {
-      pulseFolderDrop(targetFolderId)
-    }
+    await runImportBatch(payloads, false, { targetFolderId })
   }
   async function handleImportClick(targetFolderId?: string, duplicate = false) {
     if (!canWrite()) return
@@ -2252,6 +2503,11 @@ export function MarkLibrary() {
     recent: '最近修改',
     layers: '层数',
   }
+  const viewButtonLabel = dupOnly
+    ? '视图 · 查重复'
+    : sortBy !== 'name'
+      ? `视图 · ${sortLabelMap[sortBy]}`
+      : '视图'
 
   useToolbarFlip(toolbarRef, [
     pinnedControls.join(','),
@@ -2329,7 +2585,7 @@ export function MarkLibrary() {
             <div className="fl-inline fl-lib-bar-right">
               <button
                 type="button"
-                className={`btn-secondary fl-lib-icon-btn${reading || editorLoading ? ' is-spinning' : ''}`}
+                className={`fl-lib-icon-btn${reading || editorLoading ? ' is-spinning' : ''}`}
                 aria-label="刷新草稿列表"
                 data-tooltip="刷新草稿列表"
                 disabled={busy || reading || editorLoading}
@@ -2451,9 +2707,9 @@ export function MarkLibrary() {
                 className={`fl-lib-filter-trigger${pureFilterCount > 0 ? ' active' : ''}${filterOpen ? ' is-open' : ''}`}
                 aria-expanded={filterOpen}
                 aria-haspopup="dialog"
-                data-tooltip="按收藏、待清理与层数规模过滤贴图"
                 onClick={() => {
                   setViewOpen(false)
+                  setPinCtxMenu(null)
                   setFilterOpen(v => !v)
                   clearMarkTooltips()
                 }}
@@ -2469,12 +2725,12 @@ export function MarkLibrary() {
                 ref={viewBtnRef}
                 type="button"
                 data-tb-flip="view"
-                className={`fl-lib-filter-trigger fl-lib-view-trigger${viewOpen ? ' is-open' : ''}${viewNonDefault ? ' has-indicator' : ''}`}
+                className={`fl-lib-filter-trigger fl-lib-view-trigger${dupOnly ? ' active' : ''}${viewOpen ? ' is-open' : ''}${viewNonDefault ? ' has-indicator' : ''}`}
                 aria-expanded={viewOpen}
                 aria-haspopup="dialog"
-                data-tooltip={`排序：${sortLabelMap[sortBy]}${dupOnly ? ' · 重复聚组' : ''}${foldersCollapsed ? ' · 文件夹已收起' : ''}`}
                 onClick={() => {
                   setFilterOpen(false)
+                  setPinCtxMenu(null)
                   setViewOpen(v => !v)
                   clearMarkTooltips()
                 }}
@@ -2485,7 +2741,7 @@ export function MarkLibrary() {
                   <rect x="2.2" y="9.1" width="4.7" height="4.7" rx="1.1" stroke="currentColor" strokeWidth="1.35" />
                   <rect x="9.1" y="9.1" width="4.7" height="4.7" rx="1.1" stroke="currentColor" strokeWidth="1.35" />
                 </svg>
-                <span>视图</span>
+                <span>{viewButtonLabel}</span>
                 {viewNonDefault && <i className="fl-lib-view-dot" aria-hidden="true" />}
                 <span className="fl-lib-caret" aria-hidden="true">▾</span>
               </button>
@@ -2590,14 +2846,20 @@ export function MarkLibrary() {
                         }}
                         onDragOver={(e) => {
                           if (!isPinDragEvent(e.dataTransfer)) return
+                          const curDrag = draggingPinRef.current
+                          if (curDrag?.id === pinId) return
                           e.preventDefault()
                           e.stopPropagation()
-                          if (draggingPinRef.current?.from === 'bar' && draggingPinRef.current.id !== pinId) {
-                            const rect = e.currentTarget.getBoundingClientRect()
-                            const edge = e.clientX - rect.left < rect.width / 2 ? 'before' : 'after'
-                            setPinReorderOver({ id: pinId, edge })
-                          } else if (draggingPinRef.current?.from === 'popover') {
-                            setPinZoneOver(true)
+                          const rect = e.currentTarget.getBoundingClientRect()
+                          const edge: 'before' | 'after' = e.clientX - rect.left < rect.width / 2 ? 'before' : 'after'
+                          if (curDrag?.from === 'popover') setPinZoneOver(true)
+                          setPinReorderOver((prev) =>
+                            prev && prev.id === pinId && prev.edge === edge ? prev : { id: pinId, edge },
+                          )
+                        }}
+                        onDragLeave={(e) => {
+                          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                            setPinReorderOver((prev) => (prev?.id === pinId ? null : prev))
                           }
                         }}
                         onDrop={(e) => {
@@ -2606,23 +2868,30 @@ export function MarkLibrary() {
                           e.stopPropagation()
                           const draggedId = readDraggedPinId(e.dataTransfer)
                           const from = draggingPinRef.current?.from
-                          const edge = pinReorderOver?.id === pinId ? pinReorderOver.edge : 'after'
+                          const rect = e.currentTarget.getBoundingClientRect()
+                          const edge: 'before' | 'after' = e.clientX - rect.left < rect.width / 2 ? 'before' : 'after'
                           setPinZoneOver(false)
                           setPinReorderOver(null)
                           draggingPinRef.current = null
                           setDraggingPin(null)
-                          if (!draggedId) return
+                          if (!draggedId || draggedId === pinId) return
                           if (from === 'bar') {
                             reorderPinnedControl(draggedId, pinId, edge)
                           } else {
-                            pinControl(draggedId)
+                            pinControl(draggedId, { targetId: pinId, edge })
                           }
                         }}
                         onContextMenu={(e) => {
                           e.preventDefault()
                           e.stopPropagation()
                           cancelPinLongPress()
-                          unpinControl(pinId)
+                          clearMarkTooltips()
+                          setFilterOpen(false)
+                          setViewOpen(false)
+                          setMenu(null)
+                          setFolderMenu(null)
+                          setDraftMenu(null)
+                          setPinCtxMenu({ x: e.clientX, y: e.clientY, id: pinId })
                         }}
                       >
                         <button
@@ -2744,7 +3013,7 @@ export function MarkLibrary() {
                 type="button"
                 className="btn-secondary fl-lib-bar-btn"
                 disabled={busy || !account || !vaultWritable}
-                data-tooltip={!vaultWritable ? '本地备份库暂不可用，请先恢复或前往设置切换目录' : '支持导入 Forza Painter (.json)、织形贴图包 (.zip)、原生 C_group / .vinyl（也可直接拖入窗口或文件夹）'}
+                data-tooltip={!vaultWritable ? '本地备份库暂不可用，请先恢复或前往设置切换目录' : undefined}
                 onClick={() => void handleImportClick()}
               >
                 导入贴图
@@ -2772,7 +3041,7 @@ export function MarkLibrary() {
               )}
               <button
                 type="button"
-                className={`btn-secondary fl-lib-icon-btn${reading || editorLoading ? ' is-spinning' : ''}`}
+                className={`fl-lib-icon-btn${reading || editorLoading ? ' is-spinning' : ''}`}
                 aria-label="刷新贴图库"
                 data-tooltip="刷新贴图库"
                 disabled={busy || reading || editorLoading}
@@ -2801,11 +3070,11 @@ export function MarkLibrary() {
         )}
       </div>
 
-      {/* Active Filter Chips Strip (0px footprint when idle) */}
-      {scope !== 'editor' && activeFilterChips.length > 0 && (
+      {/* Active Filter Chips Strip (0px footprint when idle or all active filters are already pinned) */}
+      {scope !== 'editor' && visibleActiveFilterChips.length > 0 && (
         <div className="fl-lib-active-bar" role="region" aria-label="已启用的贴图筛选条件">
           <div className="fl-lib-active-chips">
-            {activeFilterChips.map((chip) => (
+            {visibleActiveFilterChips.map((chip) => (
               <span
                 key={chip.id}
                 className={`fl-lib-active-pill${chip.tone ? ` is-${chip.tone}` : ''}`}
@@ -2829,8 +3098,17 @@ export function MarkLibrary() {
             className="fl-lib-active-clear"
             onClick={resetAllFilters}
           >
-            清除全部
+            {activeFilterCount > visibleActiveFilterChips.length ? `清除全部 (${activeFilterCount})` : '清除全部'}
           </button>
+        </div>
+      )}
+
+      {gameRunning && scope !== 'editor' && (
+        <div className="fl-lib-game-warn" role="status">
+          <i className="fl-lib-game-warn-dot" aria-hidden="true" />
+          <span>
+            <strong>FH6 运行中 · 游戏存档写入已保护</strong>：当前可正常浏览贴图、备份到本地库及整理文件夹；写回游戏、移出/删除游戏槽位与游戏内改名需先退出游戏。
+          </span>
         </div>
       )}
 
@@ -2991,7 +3269,7 @@ export function MarkLibrary() {
                     if (!vaultWritable) { notify('本地贴图库暂不可用，请先恢复或前往设置切换目录'); return }
                     setRenamingFolder(null); setCreatingFolder(true)
                   }}
-                  data-tooltip={!vaultWritable ? '本地备份库暂不可用，请先恢复或前往设置切换目录' : parentForNew ? '在当前分类下新建二级子文件夹（最多支持两级）' : '创建自定义贴图分类文件夹，可将贴图直接拖入归类'}
+                  data-tooltip={!vaultWritable ? '本地备份库暂不可用，请先恢复或前往设置切换目录' : undefined}
                 >
                   <Icon name="plus" size={16} />
                   <span>{parentForNew ? '新建子文件夹' : '新建文件夹'}</span>
@@ -3096,7 +3374,7 @@ export function MarkLibrary() {
                       <button type="submit" className="btn-primary btn-mini" disabled={!renamingFolder.name.trim() || busy}>保存</button>
                     </form>
                   ) : (
-                    <strong className="fl-crumb-name">{activeFolder.name}</strong>
+                    <strong className="fl-crumb-name" data-tooltip={activeFolder.name}>{activeFolder.name}</strong>
                   )}
                   <span className="section-meta">{count} 组</span>
                 </div>
@@ -3339,13 +3617,16 @@ export function MarkLibrary() {
                 }}>进入贴图编辑器</button>
             )}
             {(['archive', 'archive-delete', 'delete'] as const).map(action => {
-              const ok = safe && selected.length > 0 && selected.every(row => canDo(action, row))
+              const blockedByGame = gameRunning && requiresGameWrite(action, selected)
+              const ok = safe && !blockedByGame && selected.length > 0 && selected.every(row => canDo(action, row))
               return (
                 <button key={action} type="button"
                   className={'btn-secondary' + (action === 'delete' ? ' fl-menu-danger' : '') + (!ok ? ' is-disabled-hint' : '')}
                   aria-disabled={!ok}
+                  data-tooltip={blockedByGame ? gameWriteBlockedReason : undefined}
                   onClick={() => {
                     if (!selected.length) { notify('请先点选要操作的贴图'); return }
+                    if (blockedByGame) { notify(gameWriteBlockedReason); return }
                     if (!ok) {
                       if (action === 'archive' || action === 'archive-delete') notify('所选贴图中包含已备份或仅本地的贴图')
                       return
@@ -3445,15 +3726,16 @@ export function MarkLibrary() {
                 }}
               >
                 <span className="art-slot-img">
-                  <ArtImage
+                  <LibraryArtImage
                     path={'/editor/documents/' + encodeURIComponent(doc.id) + '/thumbnail'}
                     version={'r' + doc.revision}
                     alt=""
+                    fallbackSize={26}
                   />
                 </span>
                 <span className="art-slot-foot">
-                  <strong>{title}</strong>
-                  <span className="section-meta dot-num">{details}</span>
+                  <strong data-tooltip={title}>{title}</strong>
+                  <span className="section-meta dot-num" data-tooltip={details}>{details}</span>
                 </span>
               </button>
             )
@@ -3478,7 +3760,7 @@ export function MarkLibrary() {
         }}
       >
         {filtered.slice(0, limit).map(row => {
-          const isSelected = checked.includes(keyOf(row))
+          const isSelected = checkedSet.has(keyOf(row))
           const title = row.name || row.label || '未命名贴图'
           const shortLocation = row.in_game ? (row.archived ? '双存' : '游戏内') : '本地'
           const fullLocation = row.in_game ? (row.archived ? '游戏内 · 已备份' : '游戏内') : '织形本地库'
@@ -3584,8 +3866,8 @@ export function MarkLibrary() {
               )}
             </span>
             <span className="art-slot-foot">
-              <strong>{title}</strong>
-              <span className="section-meta fl-lib-card-info">{details}</span>
+              <strong data-tooltip={title}>{title}</strong>
+              <span className="section-meta fl-lib-card-info" data-tooltip={fullDetails || details}>{details}</span>
             </span>
           </div>
         })}
@@ -3713,35 +3995,31 @@ export function MarkLibrary() {
 
         <div className="fl-lib-pop-foot">
           <span className="fl-lib-pop-summary">
-            当前命中 <strong>{count}</strong> / {scopeRows.length} 组
-          </span>
-          <button
-            type="button"
-            className="btn-secondary btn-compact"
-            disabled={pureFilterCount === 0}
-            onClick={resetPureFilters}
-          >
-            重置筛选
-          </button>
-        </div>
-
-        <div className="fl-lib-pop-custom-bar">
-          <span className="fl-lib-pop-hint-inline">
             {editingPins
-              ? `点击带 + / ✓ 条目固定或移除 (${pinnedControls.length}/${MAX_PINNED})`
-              : `可拖到顶栏快捷固定 (${pinnedControls.length}/${MAX_PINNED})`}
+              ? <>点选或拖至顶栏固定 <strong>{pinnedControls.length}</strong> / {MAX_PINNED}</>
+              : <>命中 <strong>{count}</strong> / {scopeRows.length} 组</>}
           </span>
-          <button
-            type="button"
-            className={`fl-lib-pop-edit-btn${editingPins ? ' is-active' : ''}`}
-            aria-pressed={editingPins}
-            onClick={() => {
-              setEditingPins((v) => !v)
-              clearMarkTooltips()
-            }}
-          >
-            {editingPins ? '完成自定义' : '自定义顶栏'}
-          </button>
+          <div className="fl-lib-pop-foot-acts">
+            <button
+              type="button"
+              className={`fl-lib-pop-edit-btn${editingPins ? ' is-active' : ''}`}
+              aria-pressed={editingPins}
+              onClick={() => {
+                setEditingPins((v) => !v)
+                clearMarkTooltips()
+              }}
+            >
+              {editingPins ? '完成自定义' : '自定义顶栏'}
+            </button>
+            <button
+              type="button"
+              className="btn-secondary btn-compact"
+              disabled={pureFilterCount === 0}
+              onClick={resetPureFilters}
+            >
+              重置筛选
+            </button>
+          </div>
         </div>
       </div>,
       document.body,
@@ -3818,11 +4096,11 @@ export function MarkLibrary() {
           </div>
         </div>
 
-        <div className="fl-lib-pop-custom-bar">
-          <span className="fl-lib-pop-hint-inline">
+        <div className="fl-lib-pop-foot">
+          <span className="fl-lib-pop-summary">
             {editingPins
-              ? `点击带 + / ✓ 条目固定或移除 (${pinnedControls.length}/${MAX_PINNED})`
-              : `可拖到顶栏快捷固定 (${pinnedControls.length}/${MAX_PINNED})`}
+              ? <>点选或拖至顶栏固定 <strong>{pinnedControls.length}</strong> / {MAX_PINNED}</>
+              : <>可拖至顶栏固定 · <strong>{pinnedControls.length}</strong> / {MAX_PINNED}</>}
           </span>
           <button
             type="button"
@@ -3840,11 +4118,64 @@ export function MarkLibrary() {
       document.body,
     )}
 
+    {page === 'library' && pinCtxMenu && createPortal(
+      (() => {
+        const left = Math.max(8, Math.min(pinCtxMenu.x, window.innerWidth - 184))
+        const top = Math.max(8, Math.min(pinCtxMenu.y, window.innerHeight - 104))
+        const close = () => setPinCtxMenu(null)
+        return (
+          <>
+            <div
+              className="fl-liv-pin-ctx-scrim"
+              onClick={close}
+              onContextMenu={(e) => {
+                e.preventDefault()
+                close()
+              }}
+            />
+            <div
+              className="fl-liv-pin-ctx-menu"
+              role="menu"
+              aria-label="固定项快捷菜单"
+              style={{ left, top }}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                className="fl-liv-pin-ctx-item"
+                onClick={() => {
+                  unpinControl(pinCtxMenu.id)
+                  close()
+                }}
+              >
+                从顶栏取消固定
+              </button>
+              {pinnedControls.length > 1 && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="fl-liv-pin-ctx-item is-muted"
+                  onClick={() => {
+                    clearMarkTooltips()
+                    setPinnedControls([])
+                    close()
+                  }}
+                >
+                  清空全部固定项
+                </button>
+              )}
+            </div>
+          </>
+        )
+      })(),
+      document.body,
+    )}
+
     {folderMenu && (
-      <ViewportMenu x={folderMenu.x} y={folderMenu.y} label="文件夹操作">
+      <ViewportMenu x={folderMenu.x} y={folderMenu.y} label="文件夹操作" onClose={() => setFolderMenu(null)}>
         {folderMenu.kind === 'custom' ? (
           <>
-            <button ref={folderMenuButton} type="button" className="btn-secondary" onClick={() => {
+            <button ref={folderMenuButton} type="button" role="menuitem" onClick={() => {
               setScope('folder:' + folderMenu.folder.id)
               setFolderMenu(null)
               window.dispatchEvent(new CustomEvent('formloom:clear-tooltip'))
@@ -3852,13 +4183,13 @@ export function MarkLibrary() {
             }}>
               打开文件夹
             </button>
-            <button type="button" className="btn-secondary" disabled={!safe} onClick={() => {
+            <button type="button" role="menuitem" disabled={!safe} onClick={() => {
               setRenamingFolder({ id: folderMenu.folder.id, name: folderMenu.folder.name })
               setFolderMenu(null)
             }}>
               重命名文件夹
             </button>
-            <button type="button" className="btn-secondary" disabled={!safe} onClick={() => {
+            <button type="button" role="menuitem" disabled={!safe} onClick={() => {
               const fid = folderMenu.folder.id
               setFolderMenu(null)
               void handleImportClick(fid)
@@ -3866,7 +4197,7 @@ export function MarkLibrary() {
               导入贴图到此文件夹…
             </button>
             <div className="fl-vinyl-menu-sep" role="separator" />
-            <button type="button" className="btn-secondary fl-menu-danger" disabled={!safe}
+            <button type="button" role="menuitem" className="fl-menu-danger" disabled={!safe}
               onClick={() => {
                 const target = folderMenu.folder
                 setFolderMenu(null)
@@ -3877,17 +4208,17 @@ export function MarkLibrary() {
           </>
         ) : (
           <>
-            <button ref={folderMenuButton} type="button" className="btn-secondary" onClick={() => { setScope(folderMenu.scope); setFolderMenu(null) }}>
+            <button ref={folderMenuButton} type="button" role="menuitem" onClick={() => { setScope(folderMenu.scope); setFolderMenu(null) }}>
               打开「{folderMenu.title}」
             </button>
-            <button type="button" className="btn-secondary" disabled={busy || reading || editorLoading} onClick={() => {
+            <button type="button" role="menuitem" disabled={busy || reading || editorLoading} onClick={() => {
               setFolderMenu(null)
               setRefresh(n => n + 1)
             }}>
               刷新列表
             </button>
             {folderMenu.scope !== 'editor' && (
-              <button type="button" className="btn-secondary" disabled={!safe} onClick={() => {
+              <button type="button" role="menuitem" disabled={!safe} onClick={() => {
                 setFolderMenu(null)
                 void handleImportClick()
               }}>
@@ -3895,7 +4226,7 @@ export function MarkLibrary() {
               </button>
             )}
             <div className="fl-vinyl-menu-sep" role="separator" />
-            <button type="button" className="btn-secondary" disabled={!safe} onClick={() => {
+            <button type="button" role="menuitem" disabled={!safe} onClick={() => {
               setFolderMenu(null)
               setRenamingFolder(null)
               setCreatingFolder(true)
@@ -3908,9 +4239,9 @@ export function MarkLibrary() {
     )}
 
     {draftMenu && (
-      <ViewportMenu x={draftMenu.x} y={draftMenu.y} label="草稿操作">
+      <ViewportMenu x={draftMenu.x} y={draftMenu.y} label="草稿操作" onClose={() => setDraftMenu(null)}>
         {canEditor && (
-          <button type="button" className="btn-secondary" onClick={() => {
+          <button type="button" role="menuitem" onClick={() => {
             const id = draftMenu.doc.id
             setDraftMenu(null)
             openEditor({ document: id })
@@ -3919,7 +4250,7 @@ export function MarkLibrary() {
           </button>
         )}
         {!libraryPicker && canLivery3D && (
-          <button type="button" className="btn-secondary" onClick={() => {
+          <button type="button" role="menuitem" onClick={() => {
             const doc = draftMenu.doc
             setDraftMenu(null)
             sendDraftToLivery3D(doc, draftTitle(doc))
@@ -3930,7 +4261,7 @@ export function MarkLibrary() {
         {(canEditor || (!libraryPicker && canLivery3D)) && (
           <div className="fl-vinyl-menu-sep" role="separator" />
         )}
-        <button type="button" className="btn-secondary fl-menu-danger" disabled={busy} onClick={() => {
+        <button type="button" role="menuitem" className="fl-menu-danger" disabled={busy} onClick={() => {
           const doc = draftMenu.doc
           setDraftMenu(null)
           setConfirmDraft(doc)
@@ -3940,32 +4271,39 @@ export function MarkLibrary() {
       </ViewportMenu>
     )}
 
-    {menu && <ViewportMenu x={menu.x} y={menu.y} label="贴图操作">
+    {menu && <ViewportMenu x={menu.x} y={menu.y} label="贴图操作" onClose={() => setMenu(null)}>
       {canEditor && (
-        <button ref={menuButton} type="button" className="btn-secondary" disabled={!canRead || !eligible(menu.row)}
+        <button ref={menuButton} type="button" role="menuitem" disabled={!canRead || !eligible(menu.row)}
           onClick={() => { edit([menu.row]); setMenu(null) }}>进入贴图编辑器</button>
       )}
       {!libraryPicker && canLivery3D && (
-        <button ref={!canEditor ? menuButton : undefined} type="button" className="btn-secondary" disabled={!canRead || !eligible(menu.row)}
+        <button ref={!canEditor ? menuButton : undefined} type="button" role="menuitem" disabled={!canRead || !eligible(menu.row)}
           onClick={() => { const t = menu.row; setMenu(null); sendToLivery3D(t) }}>送入 3D 涂装</button>
       )}
-      <button ref={!canEditor && (libraryPicker || !canLivery3D) ? menuButton : undefined} type="button" className="btn-secondary"
+      <button ref={!canEditor && (libraryPicker || !canLivery3D) ? menuButton : undefined} type="button" role="menuitem"
         onClick={() => { toggleRowFavorite(menu.row); setMenu(null) }}>
         {isRowFavorited(menu.row) ? '★ 取消收藏' : '☆ 标记收藏'}
       </button>
-      <button type="button" className="btn-secondary"
+      <button type="button" role="menuitem"
         onClick={() => { toggleVinylMeta(menu.row.slot, 'trash'); setMenu(null) }}>
         {getVinylMeta(menu.row.slot)?.trash ? '取消待清理标记' : '标记为待清理'}
       </button>
-      <button type="button" className="btn-secondary" disabled={!safe || !eligible(menu.row) || !menu.row.revision}
+      <button
+        type="button"
+        role="menuitem"
+        disabled={!safe || !eligible(menu.row) || !menu.row.revision || (Boolean(menu.row.in_game) && gameRunning)}
+        data-tooltip={menu.row.in_game && gameRunning ? gameWriteBlockedReason : undefined}
         onClick={() => {
           const row = menu.row
           setMenu(null)
           setRenamingVinyl({ row, name: row.name || '' })
-        }}>重命名{menu.row.in_game ? '（同步游戏）' : ''}</button>
+        }}
+      >
+        重命名{menu.row.in_game ? (gameRunning ? '（需退出游戏）' : '（同步游戏）') : ''}
+      </button>
       {canAddToFace && (
-        <button type="button"
-          className={'btn-secondary' + (!safe || !project ? ' is-disabled-hint' : '')}
+        <button type="button" role="menuitem"
+          className={!safe || !project ? 'is-disabled-hint' : undefined}
           aria-disabled={!safe || !project}
           onClick={() => {
             if (!vaultWritable) { setMenu(null); notify('本地贴图库暂不可用，请先恢复或前往设置切换目录'); return }
@@ -3981,21 +4319,35 @@ export function MarkLibrary() {
 
       {menu.row.in_game && !menu.row.archived && (
         <>
-          <button type="button" className="btn-secondary" disabled={!safe || !canDo('archive', menu.row)}
+          <button type="button" role="menuitem" disabled={!safe || !canDo('archive', menu.row)}
             onClick={() => run('archive', [menu.row])}>备份</button>
-          <button type="button" className="btn-secondary" disabled={!safe || !canDo('archive-delete', menu.row)}
-            onClick={() => run('archive-delete', [menu.row])}>备份并移出游戏</button>
+          <button
+            type="button"
+            role="menuitem"
+            disabled={!safe || gameRunning || !canDo('archive-delete', menu.row)}
+            data-tooltip={gameRunning ? gameWriteBlockedReason : undefined}
+            onClick={() => run('archive-delete', [menu.row])}
+          >
+            备份并移出游戏
+          </button>
         </>
       )}
       {menu.row.in_game && menu.row.archived && (
-        <button type="button" className="btn-secondary is-disabled-hint" aria-disabled="true"
+        <button type="button" role="menuitem" className="is-disabled-hint" aria-disabled="true"
           onClick={() => { setMenu(null); notify('该贴图当前版本已在织形本地库中有备份') }}>
           ✓ 已备份至织形
         </button>
       )}
       {!menu.row.in_game && menu.row.archived && (
-        <button type="button" className="btn-secondary" disabled={!safe || !canDo('restore', menu.row)}
-          onClick={() => run('restore', [menu.row])}>恢复到游戏</button>
+        <button
+          type="button"
+          role="menuitem"
+          disabled={!safe || gameRunning || !canDo('restore', menu.row)}
+          data-tooltip={gameRunning ? gameWriteBlockedReason : undefined}
+          onClick={() => run('restore', [menu.row])}
+        >
+          恢复到游戏
+        </button>
       )}
 
       {(activeFolder || customFolders.filter(f => !f.slots.includes(menu.row.slot)).length > 0) && (
@@ -4004,7 +4356,7 @@ export function MarkLibrary() {
       {activeFolder && (
         <button
           type="button"
-          className="btn-secondary"
+          role="menuitem"
           disabled={!safe}
           onClick={() => void modifyFolderItems(activeFolder.id, activeFolder.name, [menu.row.slot], 'remove')}
         >
@@ -4021,7 +4373,7 @@ export function MarkLibrary() {
               <button
                 key={folder.id}
                 type="button"
-                className="btn-secondary"
+                role="menuitem"
                 disabled={!safe}
                 onClick={() => void modifyFolderItems(folder.id, folder.name, [menu.row.slot], 'add')}
               >
@@ -4032,8 +4384,14 @@ export function MarkLibrary() {
       )}
 
       <div className="fl-vinyl-menu-sep" role="separator" />
-      <button type="button" className="btn-secondary fl-menu-danger" disabled={!safe || !canDo('delete', menu.row)}
-        onClick={() => run('delete', [menu.row])}>
+      <button
+        type="button"
+        role="menuitem"
+        className="fl-menu-danger"
+        disabled={!safe || !canDo('delete', menu.row) || (Boolean(menu.row.in_game) && gameRunning)}
+        data-tooltip={menu.row.in_game && gameRunning ? gameWriteBlockedReason : undefined}
+        onClick={() => run('delete', [menu.row])}
+      >
         {menu.row.in_game ? '从游戏存档删除' : '从本地库永久删除'}
       </button>
     </ViewportMenu>}
@@ -4074,7 +4432,7 @@ export function MarkLibrary() {
                     data-tooltip={
                       sendable3D.length > 50
                         ? '单次最多送入 50 组贴图'
-                        : `将选中的 ${sendable3D.length} 组贴图直接发送到涂装编辑器盖章上车`
+                        : undefined
                     }
                     onClick={() => sendToLivery3D(sendable3D)}
                   >
@@ -4118,7 +4476,8 @@ export function MarkLibrary() {
                       <button
                         type="button"
                         className="btn-primary btn-compact"
-                        disabled={!safe}
+                        disabled={!safe || gameRunning}
+                        data-tooltip={gameRunning ? gameWriteBlockedReason : undefined}
                         onClick={() => run('restore', restorable)}
                       >
                         写回游戏 ({restorable.length})
@@ -4138,8 +4497,8 @@ export function MarkLibrary() {
                       <button
                         type="button"
                         className="btn-secondary btn-compact"
-                        disabled={!safe}
-                        data-tooltip="备份到织形本地库并从游戏存档中移出，腾出游戏槽位"
+                        disabled={!safe || gameRunning}
+                        data-tooltip={gameRunning ? gameWriteBlockedReason : '备份到织形本地库并从游戏存档中移出，腾出游戏槽位'}
                         onClick={() => run('archive-delete', removable)}
                       >
                         移出游戏 ({removable.length})
@@ -4178,7 +4537,7 @@ export function MarkLibrary() {
                   </span>
                 )}
                 {activeFolders[0] && (
-                  <span className="fl-lib-dock-pill">{activeFolders[0]}</span>
+                  <span className="fl-lib-dock-pill" data-tooltip={activeFolders[0]}>{activeFolders[0]}</span>
                 )}
               </div>
               <span className="section-meta">
@@ -4191,7 +4550,7 @@ export function MarkLibrary() {
               <button
                 type="button"
                 className="btn-secondary btn-compact"
-                data-tooltip="高清大图快览（Space）"
+                data-tooltip="Space"
                 onClick={() => setPreviewRow(activeRow)}
               >
                 查看大图
@@ -4211,7 +4570,6 @@ export function MarkLibrary() {
                   type="button"
                   className="btn-secondary btn-compact"
                   disabled={!canRead}
-                  data-tooltip="将此贴图一键发送到涂装编辑器并盖章到车身上"
                   onClick={() => sendToLivery3D(activeRow)}
                 >
                   送入 3D 涂装
@@ -4238,8 +4596,16 @@ export function MarkLibrary() {
               <button
                 type="button"
                 className="btn-secondary btn-compact"
-                disabled={!safe || !eligible(activeRow) || !activeRow.revision}
-                data-tooltip={!vaultWritable ? '本地备份库暂不可用，请先恢复或前往设置切换目录' : activeRow.in_game ? '直接修改游戏存档中的贴图名称（需先退出游戏）' : '修改织形本地库中的贴图名称'}
+                disabled={!safe || !eligible(activeRow) || !activeRow.revision || (Boolean(activeRow.in_game) && gameRunning)}
+                data-tooltip={
+                  !vaultWritable
+                    ? '本地备份库暂不可用，请先恢复或前往设置切换目录'
+                    : activeRow.in_game && gameRunning
+                      ? gameWriteBlockedReason
+                      : activeRow.in_game
+                        ? '直接修改游戏存档中的贴图名称（需先退出游戏）'
+                        : '修改织形本地库中的贴图名称'
+                }
                 onClick={() => setRenamingVinyl({ row: activeRow, name: activeRow.name || '' })}
               >
                 重命名
@@ -4258,7 +4624,8 @@ export function MarkLibrary() {
                 <button
                   type="button"
                   className="btn-secondary btn-compact"
-                  disabled={!safe || !canDo('restore', activeRow)}
+                  disabled={!safe || gameRunning || !canDo('restore', activeRow)}
+                  data-tooltip={gameRunning ? gameWriteBlockedReason : undefined}
                   onClick={() => run('restore', [activeRow])}
                 >
                   写回游戏
@@ -4267,7 +4634,8 @@ export function MarkLibrary() {
               <button
                 type="button"
                 className="btn-secondary btn-compact fl-menu-danger"
-                disabled={!safe || !canDo('delete', activeRow)}
+                disabled={!safe || !canDo('delete', activeRow) || (Boolean(activeRow.in_game) && gameRunning)}
+                data-tooltip={activeRow.in_game && gameRunning ? gameWriteBlockedReason : undefined}
                 onClick={() => run('delete', [activeRow])}
               >
                 删除
@@ -4344,6 +4712,9 @@ export function MarkLibrary() {
               }
             }}
           />
+          {renamingVinyl.row.in_game && gameRunning && (
+            <div style={{ fontSize: 12, color: 'var(--warn-ink, var(--warn))' }}>{gameWriteBlockedReason}</div>
+          )}
           <div className="fl-inline" style={{ justifyContent: 'flex-end' }}>
             <button type="button" className="btn-secondary" disabled={busy} onClick={() => setRenamingVinyl(null)}>
               取消
@@ -4351,7 +4722,12 @@ export function MarkLibrary() {
             <button
               type="submit"
               className="btn-primary"
-              disabled={busy || !renamingVinyl.name.trim() || renamingVinyl.name.trim().length > 11}
+              disabled={
+                busy ||
+                !renamingVinyl.name.trim() ||
+                renamingVinyl.name.trim().length > 11 ||
+                (Boolean(renamingVinyl.row.in_game) && gameRunning)
+              }
             >
               {busy ? '保存中…' : '确认重命名'}
             </button>
@@ -4395,14 +4771,14 @@ export function MarkLibrary() {
               <div className="fl-lib-lightbox-head">
                 <div className="fl-lib-lightbox-title">
                   <div className="fl-lib-dock-title-row">
-                    <strong>{pTitle}</strong>
+                    <strong data-tooltip={pTitle}>{pTitle}</strong>
                     {pLayers !== null && (
                       <span className={'fl-lib-dock-pill dot-num' + (pLayers > 3000 ? ' is-warn' : '')}>
                         {pLayers} 层
                       </span>
                     )}
                     {pFolders.map(name => (
-                      <span key={name} className="fl-lib-dock-pill">{name}</span>
+                      <span key={name} className="fl-lib-dock-pill" data-tooltip={name}>{name}</span>
                     ))}
                   </div>
                   <span className="section-meta">
@@ -4434,6 +4810,7 @@ export function MarkLibrary() {
                   </button>
                 </div>
               </div>
+              <div className="fl-lib-lightbox-body">
               <div
                 ref={previewStageRef}
                 className={'fl-lib-lightbox-stage is-' + previewBg}
@@ -4485,13 +4862,16 @@ export function MarkLibrary() {
                   }}
                 >
                   {pVer ? (
-                    <ArtImage
+                    <LibraryArtImage
                       path={pathOf(account, previewRow, pVer) + (previewRow.revision ? '/thumbnail' : '/local-thumbnail')}
                       version={pVer}
                       alt={pTitle}
+                      fallbackSize={48}
                     />
                   ) : (
-                    <Icon name="image" size={48} />
+                    <span className="fl-lib-img-fallback" aria-hidden="true">
+                      <Icon name="image" size={48} />
+                    </span>
                   )}
                 </div>
                 <div className="fl-zoom-controls">
@@ -4518,6 +4898,7 @@ export function MarkLibrary() {
                   </button>
                 )}
               </div>
+              </div>
               <div className="fl-lib-lightbox-foot">
                 <span className="section-meta">滚轮缩放细节 · 左右方向键切图 · 空格或 Esc 关闭</span>
                 <div className="fl-inline">
@@ -4533,7 +4914,6 @@ export function MarkLibrary() {
                       type="button"
                       className="btn-secondary"
                       disabled={!canRead || !eligible(previewRow)}
-                      data-tooltip="将此贴图一键发送到涂装编辑器并盖章到车身上"
                       onClick={() => { const t = previewRow; setPreviewRow(null); sendToLivery3D(t) }}
                     >
                       送入 3D 涂装
@@ -4580,7 +4960,8 @@ export function MarkLibrary() {
                     <button
                       type="button"
                       className="btn-secondary"
-                      disabled={!safe || !canDo('restore', previewRow)}
+                      disabled={!safe || gameRunning || !canDo('restore', previewRow)}
+                      data-tooltip={gameRunning ? gameWriteBlockedReason : undefined}
                       onClick={() => { const t = previewRow; setPreviewRow(null); run('restore', [t]) }}
                     >
                       恢复到游戏
@@ -4589,7 +4970,8 @@ export function MarkLibrary() {
                   <button
                     type="button"
                     className="btn-secondary fl-menu-danger"
-                    disabled={!safe || !canDo('delete', previewRow)}
+                    disabled={!safe || !canDo('delete', previewRow) || (Boolean(previewRow.in_game) && gameRunning)}
+                    data-tooltip={previewRow.in_game && gameRunning ? gameWriteBlockedReason : undefined}
                     onClick={() => { const t = previewRow; setPreviewRow(null); run('delete', [t]) }}
                   >
                     删除
@@ -4603,78 +4985,180 @@ export function MarkLibrary() {
       document.body,
     )}
 
-    {(confirm || confirmDraft || confirmBatchDrafts) && (
-      <dialog ref={dialog} className="fl-project-dialog fl-vinyl-confirm" onCancel={() => { setConfirm(null); setConfirmDraft(null); setConfirmBatchDrafts(null) }}>
-        {confirm ? (
-          (() => {
-            const deleting = confirm.action === 'delete'
-            const game = confirm.rows.filter(row => row.in_game).length
-            const local = confirm.rows.filter(row => row.archived).length
-            const unbacked = confirm.rows.filter(row => row.in_game && !row.archived).length
-            const submit = (target?: DeleteTarget) => {
-              setConfirm(null)
-              if (confirm.account !== accountRef.current) { notify('贴图库已切换，请重新选择'); return }
-              const fresh = checkedTargets(confirm.action, confirm.rows, confirm.account)
-              if (fresh) void execute(confirm.action, fresh, target)
-            }
-            return (
-              <>
-                <h2>{actionText[confirm.action]} · {confirm.rows.length} 组</h2>
-                <span className="section-meta">{accounts.find(item => item.account === confirm.account)?.label}</span>
-                <ul>{confirm.rows.map(row => <li key={keyOf(row)}>{row.name || row.label}
-                  <span className="section-meta">　{row.in_game ? row.archived ? '游戏和本地' : '仅游戏' : '仅本地'}</span>
-                </li>)}</ul>
-                {deleting && <p className="section-meta" style={{ margin: 0 }}>
-                  {game > 0 && local > 0 && `仅移出游戏将移出 ${game} 组，保留全部 ${local} 份本地备份。`}
-                  {unbacked > 0 && `其中 ${unbacked} 组游戏贴图没有本地备份，删除后无法恢复。`}
-                  {local > 0 && '彻底删除会永久删除所选的本地备份。'}
-                </p>}
-                <div className="fl-inline" style={{ justifyContent: 'flex-end', flexWrap: 'wrap' }}>
-                  <button type="button" className="btn-secondary" autoFocus onClick={() => setConfirm(null)}>取消</button>
-                  {deleting && game > 0 && local > 0 && (
-                    <button type="button" className="btn-secondary" onClick={() => submit('game')}>仅移出游戏</button>
-                  )}
-                  {deleting ? (
-                    <button type="button" className="btn-primary fl-btn-danger"
-                      onClick={() => submit(game ? local ? 'both' : 'game' : 'local')}>
-                      {game ? local ? '彻底删除（含本地备份）' : '从游戏存档删除' : '彻底删除本地备份'}
+    {page === 'library' && hasConfirmModal && createPortal(
+      <div
+        className="fl-hard-alert-backdrop"
+        onClick={() => {
+          if (!busyRef.current) {
+            setConfirm(null)
+            setConfirmDraft(null)
+            setConfirmBatchDrafts(null)
+          }
+        }}
+      >
+        <div
+          ref={confirmModalRef}
+          className="fl-hard-alert-card fl-ed3d-modal-shell"
+          style={{ width: 'min(480px, 92vw)' }}
+          role="alertdialog"
+          aria-modal="true"
+          aria-label={
+            confirm
+              ? `${actionText[confirm.action]}确认`
+              : confirmBatchDrafts
+                ? '批量删除编辑器草稿确认'
+                : '删除编辑器草稿确认'
+          }
+          onClick={(e) => e.stopPropagation()}
+        >
+          {confirm ? (
+            (() => {
+              const deleting = confirm.action === 'delete'
+              const game = confirm.rows.filter(row => row.in_game).length
+              const local = confirm.rows.filter(row => row.archived).length
+              const unbacked = confirm.rows.filter(row => row.in_game && !row.archived).length
+              const blockedByGame = gameRunning && requiresGameWrite(confirm.action, confirm.rows)
+              const submit = (target?: DeleteTarget) => {
+                setConfirm(null)
+                if (confirm.account !== accountRef.current) { notify('贴图库已切换，请重新选择'); return }
+                const fresh = checkedTargets(confirm.action, confirm.rows, confirm.account, target)
+                if (fresh) void execute(confirm.action, fresh, target)
+              }
+              return (
+                <>
+                  <div className="fl-ed3d-modal-head">
+                    <div style={{ minWidth: 0 }}>
+                      <strong className="fl-hard-alert-title">
+                        {actionText[confirm.action]} · {confirm.rows.length} 组
+                      </strong>
+                      <div className="section-meta" style={{ marginTop: 2 }}>
+                        {accounts.find(item => item.account === confirm.account)?.label}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="fl-ed3d-modal-body">
+                    {blockedByGame && (
+                      <div style={{ fontSize: 12, color: 'var(--warn-ink, var(--warn))' }}>{gameWriteBlockedReason}</div>
+                    )}
+                    <ul className="fl-hard-alert-list">
+                      {confirm.rows.map(row => (
+                        <li key={keyOf(row)}>
+                          {row.name || row.label}
+                          <span className="section-meta">　{row.in_game ? row.archived ? '游戏和本地' : '仅游戏' : '仅本地'}</span>
+                        </li>
+                      ))}
+                    </ul>
+                    {deleting && (
+                      <p className="section-meta" style={{ margin: 0, lineHeight: 1.5 }}>
+                        {game > 0 && local > 0 && `仅移出游戏将移出 ${game} 组，保留全部 ${local} 份本地备份。`}
+                        {unbacked > 0 && `其中 ${unbacked} 组游戏贴图没有本地备份，删除后无法恢复。`}
+                        {local > 0 && '彻底删除会永久删除所选的本地备份。'}
+                      </p>
+                    )}
+                  </div>
+                  <div className="fl-ed3d-modal-foot" style={{ flexWrap: 'wrap' }}>
+                    <button type="button" className="btn-secondary" data-modal-initial-focus="" onClick={() => setConfirm(null)}>
+                      取消
                     </button>
-                  ) : <button type="button" className="btn-primary" onClick={() => submit()}>{actionText[confirm.action]}</button>}
-                </div>
-              </>
-            )
-          })()
-        ) : confirmBatchDrafts ? (
-          <>
-            <h2>批量删除编辑器草稿 · {confirmBatchDrafts.length} 份</h2>
-            <ul>{confirmBatchDrafts.map(doc => <li key={doc.id}>{draftTitle(doc)} · #{doc.id.slice(0, 8)}</li>)}</ul>
-            <p className="section-meta" style={{ margin: 0 }}>此操作不可恢复，确定永久删除以上草稿吗？</p>
-            <div className="fl-inline" style={{ justifyContent: 'flex-end' }}>
-              <button type="button" className="btn-secondary" autoFocus onClick={() => setConfirmBatchDrafts(null)}>取消</button>
-              <button type="button" className="btn-primary fl-btn-danger" onClick={async () => {
-                const docs = confirmBatchDrafts
-                setConfirmBatchDrafts(null)
-                await executeDeleteDrafts(docs)
-              }}>确认删除</button>
-            </div>
-          </>
-        ) : confirmDraft ? (
-          <>
-            <h2>删除编辑器草稿</h2>
-            <p className="section-meta" style={{ margin: 0 }}>
-              确定永久删除「{draftTitle(confirmDraft)} · #{confirmDraft.id.slice(0, 8)} · {confirmDraft.layer_count} 层 (r{confirmDraft.revision})」吗？此操作不可恢复。
-            </p>
-            <div className="fl-inline" style={{ justifyContent: 'flex-end' }}>
-              <button type="button" className="btn-secondary" autoFocus onClick={() => setConfirmDraft(null)}>取消</button>
-              <button type="button" className="btn-primary fl-btn-danger" onClick={() => {
-                const doc = confirmDraft
-                setConfirmDraft(null)
-                void executeDeleteDrafts([doc])
-              }}>确认删除</button>
-            </div>
-          </>
-        ) : null}
-      </dialog>
+                    {deleting && game > 0 && local > 0 && (
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        disabled={busy || gameRunning}
+                        data-tooltip={gameRunning ? gameWriteBlockedReason : undefined}
+                        onClick={() => submit('game')}
+                      >
+                        仅移出游戏
+                      </button>
+                    )}
+                    {deleting ? (
+                      <button
+                        type="button"
+                        className="btn-primary fl-lib-danger-solid"
+                        disabled={busy || (game > 0 && gameRunning)}
+                        data-tooltip={game > 0 && gameRunning ? gameWriteBlockedReason : undefined}
+                        onClick={() => submit(game ? local ? 'both' : 'game' : 'local')}
+                      >
+                        {game ? local ? '彻底删除（含本地备份）' : '从游戏存档删除' : '彻底删除本地备份'}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        disabled={busy || blockedByGame}
+                        data-tooltip={blockedByGame ? gameWriteBlockedReason : undefined}
+                        onClick={() => submit()}
+                      >
+                        {actionText[confirm.action]}
+                      </button>
+                    )}
+                  </div>
+                </>
+              )
+            })()
+          ) : confirmBatchDrafts ? (
+            <>
+              <div className="fl-ed3d-modal-head">
+                <strong className="fl-hard-alert-title">批量删除编辑器草稿 · {confirmBatchDrafts.length} 份</strong>
+              </div>
+              <div className="fl-ed3d-modal-body">
+                <ul className="fl-hard-alert-list">
+                  {confirmBatchDrafts.map(doc => (
+                    <li key={doc.id}>{draftTitle(doc)} · #{doc.id.slice(0, 8)}</li>
+                  ))}
+                </ul>
+                <p className="section-meta" style={{ margin: 0 }}>此操作不可恢复，确定永久删除以上草稿吗？</p>
+              </div>
+              <div className="fl-ed3d-modal-foot">
+                <button type="button" className="btn-secondary" data-modal-initial-focus="" onClick={() => setConfirmBatchDrafts(null)}>
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary fl-lib-danger-solid"
+                  disabled={busy}
+                  onClick={async () => {
+                    const docs = confirmBatchDrafts
+                    setConfirmBatchDrafts(null)
+                    await executeDeleteDrafts(docs)
+                  }}
+                >
+                  确认删除
+                </button>
+              </div>
+            </>
+          ) : confirmDraft ? (
+            <>
+              <div className="fl-ed3d-modal-head">
+                <strong className="fl-hard-alert-title">删除编辑器草稿</strong>
+              </div>
+              <div className="fl-ed3d-modal-body">
+                <p className="section-meta" style={{ margin: 0, lineHeight: 1.55 }}>
+                  确定永久删除「{draftTitle(confirmDraft)} · #{confirmDraft.id.slice(0, 8)} · {confirmDraft.layer_count} 层 (r{confirmDraft.revision})」吗？此操作不可恢复。
+                </p>
+              </div>
+              <div className="fl-ed3d-modal-foot">
+                <button type="button" className="btn-secondary" data-modal-initial-focus="" onClick={() => setConfirmDraft(null)}>
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary fl-lib-danger-solid"
+                  disabled={busy}
+                  onClick={() => {
+                    const doc = confirmDraft
+                    setConfirmDraft(null)
+                    void executeDeleteDrafts([doc])
+                  }}
+                >
+                  确认删除
+                </button>
+              </div>
+            </>
+          ) : null}
+        </div>
+      </div>,
+      document.body,
     )}
     {page === 'library' && confirmDeleteFolder && createPortal(
       <div
@@ -4706,7 +5190,7 @@ export function MarkLibrary() {
             </button>
             <button
               type="button"
-              className="btn-primary fl-btn-danger"
+              className="btn-primary fl-lib-danger-solid"
               disabled={busy}
               onClick={() => {
                 const target = confirmDeleteFolder
@@ -4751,12 +5235,10 @@ export function MarkLibrary() {
             </ul>
           )}
           <div className="fl-hard-alert-actions">
-            <button type="button" className="btn-secondary" disabled={busy} onClick={async () => {
+            <button type="button" className="btn-secondary" disabled={busy} onClick={() => {
               const reqs = duplicateAlert.payloads
               setDuplicateAlert(null)
-              for (const req of reqs) {
-                await handleImportPayload(req, true)
-              }
+              void runImportBatch(reqs, true)
             }}>仍作为副本强制导入</button>
             <button type="button" className="btn-primary" onClick={() => setDuplicateAlert(null)}>知道了</button>
           </div>

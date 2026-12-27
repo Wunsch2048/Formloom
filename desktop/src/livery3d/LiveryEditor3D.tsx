@@ -15,7 +15,7 @@ import { createPortal } from 'react-dom'
 import { api, bytes, inHost, saveFile } from '../api'
 import { appearanceKey, type Appearance } from '../Appearance'
 import { Check, Choice, Range, SelectMenu, SliderReset } from '../controls'
-import { ScrubField } from '../motion/MicroPrimitives'
+import { LoadingIndicator, ScrubField } from '../motion/MicroPrimitives'
 import { countLayers, localMatrix, lockedPath, lookup, parentMatrix, setLocalMatrix, type Layer, type Path } from '../editorModel'
 import { HsvControls, ToolGlyph, relocateLayers, type DropMode } from '../editorTools'
 import type { FavoriteStickerItem } from '../favoriteAssets'
@@ -28,6 +28,8 @@ import { Icon, Seg, Switch } from '../ui'
 import { useModalFocus } from '../useModalFocus'
 import {
   BranchedLayerTree,
+  clonePathAncestorsForMutation,
+  cloneTreePreservingSprites,
   duplicateLayerPaths,
   groupSiblingPaths,
   isAncestorPath,
@@ -483,13 +485,13 @@ function applyPairedSectionDeltaUndo(
     if (op.prevNode === null || op.nextNode === null) continue
     const curIdx = next.findIndex((n) => getLayerUid(n) === op.uid)
     if (curIdx >= 0) {
-      const curClone = structuredClone(next[curIdx])
-      const restored = structuredClone(op.prevNode)
+      const curNode = next[curIdx]
+      const restored = op.prevNode
       next[curIdx] = restored
       invOps.push({
         uid: op.uid,
-        prevNode: curClone,
-        nextNode: structuredClone(restored),
+        prevNode: curNode,
+        nextNode: restored,
         prevIndex: curIdx,
         nextIndex: curIdx,
       })
@@ -502,7 +504,7 @@ function applyPairedSectionDeltaUndo(
     if (op.prevNode !== null) continue
     const curIdx = next.findIndex((n) => getLayerUid(n) === op.uid)
     if (curIdx >= 0) {
-      const removed = structuredClone(next[curIdx])
+      const removed = next[curIdx]
       next.splice(curIdx, 1)
       invOps.push({
         uid: op.uid,
@@ -521,12 +523,12 @@ function applyPairedSectionDeltaUndo(
   for (const op of reinsertOps) {
     if (next.some((n) => getLayerUid(n) === op.uid)) continue
     const insertIdx = Math.max(0, Math.min(next.length, op.prevIndex ?? next.length))
-    const restored = structuredClone(op.prevNode!)
+    const restored = op.prevNode!
     next.splice(insertIdx, 0, restored)
     invOps.push({
       uid: op.uid,
       prevNode: null,
-      nextNode: structuredClone(restored),
+      nextNode: restored,
       nextIndex: insertIdx,
     })
     changed = true
@@ -563,9 +565,9 @@ function applyPairedSectionDeltaUndo(
   }
 
   if (changed) {
-    next.forEach((n, idx) => {
-      n.z = idx
-    })
+    for (let idx = 0; idx < next.length; idx += 1) {
+      if (next[idx].z !== idx) next[idx] = { ...next[idx], z: idx }
+    }
   }
 
   return {
@@ -605,11 +607,13 @@ function applyProjectedMatrix(node: Layer, pose: DOMMatrix): boolean {
   node.rot = (Math.atan2(sin, cos) * 180) / Math.PI
   if (Math.abs(shear) >= 1e-7 && Array.isArray(node.children)) {
     const shearMat = new DOMMatrix([1, 0, shear, 1, 0, 0])
-    for (const child of node.children) {
+    const nextChildren = node.children.map((c) => ({ ...c }))
+    for (const child of nextChildren) {
       if (!applyProjectedMatrix(child, shearMat.multiply(localMatrix(child)))) {
         return false
       }
     }
+    node.children = nextChildren
   }
   return true
 }
@@ -619,14 +623,16 @@ function mirrorLayerNode(
   preserveOrientation: boolean,
   offsetXy: [number, number] = [0, 0],
 ): Layer {
-  const copy = structuredClone(node) as Layer
   const dx = Number.isFinite(offsetXy[0]) ? offsetXy[0] : 0
   const dy = Number.isFinite(offsetXy[1]) ? offsetXy[1] : 0
   if (preserveOrientation) {
-    copy.x = -(copy.x ?? 0) + dx
-    copy.y = (copy.y ?? 0) + dy
-    return copy
+    return {
+      ...node,
+      x: -(node.x ?? 0) + dx,
+      y: (node.y ?? 0) + dy,
+    }
   }
+  const copy = structuredClone(node) as Layer
   const visit = (item: Layer, isRoot: boolean) => {
     item.x = isRoot ? -(item.x ?? 0) + dx : -(item.x ?? 0)
     if (isRoot) item.y = (item.y ?? 0) + dy
@@ -918,6 +924,23 @@ const NativeDecalTile = memo(function NativeDecalTile({
     </button>
   )
 })
+
+const ACTIVE_GROUP_TRACK_SYM = Symbol('activeGroupTrack')
+
+function findTrackedNodePath(nodes: Layer[], token: object, prefix: Path = []): Path | null {
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i]
+    const p = [...prefix, i]
+    if ((node as unknown as Record<symbol, unknown>)[ACTIVE_GROUP_TRACK_SYM] === token) {
+      return p
+    }
+    if (node.type === 'group' && Array.isArray(node.children)) {
+      const found = findTrackedNodePath(node.children, token, p)
+      if (found) return found
+    }
+  }
+  return null
+}
 
 const EMPTY_LAYERS: Layer[] = []
 
@@ -1290,6 +1313,75 @@ function colorArrayToHex(raw: unknown): string {
   return '#FFFFFF'
 }
 
+interface ColorWheelPopoverProps {
+  open: boolean
+  anchor: { left: number; top: number } | null
+  title: string
+  ariaLabel?: string
+  hex: string
+  onClose: () => void
+  onPreview?: (rgb: [number, number, number] | null) => void
+  onApply: (rgb: [number, number, number]) => void
+}
+
+function ColorWheelPopover({
+  open,
+  anchor,
+  title,
+  ariaLabel,
+  hex,
+  onClose,
+  onPreview,
+  onApply,
+}: ColorWheelPopoverProps) {
+  const popRef = useRef<HTMLDivElement>(null)
+  const visible = open && Boolean(anchor)
+  useModalFocus(popRef, visible, onClose)
+  if (!visible || !anchor) return null
+  return createPortal(
+    <>
+      <div className="fl-ed3d-wheel-scrim" onClick={onClose} />
+      <div
+        ref={popRef}
+        className="fl-ed3d-wheel-pop ed-hsv-popup"
+        style={{ left: anchor.left, top: anchor.top }}
+        role="dialog"
+        aria-modal="true"
+        aria-label={ariaLabel || `${title}圆环拾色器`}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="ed-hsv-head">
+          <span className="ctrl-label">{title}</span>
+          <button
+            type="button"
+            className="ed-icon-action"
+            aria-label="关闭拾色器"
+            onClick={onClose}
+          >
+            <ToolGlyph path="m6 6 12 12M18 6 6 18" />
+          </button>
+        </div>
+        <HsvControls
+          value={hexToRgbArray(hex) as [number, number, number]}
+          disabled={false}
+          onPreview={onPreview}
+          apply={onApply}
+        />
+      </div>
+    </>,
+    document.body,
+  )
+}
+
+function openAnchoredWheelPos(btn: HTMLButtonElement): { left: number; top: number } {
+  const r = btn.getBoundingClientRect()
+  const popW = 248
+  const popH = 340
+  const left = Math.max(12, Math.min(window.innerWidth - popW - 12, r.left - popW - 10))
+  const top = Math.max(12, Math.min(window.innerHeight - popH - 12, r.top - 40))
+  return { left, top }
+}
+
 const HsbPickerBlock = memo(function HsbPickerBlock({
   title,
   hex,
@@ -1331,29 +1423,11 @@ const HsbPickerBlock = memo(function HsbPickerBlock({
       setWheelAnchor(null)
       return
     }
-    const r = btn.getBoundingClientRect()
-    const popW = 248
-    const popH = 340
-    const left = Math.max(12, Math.min(window.innerWidth - popW - 12, r.left - popW - 10))
-    const top = Math.max(12, Math.min(window.innerHeight - popH - 12, r.top - 40))
-    setWheelAnchor({ left, top })
+    setWheelAnchor(openAnchoredWheelPos(btn))
   }
 
   useEffect(() => {
     if (!active && wheelAnchor) setWheelAnchor(null)
-  }, [active, wheelAnchor])
-
-  useEffect(() => {
-    if (!active || !wheelAnchor) return
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault()
-        e.stopPropagation()
-        setWheelAnchor(null)
-      }
-    }
-    window.addEventListener('keydown', onKey, true)
-    return () => window.removeEventListener('keydown', onKey, true)
   }, [active, wheelAnchor])
 
   useEffect(() => {
@@ -1424,55 +1498,32 @@ const HsbPickerBlock = memo(function HsbPickerBlock({
           </button>
         </div>
       </div>
-      {active && wheelAnchor &&
-        createPortal(
-          <>
-            <div className="fl-ed3d-pop-scrim" onClick={() => setWheelAnchor(null)} />
-            <div
-              className="fl-ed3d-wheel-pop ed-hsv-popup"
-              style={{ left: wheelAnchor.left, top: wheelAnchor.top }}
-              role="dialog"
-              aria-modal="true"
-              aria-label={`${title}圆环拾色器`}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="ed-hsv-head">
-                <span className="ctrl-label">{title}</span>
-                <button
-                  type="button"
-                  className="ed-icon-action"
-                  aria-label="关闭拾色器"
-                  onClick={() => setWheelAnchor(null)}
-                >
-                  <ToolGlyph path="m6 6 12 12M18 6 6 18" />
-                </button>
-              </div>
-              <HsvControls
-                value={hexToRgbArray(hex) as [number, number, number]}
-                disabled={false}
-                onPreview={(rgb) => {
-                  if (!rgb) return
-                  const nextHex = colorArrayToHex(rgb)
-                  setHexDraft(nextHex)
-                  const nextHsb = hexToHsb(nextHex)
-                  localHsbRef.current = nextHsb
-                  setLocalHsb(nextHsb)
-                  onChange(nextHex, true)
-                }}
-                apply={(rgb) => {
-                  const nextHex = colorArrayToHex(rgb)
-                  setHexDraft(nextHex)
-                  const nextHsb = hexToHsb(nextHex)
-                  localHsbRef.current = nextHsb
-                  setLocalHsb(nextHsb)
-                  onChange(nextHex, false)
-                  onCommit?.()
-                }}
-              />
-            </div>
-          </>,
-          document.body,
-        )}
+      <ColorWheelPopover
+        open={active}
+        anchor={wheelAnchor}
+        title={title}
+        ariaLabel={`${title}圆环拾色器`}
+        hex={hex}
+        onClose={() => setWheelAnchor(null)}
+        onPreview={(rgb) => {
+          if (!rgb) return
+          const nextHex = colorArrayToHex(rgb)
+          setHexDraft(nextHex)
+          const nextHsb = hexToHsb(nextHex)
+          localHsbRef.current = nextHsb
+          setLocalHsb(nextHsb)
+          onChange(nextHex, true)
+        }}
+        onApply={(rgb) => {
+          const nextHex = colorArrayToHex(rgb)
+          setHexDraft(nextHex)
+          const nextHsb = hexToHsb(nextHex)
+          localHsbRef.current = nextHsb
+          setLocalHsb(nextHsb)
+          onChange(nextHex, false)
+          onCommit?.()
+        }}
+      />
 
       <div className="fl-ed3d-slider-row">
         <div className="fl-ed3d-field-row">
@@ -1580,11 +1631,13 @@ export function LiveryEditor3D() {
     document.documentElement.dataset.theme === 'light' ? 'light' : 'dark',
   )
   useEffect(() => {
+    if (!active) return
     const sync = () => setTheme(document.documentElement.dataset.theme === 'light' ? 'light' : 'dark')
+    sync()
     const obs = new MutationObserver(sync)
     obs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })
     return () => obs.disconnect()
-  }, [])
+  }, [active])
 
   const [docList, setDocList] = useState<LiveryDocument[]>([])
   const [doc, setDoc] = useState<LiveryDocument | null>(null)
@@ -1668,6 +1721,37 @@ export function LiveryEditor3D() {
   const gestureBaseRef = useRef<{ docId: string; section: SectionId; layers: Layer[] } | null>(null)
   const gestureMirrorBaseRef = useRef<{ docId: string; section: SectionId; layers: Layer[] } | null>(null)
   const pairedUndoRef = useRef<WeakMap<Layer[], PairedSectionDelta[]>>(new WeakMap())
+  const undoSelectionRef = useRef<WeakMap<Layer[], { selectedPath: Path | null; selectedPaths: Path[] }>>(
+    new WeakMap(),
+  )
+  const recordSnapSelection = useCallback((snap: Layer[]) => {
+    const sp = selectedPathRef.current
+    const sps = selectedPathsRef.current
+    undoSelectionRef.current.set(snap, {
+      selectedPath: sp ? [...sp] : null,
+      selectedPaths: sps.map((p) => [...p]),
+    })
+  }, [])
+  const restoreSnapSelection = useCallback((restoredLayers: Layer[]) => {
+    const saved = undoSelectionRef.current.get(restoredLayers)
+    if (saved) {
+      const validPaths = saved.selectedPaths.filter((p) => Boolean(lookup(restoredLayers, p)))
+      const validPrimary =
+        saved.selectedPath && lookup(restoredLayers, saved.selectedPath)
+          ? saved.selectedPath
+          : validPaths[0] ?? null
+      setSelectedPath(validPrimary)
+      setSelectedPaths(validPaths.length ? validPaths : validPrimary ? [validPrimary] : [])
+      return
+    }
+    const curPaths = selectedPathsRef.current.filter((p) => Boolean(lookup(restoredLayers, p)))
+    const curPrimary =
+      selectedPathRef.current && lookup(restoredLayers, selectedPathRef.current)
+        ? selectedPathRef.current
+        : curPaths[0] ?? null
+    setSelectedPath(curPrimary)
+    setSelectedPaths(curPaths.length ? curPaths : curPrimary ? [curPrimary] : [])
+  }, [])
   const lastUndoSnapRef = useRef<Layer[] | null>(null)
   const symCapWarnedGestureRef = useRef(false)
   const layersBySectionRef = useRef<Partial<Record<SectionId, Layer[]>>>({})
@@ -1719,6 +1803,8 @@ export function LiveryEditor3D() {
   const [textShadowOffsetY, setTextShadowOffsetY] = useState<number>(DEFAULT_NATIVE_TEXT_STYLE_OPTIONS.shadowOffsetY)
   const [textShadowOpacity, setTextShadowOpacity] = useState<number>(DEFAULT_NATIVE_TEXT_STYLE_OPTIONS.shadowOpacity)
   const [textWheelAnchor, setTextWheelAnchor] = useState<{ left: number; top: number } | null>(null)
+  const [textStrokeWheelAnchor, setTextStrokeWheelAnchor] = useState<{ left: number; top: number } | null>(null)
+  const [textShadowWheelAnchor, setTextShadowWheelAnchor] = useState<{ left: number; top: number } | null>(null)
   const textColorManualRef = useRef(false)
   const [shapePins, setShapePins] = useState<number[]>(() => {
     try {
@@ -1807,7 +1893,10 @@ export function LiveryEditor3D() {
   const [transplantOpen, setTransplantOpen] = useState(false)
   const [preflightReport, setPreflightReport] = useState<PreflightReport | null>(null)
   const preflightModalRef = useRef<HTMLDivElement>(null)
-  useModalFocus(preflightModalRef, active && Boolean(preflightReport), () => setPreflightReport(null))
+  const closePreflightModal = useCallback(() => {
+    if (!busyRef.current && !savingRef.current) setPreflightReport(null)
+  }, [])
+  useModalFocus(preflightModalRef, active && Boolean(preflightReport), closePreflightModal)
   const [paintCatalogRev, setPaintCatalogRev] = useState(0)
   const [paintCatalogMeta, setPaintCatalogMeta] = useState<PaintFinishDictionaryMeta | null>(null)
   const paintCatalogFetchSeqRef = useRef(0)
@@ -1847,6 +1936,12 @@ export function LiveryEditor3D() {
   )
   const [envMenuOpen, setEnvMenuOpen] = useState(false)
   const [helpOpen, setHelpOpen] = useState(false)
+  const envPopRef = useRef<HTMLDivElement>(null)
+  const helpPopRef = useRef<HTMLDivElement>(null)
+  const closeEnvPop = useCallback(() => setEnvMenuOpen(false), [])
+  const closeHelpPop = useCallback(() => setHelpOpen(false), [])
+  useModalFocus(envPopRef, active && envMenuOpen && (studioMode !== 'decal' || viewMode !== '2d'), closeEnvPop)
+  useModalFocus(helpPopRef, active && helpOpen, closeHelpPop)
 
   // Paint Studio state
   const [paintTab, setPaintTab] = useState<PaintEditorTab>('body')
@@ -1855,6 +1950,12 @@ export function LiveryEditor3D() {
   const [showAdvancedGroups, setShowAdvancedGroups] = useState(false)
   const [activeAdvHash, setActiveAdvHash] = useState<string | null>(null)
   const [activeRecipeId, setActiveRecipeId] = useState<SmartPaintRecipe['id'] | null>(null)
+
+  useEffect(() => {
+    if (activeAdvHash && !paint.advanced_groups?.[activeAdvHash]) {
+      setActiveAdvHash(null)
+    }
+  }, [activeAdvHash, paint.advanced_groups])
 
   // Intelligent Palette linkage: 8-10 color OKLab semantic extraction from reference art, 02 project palette, or live car decals
   const [imagePalette, setImagePalette] = useState<SemanticPalette | null>(null)
@@ -1881,9 +1982,12 @@ export function LiveryEditor3D() {
   useEffect(() => {
     if (!active) {
       setTextWheelAnchor(null)
+      setTextStrokeWheelAnchor(null)
+      setTextShadowWheelAnchor(null)
       setBatchWheelAnchor(null)
       setBrushWheelAnchor(null)
       setEnvMenuOpen(false)
+      setHelpOpen(false)
       setQuickTrayOpen(false)
     }
   }, [active])
@@ -1923,7 +2027,10 @@ export function LiveryEditor3D() {
   const writeStatusSeqRef = useRef(0)
   const [ultraWriteConfirmed, setUltraWriteConfirmed] = useState(false)
   const writeModalRef = useRef<HTMLDivElement>(null)
-  useModalFocus(writeModalRef, active && writeOpen, () => setWriteOpen(false))
+  const closeWriteModal = useCallback(() => {
+    if (!busyRef.current && !savingRef.current) setWriteOpen(false)
+  }, [])
+  useModalFocus(writeModalRef, active && writeOpen, closeWriteModal)
 
   useEffect(() => {
     try {
@@ -2053,6 +2160,25 @@ export function LiveryEditor3D() {
   const [catalogSearch, setCatalogSearch] = useState('')
   const [udpVehicle, setUdpVehicle] = useState<{ ordinal: number; name: string } | null>(null)
   const [vehMenuOpen, setVehMenuOpen] = useState(false)
+  const vehBtnRef = useRef<HTMLButtonElement>(null)
+  const vehMenuRef = useRef<HTMLDivElement>(null)
+  const [vehMenuPos, setVehMenuPos] = useState<{ left: number; top: number }>({ left: 16, top: 52 })
+  useLayoutEffect(() => {
+    if (!vehMenuOpen || !vehBtnRef.current) return
+    const updatePos = () => {
+      const btn = vehBtnRef.current
+      if (!btn) return
+      const r = btn.getBoundingClientRect()
+      const menuW = 300
+      const left = Math.max(8, Math.min(window.innerWidth - menuW - 8, r.left))
+      const top = Math.max(8, Math.min(window.innerHeight - 160, r.bottom + 6))
+      setVehMenuPos({ left, top })
+    }
+    updatePos()
+    window.addEventListener('resize', updatePos)
+    return () => window.removeEventListener('resize', updatePos)
+  }, [vehMenuOpen])
+  useModalFocus(vehMenuRef, active && vehMenuOpen && !busy && !saving, () => setVehMenuOpen(false))
   const [kitCatalog, setKitCatalog] = useState<KitCatalog | null>(null)
   const [kitCatalogLoading, setKitCatalogLoading] = useState(false)
   const [kitCatalogError, setKitCatalogError] = useState('')
@@ -2063,7 +2189,10 @@ export function LiveryEditor3D() {
   const kitApplyingRef = useRef(false)
   const [dismissedProjectOrdinal, setDismissedProjectOrdinal] = useState<number | null>(null)
   const newCarModalRef = useRef<HTMLDivElement>(null)
-  useModalFocus(newCarModalRef, active && newCarModalOpen, () => setNewCarModalOpen(false))
+  const closeNewCarModal = useCallback(() => {
+    if (!busyRef.current && !savingRef.current) setNewCarModalOpen(false)
+  }, [])
+  useModalFocus(newCarModalRef, active && newCarModalOpen, closeNewCarModal)
 
   // 2D flat guide image, canvas, zoom & pan
   const [guideImg, setGuideImg] = useState<HTMLImageElement | null>(null)
@@ -2087,6 +2216,7 @@ export function LiveryEditor3D() {
     zoom: number
     wantAltClone: boolean
     altCloned: boolean
+    canvasRect: DOMRect | null
     multiOrigins?: Map<string, { x: number; y: number; parentInv?: [number, number, number, number] }>
   } | null>(null)
   const flatGuidesRef = useRef<{
@@ -2106,6 +2236,7 @@ export function LiveryEditor3D() {
     curClientY: number
     shiftKey: boolean
     active: boolean
+    frameRect: DOMRect | null
   } | null>(null)
   const drawFlatCanvasRef = useRef<() => void>(() => {})
   const [liveInspectorLayer, setLiveInspectorLayer] = useState<Layer | null>(null)
@@ -2114,6 +2245,7 @@ export function LiveryEditor3D() {
     startY: number
     origPanX: number
     origPanY: number
+    canvasRect: DOMRect | null
   } | null>(null)
   const flatPanRafRef = useRef<number>(0)
   const pendingFlatPanRef = useRef<{ clientX: number; clientY: number } | null>(null)
@@ -2443,7 +2575,7 @@ export function LiveryEditor3D() {
         gestureMirrorBaseRef.current = {
           docId: curDocId,
           section: mirrorSec,
-          layers: structuredClone(prevMirror),
+          layers: [...prevMirror],
         }
       }
       const nextMirror = [...prevMirror]
@@ -2577,6 +2709,65 @@ export function LiveryEditor3D() {
   )
   const selectedKey = pathKey(selectedPath)
   const selectedPathsKey = useMemo(() => selectedPaths.map(pathKey).join('|'), [selectedPaths])
+  const selectedLayerName = selectedLayer?.name || ''
+  const [layerNameDraft, setLayerNameDraft] = useState('')
+  const layerNameCancelRef = useRef(false)
+
+  useEffect(() => {
+    setLayerNameDraft(selectedLayerName)
+    layerNameCancelRef.current = false
+  }, [activeSection, selectedKey, selectedLayerName])
+
+  const runWithActiveGroupRemap = useCallback(
+    <T,>(
+      liveLayers: Layer[],
+      mutate: () => { next: Layer[]; result: T } | null,
+    ): { next: Layer[]; result: T } | null => {
+      const curGroup = activeGroupPathRef.current
+      const scopedNode = curGroup ? lookup(liveLayers, curGroup) : null
+      const token = scopedNode && scopedNode.type === 'group' ? {} : null
+      if (scopedNode && token) {
+        ;(scopedNode as unknown as Record<symbol, unknown>)[ACTIVE_GROUP_TRACK_SYM] = token
+      }
+      let out: { next: Layer[]; result: T } | null = null
+      let remapped: Path | null = null
+      try {
+        out = mutate()
+        remapped = out && token ? findTrackedNodePath(out.next, token) : null
+      } finally {
+        if (scopedNode && token) {
+          delete (scopedNode as unknown as Record<symbol, unknown>)[ACTIVE_GROUP_TRACK_SYM]
+        }
+        if (out && remapped && token) {
+          const remappedNode = lookup(out.next, remapped)
+          if (remappedNode && remappedNode !== scopedNode) {
+            delete (remappedNode as unknown as Record<symbol, unknown>)[ACTIVE_GROUP_TRACK_SYM]
+          }
+        }
+      }
+      if (out && token) {
+        if (remapped) {
+          const remappedNode = lookup(out.next, remapped)
+          if (
+            remappedNode &&
+            remappedNode.type === 'group' &&
+            Array.isArray(remappedNode.children) &&
+            remappedNode.children.length > 0
+          ) {
+            if (!pathsEqual(remapped, curGroup)) {
+              setActiveGroupPathSync(remapped)
+            }
+          } else {
+            setActiveGroupPathSync(null)
+          }
+        } else {
+          setActiveGroupPathSync(null)
+        }
+      }
+      return out
+    },
+    [setActiveGroupPathSync],
+  )
 
   useEffect(() => {
     setActiveGroupPathSync(null)
@@ -2872,13 +3063,13 @@ export function LiveryEditor3D() {
         source?: string
         discardLocal?: boolean
       },
-    ) => {
+    ): Promise<boolean> => {
       const cur = docRef.current
       let prefetchedMeta: LiveryDocument | null = null
       if (cur && cur.id === id && !opts?.discardLocal) {
         if (kitApplyingRef.current) {
           notify('正在切换外观改件，请稍候再刷新')
-          return
+          return false
         }
         const isExplicitRefresh = Boolean(
           opts?.forceReload ||
@@ -2889,12 +3080,12 @@ export function LiveryEditor3D() {
         )
         // P0-01: 普通同草稿重开且本地有未保存改动（或正在保存）时，直接保留现有内存编辑上下文，绝不覆写或发重读请求
         if (!isExplicitRefresh && (isDirtyRef.current || savingRef.current)) {
-          return
+          return true
         }
         // 检查远端是否确有外部更新（如 2D 精修回传），仅在远端版本变化或显式强制刷新时决策
         try {
           const remoteMeta = await getLiveryDocument(id, false)
-          if (docRef.current?.id !== id) return
+          if (docRef.current?.id !== id) return false
           const remoteChanged =
             remoteMeta.revision !== cur.revision ||
             (typeof opts?.expectedRevision === 'number' && opts.expectedRevision !== cur.revision)
@@ -2903,7 +3094,7 @@ export function LiveryEditor3D() {
           }
           if (!remoteChanged && !opts?.forceReload) {
             // 远端未更新：完整保留现有已加载面、选区与撤销栈
-            return
+            return true
           }
           if (isDirtyRef.current || savingRef.current) {
             // 本地存在未保存改动且远端已有新版本/要求强刷：弹出冲突选择框，绝不静默丢改动
@@ -2913,22 +3104,22 @@ export function LiveryEditor3D() {
               remoteRevision: remoteMeta.revision,
               remoteName: remoteMeta.name || cur.name,
             })
-            return
+            return false
           }
           // 本地干净且远端确有新版本（或显式强制刷新）：复用已取回的 meta 继续载入最新内容
           prefetchedMeta = remoteMeta
         } catch {
           // 轻查远端失败时保留现有编辑上下文
-          if (!opts?.forceReload) return
+          if (!opts?.forceReload) return true
           notify('检查草稿最新版本失败，已保留当前编辑内容')
-          return
+          return false
         }
       }
 
       if (cur && cur.id !== id) {
         if (isDirtyRef.current && saveAllRef.current) {
           const saved = await saveAllRef.current()
-          if (!saved) return
+          if (!saved) return false
         } else if (isEphemeralLiveryDraft(cur.id)) {
           await deleteLiveryDocument(cur.id).catch(() => {})
           dispatchLiveryLibraryRefresh()
@@ -2942,7 +3133,7 @@ export function LiveryEditor3D() {
       setReloadConflict(null)
       try {
         const meta = prefetchedMeta ?? (await getLiveryDocument(id, false))
-        if (seq !== loadSeqRef.current) return
+        if (seq !== loadSeqRef.current) return false
         const nextPaint = normalizePaintState(meta.paint)
         docRef.current = meta
         docNameRef.current = meta.name
@@ -2974,6 +3165,7 @@ export function LiveryEditor3D() {
         setSectionStatus({})
         setSelectedPath(null)
         setSelectedPaths([])
+        setActiveAdvHash(null)
         setActiveRecipeId(null)
         undoRef.current = {}
         redoRef.current = {}
@@ -2981,11 +3173,55 @@ export function LiveryEditor3D() {
         clearTransientGestureRefs()
         setLiveSymmetry(false)
 
-        const lay = await fetchVehicleLiveryLayout(
-          meta.vehicle.ordinal,
-          meta.vehicle.appearance ?? null,
+        // When meta.sections already reveals non-empty sections, fetch layout and section layers in parallel
+        const knownNonEmpty = ORDERED_SECTIONS.filter(
+          (sec) => (meta.sections?.[sec]?.layer_count ?? 0) > 0,
         )
-        if (seq !== loadSeqRef.current) return
+        const preFetched: Partial<Record<SectionId, Layer[]>> = {}
+        const preFetchedStatus: Partial<Record<SectionId, SectionLoadState>> = {}
+        let lay: LiveryLayoutSpec
+
+        if (knownNonEmpty.length > 0) {
+          const initialLoadingStatus: Partial<Record<SectionId, SectionLoadState>> = { ...sectionStatusRef.current }
+          for (const sec of knownNonEmpty) {
+            if (initialLoadingStatus[sec]?.status !== 'loaded') {
+              initialLoadingStatus[sec] = { status: 'loading' }
+            }
+          }
+          sectionStatusRef.current = initialLoadingStatus
+          setSectionStatus((prev) => {
+            const next = { ...prev }
+            for (const sec of knownNonEmpty) {
+              if (next[sec]?.status !== 'loaded') next[sec] = { status: 'loading' }
+            }
+            return next
+          })
+          const [resolvedLayout] = await Promise.all([
+            fetchVehicleLiveryLayout(meta.vehicle.ordinal, meta.vehicle.appearance ?? null),
+            Promise.all(
+              knownNonEmpty.map(async (sec) => {
+                try {
+                  const secRes = await getLiverySection(id, sec)
+                  preFetched[sec] = secRes.layers || []
+                  preFetchedStatus[sec] = { status: 'loaded' }
+                } catch (secErr) {
+                  // P0-02: 读取失败绝不写入 []，保持该面为 error 状态并禁止编辑与整面覆写
+                  preFetchedStatus[sec] = {
+                    status: 'error',
+                    error: secErr instanceof Error ? secErr.message : '读取该面图层失败',
+                  }
+                }
+              }),
+            ),
+          ])
+          lay = resolvedLayout
+        } else {
+          lay = await fetchVehicleLiveryLayout(
+            meta.vehicle.ordinal,
+            meta.vehicle.appearance ?? null,
+          )
+        }
+        if (seq !== loadSeqRef.current) return false
         setLayout(lay)
 
         // Pick first available section with layers, or Left
@@ -3001,39 +3237,51 @@ export function LiveryEditor3D() {
           (sec) => avail.includes(sec) && (meta.sections?.[sec]?.layer_count ?? 0) > 0,
         )
         const toFetch = nonEmpty.length ? nonEmpty : [initialSec]
-        const loadingStatus: Partial<Record<SectionId, SectionLoadState>> = { ...sectionStatusRef.current }
-        for (const sec of toFetch) {
-          if (loadingStatus[sec]?.status !== 'loaded') {
-            loadingStatus[sec] = { status: 'loading' }
-          }
-        }
-        sectionStatusRef.current = loadingStatus
-        setSectionStatus((prev) => {
-          const next = { ...prev }
-          for (const sec of toFetch) {
-            if (next[sec]?.status !== 'loaded') next[sec] = { status: 'loading' }
-          }
-          return next
-        })
+        const toFetchSet = new Set(toFetch)
+        const stalePreFetched = knownNonEmpty.filter((sec) => !toFetchSet.has(sec))
+        const remainingToFetch = toFetch.filter((sec) => !preFetchedStatus[sec])
 
         const fetched: Partial<Record<SectionId, Layer[]>> = {}
         const fetchedStatus: Partial<Record<SectionId, SectionLoadState>> = {}
-        await Promise.all(
-          toFetch.map(async (sec) => {
-            try {
-              const secRes = await getLiverySection(id, sec)
-              fetched[sec] = secRes.layers || []
-              fetchedStatus[sec] = { status: 'loaded' }
-            } catch (secErr) {
-              // P0-02: 读取失败绝不写入 []，保持该面为 error 状态并禁止编辑与整面覆写
-              fetchedStatus[sec] = {
-                status: 'error',
-                error: secErr instanceof Error ? secErr.message : '读取该面图层失败',
-              }
+        for (const sec of toFetch) {
+          if (preFetchedStatus[sec]) {
+            fetchedStatus[sec] = preFetchedStatus[sec]
+            if (preFetched[sec] !== undefined) fetched[sec] = preFetched[sec]
+          }
+        }
+
+        if (remainingToFetch.length > 0) {
+          const loadingStatus: Partial<Record<SectionId, SectionLoadState>> = { ...sectionStatusRef.current }
+          for (const sec of remainingToFetch) {
+            if (loadingStatus[sec]?.status !== 'loaded') {
+              loadingStatus[sec] = { status: 'loading' }
             }
-          }),
-        )
-        if (seq !== loadSeqRef.current || docRef.current?.id !== id) return
+          }
+          sectionStatusRef.current = loadingStatus
+          setSectionStatus((prev) => {
+            const next = { ...prev }
+            for (const sec of remainingToFetch) {
+              if (next[sec]?.status !== 'loaded') next[sec] = { status: 'loading' }
+            }
+            return next
+          })
+          await Promise.all(
+            remainingToFetch.map(async (sec) => {
+              try {
+                const secRes = await getLiverySection(id, sec)
+                fetched[sec] = secRes.layers || []
+                fetchedStatus[sec] = { status: 'loaded' }
+              } catch (secErr) {
+                // P0-02: 读取失败绝不写入 []，保持该面为 error 状态并禁止编辑与整面覆写
+                fetchedStatus[sec] = {
+                  status: 'error',
+                  error: secErr instanceof Error ? secErr.message : '读取该面图层失败',
+                }
+              }
+            }),
+          )
+        }
+        if (seq !== loadSeqRef.current || docRef.current?.id !== id) return false
         const mergedLayers: Partial<Record<SectionId, Layer[]>> = {
           ...fetched,
           ...layersBySectionRef.current,
@@ -3041,6 +3289,9 @@ export function LiveryEditor3D() {
         layersBySectionRef.current = mergedLayers
         setLayersBySection((prev) => ({ ...fetched, ...prev }))
         const mergedStatus: Partial<Record<SectionId, SectionLoadState>> = { ...sectionStatusRef.current }
+        for (const sec of stalePreFetched) {
+          if (mergedStatus[sec]?.status === 'loading') delete mergedStatus[sec]
+        }
         for (const [secKey, st] of Object.entries(fetchedStatus) as Array<[SectionId, SectionLoadState]>) {
           if (mergedStatus[secKey]?.status === 'loaded' && mergedLayers[secKey] !== undefined) continue
           mergedStatus[secKey] = st
@@ -3048,6 +3299,9 @@ export function LiveryEditor3D() {
         sectionStatusRef.current = mergedStatus
         setSectionStatus((prev) => {
           const next = { ...prev }
+          for (const sec of stalePreFetched) {
+            if (next[sec]?.status === 'loading') delete next[sec]
+          }
           for (const [secKey, st] of Object.entries(fetchedStatus) as Array<[SectionId, SectionLoadState]>) {
             if (prev[secKey]?.status === 'loaded') continue
             next[secKey] = st
@@ -3069,19 +3323,39 @@ export function LiveryEditor3D() {
               if (layers) bakerRef.current.setSectionLayers(sec as SectionId, layers)
             }
             await bakerRef.current.bakeAll()
-            if (seq !== loadSeqRef.current || docRef.current?.id !== id) return
+            if (seq !== loadSeqRef.current || docRef.current?.id !== id) return false
             showroomRef.current?.refresh()
             setBakeVersion((v) => v + 1)
           } catch {
             // 3D 烘焙异常不应清空已成功取回的图层数组
           }
         }
-        if (seq !== loadSeqRef.current || docRef.current?.id !== id) return
+        if (seq !== loadSeqRef.current || docRef.current?.id !== id) return false
         loadedDocIdRef.current = meta.id
         setLoadedDocId(meta.id)
+        return true
       } catch (err) {
-        if (seq !== loadSeqRef.current) return
+        if (seq !== loadSeqRef.current) return false
+        const cleanedStatus: Partial<Record<SectionId, SectionLoadState>> = { ...sectionStatusRef.current }
+        let clearedLoading = false
+        for (const [secKey, st] of Object.entries(cleanedStatus) as Array<[SectionId, SectionLoadState | undefined]>) {
+          if (st?.status === 'loading') {
+            delete cleanedStatus[secKey]
+            clearedLoading = true
+          }
+        }
+        if (clearedLoading) {
+          sectionStatusRef.current = cleanedStatus
+          setSectionStatus((prev) => {
+            const next = { ...prev }
+            for (const [secKey, st] of Object.entries(next) as Array<[SectionId, SectionLoadState | undefined]>) {
+              if (st?.status === 'loading') delete next[secKey]
+            }
+            return next
+          })
+        }
         notify(err instanceof Error ? err.message : '加载涂装文档失败')
+        return false
       } finally {
         if (seq === loadSeqRef.current) setBusy(false)
       }
@@ -3215,10 +3489,11 @@ export function LiveryEditor3D() {
   const handleUpdateAppearance = useCallback(
     async (next: Appearance) => {
       const curDoc = docRef.current
-      if (!curDoc?.vehicle?.ordinal || kitApplyingRef.current || savingRef.current) return
+      if (!curDoc?.vehicle?.ordinal || kitApplyingRef.current || savingRef.current || busyRef.current) return
       if (appearanceKey(next) === appearanceKey(currentAppearance)) return
       const capturedLoadSeq = loadSeqRef.current
       kitApplyingRef.current = true
+      busyRef.current = true
       setKitApplying(true)
       setKitSaveError('')
       try {
@@ -3257,6 +3532,13 @@ export function LiveryEditor3D() {
         if (docRef.current?.id !== curDoc.id || loadSeqRef.current !== capturedLoadSeq) return
         setLayout(nextLayout)
         const avail = nextLayout.sections.filter((s) => s.available).map((s) => s.id)
+        for (const sec of avail) {
+          const st = sectionStatusRef.current[sec]
+          const secMeta = docRef.current?.sections?.[sec]
+          if ((!st || st.status === 'unloaded') && ((secMeta?.layer_count ?? 0) > 0 || sec === activeSectionRef.current)) {
+            void fetchSectionLayers(sec, false)
+          }
+        }
         if (avail.length && !avail.includes(activeSectionRef.current)) {
           const fallbackSec = avail.includes('Left') ? 'Left' : avail[0]
           setActiveSection(fallbackSec)
@@ -3275,6 +3557,7 @@ export function LiveryEditor3D() {
           notify(msg)
         }
       } finally {
+        busyRef.current = false
         kitApplyingRef.current = false
         setKitApplying(false)
       }
@@ -3517,6 +3800,26 @@ export function LiveryEditor3D() {
       if (!st || st.status === 'unloaded') {
         await fetchSectionLayers(sec, false)
       }
+      if (liveSymmetryRef.current) {
+        const mirrorSec = MIRROR_PAIRS[sec]
+        if (mirrorSec && !isSectionLoadedRef(mirrorSec)) {
+          const targetDocId = docRef.current?.id
+          const capturedLoadSeq = loadSeqRef.current
+          const mirrorOk = await fetchSectionLayers(mirrorSec, false)
+          if (
+            docRef.current?.id === targetDocId &&
+            loadSeqRef.current === capturedLoadSeq &&
+            liveSymmetryRef.current &&
+            !mirrorOk &&
+            sectionStatusRef.current[mirrorSec]?.status !== 'loading' &&
+            !isSectionLoadedRef(mirrorSec)
+          ) {
+            clearAllLoadedSymIds()
+            setLiveSymmetry(false)
+            notify(`读取${SECTION_LABELS[mirrorSec]}失败，已自动关闭实时对称`)
+          }
+        }
+      }
       if (opts?.pickPoint && activeSectionRef.current === sec) {
         const targetLayers = layersBySectionRef.current[sec] || EMPTY_LAYERS
         const picked = findLayerAtPoint(
@@ -3535,7 +3838,7 @@ export function LiveryEditor3D() {
         }
       }
     },
-    [fetchSectionLayers, triggerSelectionFlash],
+    [clearAllLoadedSymIds, fetchSectionLayers, isSectionLoadedRef, notify, setActiveGroupPathSync, triggerSelectionFlash],
   )
 
   // Perform actual insertion of any supported source (vinyl_library / editor_document / portrait_job / module_c / project_face / c_group)
@@ -3586,7 +3889,9 @@ export function LiveryEditor3D() {
           if (docRef.current?.id !== targetDocId || loadSeqRef.current !== capturedLoadSeq) return false
           const prevStack = undoRef.current[req.section] || []
           if (layersBySectionRef.current[req.section] !== undefined) {
-            prevStack.push(structuredClone(layersBySectionRef.current[req.section] || []))
+            const prevSnap = [...(layersBySectionRef.current[req.section] || [])]
+            recordSnapSelection(prevSnap)
+            prevStack.push(prevSnap)
             if (prevStack.length > 40) prevStack.shift()
             undoRef.current[req.section] = prevStack
             redoRef.current[req.section] = []
@@ -3724,7 +4029,8 @@ export function LiveryEditor3D() {
     [doc, activeSection, executeInsertOnDoc, loadDocumentById, notify],
   )
 
-  // Flush any pending external insert automatically once the document, layout, initial sections, and baker are ready
+  // Flush any pending external insert automatically once the document, layout, baker, and mutation locks are ready
+  const pendingInsertFlushingRef = useRef(false)
   useEffect(() => {
     const src = pendingInsert?.vinylSource
     if (
@@ -3734,20 +4040,30 @@ export function LiveryEditor3D() {
       !baker ||
       !bakerRef.current ||
       !layout ||
-      bakerLayoutRef.current !== layout
+      bakerLayoutRef.current !== layout ||
+      busy ||
+      saving ||
+      kitApplying ||
+      busyRef.current ||
+      savingRef.current ||
+      kitApplyingRef.current ||
+      pendingInsertFlushingRef.current
     ) {
       return
     }
     const queued = pendingInsert
+    pendingInsertFlushingRef.current = true
     pendingInsertRef.current = null
     setPendingInsert(null)
     const target = queued.targetSection || activeSection
-    void executeInsertOnDoc(doc, {
+    void handleInsertAsset({
       source: src,
       name: queued.vinylName || '贴图组',
       section: target,
+    }).finally(() => {
+      pendingInsertFlushingRef.current = false
     })
-  }, [doc, loadedDocId, pendingInsert, baker, layout, activeSection, executeInsertOnDoc])
+  }, [doc, loadedDocId, pendingInsert, baker, layout, activeSection, busy, saving, kitApplying, handleInsertAsset])
 
   useEffect(() => {
     const onEvt = (e: Event) => {
@@ -3786,6 +4102,7 @@ export function LiveryEditor3D() {
         setLayout(null)
         setSelectedPath(null)
         setSelectedPaths([])
+        setActiveAdvHash(null)
         clearTransientGestureRefs()
         setLiveSymmetry(false)
         if (allowAutoLoad && list.length) {
@@ -3887,6 +4204,13 @@ export function LiveryEditor3D() {
     name?: string
     useProject?: boolean
   }) => {
+    if (busyRef.current || savingRef.current || kitApplyingRef.current) return
+    finishInteractiveGestureRef.current()
+    if (docRef.current && isDirtyRef.current && saveAllRef.current) {
+      const saved = await saveAllRef.current()
+      if (!saved) return
+    }
+    if (busyRef.current || savingRef.current || kitApplyingRef.current) return
     setBusy(true)
     try {
       const projAppearance =
@@ -3905,13 +4229,17 @@ export function LiveryEditor3D() {
         },
         allow_ultra_layers: ultraMode,
       })
-      setNewCarModalOpen(false)
-      setVehMenuOpen(false)
-      await loadDocumentById(created.id)
+      const switched = await loadDocumentById(created.id)
       const listRes = await listLiveryDocuments().catch(() => ({ documents: [] }))
       setDocList(listRes.documents || [])
       dispatchLiveryLibraryRefresh()
-      notify(`已为所选车型新建整车涂装「${created.name}」`)
+      if (switched) {
+        setNewCarModalOpen(false)
+        setVehMenuOpen(false)
+        notify(`已为所选车型新建整车涂装「${created.name}」`)
+      } else {
+        notify(`已创建草稿「${created.name}」，但未能自动切换，请从草稿列表手动打开`)
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : '新建整车涂装失败')
     } finally {
@@ -3969,11 +4297,13 @@ export function LiveryEditor3D() {
         const stack = undoRef.current[activeSection] || []
         if (hasMatchingGestureBase) {
           pushedUndoSnap = gestureBaseRef.current!.layers
+          recordSnapSelection(pushedUndoSnap)
           stack.push(pushedUndoSnap)
           gestureBaseRef.current = null
           bakerRef.current?.endInteractiveDrag(activeSection)
         } else {
-          pushedUndoSnap = structuredClone(prevLiveLayers)
+          pushedUndoSnap = [...prevLiveLayers]
+          recordSnapSelection(pushedUndoSnap)
           stack.push(pushedUndoSnap)
         }
         if (stack.length > 40) stack.shift()
@@ -4088,14 +4418,14 @@ export function LiveryEditor3D() {
 
           if (sid && removedSyms.has(sid)) {
             if (mNode.locked) {
-              const { __symId: _drop, ...unlockedCopy } = structuredClone(mNode) as Layer & { __symId?: unknown }
+              const { __symId: _drop, ...unlockedCopy } = mNode as Layer & { __symId?: unknown }
               nextMirror.push(unlockedCopy)
               mirrorChanged = true
             } else {
               mirrorLeafCount -= countLayers([mNode])
               deltaOps.push({
                 uid: sid,
-                prevNode: structuredClone(mNode),
+                prevNode: mNode,
                 nextNode: null,
                 prevIndex: i,
               })
@@ -4110,7 +4440,7 @@ export function LiveryEditor3D() {
             handledSyms.add(sid)
             if (mNode.locked) {
               // Skip overwriting locked opposite-side twin and sever pairing on both sides
-              const { __symId: _dm, ...cleanMirror } = structuredClone(mNode) as Layer & { __symId?: unknown }
+              const { __symId: _dm, ...cleanMirror } = mNode as Layer & { __symId?: unknown }
               const { __symId: _ds, ...cleanSrc } = srcNode as Layer & { __symId?: unknown }
               nextMirror.push(cleanMirror)
               finalActive[srcIdx] = cleanSrc
@@ -4134,8 +4464,8 @@ export function LiveryEditor3D() {
             mirrorLeafCount = mirrorLeafCount - oldLeaves + newLeaves
             deltaOps.push({
               uid: sid,
-              prevNode: structuredClone(mNode),
-              nextNode: structuredClone(mirrored),
+              prevNode: mNode,
+              nextNode: mirrored,
               prevIndex: i,
               nextIndex: nextMirror.length - 1,
             })
@@ -4173,7 +4503,7 @@ export function LiveryEditor3D() {
           deltaOps.push({
             uid: sid,
             prevNode: null,
-            nextNode: structuredClone(mirrored),
+            nextNode: mirrored,
             nextIndex: nextIdx,
           })
           mirrorChanged = true
@@ -4216,9 +4546,9 @@ export function LiveryEditor3D() {
         }
 
         if (mirrorChanged) {
-          nextMirror.forEach((n, idx) => {
-            n.z = idx
-          })
+          for (let idx = 0; idx < nextMirror.length; idx += 1) {
+            if (nextMirror[idx].z !== idx) nextMirror[idx] = { ...nextMirror[idx], z: idx }
+          }
           mirrorCommit = { sec: mirrorSec, layers: nextMirror }
           if (pushedUndoSnap && (deltaOps.length > 0 || deltaPrevOrder)) {
             const existingPaired = pairedUndoRef.current.get(pushedUndoSnap) || []
@@ -4348,7 +4678,8 @@ export function LiveryEditor3D() {
     const stack = undoRef.current[activeSection]
     if (!stack?.length) return
     const prevLayers = stack.pop()!
-    const redoSnap = structuredClone(layersBySectionRef.current[activeSection] || [])
+    const redoSnap = [...(layersBySectionRef.current[activeSection] || [])]
+    recordSnapSelection(redoSnap)
     const redo = redoRef.current[activeSection] || []
     redo.push(redoSnap)
     redoRef.current[activeSection] = redo
@@ -4356,11 +4687,14 @@ export function LiveryEditor3D() {
     restorePairedUndoEntries(prevLayers, redoSnap)
     setActiveGroupPathSync(null)
     commitSectionLayers(prevLayers, false)
+    restoreSnapSelection(prevLayers)
   }, [
     activeSection,
     commitSectionLayers,
     guardSectionWritable,
+    recordSnapSelection,
     restorePairedUndoEntries,
+    restoreSnapSelection,
     setActiveGroupPathSync,
     syncHistoryCounts,
   ])
@@ -4371,7 +4705,8 @@ export function LiveryEditor3D() {
     const stack = redoRef.current[activeSection]
     if (!stack?.length) return
     const nextLayers = stack.pop()!
-    const undoSnap = structuredClone(layersBySectionRef.current[activeSection] || [])
+    const undoSnap = [...(layersBySectionRef.current[activeSection] || [])]
+    recordSnapSelection(undoSnap)
     const undo = undoRef.current[activeSection] || []
     undo.push(undoSnap)
     undoRef.current[activeSection] = undo
@@ -4379,11 +4714,14 @@ export function LiveryEditor3D() {
     restorePairedUndoEntries(nextLayers, undoSnap)
     setActiveGroupPathSync(null)
     commitSectionLayers(nextLayers, false)
+    restoreSnapSelection(nextLayers)
   }, [
     activeSection,
     commitSectionLayers,
     guardSectionWritable,
+    recordSnapSelection,
     restorePairedUndoEntries,
+    restoreSnapSelection,
     setActiveGroupPathSync,
     syncHistoryCounts,
   ])
@@ -4610,17 +4948,21 @@ export function LiveryEditor3D() {
         notify('所选图层或所在图层组已锁定，请先解锁后再编组')
         return
       }
-      const res = groupSiblingPaths(liveLayers, paths)
-      if (!res) {
+      const wrapped = runWithActiveGroupRemap(liveLayers, () => {
+        const res = groupSiblingPaths(liveLayers, paths)
+        return res ? { next: res.next, result: res } : null
+      })
+      if (!wrapped) {
         notify('请选中同一层级下的图层再编组')
         return
       }
+      const res = wrapped.result
       commitSectionLayers(res.next, true)
       setSelectedPath(res.groupPath)
       setSelectedPaths([res.groupPath])
       notify(`已编为图层组（含 ${paths.length} 项），可双击组名重命名`)
     },
-    [activeSection, commitSectionLayers, guardSectionWritable, notify],
+    [activeSection, commitSectionLayers, guardSectionWritable, notify, runWithActiveGroupRemap],
   )
 
   const handleUngroupPath = useCallback(
@@ -4632,10 +4974,15 @@ export function LiveryEditor3D() {
         notify('该图层组已锁定，请先解锁后再解散')
         return
       }
-      const res = ungroupAtPath(liveLayers, path)
-      if (!res) return
       const curGroup = activeGroupPathRef.current
-      if (curGroup && (pathsEqual(curGroup, path) || isAncestorPath(path, curGroup))) {
+      const ungroupingSelf = Boolean(curGroup && pathsEqual(curGroup, path))
+      const wrapped = runWithActiveGroupRemap(liveLayers, () => {
+        const res = ungroupAtPath(liveLayers, path)
+        return res ? { next: res.next, result: res } : null
+      })
+      if (!wrapped) return
+      const res = wrapped.result
+      if (ungroupingSelf) {
         setActiveGroupPathSync(path.length > 1 ? path.slice(0, -1) : null)
       }
       commitSectionLayers(res.next, true)
@@ -4643,7 +4990,7 @@ export function LiveryEditor3D() {
       setSelectedPaths(res.childPaths)
       notify(`已解散图层组并无损保留 ${res.childPaths.length} 项坐标`)
     },
-    [activeSection, commitSectionLayers, guardSectionWritable, notify, setActiveGroupPathSync],
+    [activeSection, commitSectionLayers, guardSectionWritable, notify, runWithActiveGroupRemap, setActiveGroupPathSync],
   )
 
   const handleRenamePath = useCallback(
@@ -4684,21 +5031,25 @@ export function LiveryEditor3D() {
         .map((p) => lookup(liveLayers, p))
         .filter((n): n is Layer => Boolean(n))
       const deletedLeaves = countLayers(deletedNodes)
-      const next = removeLayerPaths(liveLayers, unlocked)
-      commitSectionLayers(next, true)
+      const wrapped = runWithActiveGroupRemap(liveLayers, () => ({
+        next: removeLayerPaths(liveLayers, unlocked),
+        result: true,
+      }))
+      if (!wrapped) return
+      commitSectionLayers(wrapped.next, true)
       setSelectedPath(null)
       setSelectedPaths([])
       if (deletedLeaves >= 50) {
         notify(`已删除 ${deletedLeaves} 层（可 Ctrl+Z 撤销）`)
       }
     },
-    [activeSection, commitSectionLayers, guardSectionWritable, notify],
+    [activeSection, commitSectionLayers, guardSectionWritable, notify, runWithActiveGroupRemap],
   )
 
   const cloneNodeBakedAtRoot = useCallback((layers: Layer[], p: Path): Layer | null => {
     const node = lookup(layers, p)
     if (!node) return null
-    const cloned = structuredClone(node)
+    const cloned = cloneTreePreservingSprites([node], [], new Set())[0]
     if (p.length > 1) {
       const worldPose = parentMatrix(layers, p).multiply(localMatrix(cloned))
       applyProjectedMatrix(cloned, worldPose)
@@ -4743,13 +5094,17 @@ export function LiveryEditor3D() {
       )
       if (!copied.length) return
       clipboardRef.current = copied
-      const next = removeLayerPaths(liveLayers, unlocked)
-      commitSectionLayers(next, true)
+      const wrapped = runWithActiveGroupRemap(liveLayers, () => ({
+        next: removeLayerPaths(liveLayers, unlocked),
+        result: true,
+      }))
+      if (!wrapped) return
+      commitSectionLayers(wrapped.next, true)
       setSelectedPath(null)
       setSelectedPaths([])
       notify(`已剪切 ${copied.length} 项图层（切到目标车面按 Ctrl+V 粘贴，可 Ctrl+Z 撤销）`)
     },
-    [activeSection, cloneNodeBakedAtRoot, commitSectionLayers, guardSectionWritable, notify],
+    [activeSection, cloneNodeBakedAtRoot, commitSectionLayers, guardSectionWritable, notify, runWithActiveGroupRemap],
   )
 
   const handlePasteClipboard = useCallback(() => {
@@ -4767,7 +5122,7 @@ export function LiveryEditor3D() {
     let cursor = selectedPath && selectedPath.length > 1 ? [selectedPath[0]] : selectedPath
     const pastedPaths: Path[] = []
     for (const raw of clipboardRef.current) {
-      const copy = stripTransientLayerFields([structuredClone(raw)])[0]
+      const copy = stripTransientLayerFields(cloneTreePreservingSprites([raw], [], new Set()))[0]
       const res = insertNodeAboveSelection(next, cursor, copy)
       next = res.next
       cursor = res.insertedPath
@@ -4800,13 +5155,17 @@ export function LiveryEditor3D() {
         notify('该图层已锁定，请先解锁后再编辑')
         return
       }
-      const res = nudgeLayerPath(liveLayers, path, dir)
-      if (!res) return
+      const wrapped = runWithActiveGroupRemap(liveLayers, () => {
+        const res = nudgeLayerPath(liveLayers, path, dir)
+        return res ? { next: res.next, result: res } : null
+      })
+      if (!wrapped) return
+      const res = wrapped.result
       commitSectionLayers(res.next, true)
       setSelectedPath(res.nextPath)
       setSelectedPaths([res.nextPath])
     },
-    [activeSection, commitSectionLayers, guardSectionWritable, notify],
+    [activeSection, commitSectionLayers, guardSectionWritable, notify, runWithActiveGroupRemap],
   )
 
   const handleRelocatePaths = useCallback(
@@ -4818,12 +5177,17 @@ export function LiveryEditor3D() {
         notify('包含已锁定的图层，请先解锁后再调整层级')
         return
       }
-      const targetParent = target ? (mode === 'inside' ? target : target.slice(0, -1)) : []
+      const targetParent = target
+        ? mode === 'inside' && lookup(liveLayers, target)?.type === 'group'
+          ? target
+          : target.slice(0, -1)
+        : []
       if (targetParent.length > 0 && lockedPath(liveLayers, targetParent)) {
         notify('目标图层组已锁定，请先解锁后再移入')
         return
       }
-      const next = structuredClone(liveLayers)
+      const mutatedParents = [targetParent, ...sources.map((s) => s.slice(0, -1))]
+      const next = clonePathAncestorsForMutation(liveLayers, mutatedParents)
       const moved = relocateLayers(next, sources, target, mode)
       if (!moved.length) return
       setActiveGroupPathSync(null)
@@ -4843,14 +5207,18 @@ export function LiveryEditor3D() {
         notify('该图层已锁定，请先解锁后再编辑')
         return
       }
-      const res = moveLayerToEdge(liveLayers, path, edge)
-      if (!res) return
+      const wrapped = runWithActiveGroupRemap(liveLayers, () => {
+        const res = moveLayerToEdge(liveLayers, path, edge)
+        return res ? { next: res.next, result: res } : null
+      })
+      if (!wrapped) return
+      const res = wrapped.result
       commitSectionLayers(res.next, true)
       setSelectedPath(res.nextPath)
       setSelectedPaths([res.nextPath])
       notify(edge === 'top' ? '已移至同级最顶层' : '已移至同级最底层')
     },
-    [activeSection, commitSectionLayers, guardSectionWritable, notify],
+    [activeSection, commitSectionLayers, guardSectionWritable, notify, runWithActiveGroupRemap],
   )
 
   const handleDuplicatePaths = useCallback(
@@ -4982,9 +5350,20 @@ export function LiveryEditor3D() {
         !surfaceCtxMenu &&
         !brushWheelAnchor &&
         !batchWheelAnchor &&
-        !textWheelAnchor
+        !textWheelAnchor &&
+        !textStrokeWheelAnchor &&
+        !textShadowWheelAnchor
 
       if (e.key === 'Escape') {
+        if (
+          e.defaultPrevented ||
+          tag === 'INPUT' ||
+          tag === 'TEXTAREA' ||
+          tag === 'SELECT' ||
+          targetEl?.isContentEditable
+        ) {
+          return
+        }
         if (brushWheelAnchor) {
           setBrushWheelAnchor(null)
           return
@@ -4995,6 +5374,14 @@ export function LiveryEditor3D() {
         }
         if (textWheelAnchor) {
           setTextWheelAnchor(null)
+          return
+        }
+        if (textStrokeWheelAnchor) {
+          setTextStrokeWheelAnchor(null)
+          return
+        }
+        if (textShadowWheelAnchor) {
+          setTextShadowWheelAnchor(null)
           return
         }
         if (vehMenuOpen) {
@@ -5355,7 +5742,7 @@ export function LiveryEditor3D() {
             }
             commitSectionLayers(next, true)
           }
-        } else if (key === 'delete' && studioMode === 'decal' && noOverlay) {
+        } else if ((key === 'delete' || key === 'backspace') && studioMode === 'decal' && noOverlay) {
           const targets = selectedPaths.length ? selectedPaths : selectedPath ? [selectedPath] : []
           if (targets.length) {
             e.preventDefault()
@@ -5387,6 +5774,8 @@ export function LiveryEditor3D() {
           !brushWheelAnchor &&
           !batchWheelAnchor &&
           !textWheelAnchor &&
+          !textStrokeWheelAnchor &&
+          !textShadowWheelAnchor &&
           (key === '?' || (e.shiftKey && key === '/'))
         ) {
           setHelpOpen((prev) => {
@@ -5425,6 +5814,8 @@ export function LiveryEditor3D() {
         flatPanRef.current = null
         setFlatPanning(false)
       }
+      flatMarqueeRef.current = null
+      if (flatMarqueeElRef.current) flatMarqueeElRef.current.style.display = 'none'
       if (flatDragRef.current) {
         flatDragRef.current = null
         flatGuidesRef.current = null
@@ -5488,6 +5879,8 @@ export function LiveryEditor3D() {
     setActiveGroupPathSync,
     studioMode,
     surfaceCtxMenu,
+    textShadowWheelAnchor,
+    textStrokeWheelAnchor,
     textWheelAnchor,
     transplantOpen,
     triggerSelectionFlash,
@@ -5647,6 +6040,7 @@ export function LiveryEditor3D() {
   // P0-03: 全局退出/模块隐藏保护生命周期与快捷键监听彻底解耦；仅在真正卸载时注销句柄
   useEffect(() => {
     const w = window as Data
+    w.__FORMLOOM_LIVERY3D_ACTIVE_ID__ = docRef.current?.id ?? null
     w.__FORMLOOM_LIVERY3D_DIRTY__ = computeDirtyFromRefs() || savingRef.current
     w.__FORMLOOM_LIVERY3D_SAVE__ = async (): Promise<boolean> => {
       if (savingRef.current && inFlightSavePromiseRef.current) {
@@ -5659,10 +6053,15 @@ export function LiveryEditor3D() {
       return Boolean(saved && !computeDirtyFromRefs() && !savingRef.current)
     }
     return () => {
+      w.__FORMLOOM_LIVERY3D_ACTIVE_ID__ = null
       w.__FORMLOOM_LIVERY3D_DIRTY__ = false
       w.__FORMLOOM_LIVERY3D_SAVE__ = undefined
     }
   }, [computeDirtyFromRefs])
+
+  useEffect(() => {
+    ;(window as Data).__FORMLOOM_LIVERY3D_ACTIVE_ID__ = doc?.id ?? null
+  }, [doc?.id])
 
   useEffect(() => {
     ;(window as Data).__FORMLOOM_LIVERY3D_DIRTY__ = isDirtyNow || saving
@@ -5849,7 +6248,7 @@ export function LiveryEditor3D() {
           gestureBaseRef.current = {
             docId: curDocId,
             section: activeSection,
-            layers: structuredClone(layersBySectionRef.current[activeSection] || []),
+            layers: [...(layersBySectionRef.current[activeSection] || [])],
           }
         }
         pendingInteractiveRef.current = {
@@ -5985,7 +6384,7 @@ export function LiveryEditor3D() {
           gestureBaseRef.current = {
             docId: curDocId,
             section: activeSection,
-            layers: structuredClone(layersBySectionRef.current[activeSection] || []),
+            layers: [...(layersBySectionRef.current[activeSection] || [])],
           }
         }
         pendingInteractiveRef.current = {
@@ -6085,7 +6484,7 @@ export function LiveryEditor3D() {
         const targetLayers = nextBySection[fit.section] ?? layersBySectionRef.current[fit.section] ?? []
         const cap = effectiveLimitOf(fit.section)
         if (countLayers(targetLayers) + addCount > cap) continue
-        const clone = structuredClone(cleanSource)
+        const clone = cloneTreePreservingSprites([cleanSource], [], new Set())[0]
         const ok = applyProjectedMatrix(clone, new DOMMatrix(fit.matrix))
         if (!ok) continue
         const txId = genTxId()
@@ -6100,7 +6499,7 @@ export function LiveryEditor3D() {
         ops.push({
           uid: txId,
           prevNode: null,
-          nextNode: structuredClone(clone),
+          nextNode: clone,
           nextIndex: targetLayers.length,
         })
         deltaBySection.set(fit.section, ops)
@@ -6131,7 +6530,7 @@ export function LiveryEditor3D() {
         let anchor = undoAnchor
         if (!anchor) {
           // Create a lightweight undo anchor on sourceSection so Ctrl+Z atomically removes all projected twins
-          const snap = structuredClone(layersBySectionRef.current[sourceSection] || [])
+          const snap = [...(layersBySectionRef.current[sourceSection] || [])]
           const stack = undoRef.current[sourceSection] || []
           stack.push(snap)
           if (stack.length > 40) stack.shift()
@@ -6185,7 +6584,7 @@ export function LiveryEditor3D() {
     const saved = await handleSaveAll()
     if (!saved || docRef.current?.id !== targetDocId || loadSeqRef.current !== capturedLoadSeq) return
     const prevTargetSnap = isSectionLoadedRef(target)
-      ? structuredClone(layersBySectionRef.current[target] || [])
+      ? [...(layersBySectionRef.current[target] || [])]
       : null
     setBusy(true)
     try {
@@ -6245,8 +6644,12 @@ export function LiveryEditor3D() {
 
   // Export active section (or selected layer) to Vinyl Library / ZIP (handles both <=3K single pack & 30K auto-split groups!)
   const handleExportSection = async (onlySelected: boolean) => {
+    if (!doc || busyRef.current || savingRef.current || kitApplyingRef.current) return
+    const targetDocId = doc.id
+    const capturedLoadSeq = loadSeqRef.current
     const saved = await handleSaveAll()
-    if (!saved) return
+    if (!saved || docRef.current?.id !== targetDocId || loadSeqRef.current !== capturedLoadSeq) return
+    if (busyRef.current || savingRef.current || kitApplyingRef.current) return
     setBusy(true)
     try {
       const topSel = onlySelected
@@ -6257,12 +6660,14 @@ export function LiveryEditor3D() {
         section: activeSection,
         layer_paths: topSel.length ? topSel : undefined,
       })
+      if (docRef.current?.id !== targetDocId || loadSeqRef.current !== capturedLoadSeq) return
       let raw: Uint8Array | null = null
       if (typeof res?.zip_base64 === 'string' && res.zip_base64.length > 0) {
         raw = decodeBase64ToBytes(res.zip_base64)
       } else if (typeof res?.download_url === 'string' && res.download_url.length > 0) {
         raw = await bytes(res.download_url)
       }
+      if (docRef.current?.id !== targetDocId || loadSeqRef.current !== capturedLoadSeq) return
       if (!raw) throw new Error('未能生成可下载的贴图包数据')
       const filename = res?.filename || `${saved.name}-${SECTION_LABELS[activeSection]}.zip`
       const rawBytes = new Uint8Array(raw)
@@ -6283,21 +6688,26 @@ export function LiveryEditor3D() {
         notify(onlySelected ? '已将所选图层存为贴图组 ZIP，可直接拖入贴图库或导入游戏' : `已将「${SECTION_LABELS[activeSection]}」存为独立贴图组 ZIP`)
       }
     } catch (err) {
-      notify(err instanceof Error ? err.message : '存为贴图组失败')
+      if (docRef.current?.id === targetDocId && loadSeqRef.current === capturedLoadSeq) {
+        notify(err instanceof Error ? err.message : '存为贴图组失败')
+      }
     } finally {
-      setBusy(false)
+      if (loadSeqRef.current === capturedLoadSeq) setBusy(false)
     }
   }
 
-  // Send active section (or selected group/layers) straight into 贴图编辑器 (06) for deep 2D precision work!
+  // Send active section (or selected group/layers) straight into 贴图编辑器 for deep 2D precision work!
   const handleSendTo2DEditor = async () => {
+    if (!doc || busyRef.current || savingRef.current || kitApplyingRef.current) return
     if (!pageAvailable('06', settings)) {
       notify('请先在设置中启用「贴图编辑器」模块')
       return
     }
     if (!guardSectionWritable(activeSection)) return
+    const targetDocId = doc.id
+    const capturedLoadSeq = loadSeqRef.current
     const saved = await handleSaveAll()
-    if (!saved) return
+    if (!saved || docRef.current?.id !== targetDocId || loadSeqRef.current !== capturedLoadSeq) return
     const topSel = pruneTopPaths(selectedPaths.length ? selectedPaths : selectedPath ? [selectedPath] : [])
     const onlySel = topSel.length > 0
     externalEditPendingRef.current = { docId: saved.id, baseRevision: saved.revision }
@@ -6362,10 +6772,12 @@ export function LiveryEditor3D() {
     })
   }, [collectPreflightSections, collectUnloadedPreflightSections, ultraMode])
 
-  // Commit multi-section preflight auto-fixes cleanly into editor state, per-section undo stacks, and 3D baker
+  // Commit multi-section preflight auto-fixes cleanly into editor state, per-section undo stacks, and await 3D baker
   const applyPreflightSectionUpdates = useCallback(
-    (nextSections: Record<string, Layer[]>, touchedKeys: string[]) => {
+    async (nextSections: Record<string, Layer[]>, touchedKeys: string[]) => {
       finishInteractiveGestureRef.current()
+      const targetDocId = docRef.current?.id
+      const capturedLoadSeq = loadSeqRef.current
       const patch: Partial<Record<SectionId, Layer[]>> = {}
       const bakeJobs: Array<Promise<unknown>> = []
       let touchedActive = false
@@ -6376,8 +6788,10 @@ export function LiveryEditor3D() {
         const nextLayers = nextSections[rawKey]
         if (!Array.isArray(nextLayers)) continue
         const prevLayers = layersBySectionRef.current[sec] || []
+        const snap = [...prevLayers]
+        if (sec === activeSectionRef.current) recordSnapSelection(snap)
         const stack = undoRef.current[sec] || []
-        stack.push(structuredClone(prevLayers))
+        stack.push(snap)
         if (stack.length > 40) stack.shift()
         undoRef.current[sec] = stack
         redoRef.current[sec] = []
@@ -6400,40 +6814,83 @@ export function LiveryEditor3D() {
           syncHistoryCounts(activeSectionRef.current)
         }
         if (bakeJobs.length > 0) {
-          void Promise.all(bakeJobs)
-            .then(() => {
+          setBusy(true)
+          try {
+            await Promise.all(bakeJobs)
+            if (docRef.current?.id === targetDocId && loadSeqRef.current === capturedLoadSeq) {
               showroomRef.current?.refresh()
               setBakeVersion((v) => v + 1)
-            })
-            .catch(() => {})
+            }
+          } catch {
+            // Keep committed layers even if transient bake fails
+          } finally {
+            if (loadSeqRef.current === capturedLoadSeq) setBusy(false)
+          }
         }
       }
-      setPreflightReport(runCurrentPreflightReport())
+      if (docRef.current?.id === targetDocId && loadSeqRef.current === capturedLoadSeq) {
+        setPreflightReport(runCurrentPreflightReport())
+      }
     },
-    [isSectionLoadedRef, markSectionDirty, runCurrentPreflightReport, setActiveGroupPathSync, syncHistoryCounts],
+    [
+      isSectionLoadedRef,
+      markSectionDirty,
+      recordSnapSelection,
+      runCurrentPreflightReport,
+      setActiveGroupPathSync,
+      syncHistoryCounts,
+    ],
   )
 
-  const handleCleanPreflightWaste = useCallback(() => {
+  const handleCleanPreflightWaste = useCallback(async () => {
+    if (busyRef.current || savingRef.current || kitApplyingRef.current) return
     const res = cleanPreflightWasteLayers(collectPreflightSections())
     if (res.removedCount <= 0) {
       setPreflightReport(runCurrentPreflightReport())
       notify('未发现需要清理的隐藏/全透明/零尺寸废层')
       return
     }
-    applyPreflightSectionUpdates(res.sections, Object.keys(res.removedBySection))
+    await applyPreflightSectionUpdates(res.sections, Object.keys(res.removedBySection))
     notify(`已一键清理 ${res.removedCount.toLocaleString()} 个无效废层（支持 Ctrl+Z 撤销）`)
   }, [applyPreflightSectionUpdates, collectPreflightSections, notify, runCurrentPreflightReport])
 
-  const handleFixPreflightMirroredText = useCallback(() => {
+  const handleFixPreflightMirroredText = useCallback(async () => {
+    if (busyRef.current || savingRef.current || kitApplyingRef.current) return
     const res = fixMirroredTextLayers(collectPreflightSections())
     if (res.fixedCount <= 0) {
       setPreflightReport(runCurrentPreflightReport())
       notify('未发现需要翻正的镜像倒字原生文字')
       return
     }
-    applyPreflightSectionUpdates(res.sections, Object.keys(res.fixedBySection))
+    await applyPreflightSectionUpdates(res.sections, Object.keys(res.fixedBySection))
     notify(`已一键就地翻正 ${res.fixedCount} 组共 ${res.fixedGlyphCount} 个镜像倒字原生文字（支持 Ctrl+Z 撤销）`)
   }, [applyPreflightSectionUpdates, collectPreflightSections, notify, runCurrentPreflightReport])
+
+  const handleRetryPreflightUnloadedSections = useCallback(async () => {
+    const curDoc = docRef.current
+    if (!curDoc || busyRef.current || savingRef.current || kitApplyingRef.current) return
+    const targets = collectUnloadedPreflightSections().map((s) => s.section)
+    if (!targets.length) {
+      setPreflightReport(runCurrentPreflightReport())
+      return
+    }
+    const targetDocId = curDoc.id
+    const capturedLoadSeq = loadSeqRef.current
+    setBusy(true)
+    try {
+      await Promise.all(targets.map((sec) => fetchSectionLayers(sec, true)))
+    } finally {
+      if (loadSeqRef.current === capturedLoadSeq) setBusy(false)
+    }
+    if (docRef.current?.id !== targetDocId || loadSeqRef.current !== capturedLoadSeq) return
+    const nextReport = runCurrentPreflightReport()
+    setPreflightReport(nextReport)
+    if (nextReport.unloadedSections.length === 0) {
+      notify('已重新读取全部未加载分区')
+    } else {
+      notify(`仍有 ${nextReport.unloadedSections.length} 个分区未能读取，请检查后端服务状态后重试`)
+    }
+  }, [collectUnloadedPreflightSections, fetchSectionLayers, notify, runCurrentPreflightReport])
 
   // Open write-to-game modal and auto-capture 670x376 45° showroom cover + check FH6 running status!
   const proceedOpenWriteModal = async () => {
@@ -6525,6 +6982,7 @@ export function LiveryEditor3D() {
   }
 
   const handleConfirmWriteToGame = async () => {
+    if (!doc || busyRef.current || savingRef.current) return
     if (kitApplyingRef.current) {
       notify('正在切换外观改件，请稍候再写入游戏')
       return
@@ -6545,8 +7003,11 @@ export function LiveryEditor3D() {
       notify('检测到超限分区，请先在「设置 → 实验室与诊断」开启 MAX | 30K，或改用导出单面贴图包')
       return
     }
+    const targetDocId = doc.id
+    const capturedLoadSeq = loadSeqRef.current
     const saved = await handleSaveAll()
-    if (!saved) return
+    if (!saved || docRef.current?.id !== targetDocId || loadSeqRef.current !== capturedLoadSeq) return
+    if (busyRef.current || savingRef.current || kitApplyingRef.current) return
     const paintSeqBeforeWrite = paintEditSeqRef.current
     setBusy(true)
     try {
@@ -6554,6 +7015,7 @@ export function LiveryEditor3D() {
       if (writeCornerBadge && writeThumbPreview && !writeBadgedPreview) {
         coverToSubmit = await renderCornerBadgedCover(writeThumbPreview)
       }
+      if (docRef.current?.id !== targetDocId || loadSeqRef.current !== capturedLoadSeq) return
       const res = await writeDocumentToGame(writeAccount, {
         document_id: saved.id,
         revision: saved.revision,
@@ -6569,6 +7031,7 @@ export function LiveryEditor3D() {
             }
           : {}),
       })
+      if (docRef.current?.id !== targetDocId || loadSeqRef.current !== capturedLoadSeq) return
       const syncedPaint =
         res?.paint && docRef.current?.id === saved.id && paintEditSeqRef.current === paintSeqBeforeWrite
           ? normalizePaintState(res.paint)
@@ -6608,9 +7071,11 @@ export function LiveryEditor3D() {
             : '已作为全新整车涂装写入 FH6 游戏存档！',
       )
     } catch (err) {
-      notify(err instanceof Error ? err.message : '写入游戏存档失败')
+      if (docRef.current?.id === targetDocId && loadSeqRef.current === capturedLoadSeq) {
+        notify(err instanceof Error ? err.message : '写入游戏存档失败')
+      }
     } finally {
-      setBusy(false)
+      if (loadSeqRef.current === capturedLoadSeq) setBusy(false)
     }
   }
 
@@ -6723,6 +7188,12 @@ export function LiveryEditor3D() {
         kind === 'aero_carbon'
           ? `已将 ${touchedCount} 个空力/外饰子组一键切换为抛光碳纤`
           : `已为 ${touchedCount} 个外饰点缀子组一键套用点睛色 ${accentHex}`,
+      )
+    } else {
+      notify(
+        kind === 'aero_carbon'
+          ? '当前车型暂无可一键切换为碳纤的空力/外饰漆面子组'
+          : '当前车型暂无可一键套用点睛色的外饰漆面子组',
       )
     }
   }
@@ -6939,7 +7410,7 @@ export function LiveryEditor3D() {
       gestureBaseRef.current = {
         docId: curDocId,
         section: activeSection,
-        layers: structuredClone(curLayers),
+        layers: [...curLayers],
       }
     }
     // Update refs synchronously so the very next pointermove frame drags the newly cloned layer
@@ -7785,6 +8256,12 @@ export function LiveryEditor3D() {
                 data-tooltip={docName || '未命名涂装'}
                 aria-label="涂装名称"
                 onChange={(e) => updateDocName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    e.currentTarget.blur()
+                  }
+                }}
                 onBlur={(e) => {
                   e.currentTarget.scrollLeft = 0
                 }}
@@ -7810,6 +8287,7 @@ export function LiveryEditor3D() {
           {doc && (
             <div className="fl-ed3d-veh-wrap">
               <button
+                ref={vehBtnRef}
                 type="button"
                 className="fl-ed3d-veh-btn"
                 disabled={busy || saving}
@@ -7827,101 +8305,109 @@ export function LiveryEditor3D() {
                   <path d="M4.5 6.5 8 10l3.5-3.5" />
                 </svg>
               </button>
-              {vehMenuOpen && !busy && !saving && (
-                <>
-                  <div className="fl-ed3d-pop-scrim" onClick={() => setVehMenuOpen(false)} />
-                  <div className="fl-ed3d-veh-menu" role="menu">
-                    <span className="fl-ed3d-veh-menu-title">当前车辆：{resolveCarLabel(doc.vehicle)}</span>
-                    <button
-                      type="button"
-                      className="fl-ed3d-veh-menu-item"
-                      disabled={busy || saving}
-                      onClick={() => {
-                        if (busy || saving) return
-                        setVehMenuOpen(false)
-                        if (pageAvailable('01', settings)) {
-                          startLiveryVehiclePick({ returnPage: 'livery3d', defaultName: '新整车涂装' })
-                          go('01')
-                        } else {
-                          setNewCarName('新整车涂装')
-                          setNewCarModalOpen(true)
-                        }
-                      }}
+              {active && vehMenuOpen && !busy && !saving &&
+                createPortal(
+                  <>
+                    <div className="fl-ed3d-veh-scrim" onClick={() => setVehMenuOpen(false)} />
+                    <div
+                      ref={vehMenuRef}
+                      className="fl-ed3d-veh-menu"
+                      style={{ left: vehMenuPos.left, top: vehMenuPos.top }}
+                      role="menu"
+                      aria-label="切换车辆与涂装草稿"
                     >
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 2, textAlign: 'left' }}>
-                        <span>换一台车新建涂装…</span>
-                        <small style={{ color: 'var(--text-3)', fontWeight: 400 }}>前往「选车」车库挑选新车型开始制作</small>
-                      </div>
-                    </button>
-                    {udpVehicle && udpVehicle.ordinal !== doc.vehicle.ordinal && (
+                      <span className="fl-ed3d-veh-menu-title">当前车辆：{resolveCarLabel(doc.vehicle)}</span>
                       <button
                         type="button"
                         className="fl-ed3d-veh-menu-item"
                         disabled={busy || saving}
                         onClick={() => {
                           if (busy || saving) return
-                          void handleCreateDraftForCar({
-                            ordinal: udpVehicle.ordinal,
-                            name: `${udpVehicle.name} 涂装`,
-                          })
+                          setVehMenuOpen(false)
+                          if (pageAvailable('01', settings)) {
+                            startLiveryVehiclePick({ returnPage: 'livery3d', defaultName: '新整车涂装' })
+                            go('01')
+                          } else {
+                            setNewCarName('新整车涂装')
+                            setNewCarModalOpen(true)
+                          }
                         }}
                       >
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 2, textAlign: 'left' }}>
-                          <span>用游戏实驾车新建：{udpVehicle.name}</span>
-                          <small style={{ color: 'var(--text-3)', fontWeight: 400 }}>直接按 FH6 当前驾驶车辆新建整车涂装</small>
+                          <span>换一台车新建涂装…</span>
+                          <small style={{ color: 'var(--text-3)', fontWeight: 400 }}>前往「选车」车库挑选新车型开始制作</small>
                         </div>
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      className="fl-ed3d-veh-menu-item"
-                      disabled={busy || saving}
-                      onClick={() => void handleOpenTransplantModal()}
-                    >
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 2, textAlign: 'left' }}>
-                        <span>移植当前涂装到其他车型…</span>
-                        <small style={{ color: 'var(--text-3)', fontWeight: 400 }}>跨车迁入拉花与车漆，默认自动跳过超大立绘组</small>
-                      </div>
-                    </button>
-                    {pageAvailable('01', settings) && (
+                      {udpVehicle && udpVehicle.ordinal !== doc.vehicle.ordinal && (
+                        <button
+                          type="button"
+                          className="fl-ed3d-veh-menu-item"
+                          disabled={busy || saving}
+                          onClick={() => {
+                            if (busy || saving) return
+                            void handleCreateDraftForCar({
+                              ordinal: udpVehicle.ordinal,
+                              name: `${udpVehicle.name} 涂装`,
+                            })
+                          }}
+                        >
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 2, textAlign: 'left' }}>
+                            <span>用游戏实驾车新建：{udpVehicle.name}</span>
+                            <small style={{ color: 'var(--text-3)', fontWeight: 400 }}>直接按 FH6 当前驾驶车辆新建整车涂装</small>
+                          </div>
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="fl-ed3d-veh-menu-item"
-                        onClick={() => void handleSyncCarToGarage()}
+                        disabled={busy || saving}
+                        onClick={() => void handleOpenTransplantModal()}
                       >
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 2, textAlign: 'left' }}>
-                          <span>用此车去生成痛车立绘 →</span>
-                          <small style={{ color: 'var(--text-3)', fontWeight: 400 }}>把这台车同步到「选车」页，继续抠图与立绘生成</small>
+                          <span>移植当前涂装到其他车型…</span>
+                          <small style={{ color: 'var(--text-3)', fontWeight: 400 }}>跨车迁入拉花与车漆，默认自动跳过超大立绘组</small>
                         </div>
                       </button>
-                    )}
-                    {docList.length > 1 && (
-                      <>
-                        <div className="fl-ed3d-divider" style={{ margin: '4px 0' }} />
-                        <span className="fl-ed3d-veh-menu-title">切换涂装草稿（切换前自动保存）</span>
-                        <div className="fl-ed3d-veh-menu-list">
-                          {docList.map((d) => (
-                            <button
-                              key={d.id}
-                              type="button"
-                              disabled={busy || saving}
-                              className={`fl-ed3d-veh-menu-item${d.id === doc.id ? ' active' : ''}`}
-                              onClick={() => {
-                                if (busy || saving) return
-                                setVehMenuOpen(false)
-                                if (d.id !== doc.id) void loadDocumentById(d.id)
-                              }}
-                            >
-                              <span>{d.name}</span>
-                              <small>{resolveCarLabel(d.vehicle)}</small>
-                            </button>
-                          ))}
-                        </div>
-                      </>
-                    )}
-                  </div>
-                </>
-              )}
+                      {pageAvailable('01', settings) && (
+                        <button
+                          type="button"
+                          className="fl-ed3d-veh-menu-item"
+                          onClick={() => void handleSyncCarToGarage()}
+                        >
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 2, textAlign: 'left' }}>
+                            <span>用此车去生成痛车立绘 →</span>
+                            <small style={{ color: 'var(--text-3)', fontWeight: 400 }}>把这台车同步到「选车」页，继续抠图与立绘生成</small>
+                          </div>
+                        </button>
+                      )}
+                      {docList.length > 1 && (
+                        <>
+                          <div className="fl-ed3d-divider" style={{ margin: '4px 0' }} />
+                          <span className="fl-ed3d-veh-menu-title">切换涂装草稿（切换前自动保存）</span>
+                          <div className="fl-ed3d-veh-menu-list">
+                            {docList.map((d) => (
+                              <button
+                                key={d.id}
+                                type="button"
+                                disabled={busy || saving}
+                                className={`fl-ed3d-veh-menu-item${d.id === doc.id ? ' active' : ''}`}
+                                onClick={() => {
+                                  if (busy || saving) return
+                                  setVehMenuOpen(false)
+                                  if (d.id !== doc.id) void loadDocumentById(d.id)
+                                }}
+                              >
+                                <span>{d.name}</span>
+                                <small>{resolveCarLabel(d.vehicle)}</small>
+                              </button>
+                            ))}
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  </>,
+                  document.body,
+                )}
             </div>
           )}
         </div>
@@ -7996,7 +8482,6 @@ export function LiveryEditor3D() {
             type="button"
             className="btn-secondary fl-ed3d-cta-btn"
             disabled={!doc || busy || saving}
-            data-tooltip="把当前涂装的拉花与车漆移植到其他车型（默认自动跳过超大立绘组）"
             onClick={() => void handleOpenTransplantModal()}
           >
             移植到其他车
@@ -8005,7 +8490,7 @@ export function LiveryEditor3D() {
             type="button"
             className="btn-secondary fl-ed3d-cta-btn"
             disabled={!doc || busy || saving}
-            data-tooltip="保存整车草稿 (Ctrl+S)"
+            data-tooltip="Ctrl+S"
             onClick={() => void handleSaveAll()}
           >
             {saving ? '正在保存…' : isDirtyNow ? '保存草稿 *' : doc && (ephemeralTick >= 0 && isEphemeralLiveryDraft(doc.id)) ? '保存草稿' : '已保存'}
@@ -8014,7 +8499,6 @@ export function LiveryEditor3D() {
             type="button"
             className="btn-primary fl-ed3d-cta-btn"
             disabled={!doc || busy || saving}
-            data-tooltip="把当前整车涂装发布写回 FH6 游戏「我的设计」"
             onClick={() => void handleOpenWriteModal()}
           >
             发布到游戏涂装
@@ -8041,7 +8525,7 @@ export function LiveryEditor3D() {
                 data-tooltip={
                   activeSectionFailed
                     ? '当前面读取失败，请先重试读取该面'
-                    : '原地打开贴图库、立绘车标成品、贴图草稿或本地压缩包，直接贴到此车身面'
+                    : undefined
                 }
                 onClick={() => setInsertOpen(true)}
               >
@@ -8113,7 +8597,7 @@ export function LiveryEditor3D() {
               </div>
             ) : doc && activeSectionLoading ? (
               <div className="fl-ed3d-sec-guard" role="status">
-                <strong>正在读取「{SECTION_LABELS[activeSection]}」图层…</strong>
+                <LoadingIndicator label={`正在读取「${SECTION_LABELS[activeSection]}」图层…`} size={16} />
                 <p>图层载入完成后即可编辑此面。</p>
               </div>
             ) : (
@@ -8745,6 +9229,7 @@ export function LiveryEditor3D() {
                           startY: e.clientY,
                           origPanX: flatViewRef.current.panX,
                           origPanY: flatViewRef.current.panY,
+                          canvasRect: flatCanvasRef.current?.getBoundingClientRect() ?? null,
                         }
                         setFlatPanning(true)
                         e.currentTarget.setPointerCapture(e.pointerId)
@@ -8838,6 +9323,7 @@ export function LiveryEditor3D() {
                           curClientY: e.clientY,
                           shiftKey: e.shiftKey,
                           active: false,
+                          frameRect: flatFrameRef.current?.getBoundingClientRect() ?? null,
                         }
                         e.currentTarget.setPointerCapture(e.pointerId)
                         return
@@ -8879,6 +9365,7 @@ export function LiveryEditor3D() {
                           zoom: flatViewRef.current.zoom,
                           wantAltClone: false,
                           altCloned: false,
+                          canvasRect: flatCanvasRef.current?.getBoundingClientRect() ?? null,
                           multiOrigins,
                         }
                         e.currentTarget.setPointerCapture(e.pointerId)
@@ -8899,6 +9386,7 @@ export function LiveryEditor3D() {
                         zoom: flatViewRef.current.zoom,
                         wantAltClone: e.altKey,
                         altCloned: false,
+                        canvasRect: flatCanvasRef.current?.getBoundingClientRect() ?? null,
                       }
                       e.currentTarget.setPointerCapture(e.pointerId)
                     }}
@@ -8912,7 +9400,7 @@ export function LiveryEditor3D() {
                           m.active = true
                         }
                         if (m.active && flatMarqueeElRef.current && flatFrameRef.current) {
-                          const fr = flatFrameRef.current.getBoundingClientRect()
+                          const fr = m.frameRect ?? (m.frameRect = flatFrameRef.current.getBoundingClientRect())
                           const x0 = clampNum(Math.min(m.startClientX, m.curClientX) - fr.left, 0, fr.width)
                           const y0 = clampNum(Math.min(m.startClientY, m.curClientY) - fr.top, 0, fr.height)
                           const x1 = clampNum(Math.max(m.startClientX, m.curClientX) - fr.left, 0, fr.width)
@@ -8936,7 +9424,7 @@ export function LiveryEditor3D() {
                             const c = flatCanvasRef.current
                             pendingFlatPanRef.current = null
                             if (!latest || !activePan || !c) return
-                            const r = c.getBoundingClientRect()
+                            const r = activePan.canvasRect ?? (activePan.canvasRect = c.getBoundingClientRect())
                             const scale = Math.max(
                               1e-4,
                               Math.min(r.width / Math.max(1, c.width), r.height / Math.max(1, c.height)),
@@ -8968,7 +9456,7 @@ export function LiveryEditor3D() {
                         }
                         if (selectedPathRef.current) drag.path = selectedPathRef.current
                       }
-                      const rect = canvas.getBoundingClientRect()
+                      const rect = drag.canvasRect ?? (drag.canvasRect = canvas.getBoundingClientRect())
                       const displayScale = Math.max(
                         1e-4,
                         Math.min(rect.width / Math.max(1, canvas.width), rect.height / Math.max(1, canvas.height)),
@@ -9312,7 +9800,6 @@ export function LiveryEditor3D() {
                 <button
                   type="button"
                   className="fl-ed3d-sel-btn"
-                  data-tooltip="置顶到最前层"
                   onClick={() => handleMoveLayerEdge(selectedPath, 'top')}
                 >
                   置顶
@@ -9320,7 +9807,6 @@ export function LiveryEditor3D() {
                 <button
                   type="button"
                   className="fl-ed3d-sel-btn"
-                  data-tooltip="置底到最底层"
                   onClick={() => handleMoveLayerEdge(selectedPath, 'bottom')}
                 >
                   置底
@@ -9329,7 +9815,6 @@ export function LiveryEditor3D() {
                 <button
                   type="button"
                   className={`fl-ed3d-sel-btn${!anyUnlocked ? ' is-on' : ''}`}
-                  data-tooltip={!anyUnlocked ? '解锁所选图层' : '锁定防止误拖'}
                   onClick={() => {
                     if (selBarTargets.length > 1) {
                       applyBatchToSelectedPaths((l) => ({ ...l, locked: anyUnlocked }), false, true)
@@ -9594,7 +10079,13 @@ export function LiveryEditor3D() {
           {envMenuOpen && (studioMode !== 'decal' || viewMode !== '2d') && (
             <>
               <div className="fl-ed3d-pop-scrim" onClick={() => setEnvMenuOpen(false)} />
-              <div className="fl-ed3d-env-pop" role="dialog" aria-label="展厅光影环境">
+              <div
+                ref={envPopRef}
+                className="fl-ed3d-env-pop"
+                role="dialog"
+                aria-modal="true"
+                aria-label="展厅光影环境"
+              >
                 <div className="fl-ed3d-inline-row" style={{ marginBottom: 6 }}>
                   <strong style={{ fontSize: 12 }}>展厅光影棚</strong>
                   <button type="button" className="fl-ed3d-row-act" aria-label="关闭" onClick={() => setEnvMenuOpen(false)}>
@@ -9631,7 +10122,13 @@ export function LiveryEditor3D() {
           {helpOpen && (
             <>
               <div className="fl-ed3d-pop-scrim" onClick={() => setHelpOpen(false)} />
-              <div className="fl-ed3d-help-pop" role="dialog" aria-label="涂装编辑器快捷键">
+              <div
+                ref={helpPopRef}
+                className="fl-ed3d-help-pop"
+                role="dialog"
+                aria-modal="true"
+                aria-label="涂装编辑器快捷键"
+              >
                 <div className="fl-ed3d-inline-row" style={{ marginBottom: 6 }}>
                   <strong style={{ fontSize: 12 }}>涂装工作台速查</strong>
                   <button type="button" className="fl-ed3d-row-act" aria-label="关闭" onClick={() => setHelpOpen(false)}>
@@ -9651,7 +10148,7 @@ export function LiveryEditor3D() {
                   <span>复制 / 粘贴 / 原位副本</span><kbd>Ctrl+C / V / D</kbd>
                   <span>全选本面 / 切换同级层</span><kbd>Ctrl+A · Tab</kbd>
                   <span>多选图层编组 / 无损解组</span><kbd>Ctrl+G / Shift+G</kbd>
-                  <span>删除所选图层</span><kbd>Delete</kbd>
+                  <span>删除所选图层</span><kbd>Delete / Backspace</kbd>
                   <span>复位 45° 摄影棚视角</span><kbd>0</kbd>
                   <span>2D 画布快闪定位选中层</span><kbd>G</kbd>
                   <span>专注看车（收放左右栏）</span><kbd>Ctrl + \</kbd>
@@ -9752,9 +10249,9 @@ export function LiveryEditor3D() {
                     </div>
                   ) : kitCatalogLoading || (kitOrdinal && !kitCatalog) ? (
                     <div className="fl-ed3d-card">
-                      <span className="fl-ed3d-kit-sub" role="status">
-                        正在扫描当前车型可选的外观改件…
-                      </span>
+                      <div className="fl-ed3d-kit-sub" role="status">
+                        <LoadingIndicator label="正在扫描当前车型可选的外观改件…" size={16} />
+                      </div>
                     </div>
                   ) : kitSlots.length === 0 ? (
                     <div className="fl-ed3d-card">
@@ -9896,7 +10393,6 @@ export function LiveryEditor3D() {
                       <button
                         type="button"
                         className="fl-ed3d-chip-action"
-                        data-tooltip="将当前选中的喷涂部位还原为原厂默认漆面"
                         onClick={handleResetActivePaintToStock}
                       >
                         还原原厂默认
@@ -10062,7 +10558,14 @@ export function LiveryEditor3D() {
                       <div className="fl-ed3d-slider-row">
                         <div className="fl-ed3d-field-row">
                           <span>贴膜遮光度</span>
-                          <span className="fl-ed3d-mono">{Math.round(paint.window_tint.opacity * 100)}%</span>
+                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                            <SliderReset
+                              dirty={Math.abs(paint.window_tint.opacity - 0.5) > 0.005}
+                              label="恢复默认遮光度 50%"
+                              onReset={() => applyPaintUpdate((p) => ({ ...p, window_tint: { ...p.window_tint, opacity: 0.5 } }))}
+                            />
+                            <span className="fl-ed3d-mono">{Math.round(paint.window_tint.opacity * 100)}%</span>
+                          </div>
                         </div>
                         <Range
                           min={0.15}
@@ -10091,7 +10594,19 @@ export function LiveryEditor3D() {
                       <div className="fl-ed3d-slider-row">
                         <div className="fl-ed3d-field-row">
                           <span>贴纸表面光泽（哑光 ↔ 亮光）</span>
-                          <span className="fl-ed3d-mono">{paint.vinyl_finish.gloss.toFixed(2)}</span>
+                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                            <SliderReset
+                              dirty={Math.abs(paint.vinyl_finish.gloss) > 0.01}
+                              label="恢复半光 0.00"
+                              onReset={() =>
+                                applyPaintUpdate((p) => ({
+                                  ...p,
+                                  vinyl_finish: { ...p.vinyl_finish, gloss: 0, roughness: vinylGlossToRoughness(0) },
+                                }))
+                              }
+                            />
+                            <span className="fl-ed3d-mono">{paint.vinyl_finish.gloss.toFixed(2)}</span>
+                          </div>
                         </div>
                         <Range
                           min={-1}
@@ -10301,12 +10816,13 @@ export function LiveryEditor3D() {
                     />
                     <button
                       type="button"
-                      className="fl-ed3d-icons-refresh"
+                      className={`fl-liv-refresh-btn fl-ed3d-icons-refresh${usedIconsLoading ? ' is-spinning' : ''}`}
+                      aria-label="刷新已用游戏图标"
+                      data-tooltip={usedIconsLoading ? '正在扫描自有涂装图标…' : '重新扫描自有涂装中用过的游戏图标'}
                       disabled={usedIconsLoading}
                       onClick={() => void loadUsedNativeDecals(true)}
-                      data-tooltip="重新扫描自有涂装与草稿中用过的 FH6 原生游戏图标"
                     >
-                      {usedIconsLoading ? '扫描中…' : '刷新'}
+                      <Icon name="refresh" size={13} />
                     </button>
                   </div>
                   {usedIconsError && (
@@ -10333,7 +10849,7 @@ export function LiveryEditor3D() {
                     </div>
                   ) : usedIconsLoading ? (
                     <div className="fl-ed3d-icons-empty">
-                      <span>正在从你的自有涂装库提取用过的游戏图标…</span>
+                      <LoadingIndicator label="正在从你的自有涂装库提取用过的游戏图标…" size={16} />
                     </div>
                   ) : usedIconsQuery.trim() ? (
                     <div className="fl-ed3d-icons-empty">
@@ -10417,12 +10933,7 @@ export function LiveryEditor3D() {
                               setTextWheelAnchor(null)
                               return
                             }
-                            const r = e.currentTarget.getBoundingClientRect()
-                            const popW = 248
-                            const popH = 340
-                            const left = Math.max(12, Math.min(window.innerWidth - popW - 12, r.left - popW - 10))
-                            const top = Math.max(12, Math.min(window.innerHeight - popH - 12, r.top - 40))
-                            setTextWheelAnchor({ left, top })
+                            setTextWheelAnchor(openAnchoredWheelPos(e.currentTarget))
                           }}
                         />
                         <input
@@ -10444,51 +10955,29 @@ export function LiveryEditor3D() {
                         />
                       </div>
                     </div>
-                    {active && textWheelAnchor &&
-                      createPortal(
-                        <>
-                          <div className="fl-ed3d-pop-scrim" onClick={() => setTextWheelAnchor(null)} />
-                          <div
-                            className="fl-ed3d-wheel-pop ed-hsv-popup"
-                            style={{ left: textWheelAnchor.left, top: textWheelAnchor.top }}
-                            role="dialog"
-                            aria-label="文字颜色圆环拾色器"
-                            onClick={(e) => e.stopPropagation()}
-                          >
-                            <div className="ed-hsv-head">
-                              <span className="ctrl-label">文字颜色</span>
-                              <button
-                                type="button"
-                                className="ed-icon-action"
-                                aria-label="关闭拾色器"
-                                onClick={() => setTextWheelAnchor(null)}
-                              >
-                                <ToolGlyph path="m6 6 12 12M18 6 6 18" />
-                              </button>
-                            </div>
-                            <HsvControls
-                              value={hexToRgbArray(textColor) as [number, number, number]}
-                              disabled={false}
-                              onPreview={(rgb) => {
-                                if (!rgb) return
-                                const hx = colorArrayToHex(rgb)
-                                textColorManualRef.current = true
-                                brushColorManualRef.current = true
-                                setTextColor(hx)
-                                setBrushColor(hx)
-                              }}
-                              apply={(rgb) => {
-                                const hx = colorArrayToHex(rgb)
-                                textColorManualRef.current = true
-                                brushColorManualRef.current = true
-                                setTextColor(hx)
-                                setBrushColor(hx)
-                              }}
-                            />
-                          </div>
-                        </>,
-                        document.body,
-                      )}
+                    <ColorWheelPopover
+                      open={active}
+                      anchor={textWheelAnchor}
+                      title="文字颜色"
+                      ariaLabel="文字颜色圆环拾色器"
+                      hex={textColor}
+                      onClose={() => setTextWheelAnchor(null)}
+                      onPreview={(rgb) => {
+                        if (!rgb) return
+                        const hx = colorArrayToHex(rgb)
+                        textColorManualRef.current = true
+                        brushColorManualRef.current = true
+                        setTextColor(hx)
+                        setBrushColor(hx)
+                      }}
+                      onApply={(rgb) => {
+                        const hx = colorArrayToHex(rgb)
+                        textColorManualRef.current = true
+                        brushColorManualRef.current = true
+                        setTextColor(hx)
+                        setBrushColor(hx)
+                      }}
+                    />
 
                     {semanticPalette && (
                       <div className="fl-ed3d-role-bar is-six">
@@ -10515,7 +11004,14 @@ export function LiveryEditor3D() {
                     <div className="fl-ed3d-slider-row">
                       <div className="fl-ed3d-field-row">
                         <span>字距 Tracking</span>
-                        <span className="fl-ed3d-mono">{textTracking >= 0 ? '+' : ''}{textTracking.toFixed(2)}</span>
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          <SliderReset
+                            dirty={Math.abs(textTracking - 0.12) > 0.005}
+                            label="恢复默认字距 +0.12"
+                            onReset={() => setTextTracking(0.12)}
+                          />
+                          <span className="fl-ed3d-mono">{textTracking >= 0 ? '+' : ''}{textTracking.toFixed(2)}</span>
+                        </div>
                       </div>
                       <Range
                         min={NATIVE_TEXT_LIMITS.tracking.min}
@@ -10531,9 +11027,16 @@ export function LiveryEditor3D() {
                     <div className="fl-ed3d-slider-row">
                       <div className="fl-ed3d-field-row">
                         <span>斜度 Italic</span>
-                        <span className="fl-ed3d-mono">
-                          {textSkewDeg > 0 ? `+${textSkewDeg}°` : `${textSkewDeg}°`}
-                        </span>
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          <SliderReset
+                            dirty={textSkewDeg !== 0}
+                            label="斜度归零"
+                            onReset={() => setTextSkewDeg(0)}
+                          />
+                          <span className="fl-ed3d-mono">
+                            {textSkewDeg > 0 ? `+${textSkewDeg}°` : `${textSkewDeg}°`}
+                          </span>
+                        </div>
                       </div>
                       <Range
                         min={NATIVE_TEXT_LIMITS.skewDeg.min}
@@ -10549,7 +11052,14 @@ export function LiveryEditor3D() {
                     <div className="fl-ed3d-slider-row">
                       <div className="fl-ed3d-field-row">
                         <span>初始缩放</span>
-                        <span className="fl-ed3d-mono">{textScale.toFixed(2)}×</span>
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          <SliderReset
+                            dirty={Math.abs(textScale - 0.55) > 0.01}
+                            label="恢复默认缩放 0.55×"
+                            onReset={() => setTextScale(0.55)}
+                          />
+                          <span className="fl-ed3d-mono">{textScale.toFixed(2)}×</span>
+                        </div>
                       </div>
                       <Range
                         min={0.2}
@@ -10587,12 +11097,22 @@ export function LiveryEditor3D() {
                           <div className="fl-ed3d-inline-row">
                             <span style={{ fontSize: 11.5, color: 'var(--text-2)' }}>描边色</span>
                             <div className="fl-ed3d-hex-chip">
-                              <input
-                                type="color"
-                                className="fl-ed3d-native-color"
-                                value={/^#[0-9A-Fa-f]{6}$/.test(textStrokeColor) ? textStrokeColor : '#111317'}
-                                aria-label="选择描边颜色"
-                                onChange={(e) => setTextStrokeColor(e.target.value.toUpperCase())}
+                              <button
+                                type="button"
+                                className="fl-ed3d-swatch-pick"
+                                style={{
+                                  background: /^#[0-9A-Fa-f]{6}$/.test(textStrokeColor) ? textStrokeColor : '#111317',
+                                }}
+                                aria-label="打开描边颜色圆环拾色器"
+                                aria-expanded={Boolean(textStrokeWheelAnchor)}
+                                data-tooltip="点击打开 HSV 圆环拾色器"
+                                onClick={(e) => {
+                                  if (textStrokeWheelAnchor) {
+                                    setTextStrokeWheelAnchor(null)
+                                    return
+                                  }
+                                  setTextStrokeWheelAnchor(openAnchoredWheelPos(e.currentTarget))
+                                }}
                               />
                               <input
                                 className="fl-ed3d-hex-input"
@@ -10607,10 +11127,32 @@ export function LiveryEditor3D() {
                               />
                             </div>
                           </div>
+                          <ColorWheelPopover
+                            open={active}
+                            anchor={textStrokeWheelAnchor}
+                            title="文字描边色"
+                            ariaLabel="文字描边颜色圆环拾色器"
+                            hex={/^#[0-9A-Fa-f]{6}$/.test(textStrokeColor) ? textStrokeColor : '#111317'}
+                            onClose={() => setTextStrokeWheelAnchor(null)}
+                            onPreview={(rgb) => {
+                              if (!rgb) return
+                              setTextStrokeColor(colorArrayToHex(rgb))
+                            }}
+                            onApply={(rgb) => {
+                              setTextStrokeColor(colorArrayToHex(rgb))
+                            }}
+                          />
                           <div className="fl-ed3d-slider-row">
                             <div className="fl-ed3d-field-row">
                               <span>描边粗细</span>
-                              <span className="fl-ed3d-mono">{textStrokeWidth}%</span>
+                              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                                <SliderReset
+                                  dirty={textStrokeWidth !== DEFAULT_NATIVE_TEXT_STYLE_OPTIONS.strokeWidth}
+                                  label={`恢复默认描边粗细 ${DEFAULT_NATIVE_TEXT_STYLE_OPTIONS.strokeWidth}%`}
+                                  onReset={() => setTextStrokeWidth(DEFAULT_NATIVE_TEXT_STYLE_OPTIONS.strokeWidth)}
+                                />
+                                <span className="fl-ed3d-mono">{textStrokeWidth}%</span>
+                              </div>
                             </div>
                             <Range
                               min={NATIVE_TEXT_LIMITS.strokeWidth.min}
@@ -10669,12 +11211,22 @@ export function LiveryEditor3D() {
                           <div className="fl-ed3d-inline-row">
                             <span style={{ fontSize: 11.5, color: 'var(--text-2)' }}>投影色</span>
                             <div className="fl-ed3d-hex-chip">
-                              <input
-                                type="color"
-                                className="fl-ed3d-native-color"
-                                value={/^#[0-9A-Fa-f]{6}$/.test(textShadowColor) ? textShadowColor : '#000000'}
-                                aria-label="选择投影颜色"
-                                onChange={(e) => setTextShadowColor(e.target.value.toUpperCase())}
+                              <button
+                                type="button"
+                                className="fl-ed3d-swatch-pick"
+                                style={{
+                                  background: /^#[0-9A-Fa-f]{6}$/.test(textShadowColor) ? textShadowColor : '#000000',
+                                }}
+                                aria-label="打开投影颜色圆环拾色器"
+                                aria-expanded={Boolean(textShadowWheelAnchor)}
+                                data-tooltip="点击打开 HSV 圆环拾色器"
+                                onClick={(e) => {
+                                  if (textShadowWheelAnchor) {
+                                    setTextShadowWheelAnchor(null)
+                                    return
+                                  }
+                                  setTextShadowWheelAnchor(openAnchoredWheelPos(e.currentTarget))
+                                }}
                               />
                               <input
                                 className="fl-ed3d-hex-input"
@@ -10689,12 +11241,34 @@ export function LiveryEditor3D() {
                               />
                             </div>
                           </div>
+                          <ColorWheelPopover
+                            open={active}
+                            anchor={textShadowWheelAnchor}
+                            title="文字投影色"
+                            ariaLabel="文字投影颜色圆环拾色器"
+                            hex={/^#[0-9A-Fa-f]{6}$/.test(textShadowColor) ? textShadowColor : '#000000'}
+                            onClose={() => setTextShadowWheelAnchor(null)}
+                            onPreview={(rgb) => {
+                              if (!rgb) return
+                              setTextShadowColor(colorArrayToHex(rgb))
+                            }}
+                            onApply={(rgb) => {
+                              setTextShadowColor(colorArrayToHex(rgb))
+                            }}
+                          />
                           <div className="fl-ed3d-slider-row">
                             <div className="fl-ed3d-field-row">
                               <span>水平偏移 X</span>
-                              <span className="fl-ed3d-mono">
-                                {textShadowOffsetX > 0 ? `+${textShadowOffsetX}%` : `${textShadowOffsetX}%`}
-                              </span>
+                              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                                <SliderReset
+                                  dirty={textShadowOffsetX !== DEFAULT_NATIVE_TEXT_STYLE_OPTIONS.shadowOffsetX}
+                                  label={`恢复默认水平偏移 ${DEFAULT_NATIVE_TEXT_STYLE_OPTIONS.shadowOffsetX}%`}
+                                  onReset={() => setTextShadowOffsetX(DEFAULT_NATIVE_TEXT_STYLE_OPTIONS.shadowOffsetX)}
+                                />
+                                <span className="fl-ed3d-mono">
+                                  {textShadowOffsetX > 0 ? `+${textShadowOffsetX}%` : `${textShadowOffsetX}%`}
+                                </span>
+                              </div>
                             </div>
                             <Range
                               min={NATIVE_TEXT_LIMITS.shadowOffset.min}
@@ -10709,9 +11283,16 @@ export function LiveryEditor3D() {
                           <div className="fl-ed3d-slider-row">
                             <div className="fl-ed3d-field-row">
                               <span>垂直偏移 Y</span>
-                              <span className="fl-ed3d-mono">
-                                {textShadowOffsetY > 0 ? `+${textShadowOffsetY}%` : `${textShadowOffsetY}%`}
-                              </span>
+                              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                                <SliderReset
+                                  dirty={textShadowOffsetY !== DEFAULT_NATIVE_TEXT_STYLE_OPTIONS.shadowOffsetY}
+                                  label={`恢复默认垂直偏移 ${DEFAULT_NATIVE_TEXT_STYLE_OPTIONS.shadowOffsetY}%`}
+                                  onReset={() => setTextShadowOffsetY(DEFAULT_NATIVE_TEXT_STYLE_OPTIONS.shadowOffsetY)}
+                                />
+                                <span className="fl-ed3d-mono">
+                                  {textShadowOffsetY > 0 ? `+${textShadowOffsetY}%` : `${textShadowOffsetY}%`}
+                                </span>
+                              </div>
                             </div>
                             <Range
                               min={NATIVE_TEXT_LIMITS.shadowOffset.min}
@@ -10726,7 +11307,14 @@ export function LiveryEditor3D() {
                           <div className="fl-ed3d-slider-row">
                             <div className="fl-ed3d-field-row">
                               <span>投影不透明度</span>
-                              <span className="fl-ed3d-mono">{Math.round(textShadowOpacity * 100)}%</span>
+                              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                                <SliderReset
+                                  dirty={Math.abs(textShadowOpacity - DEFAULT_NATIVE_TEXT_STYLE_OPTIONS.shadowOpacity) > 0.01}
+                                  label={`恢复默认投影不透明度 ${Math.round(DEFAULT_NATIVE_TEXT_STYLE_OPTIONS.shadowOpacity * 100)}%`}
+                                  onReset={() => setTextShadowOpacity(DEFAULT_NATIVE_TEXT_STYLE_OPTIONS.shadowOpacity)}
+                                />
+                                <span className="fl-ed3d-mono">{Math.round(textShadowOpacity * 100)}%</span>
+                              </div>
                             </div>
                             <Range
                               min={NATIVE_TEXT_LIMITS.shadowOpacity.min}
@@ -10902,57 +11490,30 @@ export function LiveryEditor3D() {
                               setBatchWheelAnchor(null)
                               return
                             }
-                            const r = e.currentTarget.getBoundingClientRect()
-                            const popW = 248
-                            const popH = 340
-                            const left = Math.max(12, Math.min(window.innerWidth - popW - 12, r.left - popW - 10))
-                            const top = Math.max(12, Math.min(window.innerHeight - popH - 12, r.top - 40))
-                            setBatchWheelAnchor({ left, top })
+                            setBatchWheelAnchor(openAnchoredWheelPos(e.currentTarget))
                           }}
                         />
                         <span className="fl-ed3d-mono" style={{ fontSize: 10.5 }}>{batchColorHex}</span>
                       </div>
                     </div>
-                    {active && batchWheelAnchor &&
-                      createPortal(
-                        <>
-                          <div className="fl-ed3d-pop-scrim" onClick={() => setBatchWheelAnchor(null)} />
-                          <div
-                            className="fl-ed3d-wheel-pop ed-hsv-popup"
-                            style={{ left: batchWheelAnchor.left, top: batchWheelAnchor.top }}
-                            role="dialog"
-                            aria-label="批量着色圆环拾色器"
-                            onClick={(e) => e.stopPropagation()}
-                          >
-                            <div className="ed-hsv-head">
-                              <span className="ctrl-label">批量统一着色</span>
-                              <button
-                                type="button"
-                                className="ed-icon-action"
-                                aria-label="关闭拾色器"
-                                onClick={() => setBatchWheelAnchor(null)}
-                              >
-                                <ToolGlyph path="m6 6 12 12M18 6 6 18" />
-                              </button>
-                            </div>
-                            <HsvControls
-                              value={hexToRgbArray(batchColorHex) as [number, number, number]}
-                              disabled={false}
-                              onPreview={(rgb) => {
-                                if (!rgb) return
-                                setBatchColorHex(colorArrayToHex(rgb))
-                                applyBatchToSelectedPaths((n) => tintGroupUniform(n, rgb), true)
-                              }}
-                              apply={(rgb) => {
-                                setBatchColorHex(colorArrayToHex(rgb))
-                                applyBatchToSelectedPaths((n) => tintGroupUniform(n, rgb), false)
-                                finishInteractiveGesture()
-                              }}
-                            />
-                          </div>
-                        </>,
-                        document.body,
-                      )}
+                    <ColorWheelPopover
+                      open={active}
+                      anchor={batchWheelAnchor}
+                      title="批量统一着色"
+                      ariaLabel="批量着色圆环拾色器"
+                      hex={batchColorHex}
+                      onClose={() => setBatchWheelAnchor(null)}
+                      onPreview={(rgb) => {
+                        if (!rgb) return
+                        setBatchColorHex(colorArrayToHex(rgb))
+                        applyBatchToSelectedPaths((n) => tintGroupUniform(n, rgb), true)
+                      }}
+                      onApply={(rgb) => {
+                        setBatchColorHex(colorArrayToHex(rgb))
+                        applyBatchToSelectedPaths((n) => tintGroupUniform(n, rgb), false)
+                        finishInteractiveGesture()
+                      }}
+                    />
 
                     {semanticPalette && (
                       <div className="fl-ed3d-role-bar is-six">
@@ -10978,7 +11539,17 @@ export function LiveryEditor3D() {
                     <div className="fl-ed3d-slider-row">
                       <div className="fl-ed3d-field-row">
                         <span>统一透明度</span>
-                        <span className="fl-ed3d-mono">{Math.round((batchAlpha / 255) * 100)}%</span>
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          <SliderReset
+                            dirty={batchAlpha < 255}
+                            label="恢复不透明 100%"
+                            onReset={() => {
+                              setBatchAlpha(255)
+                              applyBatchToSelectedPaths((n) => setNodeAlphaUniform(n, 255), false)
+                            }}
+                          />
+                          <span className="fl-ed3d-mono">{Math.round((batchAlpha / 255) * 100)}%</span>
+                        </div>
                       </div>
                       <Range
                         min={0}
@@ -11024,7 +11595,7 @@ export function LiveryEditor3D() {
                         className="fl-ed3d-ghost-btn is-sm"
                         onClick={() => {
                           const anyVisible = selectedPaths.some((p) => !lookup(currentLayers, p)?.hidden)
-                          applyBatchToSelectedPaths((l) => ({ ...l, hidden: anyVisible }), false)
+                          applyBatchToSelectedPaths((l) => ({ ...l, hidden: anyVisible }), false, true)
                         }}
                       >
                         批量显隐 (H)
@@ -11056,53 +11627,26 @@ export function LiveryEditor3D() {
                               setBrushWheelAnchor(null)
                               return
                             }
-                            const r = e.currentTarget.getBoundingClientRect()
-                            const popW = 248
-                            const popH = 340
-                            const left = Math.max(12, Math.min(window.innerWidth - popW - 12, r.left - popW - 10))
-                            const top = Math.max(12, Math.min(window.innerHeight - popH - 12, r.top - 40))
-                            setBrushWheelAnchor({ left, top })
+                            setBrushWheelAnchor(openAnchoredWheelPos(e.currentTarget))
                           }}
                         />
-                        {active && brushWheelAnchor &&
-                          createPortal(
-                            <>
-                              <div className="fl-ed3d-pop-scrim" onClick={() => setBrushWheelAnchor(null)} />
-                              <div
-                                className="fl-ed3d-wheel-pop ed-hsv-popup"
-                                style={{ left: brushWheelAnchor.left, top: brushWheelAnchor.top }}
-                                role="dialog"
-                                aria-label="当前画笔色圆环拾色器"
-                                onClick={(e) => e.stopPropagation()}
-                              >
-                                <div className="ed-hsv-head">
-                                  <span className="ctrl-label">当前画笔色</span>
-                                  <button
-                                    type="button"
-                                    className="ed-icon-action"
-                                    aria-label="关闭拾色器"
-                                    onClick={() => setBrushWheelAnchor(null)}
-                                  >
-                                    <ToolGlyph path="m6 6 12 12M18 6 6 18" />
-                                  </button>
-                                </div>
-                                <HsvControls
-                                  value={hexToRgbArray(brushColor) as [number, number, number]}
-                                  disabled={false}
-                                  onPreview={(rgb) => {
-                                    if (!rgb) return
-                                    brushColorManualRef.current = true
-                                    setBrushColor(colorArrayToHex(rgb))
-                                  }}
-                                  apply={(rgb) => {
-                                    brushColorManualRef.current = true
-                                    setBrushColor(colorArrayToHex(rgb))
-                                  }}
-                                />
-                              </div>
-                            </>,
-                            document.body,
-                          )}
+                        <ColorWheelPopover
+                          open={active}
+                          anchor={brushWheelAnchor}
+                          title="当前画笔色"
+                          ariaLabel="当前画笔色圆环拾色器"
+                          hex={brushColor}
+                          onClose={() => setBrushWheelAnchor(null)}
+                          onPreview={(rgb) => {
+                            if (!rgb) return
+                            brushColorManualRef.current = true
+                            setBrushColor(colorArrayToHex(rgb))
+                          }}
+                          onApply={(rgb) => {
+                            brushColorManualRef.current = true
+                            setBrushColor(colorArrayToHex(rgb))
+                          }}
+                        />
                         <div className="fl-ed3d-brush-text">
                           <strong>当前画笔色</strong>
                           <span className="fl-ed3d-mono">{brushColor}</span>
@@ -11169,10 +11713,35 @@ export function LiveryEditor3D() {
                       className="fl-ed3d-num-input"
                       style={{ fontFamily: 'inherit' }}
                       maxLength={80}
-                      value={selectedLayer.name || ''}
+                      value={layerNameDraft}
                       placeholder="图层名称"
                       aria-label="图层名称"
-                      onChange={(e) => updateSelectedLayer({ name: e.target.value.slice(0, 80) }, false)}
+                      onChange={(e) => setLayerNameDraft(e.target.value.slice(0, 80))}
+                      onBlur={() => {
+                        if (layerNameCancelRef.current) {
+                          layerNameCancelRef.current = false
+                          return
+                        }
+                        const trimmed = layerNameDraft.trim().slice(0, 80)
+                        if (trimmed !== selectedLayerName) {
+                          updateSelectedLayer({ name: trimmed }, false)
+                        }
+                        if (trimmed !== layerNameDraft) {
+                          setLayerNameDraft(trimmed)
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault()
+                          e.currentTarget.blur()
+                        } else if (e.key === 'Escape') {
+                          e.preventDefault()
+                          e.stopPropagation()
+                          layerNameCancelRef.current = true
+                          setLayerNameDraft(selectedLayerName)
+                          e.currentTarget.blur()
+                        }
+                      }}
                     />
 
                     <div className="fl-ed3d-num-grid">
@@ -11384,7 +11953,14 @@ export function LiveryEditor3D() {
                             <div className="fl-ed3d-slider-row">
                               <div className="fl-ed3d-field-row">
                                 <span>透明度</span>
-                                <span className="fl-ed3d-mono">{Math.round(((selectedLayer.alpha ?? 255) / 255) * 100)}%</span>
+                                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                                  <SliderReset
+                                    dirty={(selectedLayer.alpha ?? 255) < 255}
+                                    label="恢复不透明 100%"
+                                    onReset={() => updateSelectedLayer({ alpha: 255 }, false)}
+                                  />
+                                  <span className="fl-ed3d-mono">{Math.round(((selectedLayer.alpha ?? 255) / 255) * 100)}%</span>
+                                </div>
                               </div>
                               <Range
                                 min={0}
@@ -11532,15 +12108,27 @@ export function LiveryEditor3D() {
                   <div className="fl-ed3d-card">
                     <div className="fl-ed3d-card-head">
                       <span className="fl-ed3d-section-label">贴纸材质光泽</span>
-                      <span className="fl-ed3d-mono">
-                        {paint.vinyl_finish.gloss <= -0.35
-                          ? '哑光'
-                          : paint.vinyl_finish.gloss >= 0.35
-                            ? '亮面'
-                            : '半光'}{' '}
-                        {paint.vinyl_finish.gloss > 0 ? '+' : ''}
-                        {paint.vinyl_finish.gloss.toFixed(2)}
-                      </span>
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                        <SliderReset
+                          dirty={Math.abs(paint.vinyl_finish.gloss) > 0.01}
+                          label="恢复半光 0.00"
+                          onReset={() =>
+                            applyPaintUpdate((p) => ({
+                              ...p,
+                              vinyl_finish: { ...p.vinyl_finish, gloss: 0, roughness: vinylGlossToRoughness(0) },
+                            }))
+                          }
+                        />
+                        <span className="fl-ed3d-mono">
+                          {paint.vinyl_finish.gloss <= -0.35
+                            ? '哑光'
+                            : paint.vinyl_finish.gloss >= 0.35
+                              ? '亮面'
+                              : '半光'}{' '}
+                          {paint.vinyl_finish.gloss > 0 ? '+' : ''}
+                          {paint.vinyl_finish.gloss.toFixed(2)}
+                        </span>
+                      </div>
                     </div>
                     <div className="fl-ed3d-gloss-pills">
                       {[
@@ -11643,6 +12231,7 @@ export function LiveryEditor3D() {
                             close()
                             if (surfaceCtxMenu.section !== activeSection) {
                               finishInteractiveGesture()
+                              setActiveGroupPathSync(null)
                               if (viewMode === 'split') skipNextCameraFocusRef.current = true
                               setActiveSection(surfaceCtxMenu.section)
                             }
@@ -11930,221 +12519,239 @@ export function LiveryEditor3D() {
       {/* Write Full-Car C_livery to Game Modal */}
       {active && writeOpen &&
         createPortal(
-          <div className="fl-hard-alert-backdrop" onClick={() => setWriteOpen(false)}>
+          <div className="fl-hard-alert-backdrop" onClick={closeWriteModal}>
             <div
               ref={writeModalRef}
-              className="fl-hard-alert-card"
-              style={{ width: 'min(540px, 92vw)', maxHeight: '88vh', overflowY: 'auto' }}
+              className="fl-hard-alert-card fl-ed3d-modal-shell"
+              style={{ width: 'min(540px, 92vw)' }}
               role="dialog"
               aria-modal="true"
               aria-label="写入整车涂装到 FH6 存档"
               onClick={(e) => e.stopPropagation()}
             >
-              <strong style={{ fontSize: 15 }}>写入整车涂装到游戏「我的设计」</strong>
-              {activeWritePreview && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  <div style={{ borderRadius: 9, overflow: 'hidden', border: '1px solid var(--border)', aspectRatio: '670 / 376' }}>
-                    <img
-                      src={`data:image/png;base64,${activeWritePreview}`}
-                      alt="自动抓取的 670×376 展厅封面"
-                      style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
-                    />
-                  </div>
-                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, cursor: 'pointer', color: 'var(--text-2)' }}>
-                    <Check
-                      checked={writeCornerBadge}
-                      onChange={setWriteCornerBadge}
-                      aria-label="封面左上角添加醒目 FL 识别角标"
-                    />
-                    <span>封面左上角加醒目 FL 识别角标（方便在游戏「我的设计」里一眼认出，实车套用保存后自动恢复原厂缩略图）</span>
-                  </label>
-                </div>
-              )}
-              <div className="fl-ed3d-field">
-                <label className="fl-ed3d-field-row">游戏内涂装名称</label>
-                <input
-                  className="fl-liv-search"
-                  style={{ width: '100%', flex: 'none' }}
-                  value={writeName}
-                  onChange={(e) => setWriteName(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (
-                      e.key === 'Enter' &&
-                      !busy &&
-                      !writeTargetsLoading &&
-                      writeAccount &&
-                      writeGameStatus.access === 'writable' &&
-                      !(writeMode === 'replace_slot' && !selectedReplaceTarget) &&
-                      !(overNativeSections.length > 0 && (!ultraMode || !ultraWriteConfirmed))
-                    ) {
-                      e.preventDefault()
-                      void handleConfirmWriteToGame()
-                    }
-                  }}
-                />
+              <div className="fl-ed3d-modal-head">
+                <strong style={{ fontSize: 15 }}>写入整车涂装到游戏「我的设计」</strong>
+                <button
+                  type="button"
+                  className="fl-ed3d-row-act"
+                  aria-label="关闭写入窗口"
+                  disabled={busy || saving}
+                  onClick={closeWriteModal}
+                >
+                  <Icon name="close" size={14} />
+                </button>
               </div>
-              {writeAccounts.length > 0 && (
+              <div className="fl-ed3d-modal-body">
+                {activeWritePreview && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <div style={{ borderRadius: 9, overflow: 'hidden', border: '1px solid var(--border)', aspectRatio: '670 / 376' }}>
+                      <img
+                        src={`data:image/png;base64,${activeWritePreview}`}
+                        alt="自动抓取的 670×376 展厅封面"
+                        style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+                      />
+                    </div>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, cursor: 'pointer', color: 'var(--text-2)' }}>
+                      <Check
+                        checked={writeCornerBadge}
+                        onChange={setWriteCornerBadge}
+                        aria-label="封面左上角添加醒目 FL 识别角标"
+                      />
+                      <span>封面左上角加醒目 FL 识别角标（方便在游戏「我的设计」里一眼认出，实车套用保存后自动恢复原厂缩略图）</span>
+                    </label>
+                  </div>
+                )}
                 <div className="fl-ed3d-field">
-                  <span className="fl-ed3d-field-row">目标存档账号</span>
-                  <SelectMenu
-                    aria-label="目标存档账号"
-                    value={writeAccount}
-                    onValueChange={(v) => setWriteAccount(v)}
-                  >
-                    {writeAccounts.map((a) => (
-                      <Choice key={a.key} value={a.key}>
-                        {a.gamertag || a.label}
-                      </Choice>
-                    ))}
-                  </SelectMenu>
+                  <label htmlFor="fl-ed3d-write-name" className="fl-ed3d-field-row">游戏内涂装名称</label>
+                  <input
+                    id="fl-ed3d-write-name"
+                    className="fl-liv-search"
+                    style={{ width: '100%', flex: 'none' }}
+                    value={writeName}
+                    onChange={(e) => setWriteName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (
+                        e.key === 'Enter' &&
+                        !busy &&
+                        !writeTargetsLoading &&
+                        writeAccount &&
+                        writeGameStatus.access === 'writable' &&
+                        !(writeMode === 'replace_slot' && !selectedReplaceTarget) &&
+                        !(overNativeSections.length > 0 && (!ultraMode || !ultraWriteConfirmed))
+                      ) {
+                        e.preventDefault()
+                        void handleConfirmWriteToGame()
+                      }
+                    }}
+                  />
                 </div>
-              )}
-              {writeModeOptions.length > 1 && (
-                <Seg<WriteToGameMode>
-                  label="写入方式"
-                  className="fl-ed3d-seg fl-ed3d-seg-full"
-                  value={writeMode}
-                  onChange={(mode) => {
-                    writeModeUserTouchedRef.current = true
-                    setWriteMode(mode)
-                  }}
-                  options={writeModeOptions}
-                />
-              )}
-              {writeMode === 'create_new' && writeSourceIsShared && (
-                <div style={{ fontSize: 11.5, color: 'var(--text-2)', lineHeight: 1.55 }}>
-                  原来源涂装已上传至社区，已默认切为「另存为新涂装」以保留原槽位；若需原地替换，可切回上方「覆盖原槽位」（覆盖会自动备份旧版并解绑本地旧分享状态，不影响云端作品）。
-                </div>
-              )}
-              {writeMode === 'overwrite_source' && writeSourceIsShared && (
-                <div className="fl-persistent-receipt is-warn">
-                  <span className="fl-receipt-dot">!</span>
-                  <div className="fl-receipt-body">
-                    <strong>原槽位已上传至社区，覆盖将自动解绑本地旧分享状态</strong>
-                    <span>
-                      写入前会自动将旧版完整备份至织形保险箱；写回时保留槽位与车上装备状态（GUID），并自动清除本地旧分享绑定，避免与云端版本冲突（云端已发布作品与分享码不受影响，进游戏可将新版重新分享）。
-                    </span>
-                  </div>
-                </div>
-              )}
-              {writeMode === 'replace_slot' && (
-                <div className="fl-ed3d-field" style={{ gap: 6 }}>
-                  <span className="fl-ed3d-field-row">
-                    <span>选择要顶替的同款实车涂装（进游戏直接上车）</span>
-                    <span className="fl-ed3d-val">{writeTargetCandidates.length} 个可用</span>
-                  </span>
-                  {writeTargetsLoading && writeTargetCandidates.length === 0 ? (
-                    <div style={{ fontSize: 12, color: 'var(--text-2)', padding: '8px 2px' }}>正在扫描同款车在游戏中的涂装槽位…</div>
-                  ) : writeTargetsError ? (
-                    <div className="fl-persistent-receipt is-warn" role="alert">
-                      <span className="fl-receipt-dot">!</span>
-                      <div className="fl-receipt-body">
-                        <strong>无法加载同款实车槽位列表</strong>
-                        <span>{writeTargetsError}</span>
-                      </div>
+                {writeAccounts.length > 0 && (
+                  <div className="fl-ed3d-field">
+                    <label htmlFor="fl-ed3d-write-account-lbl" className="fl-ed3d-field-row">目标存档账号</label>
+                    <div id="fl-ed3d-write-account-lbl">
+                      <SelectMenu
+                        aria-label="目标存档账号"
+                        value={writeAccount}
+                        onValueChange={(v) => setWriteAccount(v)}
+                      >
+                        {writeAccounts.map((a) => (
+                          <Choice key={a.key} value={a.key}>
+                            {a.gamertag || a.label}
+                          </Choice>
+                        ))}
+                      </SelectMenu>
                     </div>
-                  ) : (
-                    <div className="fl-ed3d-replace-list" role="listbox" aria-label="选择要顶替的同款实车涂装">
-                      {writeTargetCandidates.map((item) => {
-                        const selected = item.slot === writeTargetSlot
-                        return (
-                          <button
-                            key={item.slot}
-                            type="button"
-                            role="option"
-                            aria-selected={selected}
-                            className={`fl-ed3d-replace-row${selected ? ' selected' : ''}`}
-                            onClick={() => setWriteTargetSlot(item.slot)}
-                          >
-                            <div className="fl-ed3d-replace-thumb">
-                              <ReplaceSlotThumb url={item.thumb_url} alt={item.name} />
-                            </div>
-                            <div className="fl-ed3d-replace-meta">
-                              <span className="fl-ed3d-replace-name">{item.name}</span>
-                              <span className="fl-ed3d-replace-sub">
-                                {item.total_layers.toLocaleString()} 层 · {item.slot}
-                              </span>
-                            </div>
-                            <div className="fl-ed3d-replace-tags">
-                              {item.applied_on_car === true && <span className="fl-liv-badge is-applied">已上车</span>}
-                              {item.is_shared && <span className="fl-liv-badge is-shared">已上传</span>}
-                            </div>
-                          </button>
-                        )
-                      })}
-                    </div>
-                  )}
-                  {!writeThumbPreview && (
-                    <div style={{ fontSize: 11.5, color: 'var(--text-3)', lineHeight: 1.5 }}>
-                      当前未抓取到 3D 展厅封面图，顶替写入时将保留原槽位的既有封面缩略图。
-                    </div>
-                  )}
-                  <div style={{ fontSize: 11.5, color: 'var(--text-2)', lineHeight: 1.5 }}>
-                    {selectedReplaceTarget?.is_shared
-                      ? '所选槽位已上传过社区：写入前会自动将旧版完整备份到织形保险箱并核验完整性；写回时会保留车上装备状态（GUID）并自动清除本地旧分享绑定，避免与云端版本冲突（云端已发布作品与分享码不受影响），进游戏该车直接换上新涂装，也可重新分享。'
-                      : '写入前会自动将所选旧涂装完整备份到织形保险箱并核验完整性，保留原槽位与 GUID，重启 FH6 后该车即可直接呈现新涂装，无需在「我的设计」里翻找。'}
                   </div>
-                </div>
-              )}
-              {writeGameStatus.access !== 'writable' && (
-                <div className="fl-persistent-receipt is-warn">
-                  <span className="fl-receipt-dot">!</span>
-                  <div className="fl-receipt-body">
-                    <strong>
-                      {writeGameStatus.access === 'readonly'
-                        ? writeGameStatus.running
-                          ? '检测到地平线 6 正在运行'
-                          : '游戏存档当前为只读保护状态'
-                        : '正在核实或未能确认存档可写状态'}
-                    </strong>
-                    <span>
-                      {writeGameStatus.detail ||
-                        '为防止游戏与存档写入冲突，须确认游戏未运行且存档可写后才能写入。'}
-                    </span>
+                )}
+                {writeModeOptions.length > 1 && (
+                  <Seg<WriteToGameMode>
+                    label="写入方式"
+                    className="fl-ed3d-seg fl-ed3d-seg-full"
+                    value={writeMode}
+                    onChange={(mode) => {
+                      writeModeUserTouchedRef.current = true
+                      setWriteMode(mode)
+                    }}
+                    options={writeModeOptions}
+                  />
+                )}
+                {writeMode === 'create_new' && writeSourceIsShared && (
+                  <div style={{ fontSize: 11.5, color: 'var(--text-2)', lineHeight: 1.55 }}>
+                    原来源涂装已上传至社区，已默认切为「另存为新涂装」以保留原槽位；若需原地替换，可切回上方「覆盖原槽位」（覆盖会自动备份旧版并解绑本地旧分享状态，不影响云端作品）。
                   </div>
-                </div>
-              )}
-              {overNativeSections.length > 0 && (
-                <div className="fl-persistent-receipt is-warn" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                )}
+                {writeMode === 'overwrite_source' && writeSourceIsShared && (
+                  <div className="fl-persistent-receipt is-warn">
                     <span className="fl-receipt-dot">!</span>
                     <div className="fl-receipt-body">
-                      <strong>检测到超限分区（超出 FH6 原生图层上限）</strong>
+                      <strong>原槽位已上传至社区，覆盖将自动解绑本地旧分享状态</strong>
                       <span>
-                        {overNativeSections.map((r) => `${r.label} ${r.count}/${r.nativeLimit}`).join('、')}
+                        写入前会自动将旧版完整备份至织形保险箱；写回时保留槽位与车上装备状态（GUID），并自动清除本地旧分享绑定，避免与云端版本冲突（云端已发布作品与分享码不受影响，进游戏可将新版重新分享）。
                       </span>
                     </div>
                   </div>
-                  {ultraMode ? (
-                    <>
-                      <div style={{ fontSize: 11.5, color: 'var(--text-2)', lineHeight: 1.5 }}>
-                        建议优先将超限面拆分成 ≤3,000 层的带透明锚点贴图包导入；若你已配置好超限运行环境，也可勾选下方确认后直写超限整车文件（写前自动备份）。
+                )}
+                {writeMode === 'replace_slot' && (
+                  <div className="fl-ed3d-field" style={{ gap: 6 }}>
+                    <span className="fl-ed3d-field-row">
+                      <span>选择要顶替的同款实车涂装（进游戏直接上车）</span>
+                      <span className="fl-ed3d-mono">{writeTargetCandidates.length} 个可用</span>
+                    </span>
+                    {writeTargetsLoading && writeTargetCandidates.length === 0 ? (
+                      <div style={{ padding: '10px 2px' }}>
+                        <LoadingIndicator label="正在扫描同款车在游戏中的涂装槽位…" size={15} inline />
                       </div>
-                      <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, cursor: 'pointer', color: 'var(--text-1)' }}>
-                        <Check
-                          checked={ultraWriteConfirmed}
-                          onChange={setUltraWriteConfirmed}
-                          aria-label="确认直写超限涂装"
-                        />
-                        <span>我已了解超限直写风险，仍要直写超限整车涂装文件</span>
-                      </label>
-                    </>
-                  ) : (
+                    ) : writeTargetsError ? (
+                      <div className="fl-persistent-receipt is-warn" role="alert">
+                        <span className="fl-receipt-dot">!</span>
+                        <div className="fl-receipt-body">
+                          <strong>无法加载同款实车槽位列表</strong>
+                          <span>{writeTargetsError}</span>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="fl-ed3d-replace-list" role="listbox" aria-label="选择要顶替的同款实车涂装">
+                        {writeTargetCandidates.map((item) => {
+                          const selected = item.slot === writeTargetSlot
+                          return (
+                            <button
+                              key={item.slot}
+                              type="button"
+                              role="option"
+                              aria-selected={selected}
+                              className={`fl-ed3d-replace-row${selected ? ' selected' : ''}`}
+                              onClick={() => setWriteTargetSlot(item.slot)}
+                            >
+                              <div className="fl-ed3d-replace-thumb">
+                                <ReplaceSlotThumb url={item.thumb_url} alt={item.name} />
+                              </div>
+                              <div className="fl-ed3d-replace-meta">
+                                <span className="fl-ed3d-replace-name">{item.name}</span>
+                                <span className="fl-ed3d-replace-sub">
+                                  {item.total_layers.toLocaleString()} 层 · {item.slot}
+                                </span>
+                              </div>
+                              <div className="fl-ed3d-replace-tags">
+                                {item.applied_on_car === true && <span className="fl-liv-badge is-applied">已上车</span>}
+                                {item.is_shared && <span className="fl-liv-badge is-shared">已上传</span>}
+                              </div>
+                            </button>
+                          )
+                        })}
+                      </div>
+                    )}
+                    {!writeThumbPreview && (
+                      <div style={{ fontSize: 11.5, color: 'var(--text-3)', lineHeight: 1.5 }}>
+                        当前未抓取到 3D 展厅封面图，顶替写入时将保留原槽位的既有封面缩略图。
+                      </div>
+                    )}
                     <div style={{ fontSize: 11.5, color: 'var(--text-2)', lineHeight: 1.5 }}>
-                      当前未开启「MAX | 30K」超限模式，已禁用直接写入游戏。请前往「设置 → 实验室与诊断」开启 MAX | 30K，或点击下方「改为导出当前面贴图包」自动拆分为 ≤3,000 层标准贴图组。
+                      {selectedReplaceTarget?.is_shared
+                        ? '所选槽位已上传过社区：写入前会自动将旧版完整备份到织形保险箱并核验完整性；写回时会保留车上装备状态（GUID）并自动清除本地旧分享绑定，避免与云端版本冲突（云端已发布作品与分享码不受影响），进游戏该车直接换上新涂装，也可重新分享。'
+                        : '写入前会自动将所选旧涂装完整备份到织形保险箱并核验完整性，保留原槽位与 GUID，重启 FH6 后该车即可直接呈现新涂装，无需在「我的设计」里翻找。'}
                     </div>
-                  )}
-                </div>
-              )}
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                <button type="button" className="btn-secondary" onClick={() => setWriteOpen(false)}>
+                  </div>
+                )}
+                {writeGameStatus.access !== 'writable' && (
+                  <div className="fl-persistent-receipt is-warn">
+                    <span className="fl-receipt-dot">!</span>
+                    <div className="fl-receipt-body">
+                      <strong>
+                        {writeGameStatus.access === 'readonly'
+                          ? writeGameStatus.running
+                            ? '检测到地平线 6 正在运行'
+                            : '游戏存档当前为只读保护状态'
+                          : '正在核实或未能确认存档可写状态'}
+                      </strong>
+                      <span>
+                        {writeGameStatus.detail ||
+                          '为防止游戏与存档写入冲突，须确认游戏未运行且存档可写后才能写入。'}
+                      </span>
+                    </div>
+                  </div>
+                )}
+                {overNativeSections.length > 0 && (
+                  <div className="fl-persistent-receipt is-warn" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <span className="fl-receipt-dot">!</span>
+                      <div className="fl-receipt-body">
+                        <strong>检测到超限分区（超出 FH6 原生图层上限）</strong>
+                        <span>
+                          {overNativeSections.map((r) => `${r.label} ${r.count}/${r.nativeLimit}`).join('、')}
+                        </span>
+                      </div>
+                    </div>
+                    {ultraMode ? (
+                      <>
+                        <div style={{ fontSize: 11.5, color: 'var(--text-2)', lineHeight: 1.5 }}>
+                          建议优先将超限面拆分成 ≤3,000 层的带透明锚点贴图包导入；若你已配置好超限运行环境，也可勾选下方确认后直写超限整车文件（写前自动备份）。
+                        </div>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, cursor: 'pointer', color: 'var(--text-1)' }}>
+                          <Check
+                            checked={ultraWriteConfirmed}
+                            onChange={setUltraWriteConfirmed}
+                            aria-label="确认直写超限涂装"
+                          />
+                          <span>我已了解超限直写风险，仍要直写超限整车涂装文件</span>
+                        </label>
+                      </>
+                    ) : (
+                      <div style={{ fontSize: 11.5, color: 'var(--text-2)', lineHeight: 1.5 }}>
+                        当前未开启「MAX | 30K」超限模式，已禁用直接写入游戏。请前往「设置 → 实验室与诊断」开启 MAX | 30K，或点击下方「改为导出当前面贴图包」自动拆分为 ≤3,000 层标准贴图组。
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+              <div className="fl-ed3d-modal-foot">
+                <button type="button" className="btn-secondary" disabled={busy || saving} onClick={closeWriteModal}>
                   取消
                 </button>
                 {overNativeSections.length > 0 && (
                   <button
                     type="button"
                     className="btn-secondary"
-                    disabled={busy}
+                    disabled={busy || saving}
                     onClick={() => {
                       setWriteOpen(false)
                       void handleExportSection(false)
@@ -12158,6 +12765,7 @@ export function LiveryEditor3D() {
                   className="btn-primary"
                   disabled={
                     busy ||
+                    saving ||
                     writeTargetsLoading ||
                     !writeAccount ||
                     writeGameStatus.access !== 'writable' ||
@@ -12166,19 +12774,21 @@ export function LiveryEditor3D() {
                   }
                   onClick={() => void handleConfirmWriteToGame()}
                 >
-                  {writeGameStatus.access === 'readonly'
-                    ? writeGameStatus.running
-                      ? '请先退出游戏'
-                      : '存档只读不可写'
-                    : writeGameStatus.access === 'unknown'
-                      ? '待核实存档状态'
-                      : overNativeSections.length > 0
-                        ? ultraMode
-                          ? '确认直写超限涂装'
-                          : '需先开启 MAX | 30K'
-                        : writeMode === 'replace_slot'
-                          ? '备份旧涂装并顶替上车'
-                          : '确认写入游戏'}
+                  {busy
+                    ? '正在写入游戏…'
+                    : writeGameStatus.access === 'readonly'
+                      ? writeGameStatus.running
+                        ? '请先退出游戏'
+                        : '存档只读不可写'
+                      : writeGameStatus.access === 'unknown'
+                        ? '待核实存档状态'
+                        : overNativeSections.length > 0
+                          ? ultraMode
+                            ? '确认直写超限涂装'
+                            : '需先开启 MAX | 30K'
+                          : writeMode === 'replace_slot'
+                            ? '备份旧涂装并顶替上车'
+                            : '确认写入游戏'}
                 </button>
               </div>
             </div>
@@ -12229,183 +12839,226 @@ export function LiveryEditor3D() {
       {/* 1-Second Pre-Writeback Factory Preflight Report Modal */}
       {active && preflightReport &&
         createPortal(
-          <div className="fl-hard-alert-backdrop" onClick={() => setPreflightReport(null)}>
-            <div
-              ref={preflightModalRef}
-              className="fl-hard-alert-card fl-ed3d-preflight-card"
-              style={{ width: 'min(520px, 92vw)' }}
-              role="dialog"
-              aria-modal="true"
-              aria-label="写回前出厂体检"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="fl-ed3d-preflight-head">
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                  <strong style={{ fontSize: 15 }}>写回前出厂体检</strong>
-                  <span style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
-                    {preflightReport.unloadedSections.length > 0
-                      ? `已统计全车 ${preflightReport.totalLayers.toLocaleString()} 层（已检可见 ${preflightReport.visibleLayers.toLocaleString()} 层 · ${preflightReport.unloadedSections.length} 面未读取）`
-                      : `已扫描全车 ${preflightReport.totalLayers.toLocaleString()} 层（可见 ${preflightReport.visibleLayers.toLocaleString()} 层）`}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  className="fl-ed3d-row-act"
-                  aria-label="关闭体检弹窗"
-                  onClick={() => setPreflightReport(null)}
+          (() => {
+            const hasOverUltra = preflightReport.overNativeSections.some((s) => s.overUltra)
+            const hasUnloaded = preflightReport.unloadedSections.length > 0
+            const hasPreflightBlocker = hasOverUltra || hasUnloaded
+            return (
+              <div className="fl-hard-alert-backdrop" onClick={closePreflightModal}>
+                <div
+                  ref={preflightModalRef}
+                  className="fl-hard-alert-card fl-ed3d-modal-shell fl-ed3d-preflight-card"
+                  style={{ width: 'min(520px, 92vw)' }}
+                  role="dialog"
+                  aria-modal="true"
+                  aria-label="写回前出厂体检"
+                  onClick={(e) => e.stopPropagation()}
                 >
-                  <Icon name="close" size={14} />
-                </button>
-              </div>
+                  <div className="fl-ed3d-modal-head fl-ed3d-preflight-head">
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                      <strong style={{ fontSize: 15 }}>写回前出厂体检</strong>
+                      <span style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
+                        {hasUnloaded
+                          ? `已统计全车 ${preflightReport.totalLayers.toLocaleString()} 层（已检可见 ${preflightReport.visibleLayers.toLocaleString()} 层 · ${preflightReport.unloadedSections.length} 面未读取）`
+                          : `已扫描全车 ${preflightReport.totalLayers.toLocaleString()} 层（可见 ${preflightReport.visibleLayers.toLocaleString()} 层）`}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="fl-ed3d-row-act"
+                      aria-label="关闭体检弹窗"
+                      disabled={busy || saving}
+                      onClick={closePreflightModal}
+                    >
+                      <Icon name="close" size={14} />
+                    </button>
+                  </div>
 
-              {preflightReport.issues.length === 0 ? (
-                <div className="fl-ed3d-preflight-clean" role="status">
-                  <Icon name="check" size={16} />
-                  <div>
-                    <strong>全部项目体检通过</strong>
-                    <span>无隐藏/全透明/零尺寸废层，无镜像倒字原生文字，可以安心写回游戏。</span>
+                  <div className="fl-ed3d-modal-body">
+                    {preflightReport.issues.length === 0 ? (
+                      <div className="fl-ed3d-preflight-clean" role="status">
+                        <Icon name="check" size={16} />
+                        <div>
+                          <strong>全部项目体检通过</strong>
+                          <span>无隐藏/全透明/零尺寸废层，无镜像倒字原生文字，可以安心写回游戏。</span>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="fl-ed3d-preflight-list">
+                        {preflightReport.issues.map((issue) => (
+                          <div
+                            key={issue.kind}
+                            className={`fl-ed3d-preflight-item is-${issue.severity}`}
+                          >
+                            <span className="fl-ed3d-preflight-dot" aria-hidden="true" />
+                            <div className="fl-ed3d-preflight-copy">
+                              <strong>{issue.title}</strong>
+                              <span>{issue.detail}</span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {(preflightReport.wasteLayers > 0 || preflightReport.mirroredTextCount > 0 || hasUnloaded) && (
+                      <div className="fl-ed3d-preflight-fixes">
+                        {hasUnloaded && (
+                          <button
+                            type="button"
+                            className="btn-secondary fl-ed3d-preflight-fix-btn"
+                            disabled={busy || saving}
+                            onClick={() => void handleRetryPreflightUnloadedSections()}
+                          >
+                            {busy ? '正在重试读取…' : `一键重试读取失败分区（${preflightReport.unloadedSections.length} 面）`}
+                          </button>
+                        )}
+                        {preflightReport.wasteLayers > 0 && (
+                          <button
+                            type="button"
+                            className="btn-secondary fl-ed3d-preflight-fix-btn"
+                            disabled={busy || saving}
+                            onClick={() => void handleCleanPreflightWaste()}
+                          >
+                            一键清理废层（-{preflightReport.wasteLayers.toLocaleString()} 层）
+                          </button>
+                        )}
+                        {preflightReport.mirroredTextCount > 0 && (
+                          <button
+                            type="button"
+                            className="btn-secondary fl-ed3d-preflight-fix-btn"
+                            disabled={busy || saving}
+                            onClick={() => void handleFixPreflightMirroredText()}
+                          >
+                            一键翻正倒字（{preflightReport.mirroredTextCount} 字）
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="fl-ed3d-modal-foot fl-ed3d-preflight-foot">
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      disabled={busy || saving}
+                      onClick={closePreflightModal}
+                    >
+                      返回微调
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      disabled={busy || saving || hasPreflightBlocker}
+                      onClick={() => {
+                        if (hasPreflightBlocker || busyRef.current || savingRef.current) return
+                        setPreflightReport(null)
+                        void proceedOpenWriteModal()
+                      }}
+                    >
+                      {busy
+                        ? '正在刷新展厅…'
+                        : hasUnloaded
+                          ? '请先读取全部未加载面'
+                          : hasOverUltra
+                            ? '存在超 30K 硬上限分区'
+                            : '继续写回游戏'}
+                    </button>
                   </div>
                 </div>
-              ) : (
-                <div className="fl-ed3d-preflight-list">
-                  {preflightReport.issues.map((issue) => (
-                    <div
-                      key={issue.kind}
-                      className={`fl-ed3d-preflight-item is-${issue.severity}`}
-                    >
-                      <span className="fl-ed3d-preflight-dot" aria-hidden="true" />
-                      <div className="fl-ed3d-preflight-copy">
-                        <strong>{issue.title}</strong>
-                        <span>{issue.detail}</span>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {(preflightReport.wasteLayers > 0 || preflightReport.mirroredTextCount > 0) && (
-                <div className="fl-ed3d-preflight-fixes">
-                  {preflightReport.wasteLayers > 0 && (
-                    <button
-                      type="button"
-                      className="btn-secondary fl-ed3d-preflight-fix-btn"
-                      disabled={busy || saving}
-                      onClick={handleCleanPreflightWaste}
-                    >
-                      一键清理废层（-{preflightReport.wasteLayers.toLocaleString()} 层）
-                    </button>
-                  )}
-                  {preflightReport.mirroredTextCount > 0 && (
-                    <button
-                      type="button"
-                      className="btn-secondary fl-ed3d-preflight-fix-btn"
-                      disabled={busy || saving}
-                      onClick={handleFixPreflightMirroredText}
-                    >
-                      一键翻正倒字（{preflightReport.mirroredTextCount} 字）
-                    </button>
-                  )}
-                </div>
-              )}
-
-              <div className="fl-ed3d-preflight-foot">
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  onClick={() => setPreflightReport(null)}
-                >
-                  返回微调
-                </button>
-                <button
-                  type="button"
-                  className="btn-primary"
-                  disabled={busy || saving}
-                  onClick={() => {
-                    setPreflightReport(null)
-                    void proceedOpenWriteModal()
-                  }}
-                >
-                  继续写回游戏
-                </button>
               </div>
-            </div>
-          </div>,
+            )
+          })(),
           document.body,
         )}
 
       {/* In-Place New Vehicle Livery Draft Modal */}
       {active && newCarModalOpen &&
         createPortal(
-          <div className="fl-hard-alert-backdrop" onClick={() => setNewCarModalOpen(false)}>
+          <div className="fl-hard-alert-backdrop" onClick={closeNewCarModal}>
             <div
               ref={newCarModalRef}
-              className="fl-hard-alert-card"
+              className="fl-hard-alert-card fl-ed3d-modal-shell"
               style={{ width: 'min(480px, 92vw)' }}
               role="dialog"
               aria-modal="true"
               aria-label="选择实车新建整车涂装"
               onClick={(e) => e.stopPropagation()}
             >
-              <strong style={{ fontSize: 15 }}>选择实车新建整车涂装</strong>
-              <div className="fl-ed3d-field">
-                <label className="fl-ed3d-field-row">涂装名称</label>
-                <input
-                  className="fl-liv-search"
-                  style={{ width: '100%', flex: 'none' }}
-                  value={newCarName}
-                  onChange={(e) => setNewCarName(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !busy && newCarOrdinal) {
-                      e.preventDefault()
-                      void handleCreateDraftForCar({
-                        ordinal: newCarOrdinal,
-                        name: newCarName,
-                        useProject: Boolean(project?.vehicle?.ordinal && project.vehicle.ordinal === newCarOrdinal),
-                      })
-                    }
-                  }}
-                />
+              <div className="fl-ed3d-modal-head">
+                <strong style={{ fontSize: 15 }}>选择实车新建整车涂装</strong>
+                <button
+                  type="button"
+                  className="fl-ed3d-row-act"
+                  aria-label="关闭新建弹窗"
+                  disabled={busy || saving}
+                  onClick={closeNewCarModal}
+                >
+                  <Icon name="close" size={14} />
+                </button>
               </div>
-              <div className="fl-ed3d-field">
-                <label className="fl-ed3d-field-row">搜索车型名称或编号</label>
-                <input
-                  className="fl-liv-search"
-                  style={{ width: '100%', flex: 'none', marginBottom: 6 }}
-                  placeholder="例如 Civic / 599XX / GT3 RS / Supra…"
-                  value={catalogSearch}
-                  onChange={(e) => setCatalogSearch(e.target.value)}
-                />
-                <div className="fl-liv-veh-list" role="listbox" aria-label="车型列表">
-                  {catalogVehicles
-                    .filter(
-                      (v) =>
-                        !catalogSearch.trim() ||
-                        v.name.toLowerCase().includes(catalogSearch.toLowerCase()) ||
-                        String(v.ordinal).includes(catalogSearch),
-                    )
-                    .slice(0, 150)
-                    .map((v) => (
-                      <button
-                        key={v.ordinal}
-                        type="button"
-                        role="option"
-                        aria-selected={newCarOrdinal === v.ordinal}
-                        className={`fl-liv-veh-opt${newCarOrdinal === v.ordinal ? ' active' : ''}`}
-                        onClick={() => setNewCarOrdinal(v.ordinal)}
-                      >
-                        <span>{v.name}</span>
-                      </button>
-                    ))}
+              <div className="fl-ed3d-modal-body">
+                <div className="fl-ed3d-field">
+                  <label htmlFor="fl-ed3d-newcar-name" className="fl-ed3d-field-row">涂装名称</label>
+                  <input
+                    id="fl-ed3d-newcar-name"
+                    className="fl-liv-search"
+                    style={{ width: '100%', flex: 'none' }}
+                    value={newCarName}
+                    onChange={(e) => setNewCarName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !busy && !saving && newCarOrdinal) {
+                        e.preventDefault()
+                        void handleCreateDraftForCar({
+                          ordinal: newCarOrdinal,
+                          name: newCarName,
+                          useProject: Boolean(project?.vehicle?.ordinal && project.vehicle.ordinal === newCarOrdinal),
+                        })
+                      }
+                    }}
+                  />
+                </div>
+                <div className="fl-ed3d-field">
+                  <label htmlFor="fl-ed3d-newcar-search" className="fl-ed3d-field-row">搜索车型名称或编号</label>
+                  <input
+                    id="fl-ed3d-newcar-search"
+                    className="fl-liv-search"
+                    style={{ width: '100%', flex: 'none', marginBottom: 6 }}
+                    placeholder="例如 Civic / 599XX / GT3 RS / Supra…"
+                    value={catalogSearch}
+                    onChange={(e) => setCatalogSearch(e.target.value)}
+                  />
+                  <div className="fl-liv-veh-list" role="listbox" aria-label="车型列表">
+                    {catalogVehicles
+                      .filter(
+                        (v) =>
+                          !catalogSearch.trim() ||
+                          v.name.toLowerCase().includes(catalogSearch.toLowerCase()) ||
+                          String(v.ordinal).includes(catalogSearch),
+                      )
+                      .slice(0, 150)
+                      .map((v) => (
+                        <button
+                          key={v.ordinal}
+                          type="button"
+                          role="option"
+                          aria-selected={newCarOrdinal === v.ordinal}
+                          className={`fl-liv-veh-opt${newCarOrdinal === v.ordinal ? ' active' : ''}`}
+                          onClick={() => setNewCarOrdinal(v.ordinal)}
+                        >
+                          <span>{v.name}</span>
+                        </button>
+                      ))}
+                  </div>
                 </div>
               </div>
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                <button type="button" className="btn-secondary" onClick={() => setNewCarModalOpen(false)}>
+              <div className="fl-ed3d-modal-foot">
+                <button type="button" className="btn-secondary" disabled={busy || saving} onClick={closeNewCarModal}>
                   取消
                 </button>
                 <button
                   type="button"
                   className="btn-primary"
-                  disabled={busy || !newCarOrdinal}
+                  disabled={busy || saving || !newCarOrdinal}
                   onClick={() =>
                     void handleCreateDraftForCar({
                       ordinal: newCarOrdinal,
@@ -12414,7 +13067,7 @@ export function LiveryEditor3D() {
                     })
                   }
                 >
-                  新建并进入展厅
+                  {busy ? '正在新建草稿…' : '新建并进入展厅'}
                 </button>
               </div>
             </div>

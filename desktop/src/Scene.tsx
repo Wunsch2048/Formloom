@@ -1,15 +1,22 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import * as T from 'three'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { api, bytes } from './api'
 import { sideNames, type Data, type Side } from './types'
 import { useArtImage } from './artTools'
+import { LatticeLoader } from './motion/MicroPrimitives'
 
 const recentBodies = new Map<string, ArrayBuffer>()
 const pendingBodies = new Map<string, Promise<ArrayBuffer>>()
+function toArrayBuffer(u: Uint8Array): ArrayBuffer {
+  return u.byteOffset === 0 && u.byteLength === u.buffer.byteLength
+    ? (u.buffer as ArrayBuffer)
+    : (u.buffer.slice(u.byteOffset, u.byteOffset + u.byteLength) as ArrayBuffer)
+}
+
 async function loadBody(path: string, signature?: string) {
-  if (!signature) return (await bytes(path)).buffer
+  if (!signature) return toArrayBuffer(await bytes(path))
   const saved = recentBodies.get(signature)
   if (saved) {
     recentBodies.delete(signature)
@@ -22,14 +29,15 @@ async function loadBody(path: string, signature?: string) {
       const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', data))
       const actual = Array.from(digest, b=>b.toString(16).padStart(2,'0')).join('')
       if (actual !== signature) throw Error('车壳内容与当前车库索引不符')
-      recentBodies.set(signature,data.buffer)
+      const buffer = toArrayBuffer(data)
+      recentBodies.set(signature,buffer)
       let size = [...recentBodies.values()].reduce((sum,body) => sum+body.byteLength, 0)
       while (recentBodies.size>3 || size>96*1024*1024) {
         const first = recentBodies.keys().next().value!
         size -= recentBodies.get(first)!.byteLength
         recentBodies.delete(first)
       }
-      return data.buffer
+      return buffer
     }).finally(() => pendingBodies.delete(signature))
     pendingBodies.set(signature,pending)
   }
@@ -44,58 +52,155 @@ export type SceneInfo = {
   error: string
   phase?: string
 }
-export function useScene(project?: string, face: Side = 'right', vehicleOrdinal?: number, appearance = ''): SceneInfo {
+export function useScene(project?: string, face: Side = 'right', vehicleOrdinal?: number, appearance = '', enabled = true): SceneInfo {
   const [indexRevision, refresh] = useState(0)
   useEffect(() => {
     const update = () => refresh(n => n + 1)
     window.addEventListener('formloom:vehicle-index', update)
     return () => window.removeEventListener('formloom:vehicle-index', update)
   }, [])
-  const key = (project || '') + '/' + face + '/' + (vehicleOrdinal ?? '') + '/' + indexRevision + '/' + appearance,
-    [result, setResult] = useState<{ key: string; data: SceneInfo }>()
+  const bodyKey = (project || '') + '/' + (vehicleOrdinal ?? '') + '/' + indexRevision + '/' + appearance
+  const key = bodyKey + '/' + face
+  const [result, setResult] = useState<{ key: string; bodyKey: string; data: SceneInfo }>()
+  const latestResultRef = useRef(result)
+  latestResultRef.current = result
+  const catalogCacheRef = useRef<{ bodyKey: string; modelSha?: string; url: string; catalog: Data | null } | null>(null)
   useEffect(() => {
-    if (!project) return
+    if (!project || !enabled) return
     let live = true
     let settled = false
+    let progressInFlight = false
     const scenePath = '/projects/' + project + '/vehicle-scene'
-    const polling = window.setInterval(() => {
-      if (settled) return
-      void api(scenePath + '/progress').then(status => {
-        if (live && !settled) setResult({key, data: {scene: null, catalog: null, error: '', phase: status.phase}})
-      }).catch(() => {})
-    }, 350)
+    const keepBody =
+      latestResultRef.current?.bodyKey === bodyKey &&
+      Boolean(latestResultRef.current.data.scene?.model_url)
+    const polling = keepBody
+      ? 0
+      : window.setInterval(() => {
+          if (settled || progressInFlight) return
+          progressInFlight = true
+          void api(scenePath + '/progress')
+            .then(status => {
+              if (live && !settled) {
+                const nextPhase = status?.phase
+                setResult(prev =>
+                  prev &&
+                  prev.key === key &&
+                  prev.bodyKey === bodyKey &&
+                  !prev.data.scene &&
+                  !prev.data.error &&
+                  prev.data.phase === nextPhase
+                    ? prev
+                    : { key, bodyKey, data: { scene: null, catalog: null, error: '', phase: nextPhase } },
+                )
+              }
+            })
+            .catch(() => {})
+            .finally(() => { progressInFlight = false })
+        }, 350)
     ;(async () => {
       const scene = await api(scenePath + '?face=' + face)
       if (!scene?.model_url) {
         settled = true
-        if (live) setResult({ key, data:{ scene, catalog:null, error:
-          scene?.appearance_warnings?.[0] || '当前车辆暂无可用车壳，可继续用二维摆位' } })
+        if (live) {
+          setResult({
+            key,
+            bodyKey,
+            data: {
+              scene,
+              catalog: null,
+              error: scene?.appearance_warnings?.[0] || '当前车辆暂无可用车壳，可继续用二维摆位',
+            },
+          })
+        }
         return
       }
-      const catalog = scene.hazards?.catalog_url
-        ? await api(scene.hazards.catalog_url)
-        : null
+      const catalogUrl: string = scene.hazards?.catalog_url || ''
+      const cached = catalogCacheRef.current
+      let catalog: Data | null = null
+      if (catalogUrl) {
+        if (
+          cached &&
+          cached.bodyKey === bodyKey &&
+          cached.modelSha === scene.model_sha256 &&
+          cached.url === catalogUrl
+        ) {
+          catalog = cached.catalog
+        } else {
+          catalog = await api(catalogUrl)
+          if (live) {
+            catalogCacheRef.current = {
+              bodyKey,
+              modelSha: scene.model_sha256,
+              url: catalogUrl,
+              catalog,
+            }
+          }
+        }
+      } else {
+        catalogCacheRef.current = null
+      }
       settled = true
-      if (live) setResult({ key, data: { scene, catalog, error: '' } })
+      if (live) setResult({ key, bodyKey, data: { scene, catalog, error: '' } })
     })().catch((e) => {
       settled = true
-      if (live)
+      if (live) {
         setResult({
           key,
+          bodyKey,
           data: { scene: null, catalog: null, error: String(e) },
         })
+      }
     }).finally(() => {
       settled = true
-      window.clearInterval(polling)
+      if (polling) window.clearInterval(polling)
     })
     return () => {
       live = false
-      window.clearInterval(polling)
+      if (polling) window.clearInterval(polling)
     }
-  }, [project, face, key])
-  return result?.key === key
-    ? result.data
-    : { scene: null, catalog: null, error: project ? '' : '请先选择车辆' }
+  }, [project, face, bodyKey, key, enabled])
+  const sameBodyResult =
+    project && result?.bodyKey === bodyKey && result.data.scene?.model_url
+      ? result.data
+      : null
+  const transitionedData = useMemo<SceneInfo | null>(() => {
+    if (!sameBodyResult?.scene) return null
+    const baseScene = sameBodyResult.scene
+    const candidates = (baseScene.projection_candidates || {}) as Record<string, Data | undefined>
+    const selected = candidates[face]
+    const hasSelected = Boolean(selected && Object.keys(selected).length > 0)
+    const hasWindowView = Boolean(baseScene.window_preview)
+    const exact = hasWindowView && face === 'right'
+    const nextSplitScope = hasWindowView
+      ? (exact ? 'stock_right_fixed_chart' : hasSelected ? 'automatic_estimate' : null)
+      : baseScene.split_scope
+    const nextAutoCrop = exact || hasSelected
+    const nextGlassSplit = exact || Boolean(selected?.native_glass_sections?.length)
+    const nextSplitUrl = nextAutoCrop ? '/projects/' + project + '/vehicle-split' : null
+    if (
+      baseScene.auto_crop_available === nextAutoCrop &&
+      baseScene.glass_split_available === nextGlassSplit &&
+      baseScene.split_scope === nextSplitScope &&
+      baseScene.split_url === nextSplitUrl
+    ) {
+      return sameBodyResult
+    }
+    return {
+      ...sameBodyResult,
+      scene: {
+        ...baseScene,
+        auto_crop_available: nextAutoCrop,
+        glass_split_available: nextGlassSplit,
+        split_scope: nextSplitScope,
+        split_url: nextSplitUrl,
+      },
+    }
+  }, [sameBodyResult, face, project])
+  if (!project) return { scene: null, catalog: null, error: '请先选择车辆' }
+  if (result?.key === key) return result.data
+  if (transitionedData) return transitionedData
+  return { scene: null, catalog: null, error: '' }
 }
 
 type Props = {
@@ -116,6 +221,7 @@ type Props = {
   artworkHit?: HTMLCanvasElement
   artworkDraftVersion?: object
   onArtworkDrag?: (dx: number, dy: number) => void
+  onArtworkDragEnd?: () => void
   approximateArtwork?: boolean
   overlayPath?: string
   side?: Side
@@ -136,6 +242,20 @@ export type RiskFocus = {
   pixels: [number, number][]
   faces: [number, number][]
 }
+const PBR_TEXTURE_KEYS = [
+  'map',
+  'normalMap',
+  'roughnessMap',
+  'metalnessMap',
+  'aoMap',
+  'emissiveMap',
+  'alphaMap',
+  'bumpMap',
+  'clearcoatMap',
+  'clearcoatNormalMap',
+  'clearcoatRoughnessMap',
+] as const
+
 const views: Record<Look, [number, number, number]> = {
   left: [-1, 0.16, 0],
   right: [1, 0.16, 0],
@@ -144,15 +264,37 @@ const views: Record<Look, [number, number, number]> = {
   front: [0, 0.18, 1],
   top_rear: [0, 1, -0.001],
 }
+type AxisKey = 'x' | 'y' | 'z'
+type ProjectionFrame = {
+  horizontal: AxisKey
+  vertical: AxisKey
+  outward: AxisKey
+  direction: 1 | -1
+  flipU: 1 | -1
+  chartWidth: number
+  chartHeight: number
+}
+const COORDINATE_INDEX: Record<AxisKey, 0 | 1 | 2> = { x: 0, y: 1, z: 2 }
+function getProjectionFrame(side: Side, size: T.Vector3): ProjectionFrame {
+  // The manual placement preview is a 640:350 transparent chart. Keep that aspect in 3D.
+  const horizontal: AxisKey = side === 'left' || side === 'right' ? 'z' : 'x'
+  const vertical: AxisKey = side === 'top_rear' ? 'z' : 'y'
+  const outward: AxisKey = side === 'left' || side === 'right' ? 'x' : side === 'top_rear' ? 'y' : 'z'
+  const direction: 1 | -1 = side === 'left' || side === 'rear' ? -1 : 1
+  const flipU: 1 | -1 = side === 'right' || side === 'rear' || side === 'top_rear' ? -1 : 1
+  const chartWidth = Math.max(size[horizontal], size[vertical] * 640 / 350)
+  const chartHeight = chartWidth * 350 / 640
+  return { horizontal, vertical, outward, direction, flipU, chartWidth, chartHeight }
+}
 const fragment = [
   'uniform float showHazard,showStretch,showChecks,showGlass,hasArt;',
   'uniform sampler2D faceArtwork;',
   'uniform float showRegions;',
   'uniform float nativeCrop,showAdjacentTop;',
   'uniform float nativeRiskUv;',
-  'uniform float focusRisk,focusWholeFaces;',
+  'uniform float focusRisk,focusWholeFaces,focusSideTop;',
   'uniform sampler2D focusMask;',
-  'uniform vec4 focusU,focusV;',
+  'uniform vec4 focusU,focusV,focusSideClip;',
   'uniform vec3 focusColor;',
   'varying vec3 focusPoint;',
   'varying float focusFace;',
@@ -171,7 +313,7 @@ const fragment = [
 ].join('\n')
 const mixInk = [
   'vec4 region=vec4(0.);',
-  'if((showRegions>.5 || squareUsesAtlas>.5 || nativeCrop>.5 || (nativeRiskUv>.5 && (showChecks>.5 || showStretch>.5))) && liveryUv.z>.5 && all(greaterThanEqual(liveryUv.xy,vec2(0.))) && all(lessThan(liveryUv.xy,vec2(1.))))',
+  'if((showRegions>.5 || squareUsesAtlas>.5 || nativeCrop>.5 || focusSideTop>.5 || (nativeRiskUv>.5 && (showChecks>.5 || showStretch>.5))) && liveryUv.z>.5 && all(greaterThanEqual(liveryUv.xy,vec2(0.))) && all(lessThan(liveryUv.xy,vec2(1.))))',
   '  region=texture2D(liveryAtlas,vec2(liveryUv.x,(liveryUv.y+liveryUv.z-1.)*.5));',
   'if(showChecks>0.5 && badgeChecker>0.5 && (nativeRiskUv<.5 || region.a>.5)){',
   '  vec2 checkUV=nativeRiskUv>.5?liveryUv.xy:badgeUv;float tile=mod(floor(checkUV.x*24.)+floor(checkUV.y*13.),2.);diffuseColor.rgb=mix(diffuseColor.rgb,vec3(0.2+tile*0.62),0.68);}',
@@ -186,7 +328,14 @@ const mixInk = [
   'if(showRegions>.5){diffuseColor.rgb=mix(diffuseColor.rgb,region.rgb,.82*region.a);diffuseColor.a=mix(diffuseColor.a,1.,.56*region.a);}',
   'if(focusRisk>.5 && focusFace>.5){',
   '  vec4 point=vec4(focusPoint,1.);vec2 at=vec2(dot(focusU,point),dot(focusV,point));',
-  '  if(focusWholeFaces>.5 || (all(greaterThanEqual(at,vec2(0.))) && all(lessThan(at,vec2(1.))) && texture2D(focusMask,at).r>.5)){diffuseColor.rgb=mix(diffuseColor.rgb,focusColor,.87);diffuseColor.a=.95;}}',
+  '  if(focusWholeFaces>.5){diffuseColor.rgb=mix(diffuseColor.rgb,focusColor,.87);diffuseColor.a=.95;}',
+  '  else if(all(greaterThanEqual(at,vec2(0.))) && all(lessThan(at,vec2(1.)))){',
+  '    float mv=texture2D(focusMask,at).r;',
+  '    if(focusSideTop>.5){',
+  '      bool isTop=liveryUv.z>.5 && liveryUv.z<1.5 && region.a>.5 && distance(region.rgb,activeTopRegion)<.015;',
+  '      if(isTop && dot(focusSideClip,point)>=0. && mv>.12){float k=smoothstep(.12,.45,mv);diffuseColor.rgb=mix(diffuseColor.rgb,focusColor,.87*k);diffuseColor.a=mix(diffuseColor.a,.95,k);}',
+  '    }else if(mv>.25){float k=smoothstep(.25,.65,mv);diffuseColor.rgb=mix(diffuseColor.rgb,focusColor,.87*k);diffuseColor.a=mix(diffuseColor.a,.95,k);}',
+  '  }}',
   'bool squareEligible=squareUsesAtlas>.5',
   '  ? liveryUv.z>.5 && liveryUv.z<1.5 && region.a>.5 && distance(region.rgb,squareRegion)<.015',
   '  : squarePaint>.5;',
@@ -217,6 +366,7 @@ export function Scene({
   artworkHit,
   artworkDraftVersion,
   onArtworkDrag,
+  onArtworkDragEnd,
   approximateArtwork = false,
   overlayPath,
   side = 'right',
@@ -229,15 +379,66 @@ export function Scene({
 }: Props) {
   const mount = useRef<HTMLDivElement>(null),
     [error, setError] = useState(''),
+    [contextLost, setContextLost] = useState(false),
     [contextNonce, setContextNonce] = useState(0)
   const room = useRef<{
     refresh: () => void
     camera: () => void
     setZoom: () => void
+    setSide: () => void
+    setOverlay: (path?: string) => void
     texture: (t: T.Texture | null) => void
   } | null>(null)
-  const current = useRef({ look, hazards, stretch, checker, liveryRegions, glass, adjacentTop, nativeCrop, riskFocus, smoothLook, zoom, onZoomChange, onPick, squareSize, onSquare, onArtworkDrag, artworkHit })
-  current.current = { look, hazards, stretch, checker, liveryRegions, glass, adjacentTop, nativeCrop, riskFocus, smoothLook, zoom, onZoomChange, onPick, squareSize, onSquare, onArtworkDrag, artworkHit }
+  const current = useRef({
+    look,
+    hazards,
+    stretch,
+    checker,
+    liveryRegions,
+    glass,
+    adjacentTop,
+    nativeCrop,
+    riskFocus,
+    smoothLook,
+    zoom,
+    side,
+    approximateArtwork,
+    overlayPath,
+    projectionCandidates: info.scene?.projection_candidates,
+    onZoomChange,
+    onPick,
+    onError,
+    squareSize,
+    onSquare,
+    onArtworkDrag,
+    onArtworkDragEnd,
+    artworkHit,
+  })
+  current.current = {
+    look,
+    hazards,
+    stretch,
+    checker,
+    liveryRegions,
+    glass,
+    adjacentTop,
+    nativeCrop,
+    riskFocus,
+    smoothLook,
+    zoom,
+    side,
+    approximateArtwork,
+    overlayPath,
+    projectionCandidates: info.scene?.projection_candidates,
+    onZoomChange,
+    onPick,
+    onError,
+    squareSize,
+    onSquare,
+    onArtworkDrag,
+    onArtworkDragEnd,
+    artworkHit,
+  }
   const renderSeq = useRef(0)
   renderSeq.current += 1
   const cameraSetAtRender = useRef(0)
@@ -247,28 +448,39 @@ export function Scene({
   useEffect(() => {
     let live = true
     if (!image) {
-      tex.current?.dispose()
-      tex.current = null
       if (!draftTexture.current) room.current?.texture(null)
+    } else {
+      if (!draftTexture.current) room.current?.texture(null)
+      new T.TextureLoader().load(
+        image,
+        (t) => {
+          if (!live) {
+            t.dispose()
+            return
+          }
+          const old = tex.current
+          t.colorSpace = T.SRGBColorSpace
+          tex.current = t
+          if (!draftTexture.current) room.current?.texture(t)
+          old?.dispose()
+        },
+        undefined,
+        () => {
+          if (!live) return
+          if (!draftTexture.current) room.current?.texture(null)
+        },
+      )
     }
-    if (image)
-      new T.TextureLoader().load(image, (t) => {
-        if (!live) {
-          t.dispose()
-          return
-        }
-        const old = tex.current
-        t.colorSpace = T.SRGBColorSpace
-        tex.current = t
-        if (!draftTexture.current) room.current?.texture(t)
-        old?.dispose()
-      })
     return () => {
       live = false
-
+      if (tex.current) {
+        const old = tex.current
+        tex.current = null
+        if (!draftTexture.current) room.current?.texture(null)
+        old.dispose()
+      }
     }
   }, [image])
-  useEffect(() => () => { tex.current?.dispose(); tex.current = null }, [])
   useEffect(() => {
     if (!artworkDraft) return
     const texture = new T.CanvasTexture(artworkDraft)
@@ -288,6 +500,12 @@ export function Scene({
     }
   }, [artworkDraftVersion])
   useEffect(() => {
+    room.current?.setSide()
+  }, [side, approximateArtwork, info.scene?.projection_candidates])
+  useEffect(() => {
+    room.current?.setOverlay(overlayPath)
+  }, [overlayPath])
+  useEffect(() => {
     room.current?.refresh()
   }, [hazards, stretch, checker, liveryRegions, glass, adjacentTop, nativeCrop, riskFocus, squareSize, !!onArtworkDrag])
   useEffect(() => {
@@ -302,101 +520,167 @@ export function Scene({
     const host = mount.current,
       url = info.scene?.model_url
     setError('')
+    setContextLost(false)
     if (!host || !url) return
     current.current.onSquare?.(null)
-    let live = true,
-      dispose = () => {},
-      renderer: T.WebGLRenderer | undefined
+    let live = true
+    let cleaned = false
+    const cleanups: Array<() => void> = []
+    const runCleanup = () => {
+      cleaned = true
+      while (cleanups.length > 0) {
+        const fn = cleanups.pop()
+        try {
+          fn?.()
+        } catch {
+          /* Best-effort teardown so partial initialization never leaks WebGL/DOM resources. */
+        }
+      }
+    }
     ;(async () => {
       const loadGlb = async (path: string, signature?: string) =>
         new GLTFLoader().parseAsync(
-          await loadBody(path,signature),
+          await loadBody(path, signature),
           '',
         )
-      const [gltf, overlay] = await Promise.all([
-        loadGlb(url,info.scene?.model_sha256),
-        overlayPath ? loadGlb(overlayPath) : null,
+      const release = (object: T.Object3D) => {
+        const disposedTex = new Set<T.Texture>()
+        object.traverse((o) => {
+          if (o instanceof T.Mesh) {
+            o.geometry?.dispose()
+            for (const m of Array.isArray(o.material)
+              ? o.material
+              : [o.material]) {
+              if (!m) continue
+              const rec = m as unknown as Record<string, unknown>
+              for (const key of PBR_TEXTURE_KEYS) {
+                const tex = rec[key]
+                if (tex instanceof T.Texture && !disposedTex.has(tex)) {
+                  disposedTex.add(tex)
+                  const data = (tex.source as { data?: { close?: unknown } } | undefined)?.data
+                  if (data && typeof data.close === 'function') {
+                    ;(data.close as () => void)()
+                  }
+                  tex.dispose()
+                }
+              }
+              m.dispose()
+            }
+          }
+        })
+      }
+      const initialOverlayPath = current.current.overlayPath
+      const [gltf, initialOverlay] = await Promise.all([
+        loadGlb(url, info.scene?.model_sha256),
+        initialOverlayPath ? loadGlb(initialOverlayPath).catch(() => null) : null,
       ])
       const model = gltf.scene
+      cleanups.push(() => release(model))
+      let unattachedInitialOverlay: T.Object3D | null = initialOverlay?.scene ?? null
+      cleanups.push(() => {
+        if (unattachedInitialOverlay) {
+          release(unattachedInitialOverlay)
+          unattachedInitialOverlay = null
+        }
+      })
+      if (!live) {
+        runCleanup()
+        return
+      }
       const atlas = gltf.parser.json.extras?.livery_atlas
       const atlasTexture = atlas?.uri
         ? await new T.TextureLoader().loadAsync(atlas.uri).catch(() => null)
         : null
       if (atlasTexture) {
+        cleanups.push(() => atlasTexture.dispose())
         atlasTexture.flipY = false
         atlasTexture.colorSpace = T.SRGBColorSpace
         atlasTexture.minFilter = T.NearestFilter
         atlasTexture.magFilter = T.NearestFilter
         atlasTexture.generateMipmaps = false
       }
-      if (new T.Box3().setFromObject(model).isEmpty()) throw new Error('GLB 没有可显示的网格')
-      const release = (object: T.Object3D) =>
-        object.traverse((o) => {
-          if (o instanceof T.Mesh) {
-            o.geometry.dispose()
-            for (const m of Array.isArray(o.material)
-              ? o.material
-              : [o.material]) {
-              if (m.map) {
-                m.map.source.data?.close?.()
-                m.map.dispose()
-              }
-              m.dispose()
-            }
-          }
-        })
       if (!live) {
-        atlasTexture?.dispose()
-        release(model)
-        if (overlay) release(overlay.scene)
+        runCleanup()
         return
       }
-      renderer = new T.WebGLRenderer({
+      if (new T.Box3().setFromObject(model).isEmpty()) throw new Error('GLB 没有可显示的网格')
+      const renderer = new T.WebGLRenderer({
         antialias: true,
         alpha: true,
         powerPreference: 'low-power',
       })
+      cleanups.push(() => {
+        renderer.dispose()
+        renderer.forceContextLoss()
+      })
       renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75))
+      renderer.toneMapping = T.ACESFilmicToneMapping
+      renderer.toneMappingExposure = 1.0
       renderer.setClearColor(0, 0)
       const canvas = renderer.domElement
       canvas.setAttribute('aria-label', '真实车辆外壳，可拖动旋转和滚轮缩放')
       canvas.style.display = 'block'
       canvas.style.width = '100%'
       canvas.style.height = '100%'
+      let abortMotion = () => {}
       const onContextLost = (e: Event) => {
         e.preventDefault()
+        abortMotion()
+        if (live) {
+          setContextLost(true)
+          const msg = '3D 渲染上下文已中断，请点击重建视口'
+          setError(msg)
+          current.current.onError?.(msg)
+        }
       }
       const onContextRestored = () => {
-        if (live) setContextNonce((n) => n + 1)
+        if (live) {
+          setContextLost(false)
+          setError('')
+          setContextNonce((n) => n + 1)
+        }
       }
       canvas.addEventListener('webglcontextlost', onContextLost)
       canvas.addEventListener('webglcontextrestored', onContextRestored)
       host.appendChild(canvas)
+      cleanups.push(() => {
+        canvas.removeEventListener('webglcontextlost', onContextLost)
+        canvas.removeEventListener('webglcontextrestored', onContextRestored)
+        canvas.remove()
+      })
       const stage = new T.Scene(),
         camera = new T.PerspectiveCamera(33, 1, 0.01, 100)
       const bounds = new T.Box3().setFromObject(model),
         center = bounds.getCenter(new T.Vector3()),
         size = bounds.getSize(new T.Vector3())
       const controls = new OrbitControls(camera, canvas)
+      cleanups.push(() => controls.dispose())
       controls.mouseButtons.RIGHT = T.MOUSE.ROTATE
       controls.target.copy(center)
       controls.enableDamping = false
       controls.minDistance = size.length() * 0.27
       controls.maxDistance = size.length() * 4
+      let pendingRender = false
       const render = () => {
-        if (live) renderer?.render(stage, camera)
+        if (!live || cleaned) return
+        if (typeof document !== 'undefined' && document.hidden) {
+          pendingRender = true
+          return
+        }
+        pendingRender = false
+        renderer.render(stage, camera)
       }
       controls.addEventListener('change', render)
-      stage.add(new T.HemisphereLight(0xf4f8ff, 0x838692, 2.0))
-      const keyLight = new T.DirectionalLight(0xffffff, 2.8)
+      stage.add(new T.HemisphereLight(0xf4f8ff, 0x838692, 1.65))
+      const keyLight = new T.DirectionalLight(0xffffff, 2.15)
       keyLight.position.set(-3, 5, 4)
       stage.add(keyLight)
-      const rim = new T.DirectionalLight(0xd0dbff, 1.4)
+      const rim = new T.DirectionalLight(0xd0dbff, 1.25)
       rim.position.set(3, 2, -3)
       stage.add(rim, model)
-      const selectedRegions = info.scene?.projection_candidates?.[side]
       const regionColor = (name?: string) => name && atlas?.regions?.[name]
         ? new T.Color(atlas.regions[name]) : new T.Color(-2, -2, -2)
+      const initialRegions = current.current.projectionCandidates?.[current.current.side]
       const catalog = info.catalog,
         faceRows = catalog?.faces || {}
       const stockUv = catalog?.scope === 'installed_stock_material_uv'
@@ -414,31 +698,45 @@ export function Scene({
         nativeRiskUv: { value: +nativeRisk },
         focusRisk: { value: 0 },
         focusWholeFaces: { value: 0 },
+        focusSideTop: { value: 0 },
         focusMask: { value: null as T.DataTexture | null },
         focusU: { value: new T.Vector4() },
         focusV: { value: new T.Vector4() },
+        focusSideClip: { value: new T.Vector4(0, 0, 0, 1) },
         focusColor: { value: new T.Color() },
-        activeBodyRegion: { value: regionColor(selectedRegions?.body) },
+        activeBodyRegion: { value: regionColor(initialRegions?.body) },
         activeTopRegion: { value: regionColor('Top') },
         activeGlassRegions: { value: Array.from({ length: 3 }, (_, i) =>
-          regionColor(selectedRegions?.native_glass_sections?.[i])) },
+          regionColor(initialRegions?.native_glass_sections?.[i])) },
         liveryAtlas: { value: atlasTexture },
         squareUsesAtlas: { value: 0 },
         squareRegion: { value: new T.Color() },
       }
+      cleanups.push(() => {
+        uniforms.focusMask.value?.dispose()
+        uniforms.focusMask.value = null
+      })
       const materialRanges = new Map<number, Data>((catalog?.ranges || []).map((row: Data) => [row.face_start, row]))
       const uBounds = catalog?.sample_uv_bounds?.native_z_for_u,
         vBounds = catalog?.sample_uv_bounds?.native_y_for_v
-      // The manual placement preview is a 640:350 transparent chart. Keep that aspect in 3D.
-      const horizontal = side === 'left' || side === 'right' ? 'z' : 'x'
-      const vertical = side === 'top_rear' ? 'z' : 'y'
-      const outward = side === 'left' || side === 'right' ? 'x' : side === 'top_rear' ? 'y' : 'z'
-      const direction = side === 'left' || side === 'rear' ? -1 : 1
-      const flipU = side === 'right' || side === 'rear' || side === 'top_rear' ? -1 : 1
-      const chartWidth = Math.max(size[horizontal], size[vertical] * 640 / 350)
-      const chartHeight = chartWidth * 350 / 640
+      const hasFixedBounds = Boolean(uBounds && vBounds)
       const squareMaterials = new Map<T.Object3D, { value: T.Vector4 }>()
       const bodyMeshes: T.Mesh[] = []
+      type BodyMeshMeta = {
+        pos: T.BufferAttribute | T.InterleavedBufferAttribute
+        normals: T.BufferAttribute | T.InterleavedBufferAttribute
+        start: number
+        carPaint: boolean
+        glassSurface: boolean
+        hasStockSourceUv: boolean
+        acceptsDecalTri: Uint8Array
+        previewAttr: T.BufferAttribute
+        badgeUvAttr: T.BufferAttribute
+        badgeZoneAttr: T.BufferAttribute
+        badgeCheckerAttr: T.BufferAttribute
+        squarePaintAttr: T.BufferAttribute
+      }
+      const meshMetas: BodyMeshMeta[] = []
       let square: { mesh: T.Object3D; center: T.Vector2; units: T.Vector2; region?: T.Color } | null = null
       const pixel = atlasTexture ? document.createElement('canvas') : null
       if (pixel) pixel.width = pixel.height = 1
@@ -474,16 +772,25 @@ export function Scene({
           uniforms.focusMask.value = null
           uniforms.focusRisk.value = +!!lastFocus
           uniforms.focusWholeFaces.value = +(lastFocus?.kind === 'blocked')
+          uniforms.focusSideTop.value = +(lastFocus?.kind === 'side_top' && !!atlasTexture && !!atlas?.regions?.Top)
           canvas.dataset.riskKind = lastFocus?.kind || ''
           if (lastFocus) {
             const [w, h] = lastFocus.size
             const pixels = new Uint8Array(w * h)
             for (const [start, length] of lastFocus.pixels) pixels.fill(255, start, start + length)
             const mask = new T.DataTexture(pixels, w, h, T.RedFormat)
+            mask.minFilter = T.LinearFilter
+            mask.magFilter = T.LinearFilter
             mask.needsUpdate = true
             uniforms.focusMask.value = mask
             uniforms.focusU.value.fromArray(lastFocus.chart_axes[0])
             uniforms.focusV.value.fromArray(lastFocus.chart_axes[1])
+            if (lastFocus.kind === 'side_top' && (lastFocus.view === 'right' || lastFocus.view === 'left')) {
+              const dir = lastFocus.view === 'right' ? 1 : -1
+              uniforms.focusSideClip.value.set(dir, 0, 0, size.x * 0.08 - dir * center.x)
+            } else {
+              uniforms.focusSideClip.value.set(0, 0, 0, 1)
+            }
             uniforms.focusColor.value.set({blocked:'#ff584f',stretch:'#ffae51',seam:'#d494ff',side_top:'#38bdf8'}[lastFocus.kind])
           }
           for (const {start, flag, confirmedBlocked} of focusMeshes) {
@@ -505,8 +812,15 @@ export function Scene({
         paintSquare()
         render()
       }
+      const replacedSourceMaterials = new Set<T.Material>()
+      cleanups.push(() => {
+        for (const srcMat of replacedSourceMaterials) {
+          srcMat.dispose()
+        }
+        replacedSourceMaterials.clear()
+      })
       model.traverse((obj) => {
-        if (!(obj instanceof T.Mesh)) return
+        if (!(obj instanceof T.Mesh) || !obj.geometry?.getAttribute('position')) return
         bodyMeshes.push(obj)
         const squareBounds = { value: new T.Vector4(0, 0, 0, 0) }
         squareMaterials.set(obj, squareBounds)
@@ -539,24 +853,47 @@ export function Scene({
         const sourceUv = geo.getAttribute('uv')
         const decalUv = atlasTexture ? geo.getAttribute('uv1') : undefined
         const a = new T.Vector3(), b = new T.Vector3(), dx = new T.Vector3(), dy = new T.Vector3()
-        const coordinate = {x: 0, y: 1, z: 2} as const
         const material = md?.appearance_material
         const surface = material?.role ?? md?.stock_surface
-        const glassSurface = surface === 'glass' || (!material && obj.material?.name === 'glass')
+        const sourceMatList = Array.isArray(obj.material) ? obj.material : obj.material ? [obj.material] : []
+        const glassSurface = surface === 'glass' || (!material && sourceMatList.some(m => m?.name === 'glass'))
         const carPaint = surface === 'paint' ||
           (!material && String(md?.material?.name || '').toLowerCase().startsWith('carpaint'))
-        const sourceMaterial = obj.material as T.MeshStandardMaterial
-        const mat = sourceMaterial.clone()
-        obj.material = mat
-        mat.side = T.DoubleSide
-        for (let i = 0; i < pos.count; i += 3) {
-          const row = faceRows[start + i / 3],
+        const hasStockSourceUv = Boolean(stockUv && sourceUv)
+        const acceptsDecalTri = new Uint8Array(Math.ceil(pos.count / 3))
+        const cloneMat = (sourceMaterial: T.Material) => {
+          const cloned = sourceMaterial.clone()
+          if (sourceMaterial !== cloned && typeof sourceMaterial.dispose === 'function') {
+            replacedSourceMaterials.add(sourceMaterial)
+          }
+          cloned.side = T.DoubleSide
+          cloned.onBeforeCompile = (shader) => {
+            Object.assign(shader.uniforms, uniforms, { squareBounds })
+            shader.vertexShader =
+              'attribute vec3 badgeRiskAttr,liveryUvAttr,previewUvAttr;attribute vec2 badgeUvAttr;attribute float badgeZoneAttr,badgeCheckerAttr,squarePaintAttr,focusFaceAttr;varying vec3 badgeRisk,liveryUv,previewUv,focusPoint;varying vec2 badgeUv;varying float badgeZone,badgeChecker,squarePaint,focusFace;\n' +
+              shader.vertexShader.replace(
+                '#include <begin_vertex>',
+                '#include <begin_vertex>\nbadgeRisk=badgeRiskAttr;badgeUv=badgeUvAttr;badgeZone=badgeZoneAttr;badgeChecker=badgeCheckerAttr;squarePaint=squarePaintAttr;liveryUv=liveryUvAttr;previewUv=previewUvAttr;focusPoint=position;focusFace=focusFaceAttr;',
+              )
+            shader.fragmentShader =
+              fragment +
+              '\n' +
+              shader.fragmentShader.replace(
+                '#include <color_fragment>',
+                '#include <color_fragment>\n' + mixInk,
+              )
+          }
+          cloned.needsUpdate = true
+          return cloned
+        }
+        if (Array.isArray(obj.material)) {
+          obj.material = obj.material.map(m => (m ? cloneMat(m) : m))
+        } else if (obj.material) {
+          obj.material = cloneMat(obj.material)
+        }
+        for (let i = 0, tri = 0; i < pos.count; i += 3, tri++) {
+          const row = faceRows[start + tri],
             counts = row?.pixel_counts || {}
-          const projectedSide = approximateArtwork && (carPaint || glassSurface) && chartWidth > 0 &&
-            direction * (pos.getComponent(i, coordinate[outward]) + pos.getComponent(i+1, coordinate[outward])
-              + pos.getComponent(i+2, coordinate[outward]) - 3 * center[outward]) >= 0 &&
-            direction * (normals.getComponent(i, coordinate[outward]) + normals.getComponent(i+1, coordinate[outward])
-              + normals.getComponent(i+2, coordinate[outward])) > .15
           const flagged = md?.preview_blocked ?? (stockUv ? surface === 'glass' || surface === 'non_paint_material' : Object.keys(counts).some(
             (k) => Number(k) >= 3 && Number(counts[k]) > 0,
           ))
@@ -566,7 +903,8 @@ export function Scene({
             - (decalUv.getX(i+2) - decalUv.getX(i)) * (decalUv.getY(i+1) - decalUv.getY(i)),
           ) > 1e-12
           const acceptsDecal = !material || (material.uv3_valid && decalValid && (carPaint || glassSurface))
-          if (nativeRisk && (decalValid || (stockUv && sourceUv))) {
+          acceptsDecalTri[tri] = acceptsDecal ? 1 : 0
+          if (nativeRisk && (decalValid || hasStockSourceUv)) {
             const metricUv = decalValid ? decalUv! : sourceUv
             const cu = metricUv.getX(i+1) - metricUv.getX(i), cv = metricUv.getY(i+1) - metricUv.getY(i)
             const du = metricUv.getX(i+2) - metricUv.getX(i), dv = metricUv.getY(i+2) - metricUv.getY(i)
@@ -581,90 +919,146 @@ export function Scene({
               ratio = (x + y + Math.hypot(x - y, 2 * dx.dot(dy))) / (2 * det * area)
             }
           }
+          const riskFlag = +(flagged || !acceptsDecal)
+          const riskStretch = ratio && (!nativeRisk || (carPaint && decalValid))
+            ? Math.min(1, 0.04 + Math.log2(Math.max(1, ratio)) / 4)
+            : 0
+          const riskGlass = +glassSurface
+          const staticChecker = nativeRisk ? +(!!decalValid && (carPaint || md?.preview_glass === true)) : 0
+          const staticPaint = stockUv ? +(surface === 'paint' && ratio > 0 && acceptsDecal) : 0
           for (let j = i; j < i + 3; j++) {
-            const y = pos.getY(j),
-              z = pos.getZ(j)
-            let u = 0,
-              v = 0,
-              zoneOn = false
-            if (side === 'right' && uBounds && vBounds) {
-              u = (z - uBounds[0]) / (uBounds[1] - uBounds[0])
-              v = (y - vBounds[0]) / (vBounds[1] - vBounds[0])
-              zoneOn = !!row && (Number(counts[1]) > 0 || Number(counts[2]) > 0)
+            if (hasStockSourceUv) {
+              uv[j * 2] = sourceUv.getX(j)
+              uv[j * 2 + 1] = sourceUv.getY(j)
             }
-            if (stockUv && sourceUv) {
-              u = sourceUv.getX(j)
-              v = sourceUv.getY(j)
-            }
-            uv[j * 2] = u
-            uv[j * 2 + 1] = v
-            zone[j] = +(!approximateArtwork && zoneOn)
-            checkerZone[j] = +(nativeRisk ? !!decalValid && (carPaint || md?.preview_glass === true)
-              : zoneOn && u >= 0 && u <= 1 && v >= 0 && v <= 1)
-            risk[j * 3] = +(flagged || !acceptsDecal)
-            risk[j * 3 + 1] = ratio && (!nativeRisk || (carPaint && decalValid))
-              ? Math.min(1, 0.04 + Math.log2(Math.max(1, ratio)) / 4)
-              : 0
-            risk[j * 3 + 2] = +glassSurface
-            paint[j] = +(stockUv
-              ? surface === 'paint' && ratio > 0 && acceptsDecal
-              : zoneOn && !glassSurface && Number(counts[1]) > 0)
+            if (nativeRisk) checkerZone[j] = staticChecker
+            risk[j * 3] = riskFlag
+            risk[j * 3 + 1] = riskStretch
+            risk[j * 3 + 2] = riskGlass
+            if (stockUv) paint[j] = staticPaint
             if (decalValid && acceptsDecal) {
               decal[j * 3] = decalUv.getX(j) * atlas.height / atlas.width
               decal[j * 3 + 1] = decalUv.getY(j)
               decal[j * 3 + 2] = 1 + Number(md.decal_plane)
             }
-            if (projectedSide && acceptsDecal) {
-              preview[j * 3] = .5 + flipU * (pos.getComponent(j, coordinate[horizontal]) - center[horizontal]) / chartWidth
-              preview[j * 3 + 1] = .5 + (pos.getComponent(j, coordinate[vertical]) - center[vertical]) / chartHeight
-              preview[j * 3 + 2] = glassSurface ? 2 : 1
-            }
           }
         }
-        geo.setAttribute('badgeUvAttr', new T.BufferAttribute(uv, 2))
-        geo.setAttribute('badgeZoneAttr', new T.BufferAttribute(zone, 1))
-        geo.setAttribute('badgeCheckerAttr', new T.BufferAttribute(checkerZone, 1))
+        const badgeUvAttr = new T.BufferAttribute(uv, 2)
+        const badgeZoneAttr = new T.BufferAttribute(zone, 1)
+        const badgeCheckerAttr = new T.BufferAttribute(checkerZone, 1)
+        const squarePaintAttr = new T.BufferAttribute(paint, 1)
+        const previewAttr = new T.BufferAttribute(preview, 3)
+        geo.setAttribute('badgeUvAttr', badgeUvAttr)
+        geo.setAttribute('badgeZoneAttr', badgeZoneAttr)
+        geo.setAttribute('badgeCheckerAttr', badgeCheckerAttr)
         geo.setAttribute('badgeRiskAttr', new T.BufferAttribute(risk, 3))
-        geo.setAttribute('squarePaintAttr', new T.BufferAttribute(paint, 1))
+        geo.setAttribute('squarePaintAttr', squarePaintAttr)
         geo.setAttribute('liveryUvAttr', new T.BufferAttribute(decal, 3))
-        geo.setAttribute('previewUvAttr', new T.BufferAttribute(preview, 3))
-        mat.onBeforeCompile = (shader) => {
-          Object.assign(shader.uniforms, uniforms, { squareBounds })
-          shader.vertexShader =
-            'attribute vec3 badgeRiskAttr,liveryUvAttr,previewUvAttr;attribute vec2 badgeUvAttr;attribute float badgeZoneAttr,badgeCheckerAttr,squarePaintAttr,focusFaceAttr;varying vec3 badgeRisk,liveryUv,previewUv,focusPoint;varying vec2 badgeUv;varying float badgeZone,badgeChecker,squarePaint,focusFace;\n' +
-            shader.vertexShader.replace(
-              '#include <begin_vertex>',
-              '#include <begin_vertex>\nbadgeRisk=badgeRiskAttr;badgeUv=badgeUvAttr;badgeZone=badgeZoneAttr;badgeChecker=badgeCheckerAttr;squarePaint=squarePaintAttr;liveryUv=liveryUvAttr;previewUv=previewUvAttr;focusPoint=position;focusFace=focusFaceAttr;',
-            )
-          shader.fragmentShader =
-            fragment +
-            '\n' +
-            shader.fragmentShader.replace(
-              '#include <color_fragment>',
-              '#include <color_fragment>\n' + mixInk,
-            )
-        }
-        mat.needsUpdate = true
+        geo.setAttribute('previewUvAttr', previewAttr)
+        meshMetas.push({
+          pos,
+          normals,
+          start,
+          carPaint,
+          glassSurface,
+          hasStockSourceUv,
+          acceptsDecalTri,
+          previewAttr,
+          badgeUvAttr,
+          badgeZoneAttr,
+          badgeCheckerAttr,
+          squarePaintAttr,
+        })
       })
-      if (overlay) {
-        overlay.scene.traverse((o) => {
+      for (const srcMat of replacedSourceMaterials) {
+        srcMat.dispose()
+      }
+      replacedSourceMaterials.clear()
+      let activeOverlay: T.Object3D | null = null
+      let loadedOverlayPath: string | undefined = undefined
+      let overlaySeq = 0
+      const prepareOverlay = (sceneObj: T.Object3D) => {
+        sceneObj.traverse((o) => {
           if (o instanceof T.Mesh) {
             o.renderOrder = 5
-            for (const m of Array.isArray(o.material)
-              ? o.material
-              : [o.material]) {
+            for (const m of Array.isArray(o.material) ? o.material : [o.material]) {
+              if (!m) continue
               m.polygonOffset = true
               m.polygonOffsetFactor = -2
               m.polygonOffsetUnits = -2
             }
           }
         })
-        model.add(overlay.scene)
+      }
+      const clearOverlay = () => {
+        if (activeOverlay) {
+          model.remove(activeOverlay)
+          release(activeOverlay)
+          activeOverlay = null
+        }
+        loadedOverlayPath = undefined
+      }
+      cleanups.push(() => {
+        overlaySeq += 1
+        clearOverlay()
+      })
+      const setOverlay = (path?: string) => {
+        const token = ++overlaySeq
+        if (!path) {
+          setError('')
+          if (activeOverlay || loadedOverlayPath !== undefined) {
+            clearOverlay()
+            render()
+          }
+          return
+        }
+        if (path === loadedOverlayPath && activeOverlay) return
+        void loadGlb(path)
+          .then((loaded) => {
+            if (!live || cleaned || token !== overlaySeq) {
+              release(loaded.scene)
+              return
+            }
+            prepareOverlay(loaded.scene)
+            clearOverlay()
+            activeOverlay = loaded.scene
+            loadedOverlayPath = path
+            model.add(activeOverlay)
+            setError('')
+            render()
+          })
+          .catch((e) => {
+            if (live && token === overlaySeq) {
+              setError(String(e))
+              current.current.onError?.(String(e))
+            }
+          })
+      }
+      if (unattachedInitialOverlay) {
+        const overlayScene = unattachedInitialOverlay
+        unattachedInitialOverlay = null
+        if (current.current.overlayPath === initialOverlayPath) {
+          prepareOverlay(overlayScene)
+          activeOverlay = overlayScene
+          loadedOverlayPath = initialOverlayPath
+          model.add(activeOverlay)
+        } else {
+          release(overlayScene)
+          setOverlay(current.current.overlayPath)
+        }
+      } else if (current.current.overlayPath) {
+        setOverlay(current.current.overlayPath)
       }
       let cameraFrame = 0
       let settingCamera = false
       let sized = false
-      const cancelCamera = () => cancelAnimationFrame(cameraFrame)
+      const cancelCamera = () => {
+        if (cameraFrame) {
+          cancelAnimationFrame(cameraFrame)
+          cameraFrame = 0
+        }
+      }
+      cleanups.push(cancelCamera)
       controls.addEventListener('start', cancelCamera)
       const baseDistance = (angle: Look) => {
         let d = (Math.max(size.x, size.z) / Math.min(1.85, camera.aspect)) * 1.98
@@ -686,18 +1080,35 @@ export function Scene({
         const { look: angle, zoom: z } = current.current
         const d = baseDistance(angle) / Math.max(0.35, z)
         cancelCamera()
-        const end = new T.Vector3(...views[angle]).normalize()
+        const endDir = new T.Vector3(...views[angle]).normalize()
         const offset = camera.position.clone().sub(controls.target)
         const startTarget = controls.target.clone()
         const startDistance = offset.length()
-        const start = offset.normalize()
-        const arc = new T.Quaternion().setFromUnitVectors(start, end)
-        const q = new T.Quaternion()
+        const startDir = startDistance > 1e-4 ? offset.clone().normalize() : endDir.clone()
+        const startSph = new T.Spherical().setFromVector3(startDir)
+        const endSph = new T.Spherical().setFromVector3(endDir)
+        const clampPhi = (p: number) => T.MathUtils.clamp(p, 0.04, Math.PI - 0.04)
+        const phi0 = clampPhi(startSph.phi)
+        const phi1 = clampPhi(endSph.phi)
+        const theta0 = startSph.phi < 0.08 ? endSph.theta : startSph.theta
+        const theta1 = endSph.phi < 0.08 ? theta0 : endSph.theta
+        let deltaTheta = ((theta1 - theta0 + Math.PI) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2) - Math.PI
+        if (Math.abs(Math.abs(deltaTheta) - Math.PI) < 1e-3) {
+          deltaTheta = Math.PI
+        }
+        const tmpSph = new T.Spherical()
+        const tmpVec = new T.Vector3()
         const move = (t: number) => {
           settingCamera = true
           controls.target.lerpVectors(startTarget, center, t)
-          camera.position.copy(t === 1 ? end : start).applyQuaternion(t === 1 ? q.identity() : q.identity().slerp(arc,t))
-            .multiplyScalar(startDistance + (d-startDistance)*t).add(controls.target)
+          if (t === 1) {
+            camera.position.copy(endDir).multiplyScalar(d).add(controls.target)
+          } else {
+            const radius = startDistance + (d - startDistance) * t
+            tmpSph.set(radius, phi0 + (phi1 - phi0) * t, theta0 + deltaTheta * t)
+            tmpVec.setFromSpherical(tmpSph)
+            camera.position.copy(controls.target).add(tmpVec)
+          }
           camera.lookAt(controls.target)
           controls.update()
           settingCamera = false
@@ -714,6 +1125,7 @@ export function Scene({
           const t = Math.min(1, (now-begin)/360)
           move(1-(1-t)**3)
           if (t < 1) cameraFrame = requestAnimationFrame(tick)
+          else cameraFrame = 0
         }
         cameraFrame = requestAnimationFrame(tick)
       }
@@ -784,30 +1196,188 @@ export function Scene({
         dprMedia.addEventListener('change', onDprChange, { once: true })
       }
       watchDpr()
+      cleanups.push(() => {
+        dprMedia?.removeEventListener('change', onDprChange)
+        dprMedia = null
+      })
       const observer = new ResizeObserver(resize)
       observer.observe(host)
+      cleanups.push(() => observer.disconnect())
       const ray = new T.Raycaster()
       const dragPlane = new T.Plane()
       const dragNormal = new T.Vector3()
-      dragNormal[outward] = 1
-      let artworkPointer: { id: number; at: T.Vector2 } | null = null
+      let artworkPointer: { id: number; at: T.Vector2; rect: DOMRect } | null = null
+      let artworkDragRaf = 0
+      let pendingDragDx = 0
+      let pendingDragDy = 0
+      const cancelArtworkDragRaf = () => {
+        if (artworkDragRaf) {
+          cancelAnimationFrame(artworkDragRaf)
+          artworkDragRaf = 0
+        }
+        pendingDragDx = 0
+        pendingDragDy = 0
+      }
+      cleanups.push(cancelArtworkDragRaf)
+      abortMotion = () => {
+        cancelCamera()
+        cancelArtworkDragRaf()
+      }
+      const flushArtworkDragRaf = () => {
+        if (artworkDragRaf) {
+          cancelAnimationFrame(artworkDragRaf)
+          artworkDragRaf = 0
+        }
+        if (pendingDragDx !== 0 || pendingDragDy !== 0) {
+          const dx = pendingDragDx
+          const dy = pendingDragDy
+          pendingDragDx = 0
+          pendingDragDy = 0
+          current.current.onArtworkDrag?.(dx, dy)
+        }
+      }
+      let appliedSide: Side | null = null
+      let appliedApprox: boolean | null = null
+      let appliedCandidates: Data | undefined = undefined
+      const syncSide = (force = false) => {
+        const s = current.current
+        const nextSide = s.side
+        const nextApprox = s.approximateArtwork
+        const nextCandidates = s.projectionCandidates
+        const sideOrApproxChanged = force || nextSide !== appliedSide || nextApprox !== appliedApprox
+        const candidatesChanged = force || nextSide !== appliedSide || nextCandidates !== appliedCandidates
+        if (!sideOrApproxChanged && !candidatesChanged) return
+        if (!force && sideOrApproxChanged && artworkPointer) {
+          cancelArtworkDragRaf()
+          if (canvas.hasPointerCapture(artworkPointer.id)) {
+            canvas.releasePointerCapture(artworkPointer.id)
+          }
+          artworkPointer = null
+          controls.enabled = true
+        }
+        if (candidatesChanged) {
+          const selectedRegions = nextCandidates?.[nextSide]
+          uniforms.activeBodyRegion.value.copy(regionColor(selectedRegions?.body))
+          for (let i = 0; i < 3; i++) {
+            uniforms.activeGlassRegions.value[i].copy(regionColor(selectedRegions?.native_glass_sections?.[i]))
+          }
+          appliedCandidates = nextCandidates
+        }
+        if (sideOrApproxChanged) {
+          const proj = getProjectionFrame(nextSide, size)
+          const outIdx = COORDINATE_INDEX[proj.outward]
+          const hIdx = COORDINATE_INDEX[proj.horizontal]
+          const vIdx = COORDINATE_INDEX[proj.vertical]
+          const outCenter3 = 3 * center[proj.outward]
+          const hCenter = center[proj.horizontal]
+          const vCenter = center[proj.vertical]
+          const invW = proj.chartWidth > 0 ? proj.flipU / proj.chartWidth : 0
+          const invH = proj.chartHeight > 0 ? 1 / proj.chartHeight : 0
+          const invU = hasFixedBounds ? 1 / (uBounds[1] - uBounds[0]) : 0
+          const invV = hasFixedBounds ? 1 / (vBounds[1] - vBounds[0]) : 0
+          const rightMode = nextSide === 'right'
+          for (const meta of meshMetas) {
+            const { pos, normals, start, carPaint, glassSurface, hasStockSourceUv, acceptsDecalTri } = meta
+            const count = pos.count
+            const previewArr = meta.previewAttr.array as Float32Array
+            if (nextApprox && (carPaint || glassSurface) && proj.chartWidth > 0) {
+              previewArr.fill(0)
+              const layerKind = glassSurface ? 2 : 1
+              for (let i = 0, tri = 0; i < count; i += 3, tri++) {
+                if (!acceptsDecalTri[tri]) continue
+                const outPos =
+                  pos.getComponent(i, outIdx) +
+                  pos.getComponent(i + 1, outIdx) +
+                  pos.getComponent(i + 2, outIdx) -
+                  outCenter3
+                if (proj.direction * outPos < 0) continue
+                const outNorm =
+                  normals.getComponent(i, outIdx) +
+                  normals.getComponent(i + 1, outIdx) +
+                  normals.getComponent(i + 2, outIdx)
+                if (proj.direction * outNorm <= 0.15) continue
+                for (let j = i; j < i + 3; j++) {
+                  previewArr[j * 3] = 0.5 + (pos.getComponent(j, hIdx) - hCenter) * invW
+                  previewArr[j * 3 + 1] = 0.5 + (pos.getComponent(j, vIdx) - vCenter) * invH
+                  previewArr[j * 3 + 2] = layerKind
+                }
+              }
+              meta.previewAttr.needsUpdate = true
+            } else if (appliedApprox === true) {
+              previewArr.fill(0)
+              meta.previewAttr.needsUpdate = true
+            }
+            if (hasFixedBounds) {
+              const uvArr = meta.badgeUvAttr.array as Float32Array
+              const zoneArr = meta.badgeZoneAttr.array as Float32Array
+              const checkerArr = meta.badgeCheckerAttr.array as Float32Array
+              const paintArr = meta.squarePaintAttr.array as Float32Array
+              const updateUv = !hasStockSourceUv
+              const updateChecker = !nativeRisk
+              const updatePaint = !stockUv
+              for (let i = 0, tri = 0; i < count; i += 3, tri++) {
+                const row = rightMode ? faceRows[start + tri] : undefined
+                const counts = row?.pixel_counts || {}
+                const zoneOn = rightMode && !!row && (Number(counts[1]) > 0 || Number(counts[2]) > 0)
+                const zoneVal = +(!nextApprox && zoneOn)
+                const paintVal = +(zoneOn && !glassSurface && Number(counts[1]) > 0)
+                for (let j = i; j < i + 3; j++) {
+                  let u = 0, v = 0
+                  if (rightMode) {
+                    u = (pos.getZ(j) - uBounds[0]) * invU
+                    v = (pos.getY(j) - vBounds[0]) * invV
+                  }
+                  if (updateUv) {
+                    uvArr[j * 2] = u
+                    uvArr[j * 2 + 1] = v
+                  }
+                  zoneArr[j] = zoneVal
+                  if (updateChecker) {
+                    checkerArr[j] = +(zoneOn && u >= 0 && u <= 1 && v >= 0 && v <= 1)
+                  }
+                  if (updatePaint) {
+                    paintArr[j] = paintVal
+                  }
+                }
+              }
+              if (updateUv) meta.badgeUvAttr.needsUpdate = true
+              meta.badgeZoneAttr.needsUpdate = true
+              if (updateChecker) meta.badgeCheckerAttr.needsUpdate = true
+              if (updatePaint) meta.squarePaintAttr.needsUpdate = true
+            }
+          }
+          if (hasFixedBounds && !stockUv && appliedSide !== null && appliedSide !== nextSide && square) {
+            square = null
+            paintSquare()
+          }
+          if (draftTexture.current) {
+            draftTexture.current.needsUpdate = true
+          }
+          appliedSide = nextSide
+          appliedApprox = nextApprox
+        }
+        if (!force) render()
+      }
 
-      function pointRay(event: PointerEvent) {
-        const rect = canvas.getBoundingClientRect()
+      function pointRay(event: PointerEvent, cachedRect?: DOMRect) {
+        const rect = cachedRect ?? canvas.getBoundingClientRect()
+        if (rect.width <= 0 || rect.height <= 0) return
         ray.setFromCamera(new T.Vector2(
           (event.clientX - rect.left) / rect.width * 2 - 1,
           1 - (event.clientY - rect.top) / rect.height * 2,
         ), camera)
       }
       function dragUv() {
-        if (Math.abs(ray.ray.direction[outward]) < .12) return null
+        const s = current.current
+        const proj = getProjectionFrame(s.side, size)
+        if (Math.abs(ray.ray.direction[proj.outward]) < .12) return null
         const point = ray.ray.intersectPlane(dragPlane, new T.Vector3())
         if (!point) return null
-        if (!approximateArtwork && uBounds && vBounds)
+        if (!s.approximateArtwork && uBounds && vBounds)
           return new T.Vector2((point.z - uBounds[0]) / (uBounds[1] - uBounds[0]),
             (vBounds[1] - point.y) / (vBounds[1] - vBounds[0]))
-        return new T.Vector2(.5 + flipU * (point[horizontal] - center[horizontal]) / chartWidth,
-          .5 - (point[vertical] - center[vertical]) / chartHeight)
+        return new T.Vector2(.5 + proj.flipU * (point[proj.horizontal] - center[proj.horizontal]) / proj.chartWidth,
+          .5 - (point[proj.vertical] - center[proj.vertical]) / proj.chartHeight)
       }
       function placeSquare(hit?: T.Intersection) {
         if (!hit || hit.faceIndex == null || !(hit.object instanceof T.Mesh)) return 'unavailable'
@@ -858,38 +1428,67 @@ export function Scene({
       const down = (e: PointerEvent) => {
         press = [e.clientX, e.clientY]
         if (!current.current.onArtworkDrag || e.button !== 0 || artworkPointer) return
-        pointRay(e)
+        const rect = canvas.getBoundingClientRect()
+        pointRay(e, rect)
         const hit = ray.intersectObjects(bodyMeshes, false)[0]
-        dragPlane.setFromNormalAndCoplanarPoint(dragNormal, hit?.point || center)
+        if (!hit || !hit.face) return
+        const proj = getProjectionFrame(current.current.side, size)
+        if (proj.direction * (hit.point[proj.outward] - center[proj.outward]) < 0) return
+        const normalMat = new T.Matrix3().getNormalMatrix(hit.object.matrixWorld)
+        const worldNormal = hit.face.normal.clone().applyNormalMatrix(normalMat).normalize()
+        if (worldNormal[proj.outward] * proj.direction <= 0.15) return
+        dragNormal.set(0, 0, 0)
+        dragNormal[proj.outward] = 1
+        dragPlane.setFromNormalAndCoplanarPoint(dragNormal, hit.point)
         const at = dragUv()
         const draft = current.current.artworkHit
-        if (!hit || !at || !draft || at.x < 0 || at.x >= 1 || at.y < 0 || at.y >= 1) return
+        if (!at || !draft || at.x < 0 || at.x >= 1 || at.y < 0 || at.y >= 1) return
         const pixel = draft.getContext('2d')?.getImageData(
           Math.floor(at.x * draft.width), Math.floor(at.y * draft.height), 1, 1,
         )
         if (!pixel || pixel.data[3] < 24) return
         controls.enabled = false
         e.stopImmediatePropagation()
-        artworkPointer = { id: e.pointerId, at }
+        cancelArtworkDragRaf()
+        artworkPointer = { id: e.pointerId, at, rect }
         canvas.setPointerCapture(e.pointerId)
       }
       const move = (e: PointerEvent) => {
         if (artworkPointer?.id !== e.pointerId || !current.current.onArtworkDrag) return
-        pointRay(e)
+        pointRay(e, artworkPointer.rect)
         const at = dragUv()
         if (!at) return
         const previous = artworkPointer.at
         artworkPointer.at = at
-        current.current.onArtworkDrag(at.x - previous.x, at.y - previous.y)
+        pendingDragDx += at.x - previous.x
+        pendingDragDy += at.y - previous.y
+        if (!artworkDragRaf) {
+          artworkDragRaf = requestAnimationFrame(() => {
+            artworkDragRaf = 0
+            if (pendingDragDx === 0 && pendingDragDy === 0) return
+            const dx = pendingDragDx
+            const dy = pendingDragDy
+            pendingDragDx = 0
+            pendingDragDy = 0
+            current.current.onArtworkDrag?.(dx, dy)
+          })
+        }
       }
-      const stopDrag = (e: PointerEvent) => {
+      const stopDrag = (e: PointerEvent, flush = false) => {
         if (artworkPointer?.id !== e.pointerId) return
+        if (flush) {
+          flushArtworkDragRaf()
+          current.current.onArtworkDragEnd?.()
+        } else {
+          cancelArtworkDragRaf()
+        }
         artworkPointer = null
         controls.enabled = true
         if (canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId)
       }
+      const onDragCancel = (e: PointerEvent) => stopDrag(e, false)
       const up = (e: PointerEvent) => {
-        stopDrag(e)
+        stopDrag(e, true)
         if (
           Math.hypot(e.clientX - press[0], e.clientY - press[1]) > 4 ||
           e.button !== 0 || current.current.onArtworkDrag || (!current.current.onPick && !current.current.squareSize)
@@ -908,15 +1507,45 @@ export function Scene({
           current.current.onPick?.(faceRows[faceId] || (region ? { ...region, face_id: faceId } : null))
         }
       }
+      const onVisibilityChange = () => {
+        if (!live) return
+        if (document.hidden) {
+          if (cameraFrame) {
+            cancelCamera()
+            setCamera(false)
+          }
+          cancelArtworkDragRaf()
+          if (artworkPointer) {
+            if (canvas.hasPointerCapture(artworkPointer.id)) {
+              canvas.releasePointerCapture(artworkPointer.id)
+            }
+            artworkPointer = null
+            controls.enabled = true
+          }
+          return
+        }
+        if (pendingRender) render()
+      }
+      document.addEventListener('visibilitychange', onVisibilityChange)
       canvas.addEventListener('pointerdown', down, true)
       canvas.addEventListener('pointerup', up)
       canvas.addEventListener('pointermove', move)
-      canvas.addEventListener('pointercancel', stopDrag)
-      canvas.addEventListener('lostpointercapture', stopDrag)
+      canvas.addEventListener('pointercancel', onDragCancel)
+      canvas.addEventListener('lostpointercapture', onDragCancel)
+      cleanups.push(() => {
+        document.removeEventListener('visibilitychange', onVisibilityChange)
+        canvas.removeEventListener('pointerdown', down, true)
+        canvas.removeEventListener('pointerup', up)
+        canvas.removeEventListener('pointermove', move)
+        canvas.removeEventListener('pointercancel', onDragCancel)
+        canvas.removeEventListener('lostpointercapture', onDragCancel)
+      })
       room.current = {
         refresh: update,
         camera: setCamera,
         setZoom: setZoomDistance,
+        setSide: () => syncSide(false),
+        setOverlay,
         texture: (t) => {
           uniforms.faceArtwork.value = t
           uniforms.hasArt.value = t ? 1 : 0
@@ -924,51 +1553,55 @@ export function Scene({
           canvas.dataset.artwork = t ? 'ready' : 'empty'
         },
       }
+      cleanups.push(() => { room.current = null })
+      syncSide(true)
       resize()
       room.current.texture(draftTexture.current || tex.current)
       update()
-      dispose = () => {
-        room.current = null
-        dprMedia?.removeEventListener('change', onDprChange)
-        dprMedia = null
-        observer.disconnect()
-        cancelCamera()
-        uniforms.focusMask.value?.dispose()
-        controls.dispose()
-        canvas.removeEventListener('webglcontextlost', onContextLost)
-        canvas.removeEventListener('webglcontextrestored', onContextRestored)
-        canvas.removeEventListener('pointerdown', down, true)
-        canvas.removeEventListener('pointerup', up)
-        canvas.removeEventListener('pointermove', move)
-        canvas.removeEventListener('pointercancel', stopDrag)
-        canvas.removeEventListener('lostpointercapture', stopDrag)
-        release(model)
-        atlasTexture?.dispose()
-        renderer?.dispose()
-        renderer?.forceContextLoss()
-        canvas.remove()
-      }
     })().catch((e) => {
+      runCleanup()
       if (live) {
         setError(String(e))
-        onError?.(String(e))
+        current.current.onError?.(String(e))
       }
     })
     return () => {
       live = false
-      dispose()
+      runCleanup()
     }
-  }, [info.scene?.model_url, info.scene?.model_sha256, info.catalog, side, overlayPath, approximateArtwork, contextNonce])
+  }, [info.scene?.model_url, info.scene?.model_sha256, info.catalog, contextNonce])
+  const loadingLabel =
+    info.phase === 'reading_modelbin'
+      ? '正在解码本机车型网格'
+      : info.phase === 'encoding_glb'
+        ? '正在转换 3D 车壳'
+        : '正在载入车壳'
   return (
     <div className="fl-real-scene" ref={mount}>
       {(error || !info.scene?.model_url) && (
         <div className="studio-empty">
-          {error
-            ? '3D 车壳读取失败 · ' + error
-            : info.error
-              ? info.error
-              : info.phase === 'reading_modelbin' ? '正在解码本机车型网格'
-              : info.phase === 'encoding_glb' ? '正在转换 3D 车壳' : '正在载入车壳'}
+          {error ? (
+            <div className="fl-scene-error-card" role="alert">
+              <span>{contextLost ? error : '3D 车壳读取失败 · ' + error}</span>
+              <button
+                type="button"
+                className="btn-secondary btn-compact fl-scene-rebuild-btn"
+                onClick={() => {
+                  setContextLost(false)
+                  setError('')
+                  setContextNonce((n) => n + 1)
+                }}
+              >
+                重建 3D 视口
+              </button>
+            </div>
+          ) : info.error ? (
+            <div className="fl-scene-error-card" role="status">
+              <span>{info.error}</span>
+            </div>
+          ) : (
+            <LatticeLoader size={20} showTimer label={loadingLabel} />
+          )}
         </div>
       )}
     </div>

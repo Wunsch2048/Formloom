@@ -1,10 +1,13 @@
 import { version as appVersion } from '../package.json'
-import release from '../../docs/release-2.2.0.json'
+import release from '../../docs/release-2.3.0.json'
 import { Check, Choice, Info, Range, SelectMenu, SliderReset } from './controls'
 import { RoboText, RoboUltraPill } from './RoboMaxBadge'
 import wechatRewardQr from './design/wechat-reward-qr.webp'
 import { DiagnosticButton } from './DiagnosticButton'
 import { ContributorPlaqueModal } from './ContributorPlaque'
+import { EngineEvolutionModal } from './EngineEvolutionModal'
+import { MarkEvolutionModal } from './MarkEvolutionModal'
+import { DevChronicleModal } from './DevChronicleModal'
 import { describeAiModelsInstall, fetchAiModelsStatus, runInstallAiModels, type AiModelsProgress, type AiModelsStatus } from './aiModels'
 import { StorageSettings } from './StorageSettings'
 import { useState, useEffect, useLayoutEffect, useRef } from 'react'
@@ -94,19 +97,29 @@ function NumberSetting({
   max,
   label,
   change,
+  onInvalid,
 }: {
   value: number
   min: number
   max: number
   label: string
   change: (v: number) => void
+  onInvalid?: (message: string) => void
 }) {
   const [text, set] = useState(String(value))
   useEffect(() => set(String(value)), [value])
+  const trimmed = text.trim()
+  const parsed = Number(trimmed)
+  const valid = Boolean(trimmed && Number.isInteger(parsed) && parsed >= min && parsed <= max)
+  const invalid = !valid
+  const rangeTip = `请输入 ${min}–${max} 之间的整数`
   const commit = () => {
-    const n = Number(text)
-    if (text.trim() && Number.isInteger(n) && n >= min && n <= max) change(n)
-    else set(String(value))
+    if (valid) {
+      change(parsed)
+    } else {
+      set(String(value))
+      onInvalid?.(`${label}需为 ${min}–${max} 之间的整数，已恢复为 ${value}`)
+    }
   }
   return (
     <input
@@ -116,6 +129,9 @@ function NumberSetting({
       min={min}
       max={max}
       aria-label={label}
+      aria-invalid={invalid || undefined}
+      data-tooltip={invalid ? rangeTip : undefined}
+      style={invalid ? { borderColor: 'var(--danger-ink, var(--danger))' } : undefined}
       onChange={(e) => {
         const t = e.target.value
         set(t)
@@ -189,11 +205,13 @@ function normalizeAccentHex(raw: string | undefined, fallback = '#0EA5E9'): stri
 
 function CustomAccentPicker({
   anchor,
+  extraAnchors,
   hex,
   onSelect,
   onClose,
 }: {
   anchor: HTMLButtonElement
+  extraAnchors?: Array<HTMLElement | null>
   hex: string
   onSelect: (nextHex: string) => void
   onClose: () => void
@@ -203,21 +221,61 @@ function CustomAccentPicker({
   const [liveHex, setLiveHex] = useState(hex)
   const [hexDraft, setHexDraft] = useState<string | null>(null)
   const [hexInvalid, setHexInvalid] = useState(false)
+  const committedHexRef = useRef(hex)
+  const previewActiveRef = useRef(false)
+  const extraAnchorsRef = useRef(extraAnchors)
+  extraAnchorsRef.current = extraAnchors
 
   useEffect(() => {
+    committedHexRef.current = hex
     setLiveHex(hex)
   }, [hex])
+
+  const closeAndFocusAnchor = () => {
+    onClose()
+    window.dispatchEvent(new CustomEvent('formloom:clear-tooltip'))
+    anchor.focus({ preventScroll: true })
+  }
+
+  useModalFocus(popRef, true, closeAndFocusAnchor)
+
+  useEffect(() => {
+    return () => {
+      if (!previewActiveRef.current) return
+      previewActiveRef.current = false
+      const root = document.documentElement
+      if (root.dataset.accent !== 'custom') return
+      const committed = committedHexRef.current
+      const resolvedTheme: 'light' | 'dark' = root.dataset.theme === 'dark' ? 'dark' : 'light'
+      root.style.setProperty('--nothing-red', committed)
+      root.style.setProperty('--nothing-red-fg', contrastForegroundForColor(committed))
+      root.style.setProperty('--nothing-red-ink', surfaceReadableAccentColor(committed, resolvedTheme))
+    }
+  }, [])
 
   useLayoutEffect(() => {
     const place = () => {
       const r = anchor.getBoundingClientRect()
+      const vw = window.innerWidth
+      const vh = window.innerHeight
       const w = popRef.current?.offsetWidth || 268
-      const h = popRef.current?.offsetHeight || 396
-      const left = Math.max(12, Math.min(window.innerWidth - w - 12, r.right - w))
-      const top =
-        r.bottom + h + 12 <= window.innerHeight
-          ? r.bottom + 8
-          : Math.max(12, r.top - h - 8)
+      const maxH = Math.max(200, vh - 24)
+      const h = Math.min(popRef.current?.offsetHeight || 396, maxH)
+      let left = Math.max(12, Math.min(vw - w - 12, r.right - w))
+      let top: number
+      if (r.bottom + h + 12 <= vh) {
+        top = r.bottom + 8
+      } else if (r.top - h - 12 >= 0) {
+        top = r.top - h - 8
+      } else {
+        // Short viewport (e.g. 720p): place beside the anchor if room permits so anchor isn't covered
+        if (r.left - w - 12 >= 12) {
+          left = r.left - w - 10
+        } else if (r.right + w + 12 <= vw) {
+          left = r.right + 10
+        }
+        top = Math.max(12, Math.min(vh - h - 12, Math.round((vh - h) / 2)))
+      }
       setPos({ left, top })
     }
     place()
@@ -225,32 +283,24 @@ function CustomAccentPicker({
     window.addEventListener('scroll', place, true)
     const onDown = (e: PointerEvent) => {
       const target = e.target as Node
-      if (!popRef.current?.contains(target) && !anchor.contains(target)) {
-        onClose()
-      }
-    }
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault()
-        onClose()
-        window.dispatchEvent(new CustomEvent('formloom:clear-tooltip'))
-        anchor.focus()
-      }
+      if (popRef.current?.contains(target) || anchor.contains(target)) return
+      if (extraAnchorsRef.current?.some((el) => el && el.contains(target))) return
+      onClose()
     }
     window.addEventListener('pointerdown', onDown)
-    window.addEventListener('keydown', onKey)
     return () => {
       window.removeEventListener('resize', place)
       window.removeEventListener('scroll', place, true)
       window.removeEventListener('pointerdown', onDown)
-      window.removeEventListener('keydown', onKey)
     }
   }, [anchor, onClose])
 
   const handlePreview = (rgb: RGB | null) => {
-    const next = rgb ? colorHex(rgb).toUpperCase() : hex
+    const next = rgb ? colorHex(rgb).toUpperCase() : committedHexRef.current
+    previewActiveRef.current = Boolean(rgb)
     setLiveHex(next)
     const root = document.documentElement
+    if (root.dataset.accent !== 'custom') return
     const resolvedTheme: 'light' | 'dark' = root.dataset.theme === 'dark' ? 'dark' : 'light'
     root.style.setProperty('--nothing-red', next)
     root.style.setProperty('--nothing-red-fg', contrastForegroundForColor(next))
@@ -263,7 +313,9 @@ function CustomAccentPicker({
       setHexInvalid(true)
       return
     }
-    const normalized = normalizeAccentHex(cleaned, hex)
+    const normalized = normalizeAccentHex(cleaned, committedHexRef.current)
+    previewActiveRef.current = false
+    committedHexRef.current = normalized
     setHexDraft(null)
     setHexInvalid(false)
     setLiveHex(normalized)
@@ -276,14 +328,15 @@ function CustomAccentPicker({
       className="fl-accent-popover"
       role="dialog"
       aria-label="自定义强调色"
-      style={{ left: pos.left, top: pos.top }}
+      tabIndex={-1}
+      style={{ left: pos.left, top: pos.top, maxHeight: 'calc(100vh - 24px)', overflowY: 'auto' }}
     >
       <div className="fl-accent-pop-head">
         <span className="fl-accent-pop-title">
           <i className="fl-accent-pop-swatch" style={{ background: liveHex }} aria-hidden="true" />
           <strong>自定义强调色</strong>
         </span>
-        <button type="button" className="fl-accent-pop-close" aria-label="关闭拾色器" onClick={onClose}>
+        <button type="button" className="fl-accent-pop-close" aria-label="关闭拾色器" onClick={closeAndFocusAnchor}>
           ×
         </button>
       </div>
@@ -291,6 +344,8 @@ function CustomAccentPicker({
         value={rgbHex(hex)}
         apply={(rgb) => {
           const next = colorHex(rgb).toUpperCase()
+          previewActiveRef.current = false
+          committedHexRef.current = next
           setLiveHex(next)
           setHexDraft(null)
           setHexInvalid(false)
@@ -307,7 +362,8 @@ function CustomAccentPicker({
           spellCheck={false}
           autoComplete="off"
           aria-label="自定义强调色 HEX 色号"
-          aria-invalid={hexInvalid}
+          aria-invalid={hexInvalid || undefined}
+          style={hexInvalid ? { borderColor: 'var(--danger-ink, var(--danger))' } : undefined}
           onChange={(e) => {
             setHexDraft(e.target.value)
             setHexInvalid(false)
@@ -320,13 +376,23 @@ function CustomAccentPicker({
               e.preventDefault()
               commitHex(hexDraft)
             }
-            if (e.key === 'Escape') {
+            if (e.key === 'Escape' && (hexDraft !== null || hexInvalid)) {
+              e.preventDefault()
+              e.stopPropagation()
               setHexDraft(null)
               setHexInvalid(false)
             }
           }}
         />
       </div>
+      {hexInvalid && (
+        <span
+          role="alert"
+          style={{ fontSize: 11, color: 'var(--danger-ink, var(--danger))', lineHeight: 1.35 }}
+        >
+          请输入 3 位或 6 位十六进制色号（如 #0EA5E9）
+        </span>
+      )}
       <div className="fl-accent-pop-quick">
         {CUSTOM_ACCENT_QUICK.map(([color, label]) => (
           <button
@@ -337,6 +403,8 @@ function CustomAccentPicker({
             aria-label={label}
             data-tooltip={`${label} ${color}`}
             onClick={() => {
+              previewActiveRef.current = false
+              committedHexRef.current = color
               setLiveHex(color)
               setHexDraft(null)
               setHexInvalid(false)
@@ -377,11 +445,35 @@ export function Preferences({
   const [pendingDir, setPendingDir] = useState<Relocation | null>(null)
   const [pathMessage, setPathMessage] = useState<{ kind: Relocation['kind']; text: string; error?: boolean } | null>(null)
   const [plaqueOpen, setPlaqueOpen] = useState(false)
+  const [engineEvoOpen, setEngineEvoOpen] = useState(false)
+  const [markEvoOpen, setMarkEvoOpen] = useState(false)
+  const [chronicleOpen, setChronicleOpen] = useState(false)
   const [qrZoomOpen, setQrZoomOpen] = useState(false)
   const qrDialogRef = useRef<HTMLDivElement>(null)
   useModalFocus(qrDialogRef, useAppPage === 'settings' && qrZoomOpen, () => setQrZoomOpen(false))
   const [accentPickerOpen, setAccentPickerOpen] = useState(false)
-  const workspaceGuardRef = useRef(false)
+  const [resolvedDark, setResolvedDark] = useState(
+    () => typeof document !== 'undefined' && document.documentElement.dataset.theme === 'dark',
+  )
+  useEffect(() => {
+    if (useAppPage !== 'settings') return
+    const sync = () => setResolvedDark(document.documentElement.dataset.theme === 'dark')
+    sync()
+    const obs = new MutationObserver(sync)
+    obs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })
+    return () => obs.disconnect()
+  }, [useAppPage])
+  const collectDirtyPages = (): Page[] => {
+    const win = window as unknown as Record<string, unknown>
+    const dirty: Page[] = []
+    if (win.__FORMLOOM_EDITOR_RECOVERY_PENDING__ || win.__FORMLOOM_EDITOR_DIRTY__ || editorWorkspace?.dirty) {
+      dirty.push('06')
+    }
+    if (win.__FORMLOOM_ARTWORK_DIRTY__) dirty.push('02')
+    if (win.__FORMLOOM_PATCH_RUNNING__ || win.__FORMLOOM_PATCH_DIRTY__) dirty.push('03')
+    if (win.__FORMLOOM_LIVERY3D_DIRTY__) dirty.push('livery3d')
+    return dirty
+  }
   const guardHiddenPages = async (nextScope: Pick<Settings, 'workspaceMode' | 'simpleMode' | 'customPages'>): Promise<boolean> => {
     const win = window as unknown as Record<string, unknown>
     if (!pageAvailable('06', nextScope)) {
@@ -408,29 +500,14 @@ export function Preferences({
         return false
       }
     }
-    if (pageAvailable('livery3d', nextScope) || !win.__FORMLOOM_LIVERY3D_DIRTY__) return true
-    if (workspaceGuardRef.current) return false
-    const saveLivery = win.__FORMLOOM_LIVERY3D_SAVE__ as (() => Promise<boolean>) | undefined
-    if (typeof saveLivery !== 'function') {
-      notify('涂装编辑器尚有未保存草稿，且编辑器尚未就绪，已取消隐藏涂装编辑器')
+    if (!pageAvailable('livery3d', nextScope) && win.__FORMLOOM_LIVERY3D_DIRTY__) {
+      notify('涂装编辑器尚有未保存的漆面或图层修改，请先保存或放弃后再隐藏涂装编辑器')
       return false
     }
-    workspaceGuardRef.current = true
-    try {
-      const ok = Boolean(await saveLivery())
-      if (!ok || win.__FORMLOOM_LIVERY3D_DIRTY__) {
-        notify('涂装编辑器草稿保存未完成，已取消切换工作区配置')
-        return false
-      }
-      return true
-    } catch (err) {
-      notify('保存涂装编辑器草稿失败，已取消隐藏涂装编辑器：' + (err instanceof Error ? err.message : String(err)))
-      return false
-    } finally {
-      workspaceGuardRef.current = false
-    }
+    return true
   }
   const customAccentBtnRef = useRef<HTMLButtonElement>(null)
+  const customHexPillRef = useRef<HTMLButtonElement>(null)
   const customHex = normalizeAccentHex(settings.customAccent, '#0EA5E9')
   const [editorPath, setEditorPath] = useState('')
   const [pgs, setPgs] = useState<PgsLocation | null>(null)
@@ -461,9 +538,13 @@ export function Preferences({
     window.addEventListener('focus', read)
     return () => { live = false; window.removeEventListener('focus', read) }
   }, [useAppPage, pgsRead, caps?.api_version])
-  const nextPgs = pgs?.next_path ?? settings.pgsPath
-  const pgsPending = pgs && (pgs.configured !== !!nextPgs ||
-    (pgs.configured && pgs.path?.toLowerCase() !== nextPgs?.toLowerCase()))
+  const nextPgs = pgs ? (pgs.next_path === null ? '' : pgs.next_path ?? '') : settings.pgsPath
+  const pgsPending = Boolean(
+    pgs &&
+    pgs.next_path !== null &&
+    (pgs.configured !== !!nextPgs ||
+      (pgs.configured && pgs.path?.toLowerCase() !== nextPgs.toLowerCase())),
+  )
   useEffect(() => {
     if (useAppPage !== 'settings') return
     let alive = true
@@ -487,6 +568,8 @@ export function Preferences({
 
   async function installOptionalModels() {
     if (modelsBusy) return
+    const win = window as unknown as Record<string, unknown>
+    win.__FORMLOOM_MODELS_INSTALLING__ = true
     setModelsBusy(true)
     setModelsProg({ phase: 'prepare', message: '正在准备下载本地 AI 抠图模型…', completed_bytes: 0, total_bytes: 0 })
     try {
@@ -501,7 +584,11 @@ export function Preferences({
         : '本地 AI 抠图模型已补装完成，抠图配色现已可用')
     } catch (err) {
       notify('补装本地 AI 模型失败：' + String(err))
+      void fetchAiModelsStatus().then((st) => {
+        if (st) setModelsStatus(st)
+      }).catch(() => {})
     } finally {
+      win.__FORMLOOM_MODELS_INSTALLING__ = false
       setModelsBusy(false)
       setModelsProg(null)
     }
@@ -566,11 +653,13 @@ export function Preferences({
       if (target.kind === 'library') {
         const result = await api('/vinyl-library/location', {directory:target.directory, migrate})
         setLocalLibLoc({ directory:result.directory, default_directory:result.default_directory, custom:!!result.custom, available: Boolean(result.available), error: result.error || null })
+        setLibraryReadError('')
         setPathMessage({kind: target.kind, text: result.migrated ? '已复制现有备份并切换贴图库，原库已保留。'
           : migrate ? '贴图库已切换，无需复制。' : '贴图库已切换，旧目录中的备份仍在原处。'})
       } else {
         const result = await changeDeliveryLocation(target.directory, settings.deliveryPath || '', migrate)
         setSettings({deliveryPath:result.directory})
+        setDeliveryReadError('')
         setDeliveryRefresh(value => value + 1)
         setPathMessage({kind: target.kind, text:migrate
           ? `已复制 ${result.migrated} 个成品，目标目录已有 ${result.retained} 个相同成品，跳过 ${result.skipped} 个文件。原件全部保留在旧目录。`
@@ -650,6 +739,8 @@ export function Preferences({
     return () => { current = false }
   }, [useAppPage, deliveryRefresh, setSettings])
   async function storePgs(value: string) {
+    if (busy) return
+    setBusy(true)
     try {
       await setPgsRoot(value)
       setSettings({ pgsPath: value })
@@ -658,6 +749,20 @@ export function Preferences({
       notify('存档目录将在下次启动时生效')
     } catch (e) {
       notify(String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+  async function updateUdpPort(v: number) {
+    setSettings({ udpPort: v })
+    try {
+      const tele = await api<{ state?: string; port?: number }>('/vehicles/telemetry')
+      if (tele && tele.state && tele.state !== 'stopped' && Number(tele.port) !== v) {
+        await api('/vehicles/telemetry/listen', { port: v })
+        notify(`自动识车监听已同步重绑至端口 ${v}`)
+      }
+    } catch (e) {
+      notify(`端口已更新为 ${v}，但同步重绑当前自动识车监听失败（${e instanceof Error ? e.message : String(e)}），请到选车页重新开启监听`)
     }
   }
   const paths: [
@@ -705,6 +810,9 @@ export function Preferences({
     setUltraOpen(false)
     setNotesOpen(false)
     setPlaqueOpen(false)
+    setEngineEvoOpen(false)
+    setMarkEvoOpen(false)
+    setChronicleOpen(false)
   }, [useAppPage])
   useEffect(() => {
     let timer: number | undefined
@@ -1031,14 +1139,23 @@ export function Preferences({
             <span className="ctrl-label">点睛强调色</span>
             <div className="fl-accent-swatches" role="radiogroup" aria-label="点睛强调色">
               {(
-                [
-                  ['red', 'Nothing 红', '#E8352E'],
-                  ['orange', '竞速橙', '#F97316'],
-                  ['blue', '电光蓝', '#3B82F6'],
-                  ['emerald', '翡翠绿', '#10B981'],
-                  ['violet', '紫罗兰', '#8B5CF6'],
-                  ['mono', '极简黑白', '#8A93A3'],
-                ] as const
+                resolvedDark
+                  ? ([
+                      ['red', 'Nothing 红', '#FF443A'],
+                      ['orange', '竞速橙', '#FB923C'],
+                      ['blue', '电光蓝', '#3B82F6'],
+                      ['emerald', '翡翠绿', '#34D399'],
+                      ['violet', '紫罗兰', '#A78BFA'],
+                      ['mono', '极简黑白', '#E5E7EB'],
+                    ] as const)
+                  : ([
+                      ['red', 'Nothing 红', '#E8352E'],
+                      ['orange', '竞速橙', '#F97316'],
+                      ['blue', '电光蓝', '#2563EB'],
+                      ['emerald', '翡翠绿', '#10B981'],
+                      ['violet', '紫罗兰', '#7C3AED'],
+                      ['mono', '极简黑白', '#111317'],
+                    ] as const)
               ).map(([id, name, color]) => (
                 <button
                   key={id}
@@ -1079,9 +1196,11 @@ export function Preferences({
               />
               {settings.accentColor === 'custom' && (
                 <button
+                  ref={customHexPillRef}
                   type="button"
                   className="fl-accent-hex-pill dot-num"
-                  data-tooltip="点击打开圆环拾色器"
+                  aria-expanded={accentPickerOpen}
+                  data-tooltip={accentPickerOpen ? '点击关闭圆环拾色器' : '点击打开圆环拾色器'}
                   onClick={() => setAccentPickerOpen((v) => !v)}
                 >
                   {customHex}
@@ -1090,6 +1209,7 @@ export function Preferences({
               {useAppPage === 'settings' && accentPickerOpen && customAccentBtnRef.current && (
                 <CustomAccentPicker
                   anchor={customAccentBtnRef.current}
+                  extraAnchors={[customHexPillRef.current]}
                   hex={customHex}
                   onSelect={(nextHex) => setSettings({ accentColor: 'custom', customAccent: nextHex })}
                   onClose={() => setAccentPickerOpen(false)}
@@ -1143,14 +1263,20 @@ export function Preferences({
                 void (async () => {
                   const nextMode = mode as WorkspaceMode
                   if (nextMode === 'custom') {
-                    const basePages =
+                    const seedPages =
                       settings.customPages && settings.customPages.length > 0
                         ? normalizeCustomPages(settings.customPages)
                         : presetPagesForMode(activeMode === 'custom' ? 'full' : activeMode)
+                    const dirtyPages = collectDirtyPages()
+                    const addedDirty = dirtyPages.filter((p) => !seedPages.includes(p))
+                    const basePages = normalizeCustomPages([...seedPages, ...dirtyPages])
                     if (!(await guardHiddenPages({ workspaceMode: 'custom', simpleMode: false, customPages: basePages }))) {
                       return
                     }
                     setSettings({ workspaceMode: 'custom', customPages: basePages })
+                    if (addedDirty.length > 0) {
+                      notify('已切入自定义工作区，并自动保留当前含未保存修改的模块')
+                    }
                     return
                   }
                   if (!(await guardHiddenPages({ workspaceMode: nextMode, simpleMode: nextMode === 'minimal' }))) {
@@ -1279,11 +1405,11 @@ export function Preferences({
                 <Info text="同意使用约定后，启动时会自动从 GitHub 读取版本清单。检查更新无需上传账号、素材或存档。" />
               </span>
               <span className="fl-about-ver-val fl-about-robo-ver" data-tooltip={`v${appVer}`}>
-                <RoboText text={`V${appVer}`} height={14} accent label={`软件版本 v${appVer}`} />
+                <RoboText text={`V${appVer}`} height={15} accent label={`软件版本 v${appVer}`} />
               </span>
               <div className="fl-about-ver-pills">
                 {previewBuildBadge && (
-                  <span className="fl-about-ver-pill" data-tooltip="当前为本机预览构建">
+                  <span className="fl-about-ver-pill">
                     <span>{previewBuildBadge}</span>
                   </span>
                 )}
@@ -1301,7 +1427,6 @@ export function Preferences({
                       type="button"
                       className="fl-about-ver-pill is-action"
                       onClick={() => window.dispatchEvent(new CustomEvent('formloom:open-update-modal'))}
-                      data-tooltip="点击查看更新内容"
                     >
                       <span>{updateSummary} · 查看</span>
                     </button>
@@ -1313,7 +1438,6 @@ export function Preferences({
               <button
                 type="button"
                 className="btn-secondary btn-compact"
-                data-tooltip="查看当前已安装版本的更新亮点"
                 onClick={() => setNotesOpen(true)}
               >
                 更新日志
@@ -1348,8 +1472,8 @@ export function Preferences({
           {(() => {
             const isVk = enginePkg.profile === 'vulkan'
             const backendCode = isVk ? 'VULKAN H2' : 'CUDA'
-            const backendHeight = isVk ? 8.5 : 9.5
-            const backendTracking = isVk ? 24 : undefined
+            const backendHeight = 10
+            const backendTracking = isVk ? 20 : undefined
             const backendBaseLabel = isVk ? '通用引擎 · Vulkan H2' : '标准引擎 · CUDA'
             const portraitChipTip = portrait.name
               ? `${backendBaseLabel} · ${portrait.name}`
@@ -1362,41 +1486,55 @@ export function Preferences({
                 <div className="fl-about-ver-tile">
                   <div className="fl-about-tile-head">
                     <span className="fl-about-ver-label">立绘引擎</span>
-                    {caps && (
-                      <span
-                        className={'fl-about-robo-chip' + (!portrait.ready ? ' is-muted' : '')}
-                        data-tooltip={portraitChipTip}
+                    <div className="fl-about-tile-head-right">
+                      <button
+                        type="button"
+                        className="fl-engine-evo-trigger"
+                        data-tooltip="查看立绘引擎 1.0 → 1.2 R5 实测演进对比"
+                        onClick={() => setEngineEvoOpen(true)}
                       >
-                        <RoboText
-                          text={backendCode}
-                          height={backendHeight}
-                          tracking={backendTracking}
-                          accent
-                          label={backendCode}
-                        />
-                      </span>
-                    )}
+                        演进档案
+                      </button>
+                      {caps && (
+                        <span
+                          className={'fl-about-robo-chip' + (!portrait.ready ? ' is-muted' : '')}
+                          data-tooltip={portraitChipTip}
+                        >
+                          <RoboText
+                            text={backendCode}
+                            height={backendHeight}
+                            tracking={backendTracking}
+                            accent
+                            label={backendCode}
+                          />
+                        </span>
+                      )}
+                    </div>
                   </div>
                   <div className="fl-about-ver-row">
                     <span className="fl-about-ver-val fl-about-robo-ver" data-tooltip={engineVer}>
-                      <RoboText text="FORMLOOM 1.2" height={13} accent label={engineVer} />
+                      <RoboText text="FORMLOOM 1.2" height={15} tracking={16} accent label={engineVer} />
                     </span>
                   </div>
                   {caps && (
-                    <div className="fl-about-ver-pills">
+                    <div className="fl-about-tile-footer">
                       <span
-                        className={'fl-about-ver-pill' + (!portrait.ready ? ' is-warn' : '')}
+                        className={'fl-about-status-tag' + (!portrait.ready ? ' is-warn' : '')}
                         data-tooltip={portrait.ready ? portrait.name : portrait.warning}
                       >
+                        <i className="fl-about-status-dot" aria-hidden="true" />
                         <span>{portrait.ready ? '已就绪' : portrait.badge}</span>
                       </span>
                       {portrait.ready && portrait.name && (
-                        <span
-                          className="section-meta fl-about-tile-dev"
-                          data-tooltip={portrait.name}
-                        >
-                          {portrait.name}
-                        </span>
+                        <>
+                          <span className="fl-about-status-sep" aria-hidden="true">·</span>
+                          <span
+                            className="section-meta fl-about-tile-dev"
+                            data-tooltip={portrait.name}
+                          >
+                            {portrait.name}
+                          </span>
+                        </>
                       )}
                     </div>
                   )}
@@ -1404,32 +1542,43 @@ export function Preferences({
                 <div className="fl-about-ver-tile">
                   <div className="fl-about-tile-head">
                     <span className="fl-about-ver-label">图标引擎</span>
-                    {caps && (
-                      <span
-                        className={'fl-about-robo-chip' + (!markRouteInfo.gpuAvailable ? ' is-muted' : '')}
-                        data-tooltip={markChipTip}
+                    <div className="fl-about-tile-head-right">
+                      <button
+                        type="button"
+                        className="fl-engine-evo-trigger"
+                        data-tooltip="查看图标引擎 Mark 1.0 → 2.1 演进对比"
+                        onClick={() => setMarkEvoOpen(true)}
                       >
-                        <RoboText
-                          text={backendCode}
-                          height={backendHeight}
-                          tracking={backendTracking}
-                          accent
-                          label={backendCode}
-                        />
-                      </span>
-                    )}
+                        演进档案
+                      </button>
+                      {caps && (
+                        <span
+                          className={'fl-about-robo-chip' + (!markRouteInfo.gpuAvailable ? ' is-muted' : '')}
+                          data-tooltip={markChipTip}
+                        >
+                          <RoboText
+                            text={backendCode}
+                            height={backendHeight}
+                            tracking={backendTracking}
+                            accent
+                            label={backendCode}
+                          />
+                        </span>
+                      )}
+                    </div>
                   </div>
                   <div className="fl-about-ver-row">
                     <span className="fl-about-ver-val fl-about-robo-ver" data-tooltip={markEngineVer}>
-                      <RoboText text="MARK 2.1" height={13} accent label={markEngineVer} />
+                      <RoboText text="MARK 2.1" height={15} tracking={24} accent label={markEngineVer} />
                     </span>
                   </div>
                   {caps && (
-                    <div className="fl-about-ver-pills">
+                    <div className="fl-about-tile-footer">
                       <span
-                        className={'fl-about-ver-pill' + (!markRouteInfo.imageWorkerAvailable ? ' is-warn' : '')}
+                        className={'fl-about-status-tag' + (!markRouteInfo.imageWorkerAvailable ? ' is-warn' : '')}
                         data-tooltip={markRouteInfo.gpuAvailable && markRouteInfo.deviceName ? `${markRouteInfo.deviceName} · ${markRouteInfo.help}` : markRouteInfo.help}
                       >
+                        <i className="fl-about-status-dot" aria-hidden="true" />
                         <span>
                           {markRouteInfo.gpuAvailable
                             ? '已就绪'
@@ -1439,12 +1588,12 @@ export function Preferences({
                         </span>
                       </span>
                       {markRouteInfo.imageWorkerAvailable && (
-                        <span
-                          className="section-meta fl-about-tile-dev"
-                          data-tooltip={markRouteInfo.gpuAvailable ? '按图像特征自动在 GPU 与 CPU 之间切换' : '文字直出与 CPU 生成可用'}
-                        >
-                          {markRouteInfo.gpuAvailable ? '自动切换 · GPU / CPU' : '文字直出 · CPU'}
-                        </span>
+                        <>
+                          <span className="fl-about-status-sep" aria-hidden="true">·</span>
+                          <span className="section-meta fl-about-tile-dev">
+                            {markRouteInfo.gpuAvailable ? '自动切换 · GPU / CPU' : '文字直出 · CPU'}
+                          </span>
+                        </>
                       )}
                     </div>
                   )}
@@ -1524,7 +1673,6 @@ export function Preferences({
                   type="button"
                   className="btn-primary"
                   onClick={() => void openExternal(AFDIAN_URL)}
-                  data-tooltip="在浏览器中打开爱发电主页"
                 >
                   前往爱发电赞助
                 </button>
@@ -1539,7 +1687,6 @@ export function Preferences({
                       notify('爱发电主页：' + AFDIAN_URL)
                     }
                   }}
-                  data-tooltip="复制爱发电主页链接，方便在手机端打开"
                 >
                   复制链接
                 </button>
@@ -1550,7 +1697,7 @@ export function Preferences({
               className="fl-sponsor-qr"
               onClick={() => setQrZoomOpen(true)}
               aria-label="点击放大微信赞赏码"
-              data-tooltip="微信扫码赞赏 · 点击放大"
+              data-tooltip="点击放大"
             >
               <span className="fl-sponsor-qr-frame">
                 <img src={wechatRewardQr} alt="微信赞赏码" />
@@ -1588,7 +1735,6 @@ export function Preferences({
               type="button"
               className="fl-about-plaque-btn"
               onClick={() => setPlaqueOpen(true)}
-              data-tooltip="查看共创协作者 3D 翻转铭牌与致谢"
             >
               <span className="fl-plaque-dot" aria-hidden="true" />
               <span>在场记录 · 协作者铭牌</span>
@@ -1597,12 +1743,32 @@ export function Preferences({
               type="button"
               className="fl-about-plaque-btn"
               onClick={() => window.dispatchEvent(new CustomEvent('formloom:open-terms'))}
-              data-tooltip="查看非商用约定、存档风险说明与免责声明"
             >
               <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="M8 2 3 4.3v3.5c0 3.1 2.2 5.7 5 6.5 2.8-.8 5-3.4 5-6.5V4.3L8 2Z" />
               </svg>
               <span>查看使用约定与风险提示</span>
+            </button>
+            <button
+              type="button"
+              className="fl-about-plaque-btn"
+              onClick={() => setChronicleOpen(true)}
+            >
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M2.5 11.5 6 8l2.5 2.5L13.5 5" />
+                <path d="M10.5 5h3v3" />
+              </svg>
+              <span>研发纪事</span>
+            </button>
+            <button
+              type="button"
+              className="fl-about-plaque-btn"
+              onClick={() => window.dispatchEvent(new CustomEvent('formloom:replay-onboarding'))}
+            >
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M3.2 8a4.8 4.8 0 1 0 1.4-3.4L3 6.2m0-3v3h3" />
+              </svg>
+              <span>重温首次引导</span>
             </button>
           </div>
           <ContributorPlaqueModal open={useAppPage === 'settings' && plaqueOpen} onClose={() => setPlaqueOpen(false)} />
@@ -1631,10 +1797,11 @@ export function Preferences({
                     <span className="fl-slider-val-wrap">
                       <NumberSetting
                         value={settings.safeLimit}
-                        min={1000}
+                        min={100}
                         max={3000}
                         label="单面安全层数上限"
                         change={(v) => setSettings({ safeLimit: v })}
+                        onInvalid={(msg) => notify(msg)}
                       />
                       <SliderReset
                         dirty={settings.safeLimit !== 3000}
@@ -1645,7 +1812,7 @@ export function Preferences({
                 </div>
                 <Range
                   aria-label="安全层数"
-                  min={1000}
+                  min={100}
                   max={3000}
                   step={1}
                   disabled={ultraActive}
@@ -1659,6 +1826,7 @@ export function Preferences({
                     {[2000, 2500, 3000].map((n) => (
                       <button
                         key={n}
+                        type="button"
                         className={
                           'preset-chip ' + (settings.safeLimit === n ? 'active' : '')
                         }
@@ -1676,6 +1844,7 @@ export function Preferences({
           <div className="toggle-row">
             <span className="ctrl-label">本地 AI 模型显存</span>
             <button
+              type="button"
               className="btn-secondary"
               disabled={busy}
               onClick={async () => {
@@ -1702,33 +1871,58 @@ export function Preferences({
                 <Info text={help} />
               </span>
               <span className="fl-path">
-                <input
-                  className="text-input"
-                  id={'settings-' + field}
-                  aria-label={label}
-                  placeholder={placeholder}
-                  readOnly
-                  value={field === 'psPath' ? editorPath : field === 'pgsPath' ? nextPgs : settings[field]}
-                  data-tooltip={field === 'pgsPath' ? nextPgs || '自动检测' : undefined}
-                />
+                {(() => {
+                  const displayVal =
+                    field === 'psPath' ? editorPath : field === 'pgsPath' ? nextPgs : settings[field]
+                  const tipVal =
+                    field === 'pgsPath'
+                      ? nextPgs || pgs?.path || '自动检测'
+                      : displayVal || undefined
+                  return (
+                    <input
+                      className="text-input"
+                      id={'settings-' + field}
+                      aria-label={label}
+                      placeholder={placeholder}
+                      readOnly
+                      value={displayVal}
+                      data-tooltip={tipVal}
+                    />
+                  )
+                })()}
                 <button
                   type="button"
                   className="btn-secondary"
                   aria-label={'选择' + label}
-                  disabled={busy || (field === 'deliveryPath' && !deliveryReady)}
+                  disabled={busy}
                   onClick={async () => {
+                    if (busy) return
                     if (field === 'deliveryPath') { await chooseLocation('delivery', false); return }
+                    setBusy(true)
                     try {
                       const v = await (field === 'psPath'
                         ? pickFile('executable')
                         : pickDirectory())
                       if (v) {
-                        if (field === 'pgsPath') await storePgs(v)
-                        else if (field === 'mediaPath') await changeLibrary(v)
-                        else setEditorPath(v)
+                        if (field === 'pgsPath') {
+                          await setPgsRoot(v)
+                          setSettings({ pgsPath: v })
+                          setPgs(current => current && { ...current, next_path: v })
+                          setPgsRead(n => n + 1)
+                          notify('存档目录将在下次启动时生效')
+                        } else if (field === 'mediaPath') {
+                          const result = await api('/vehicles/index', { media_dir: v })
+                          setSettings({ mediaPath: result.media_dir })
+                          setMediaRefresh(n => n + 1)
+                          window.dispatchEvent(new Event('formloom:vehicle-index'))
+                        } else {
+                          setEditorPath(v)
+                        }
                       }
                     } catch (e) {
                       notify(String(e))
+                    } finally {
+                      setBusy(false)
                     }
                   }}
                 >
@@ -1739,23 +1933,56 @@ export function Preferences({
                     type="button"
                     className="btn-secondary"
                     disabled={busy || !deliveryReady || !deliveryStatus.available}
-                    data-tooltip={!deliveryStatus.available ? '原导出目录当前不可用，请接回原磁盘，或改点「选择」/「默认」直接切换' : '将已有导出文件复制到新目录并切换'}
+                    data-tooltip={
+                      !deliveryReady
+                        ? '正在核对或未能读取导出目录状态，暂不可迁移；可直接点「选择」或「默认」切换'
+                        : !deliveryStatus.available
+                          ? '原导出目录当前不可用，请接回原磁盘，或改点「选择」/「默认」直接切换'
+                          : undefined
+                    }
                     onClick={() => void chooseLocation('delivery', true)}
                   >
                     迁移
                   </button>
                 )}
-                {field === 'deliveryPath' && settings.deliveryPath && <button type="button" className="btn-secondary"
-                  disabled={busy || !deliveryReady} aria-label="恢复默认导出保存目录" onClick={() => void applyLocation({kind:'delivery', directory:''}, false)}>默认</button>}
-                {field === 'psPath' && editorPath && <button type="button" className="btn-secondary"
-                  disabled={busy} aria-label="清除外部 Photoshop 路径" onClick={async () => {
-                    try { await clearWorkingCopyEditor(); setEditorPath('') }
-                    catch (e) { notify(String(e)) }
-                  }}>清除</button>}
+                {field === 'deliveryPath' && (settings.deliveryPath || deliveryReadError) && (
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={busy}
+                    aria-label="恢复默认导出保存目录"
+                    onClick={() => void applyLocation({ kind: 'delivery', directory: '' }, false)}
+                  >
+                    默认
+                  </button>
+                )}
+                {field === 'psPath' && editorPath && (
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={busy}
+                    aria-label="清除外部 Photoshop 路径"
+                    onClick={async () => {
+                      if (busy) return
+                      setBusy(true)
+                      try {
+                        await clearWorkingCopyEditor()
+                        setEditorPath('')
+                      } catch (e) {
+                        notify(String(e))
+                      } finally {
+                        setBusy(false)
+                      }
+                    }}
+                  >
+                    清除
+                  </button>
+                )}
                 {field === 'pgsPath' && nextPgs && (
                   <button
                     className="btn-secondary"
                     type="button"
+                    disabled={busy}
                     onClick={() => void storePgs('')}
                   >
                     默认
@@ -1820,11 +2047,12 @@ export function Preferences({
                 readOnly
                 placeholder="默认跟随织形数据目录"
                 value={localLibLoc?.directory || ''}
+                data-tooltip={localLibLoc?.directory || undefined}
               />
               <button
                 type="button"
                 className="btn-secondary"
-                disabled={busy || !localLibLoc}
+                disabled={busy}
                 aria-label="选择贴图本地库目录"
                 onClick={() => void chooseLocation('library', false)}
               >
@@ -1834,18 +2062,31 @@ export function Preferences({
                 type="button"
                 className="btn-secondary"
                 disabled={busy || !localLibLoc || !localLibLoc.available}
-                data-tooltip={localLibLoc && !localLibLoc.available ? '原贴图库当前不可用，请先接回原目录或点「仅切换」' : '复制当前贴图备份并切换到目标目录'}
+                data-tooltip={
+                  !localLibLoc
+                    ? '未能读取当前贴图库状态，暂不可迁移；可点「仅切换」或「默认」脱困'
+                    : !localLibLoc.available
+                      ? '原贴图库当前不可用，请先接回原目录或点「仅切换」'
+                      : undefined
+                }
                 onClick={() => void chooseLocation('library', true)}
               >
                 迁移
               </button>
-              {localLibLoc && (localLibLoc.custom || !localLibLoc.available) && (
+              {(libraryReadError || (localLibLoc && (localLibLoc.custom || !localLibLoc.available))) && (
                 <button
                   type="button"
                   className="btn-secondary"
                   disabled={busy}
                   aria-label="恢复默认贴图本地库目录"
-                  onClick={() => { setPathMessage(null); setPendingDir({kind:'library',directory:''}) }}
+                  onClick={() => {
+                    setPathMessage(null)
+                    if (!localLibLoc || !localLibLoc.available) {
+                      void applyLocation({ kind: 'library', directory: '' }, false)
+                    } else {
+                      setPendingDir({ kind: 'library', directory: '' })
+                    }
+                  }}
                 >
                   默认
                 </button>
@@ -1877,7 +2118,8 @@ export function Preferences({
                 min={1}
                 max={65535}
                 label="自动识车端口"
-                change={(v) => setSettings({ udpPort: v })}
+                change={(v) => void updateUdpPort(v)}
+                onInvalid={(msg) => notify(msg)}
               />
             </div>
             {settings.udpPort >= 5200 && settings.udpPort <= 5300 && (
@@ -1888,7 +2130,21 @@ export function Preferences({
                 <button
                   type="button"
                   className="btn-secondary btn-mini"
-                  onClick={() => setSettings({ udpPort: 5500 })}
+                  onClick={() => void updateUdpPort(5500)}
+                >
+                  改为 5500
+                </button>
+              </div>
+            )}
+            {settings.udpPort < 1024 && (
+              <div className="fl-storage-actions">
+                <span role="status" className="fl-storage-status">
+                  端口 {settings.udpPort} 属于系统保留端口（&lt; 1024），部分环境下可能受权限或防火墙拦截，建议改用 5500。
+                </span>
+                <button
+                  type="button"
+                  className="btn-secondary btn-mini"
+                  onClick={() => void updateUdpPort(5500)}
                 >
                   改为 5500
                 </button>
@@ -1917,14 +2173,36 @@ export function Preferences({
                 ? `开启后侧车面与 3D 整车涂装最高支持 ${ultraMax.toLocaleString()} 层（含对齐标记）；前后面、车窗与常规单组仍按原限制校验，关闭后自动恢复上方常规上限（${settings.safeLimit} 层）。`
                 : '当前引擎或设备暂不支持高层数立绘。'} />
             </span>
-            <Switch label="解除单面 3000 层上限" checked={settings.ultraLayers}
-              disabled={!settings.ultraLayers && !(ultraMax > 3000)}
-              onChange={on => {
-                if (!on) return setSettings({ ultraLayers: false })
-                setConfirmed(false)
-                setUltraOpen(true)
-              }} />
+            <span
+              data-tooltip={
+                !settings.ultraLayers && !(ultraMax > 3000)
+                  ? '当前设备或引擎暂不支持 30K 高层数立绘'
+                  : undefined
+              }
+            >
+              <Switch label="解除单面 3000 层上限" checked={settings.ultraLayers}
+                disabled={!settings.ultraLayers && !(ultraMax > 3000)}
+                onChange={on => {
+                  if (!on) return setSettings({ ultraLayers: false })
+                  setConfirmed(false)
+                  setUltraOpen(true)
+                }} />
+            </span>
           </div>
+          {settings.ultraLayers && !(ultraMax > 3000) && (
+            <div className="fl-storage-actions" style={{ marginTop: 6 }}>
+              <span className="fl-warn" role="status">
+                当前设备暂不支持，已自动回退常规上限（{settings.safeLimit} 层）。
+              </span>
+              <button
+                type="button"
+                className="btn-secondary btn-mini"
+                onClick={() => setSettings({ ultraLayers: false })}
+              >
+                关闭开关
+              </button>
+            </div>
+          )}
           {useAppPage === 'settings' && ultraOpen && createPortal(
             <div className="fl-hard-alert-backdrop" onClick={() => setUltraOpen(false)}>
               <div ref={ultraDialog} role="dialog" aria-modal="true" aria-label="确认高层数预算"
@@ -1944,7 +2222,11 @@ export function Preferences({
                 </div>
                 <ul className="fl-hard-alert-list">
                   <li>游戏默认单个贴图组和单侧车面均限制为 3000 层。</li>
-                  <li>实验室最高支持 30000 层，本机单面预算可放宽至 {ultraMax} 层。</li>
+                  {ultraMax > 3000 ? (
+                    <li>实验室最高支持 30000 层，本机单面预算可放宽至 {ultraMax.toLocaleString()} 层。</li>
+                  ) : (
+                    <li>当前设备或引擎暂不支持超出 3000 层的立绘预算。</li>
+                  )}
                   <li>超出 3000 层的成品按绘制顺序拆成多组，每组含对齐标记不超过 3000 层。在游戏默认限制下，无法全部叠放到同一车面。</li>
                   <li>高层数会显著增加显存占用，生成约需 3–7 分钟，实际可能更久。</li>
                 </ul>
@@ -1964,8 +2246,21 @@ export function Preferences({
                 </div>
                 <div className="fl-hard-alert-actions">
                   <button type="button" className="btn-secondary" onClick={() => setUltraOpen(false)}>取消</button>
-                  <button type="button" className="btn-primary" disabled={!confirmed || !(ultraMax > 3000)}
-                    onClick={() => { setSettings({ ultraLayers: true }); setUltraOpen(false) }}>确认开启</button>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={!confirmed || !(ultraMax > 3000)}
+                    data-tooltip={
+                      !(ultraMax > 3000)
+                        ? '当前设备暂不支持高层数立绘'
+                        : !confirmed
+                          ? '请先勾选「我已了解图组和车面限制」'
+                          : undefined
+                    }
+                    onClick={() => { setSettings({ ultraLayers: true }); setUltraOpen(false) }}
+                  >
+                    确认开启
+                  </button>
                 </div>
               </div>
             </div>, document.body)}
@@ -1989,6 +2284,24 @@ export function Preferences({
           </div>
         </div>
       </div>
+      <EngineEvolutionModal
+        open={useAppPage === 'settings' && engineEvoOpen}
+        backendLabel={enginePkg.profile === 'vulkan' ? '通用引擎 · Vulkan H2' : '标准引擎 · CUDA'}
+        onClose={() => setEngineEvoOpen(false)}
+      />
+      <MarkEvolutionModal
+        open={useAppPage === 'settings' && markEvoOpen}
+        backendLabel={
+          markRouteInfo.gpuAvailable
+            ? `自动切换 · ${enginePkg.profile === 'vulkan' ? 'Vulkan' : 'CUDA'} / CPU`
+            : '文字直出 · CPU'
+        }
+        onClose={() => setMarkEvoOpen(false)}
+      />
+      <DevChronicleModal
+        open={useAppPage === 'settings' && chronicleOpen}
+        onClose={() => setChronicleOpen(false)}
+      />
       <StorageSettings active={useAppPage === 'settings'} />
       {useAppPage === 'settings' && notesOpen && (() => {
         const isPreviewBuild = currentIdentity?.channel === 'preview'
@@ -2000,13 +2313,14 @@ export function Preferences({
         return createPortal(
           <div
             className="fl-hard-alert-backdrop"
-            role="dialog"
-            aria-modal="true"
-            aria-label={modalTitle}
             onClick={() => setNotesOpen(false)}
           >
             <div
               ref={notesDialogRef}
+              role="dialog"
+              aria-modal="true"
+              aria-label={modalTitle}
+              tabIndex={-1}
               className="fl-hard-alert-card fl-reading-modal is-release"
               onClick={(e) => e.stopPropagation()}
             >
@@ -2018,7 +2332,7 @@ export function Preferences({
                       {previewBuildBadge ? `织形 ${previewBuildBadge} · 更新内容` : '织形 · 本版更新内容'}
                     </span>
                     <span className="fl-release-robo-ver">
-                      <RoboText text={`V${appVer}`} height={12} accent label={modalTitle} />
+                      <RoboText text={`V${appVer}`} height={15} accent label={modalTitle} />
                     </span>
                   </div>
                 </div>

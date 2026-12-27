@@ -9,6 +9,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, blobUrl, bytes } from '../api'
 import { useFavoriteStickers, type FavoriteStickerItem } from '../favoriteAssets'
+import { LoadingIndicator } from '../motion/MicroPrimitives'
 import { useApp } from '../store'
 import type { Data } from '../types'
 import { Icon } from '../ui'
@@ -91,7 +92,6 @@ async function resolvePortraitReplayThumbUrl(jobId: string): Promise<string | nu
     replayThumbCache.set(jobId, resolved)
     return resolved
   } catch {
-    replayThumbCache.set(jobId, null)
     return null
   }
 }
@@ -494,41 +494,25 @@ export function QuickAssetTray({
             </span>
           )}
         </div>
-        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
           {tab === 'project' && (
             <button
               type="button"
+              className={`fl-liv-refresh-btn fl-qt-refresh-btn${loadingProjectAssets ? ' is-spinning' : ''}`}
               aria-label="刷新本车素材"
               data-tooltip="刷新工程与近期成品"
               disabled={loadingProjectAssets}
               onClick={() => setRefreshTick((n) => n + 1)}
-              style={{
-                width: 24,
-                height: 24,
-                borderRadius: 7,
-                display: 'inline-flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                color: 'var(--text-2)',
-              }}
             >
               <Icon name="refresh" size={12} />
             </button>
           )}
           <button
             type="button"
+            className="fl-qt-icon-btn"
             aria-label="收起快捷托盘"
             data-tooltip="收起托盘"
             onClick={handleClose}
-            style={{
-              width: 24,
-              height: 24,
-              borderRadius: 7,
-              display: 'inline-flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              color: 'var(--text-2)',
-            }}
           >
             <Icon name="close" size={13} />
           </button>
@@ -539,12 +523,7 @@ export function QuickAssetTray({
       <div
         role="tablist"
         aria-label="快捷素材分类"
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
-          gap: 4,
-          padding: '8px 10px 6px',
-        }}
+        className="fl-qt-tabs"
       >
         {(
           [
@@ -559,40 +538,11 @@ export function QuickAssetTray({
               type="button"
               role="tab"
               aria-selected={active}
+              className={`fl-qt-tab${active ? ' is-active' : ''}`}
               onClick={() => setTab(item.id)}
-              style={{
-                height: 28,
-                padding: '0 8px',
-                borderRadius: 8,
-                border: active
-                  ? '1px solid color-mix(in srgb, var(--accent) 40%, var(--border-strong))'
-                  : '1px solid var(--border)',
-                background: active
-                  ? 'color-mix(in srgb, var(--accent) 12%, var(--surface-subtle))'
-                  : 'var(--surface-subtle)',
-                color: active ? 'var(--text-1)' : 'var(--text-2)',
-                fontSize: 11.5,
-                fontWeight: active ? 600 : 500,
-                display: 'inline-flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: 5,
-                whiteSpace: 'nowrap',
-              }}
             >
               <span>{item.label}</span>
-              <span
-                className="dot-num"
-                style={{
-                  fontSize: 10,
-                  padding: '1px 5px',
-                  borderRadius: 999,
-                  background: active
-                    ? 'color-mix(in srgb, var(--accent) 15%, transparent)'
-                    : 'var(--surface-solid)',
-                  color: active ? 'var(--text-1)' : 'var(--text-3)',
-                }}
-              >
+              <span className="dot-num fl-qt-tab-count">
                 {item.count}
               </span>
             </button>
@@ -601,14 +551,7 @@ export function QuickAssetTray({
       </div>
 
       {/* Scrollable 2-Column Thumbnail Grid */}
-      <div
-        style={{
-          flex: '1 1 auto',
-          minHeight: 160,
-          overflowY: 'auto',
-          padding: '4px 10px 10px',
-        }}
-      >
+      <div className="fl-qt-scroll">
         {tab === 'favorites' ? (
           orderedFavorites.length === 0 ? (
             <div
@@ -650,17 +593,12 @@ export function QuickAssetTray({
                   >
                     <button
                       type="button"
+                      className="fl-qt-card-btn"
                       disabled={busy}
                       data-tooltip={`点击盖章插入「${item.name}」`}
                       onClick={() => {
                         clearGlobalTooltips()
                         onStampFavoriteSticker(item)
-                      }}
-                      style={{
-                        display: 'flex',
-                        flexDirection: 'column',
-                        width: '100%',
-                        textAlign: 'left',
                       }}
                     >
                       <div
@@ -715,27 +653,12 @@ export function QuickAssetTray({
                     </button>
                     <button
                       type="button"
+                      className="fl-qt-star-btn"
                       aria-label={`取消收藏「${item.name}」`}
                       data-tooltip="取消星标收藏"
                       onClick={(e) => {
                         e.stopPropagation()
                         favoriteStickers.toggle(item)
-                      }}
-                      style={{
-                        position: 'absolute',
-                        top: 4,
-                        right: 4,
-                        width: 20,
-                        height: 20,
-                        borderRadius: '50%',
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        background: 'color-mix(in srgb, var(--surface-solid) 86%, transparent)',
-                        border: '1px solid var(--border)',
-                        color: 'var(--warn, #f59e0b)',
-                        fontSize: 11,
-                        lineHeight: 1,
                       }}
                     >
                       ★
@@ -746,15 +669,8 @@ export function QuickAssetTray({
             </div>
           )
         ) : loadingProjectAssets && projectAssets.length === 0 ? (
-          <div
-            style={{
-              padding: '28px 10px',
-              textAlign: 'center',
-              color: 'var(--text-3)',
-              fontSize: 11.5,
-            }}
-          >
-            正在读取工程立绘与车标成品…
+          <div className="fl-qt-loading">
+            <LoadingIndicator label="正在读取工程立绘与车标成品…" size={15} />
           </div>
         ) : projectAssets.length === 0 ? (
           <div
@@ -881,21 +797,8 @@ export function QuickAssetTray({
         </span>
         <button
           type="button"
+          className="fl-qt-open-btn"
           onClick={onOpenInsertModal}
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: 4,
-            height: 26,
-            padding: '0 9px',
-            borderRadius: 7,
-            border: '1px solid var(--border-strong)',
-            background: 'var(--surface-solid)',
-            color: 'var(--text-1)',
-            fontSize: 11,
-            fontWeight: 500,
-            whiteSpace: 'nowrap',
-          }}
         >
           <Icon name="plus" size={11} />
           <span>完整素材库</span>

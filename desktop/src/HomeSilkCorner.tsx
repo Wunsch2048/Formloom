@@ -194,6 +194,16 @@ const BASE_WAVES = [
 
 const OVERBLEED_PX = 24
 
+function yieldChunkFrame(signal: { cancelled: boolean }): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (signal.cancelled) {
+      resolve(false)
+      return
+    }
+    requestAnimationFrame(() => resolve(!signal.cancelled))
+  })
+}
+
 function evaluateSilkSurface(
   baseX: number,
   baseY: number,
@@ -289,36 +299,33 @@ function evaluateSilkSurface(
 }
 
 /**
- * One-shot 2D Canvas bake of a single phase-slice of Formloom's 3D Gerstner silk,
+ * Time-sliced 2D Canvas bake of a single phase-slice of Formloom's 3D Gerstner silk,
  * cropped strictly to the bottom-right quarter-circle region (plus 24px overbleed for drift).
- * Supports both Dark (obsidian screen-blend) and Light (ceramic ink-alpha blend) seamlessly.
+ * Yields every ~6.5ms via rAF so WebGL splash and UI animations never drop frames.
  */
-function bakeSilkSlice(
+async function bakeSilkSliceAsync(
   canvas: HTMLCanvasElement,
   theme: HostSilkTheme,
   timePhase: number,
   layerScale: number,
   lightAngleOffset: number,
-): void {
-  const cssW = Math.max(640, Math.min(window.innerWidth || 1440, 2560))
-  const cssH = Math.max(480, Math.min(window.innerHeight || 900, 1600))
+  signal: { cancelled: boolean },
+  budgetMs = 6.5,
+): Promise<boolean> {
+  const cssW = Math.max(640, Math.min(window.innerWidth || 1440, 3840))
+  const cssH = Math.max(480, Math.min(window.innerHeight || 900, 2160))
   const radX = Math.min(cssW * 0.56, cssH * 0.92)
   const radY = Math.min(cssH * 0.68, cssW * 0.46)
 
   const boxCssW = Math.ceil(radX * 1.04) + OVERBLEED_PX
   const boxCssH = Math.ceil(radY * 1.04) + OVERBLEED_PX
-  const scale = Math.min(window.devicePixelRatio || 1, 1.25)
+  const maxScaleForArea = boxCssW * boxCssH > 1_200_000 ? 0.72 : 1.0
+  const scale = Math.min(window.devicePixelRatio || 1, maxScaleForArea)
   const pxW = Math.round(boxCssW * scale)
   const pxH = Math.round(boxCssH * scale)
-  if (canvas.width !== pxW || canvas.height !== pxH) {
-    canvas.width = pxW
-    canvas.height = pxH
-  }
-  canvas.style.width = `${boxCssW}px`
-  canvas.style.height = `${boxCssH}px`
 
   const ctx = canvas.getContext('2d')
-  if (!ctx) return
+  if (!ctx) return false
 
   const img = ctx.createImageData(pxW, pxH)
   const data = img.data
@@ -353,7 +360,12 @@ function bakeSilkSlice(
   const originViewportX = cssW - anchorX
   const originViewportY = cssH - anchorY
 
+  let sliceStart = performance.now()
   for (let ry = 0; ry < pxH; ry++) {
+    if ((ry & 7) === 0 && ry > 0 && performance.now() - sliceStart >= budgetMs) {
+      if (!(await yieldChunkFrame(signal))) return false
+      sliceStart = performance.now()
+    }
     const localY = ry / scale
     const py = originViewportY + localY
     const dyNorm = Math.max(0, (anchorY - localY) / radY)
@@ -439,7 +451,15 @@ function bakeSilkSlice(
     }
   }
 
+  if (signal.cancelled) return false
+  if (canvas.width !== pxW || canvas.height !== pxH) {
+    canvas.width = pxW
+    canvas.height = pxH
+  }
+  canvas.style.width = `${boxCssW}px`
+  canvas.style.height = `${boxCssH}px`
   ctx.putImageData(img, 0, 0)
+  return true
 }
 
 // Exact gradient noise + 5-octave domain-warped fbm from BootBackdrop.tsx FRAG_WATERCOLOR
@@ -513,34 +533,31 @@ function sampleInkMist(px: number, py: number, t: number): { wash: number; accen
 }
 
 /**
- * Light-mode companion to bakeSilkSlice: 1:1 BootBackdrop FRAG_WATERCOLOR domain-warped
+ * Light-mode companion to bakeSilkSliceAsync: 1:1 BootBackdrop FRAG_WATERCOLOR domain-warped
  * ink mist strictly confined to the bottom-right quarter-circle (0 WebGL, 0 per-frame JS).
  */
-function bakeLightMistSlice(
+async function bakeLightMistSliceAsync(
   canvas: HTMLCanvasElement,
   theme: HostSilkTheme,
   timePhase: number,
   layerScale: number,
-): void {
-  const cssW = Math.max(640, Math.min(window.innerWidth || 1440, 2560))
-  const cssH = Math.max(480, Math.min(window.innerHeight || 900, 1600))
+  signal: { cancelled: boolean },
+  budgetMs = 6.5,
+): Promise<boolean> {
+  const cssW = Math.max(640, Math.min(window.innerWidth || 1440, 3840))
+  const cssH = Math.max(480, Math.min(window.innerHeight || 900, 2160))
   const radX = Math.min(cssW * 0.58, cssH * 0.96)
   const radY = Math.min(cssH * 0.70, cssW * 0.48)
 
   const boxCssW = Math.ceil(radX * 1.04) + OVERBLEED_PX
   const boxCssH = Math.ceil(radY * 1.04) + OVERBLEED_PX
-  // Soft organic mist needs only ~0.42x internal resolution — crisp filaments + super fast (<25ms)
-  const pxW = Math.max(180, Math.round(boxCssW * 0.44))
-  const pxH = Math.max(150, Math.round(boxCssH * 0.44))
-  if (canvas.width !== pxW || canvas.height !== pxH) {
-    canvas.width = pxW
-    canvas.height = pxH
-  }
-  canvas.style.width = `${boxCssW}px`
-  canvas.style.height = `${boxCssH}px`
+  // Soft organic mist needs only ~0.42x internal resolution (capped on 4K) — crisp filaments + super fast
+  const mistScale = boxCssW * boxCssH > 1_400_000 ? 0.32 : 0.42
+  const pxW = Math.max(180, Math.round(boxCssW * mistScale))
+  const pxH = Math.max(150, Math.round(boxCssH * mistScale))
 
   const ctx = canvas.getContext('2d')
-  if (!ctx) return
+  if (!ctx) return false
 
   const img = ctx.createImageData(pxW, pxH)
   const data = img.data
@@ -553,7 +570,12 @@ function bakeLightMistSlice(
   const softMistInk: Rgb3 = [0.38, 0.42, 0.50]
   const accentWhisper = mixRgb(softMistInk, theme.spec2, theme.vivid ? 0.36 : 0.24)
 
+  let sliceStart = performance.now()
   for (let ry = 0; ry < pxH; ry++) {
+    if ((ry & 7) === 0 && ry > 0 && performance.now() - sliceStart >= budgetMs) {
+      if (!(await yieldChunkFrame(signal))) return false
+      sliceStart = performance.now()
+    }
     const localY = (ry / Math.max(pxH - 1, 1)) * boxCssH
     const dyNorm = Math.max(0, (anchorY - localY) / radY)
     const dySq = dyNorm * dyNorm
@@ -595,7 +617,15 @@ function bakeLightMistSlice(
     }
   }
 
+  if (signal.cancelled) return false
+  if (canvas.width !== pxW || canvas.height !== pxH) {
+    canvas.width = pxW
+    canvas.height = pxH
+  }
+  canvas.style.width = `${boxCssW}px`
+  canvas.style.height = `${boxCssH}px`
   ctx.putImageData(img, 0, 0)
+  return true
 }
 
 /**
@@ -690,13 +720,16 @@ function scheduleIdleWork(fn: () => void, fallbackMs = 450): () => void {
  * - The active track bakes immediately on mount; the inactive track pre-bakes during browser
  *   idle so subsequent dark <-> light toggles do 0px CPU work (instant 60fps transitions).
  */
-export function HomeSilkCorner({ paused = false }: { paused?: boolean }) {
+export function HomeSilkCorner({ paused = false, bootActive = false }: { paused?: boolean; bootActive?: boolean }) {
   const darkARef = useRef<HTMLCanvasElement | null>(null)
   const darkBRef = useRef<HTMLCanvasElement | null>(null)
   const lightARef = useRef<HTMLCanvasElement | null>(null)
   const lightBRef = useRef<HTMLCanvasElement | null>(null)
   const darkKeyRef = useRef('')
   const lightKeyRef = useRef('')
+  const bootActiveRef = useRef(bootActive)
+  bootActiveRef.current = bootActive
+  const syncTriggerRef = useRef<(() => void) | null>(null)
   const [hidden, setHidden] = useState(() => typeof document !== 'undefined' && document.hidden)
 
   useEffect(() => {
@@ -708,53 +741,91 @@ export function HomeSilkCorner({ paused = false }: { paused?: boolean }) {
   useEffect(() => {
     const root = document.documentElement
     let debounceTimer: number | null = null
+    let bootDelayTimer: number | null = null
     let cancelIdle: (() => void) | null = null
+    let activeJob: { cancelled: boolean; key: string } | null = null
+    let otherJob: { cancelled: boolean; key: string } | null = null
+
+    const clearBootDelay = () => {
+      if (bootDelayTimer !== null) {
+        window.clearTimeout(bootDelayTimer)
+        bootDelayTimer = null
+      }
+    }
+
+    const cancelJobs = () => {
+      if (activeJob) {
+        activeJob.cancelled = true
+        activeJob = null
+      }
+      if (otherJob) {
+        otherJob.cancelled = true
+        otherJob = null
+      }
+    }
 
     const viewportBucket = () => {
-      const w = Math.max(640, Math.min(window.innerWidth || 1440, 2560))
-      const h = Math.max(480, Math.min(window.innerHeight || 900, 1600))
+      const w = Math.max(640, Math.min(window.innerWidth || 1440, 3840))
+      const h = Math.max(480, Math.min(window.innerHeight || 900, 2160))
       return `${w}x${h}`
     }
 
-    const bakeTrack = (targetDark: boolean): boolean => {
+    const bakeTrackAsync = async (targetDark: boolean, signal: { cancelled: boolean }, budgetMs: number): Promise<boolean> => {
       const t = readSilkThemeFor(targetDark)
       if (!t.enabled) return false
       const fullKey = `${t.key}|${viewportBucket()}`
       if (targetDark) {
-        if (darkKeyRef.current === fullKey) return false
+        if (darkKeyRef.current === fullKey) return true
         const a = darkARef.current
         const b = darkBRef.current
         if (!a || !b) return false
-        bakeSilkSlice(a, t, 4.2, 0.94, 0.0)
-        bakeSilkSlice(b, t, 7.1, 0.72, 0.42)
+        const okA = await bakeSilkSliceAsync(a, t, 4.2, 0.94, 0.0, signal, budgetMs)
+        if (!okA || signal.cancelled) return false
+        const okB = await bakeSilkSliceAsync(b, t, 7.1, 0.72, 0.42, signal, budgetMs)
+        if (!okB || signal.cancelled) return false
         darkKeyRef.current = fullKey
         return true
       } else {
-        if (lightKeyRef.current === fullKey) return false
+        if (lightKeyRef.current === fullKey) return true
         const a = lightARef.current
         const b = lightBRef.current
         if (!a || !b) return false
-        bakeLightMistSlice(a, t, 2.0, 0.96)
-        bakeLightMistSlice(b, t, 5.6, 0.76)
+        const okA = await bakeLightMistSliceAsync(a, t, 2.0, 0.96, signal, budgetMs)
+        if (!okA || signal.cancelled) return false
+        const okB = await bakeLightMistSliceAsync(b, t, 5.6, 0.76, signal, budgetMs)
+        if (!okB || signal.cancelled) return false
         lightKeyRef.current = fullKey
         return true
       }
     }
 
     const schedulePrebakeOther = (otherDark: boolean) => {
+      // Never pre-bake the inactive theme while the boot splash is animating.
+      if (bootActiveRef.current) return
       if (cancelIdle) {
         cancelIdle()
         cancelIdle = null
       }
+      if (otherJob) {
+        otherJob.cancelled = true
+        otherJob = null
+      }
       cancelIdle = scheduleIdleWork(() => {
         cancelIdle = null
-        // When switching themes, MutationObserver will re-trigger sync once data-theme-switching clears.
-        if (root.dataset.themeSwitching === '1') return
-        bakeTrack(otherDark)
-      }, 520)
+        if (bootActiveRef.current || root.dataset.themeSwitching === '1') return
+        const otherTheme = readSilkThemeFor(otherDark)
+        const otherKey = `${otherTheme.key}|${viewportBucket()}`
+        if (otherJob && !otherJob.cancelled && otherJob.key === otherKey) return
+        const job = { cancelled: false, key: otherKey }
+        otherJob = job
+        void bakeTrackAsync(otherDark, job, 5.0).finally(() => {
+          if (otherJob === job) otherJob = null
+        })
+      }, 650)
     }
 
     const sync = (allowImmediateBake: boolean) => {
+      clearBootDelay()
       const cur = readSilkTheme()
       if (!cur.enabled) return
       const fullKey = `${cur.key}|${viewportBucket()}`
@@ -763,6 +834,11 @@ export function HomeSilkCorner({ paused = false }: { paused?: boolean }) {
       // Fast path: already pre-baked for current theme -> 0ms CPU work!
       if (activeCached) {
         schedulePrebakeOther(!cur.isDark)
+        return
+      }
+
+      // Already slicing the exact same theme+viewport; don't restart it.
+      if (activeJob && !activeJob.cancelled && activeJob.key === fullKey) {
         return
       }
 
@@ -776,12 +852,30 @@ export function HomeSilkCorner({ paused = false }: { paused?: boolean }) {
         return
       }
 
-      bakeTrack(cur.isDark)
-      schedulePrebakeOther(!cur.isDark)
+      cancelJobs()
+      const job = { cancelled: false, key: fullKey }
+      activeJob = job
+      const budget = bootActiveRef.current ? 4.5 : 7.5
+      void bakeTrackAsync(cur.isDark, job, budget).then((ok) => {
+        if (activeJob === job) activeJob = null
+        if (ok && !job.cancelled) {
+          schedulePrebakeOther(!cur.isDark)
+        }
+      })
     }
 
-    // Initial mount: bake active track immediately, pre-bake opposite track when idle
-    sync(true)
+    syncTriggerRef.current = () => sync(true)
+
+    // Cold boot: yield the first 340ms to WebGL shader setup, then quietly slice-bake during
+    // the wordmark unfold window (340-1050ms) before the 1080ms backdrop reveal bursts in.
+    if (bootActiveRef.current) {
+      bootDelayTimer = window.setTimeout(() => {
+        bootDelayTimer = null
+        sync(true)
+      }, 340)
+    } else {
+      sync(true)
+    }
 
     const mo = new MutationObserver((records) => {
       const onlyThemeOrSwitch = records.every(
@@ -818,12 +912,22 @@ export function HomeSilkCorner({ paused = false }: { paused?: boolean }) {
     window.addEventListener('resize', onResize, { passive: true })
 
     return () => {
+      syncTriggerRef.current = null
+      cancelJobs()
+      if (bootDelayTimer !== null) window.clearTimeout(bootDelayTimer)
       if (debounceTimer !== null) window.clearTimeout(debounceTimer)
       if (cancelIdle) cancelIdle()
       mo.disconnect()
       window.removeEventListener('resize', onResize)
     }
   }, [])
+
+  useEffect(() => {
+    if (!bootActive) {
+      // Splash is exiting or finished: ensure active track is baked and schedule opposite-theme prebake.
+      syncTriggerRef.current?.()
+    }
+  }, [bootActive])
 
   return (
     <div

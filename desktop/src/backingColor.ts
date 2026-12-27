@@ -20,12 +20,25 @@ function safeSetStorage(key: string, value: string): void {
   }
 }
 
+function safeRemoveStorage(key: string): void {
+  try {
+    localStorage.removeItem(key)
+  } catch {
+    // Storage can be restricted; ignore cleanup errors.
+  }
+}
+
 export function rememberBackingColor(
   project: string,
   side: string,
   color: string,
 ) {
   safeSetStorage(colorKey(project, side), color)
+}
+
+export function clearBackingColor(project: string, side: string) {
+  safeRemoveStorage(colorKey(project, side))
+  safeRemoveStorage(colorKey(project, side) + '.applied')
 }
 export function leafCount(layers: Data[]): number {
   return layers.reduce(

@@ -1,6 +1,6 @@
 import { useEffect, useState, useRef } from 'react'
 import { bytes, blobUrl } from './api'
-import { useArtImage } from './artTools'
+import { useArtImageStatus } from './artTools'
 
 export function useImage(path?: string) {
   const [state, setState] = useState({ path: '', src: '' })
@@ -29,39 +29,65 @@ export function useImage(path?: string) {
   return path && state.path === path ? state.src : ''
 }
 
+const resourceImageCallbacks = new WeakMap<Element, () => void>()
+let resourceImageObserver: IntersectionObserver | null = null
+
+function observeResourceImage(el: Element, onVisible: () => void): () => void {
+  if (!resourceImageObserver) {
+    resourceImageObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue
+          const cb = resourceImageCallbacks.get(entry.target)
+          if (cb) {
+            resourceImageCallbacks.delete(entry.target)
+            resourceImageObserver?.unobserve(entry.target)
+            cb()
+          }
+        }
+      },
+      { rootMargin: '80px' },
+    )
+  }
+  resourceImageCallbacks.set(el, onVisible)
+  resourceImageObserver.observe(el)
+  return () => {
+    resourceImageCallbacks.delete(el)
+    resourceImageObserver?.unobserve(el)
+  }
+}
+
 export function ResourceImage({
   path,
   alt = '',
   eager = false,
   version,
   placeholder,
+  errorPlaceholder = '缩略图不可用',
 }: {
   path?: string
   alt?: string
   eager?: boolean
   version?: string
   placeholder?: string
+  errorPlaceholder?: string
 }) {
   const holder = useRef<HTMLSpanElement>(null),
     [visible, setVisible] = useState(eager)
   useEffect(() => {
     if (visible || !holder.current) return
-    const ob = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          setVisible(true)
-          ob.disconnect()
-        }
-      },
-      { rootMargin: '80px' },
-    )
-    ob.observe(holder.current)
-    return () => ob.disconnect()
+    return observeResourceImage(holder.current, () => setVisible(true))
   }, [visible])
-  const src = useArtImage(visible ? path : undefined, version)
+  const { url: src, status } = useArtImageStatus(visible ? path : undefined, version)
   return (
     <span ref={holder} className="studio-resource">
-      {src ? <img src={src} alt={alt} draggable={false} /> : placeholder ? <span className="studio-no-photo">{placeholder}</span> : null}
+      {src ? (
+        <img src={src} alt={alt} decoding="async" draggable={false} />
+      ) : status === 'error' ? (
+        <span className="studio-no-photo is-error">{errorPlaceholder}</span>
+      ) : placeholder ? (
+        <span className="studio-no-photo">{placeholder}</span>
+      ) : null}
     </span>
   )
 }

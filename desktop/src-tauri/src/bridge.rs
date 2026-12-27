@@ -552,6 +552,35 @@ pub async fn http_binary(host: State<'_, Host>, method: String, path: String, bo
     Ok(BinaryReply { status, content_type, data_base64: STANDARD.encode(read_body(response).await?) })
 }
 
+fn pack_binary_raw_frame(status: u16, content_type: &str, payload: &[u8]) -> Vec<u8> {
+    let ct_bytes = content_type.as_bytes();
+    let ct_len = u16::try_from(ct_bytes.len()).unwrap_or(u16::MAX);
+    let ct_slice = &ct_bytes[..ct_len as usize];
+    let mut buf = Vec::with_capacity(4 + ct_slice.len() + payload.len());
+    buf.extend_from_slice(&status.to_le_bytes());
+    buf.extend_from_slice(&ct_len.to_le_bytes());
+    buf.extend_from_slice(ct_slice);
+    buf.extend_from_slice(payload);
+    buf
+}
+
+#[tauri::command]
+pub async fn http_binary_raw(
+    host: State<'_, Host>,
+    method: String,
+    path: String,
+    body: Option<Value>,
+) -> Result<tauri::ipc::Response, String> {
+    reject_native_route(&path)?;
+    let _activity = host.data_activity.read().await;
+    let response = send(&*host.session().await?, html_method(&method, true)?, &path, body).await?;
+    let status = response.status().as_u16();
+    let content_type = response.headers().get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_owned();
+    let payload = read_body(response).await?;
+    Ok(tauri::ipc::Response::new(pack_binary_raw_frame(status, &content_type, &payload)))
+}
+
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PickKind { Image, Directory, Font, CGroup, VinylImport, Executable }
@@ -657,6 +686,26 @@ fn path_starts_with_ci(child: &Path, ancestor: &Path) -> bool {
     true
 }
 
+fn paths_overlap_ci(left: &Path, right: &Path) -> bool {
+    path_starts_with_ci(left, right) || path_starts_with_ci(right, left)
+}
+
+#[test]
+fn pgs_overlap_blocks_both_directions_case_insensitively() {
+    let data = Path::new(r"C:\Users\Demo\AppData\Local\Formloom");
+    let inside_data = Path::new(r"c:\users\demo\appdata\local\formloom\pgs");
+    let parent_of_data = Path::new(r"C:\Users\Demo\AppData\Local");
+    let install = Path::new(r"D:\Formloom");
+    let inside_install = Path::new(r"d:\formloom\service\pgs");
+    let independent = Path::new(r"C:\XboxGames\GameSave\pgs");
+    assert!(paths_overlap_ci(inside_data, data));
+    assert!(paths_overlap_ci(parent_of_data, data));
+    assert!(paths_overlap_ci(inside_install, install));
+    assert!(paths_overlap_ci(Path::new(r"D:\"), install));
+    assert!(!paths_overlap_ci(independent, data));
+    assert!(!paths_overlap_ci(independent, install));
+}
+
 #[tauri::command]
 pub fn set_pgs_root(host: State<'_, Host>, path: Option<String>) -> Result<Value, String> {
     let _activity = host.data_activity.try_read().map_err(|_| "数据目录正在迁移，请稍后重试。")?;
@@ -674,8 +723,20 @@ pub fn set_pgs_root(host: State<'_, Host>, path: Option<String>) -> Result<Value
         let data_clean = std::fs::canonicalize(&data_dir)
             .map(|p| crate::process::strip_windows_verbatim(&p))
             .unwrap_or_else(|_| crate::process::strip_windows_verbatim(&data_dir));
-        if path_starts_with_ci(&data_clean, &clean) {
-            return Err("PGS 存档目录不能包含织形数据目录，请选择单独的游戏存档文件夹".into());
+        if paths_overlap_ci(&clean, &data_clean) {
+            return Err("PGS 存档目录不能与织形数据目录重合或互相包含，请选择单独的游戏存档文件夹".into());
+        }
+        let install_candidates = [
+            crate::process::service_directory().ok().and_then(|s| s.parent().map(Path::to_path_buf)),
+            std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)),
+        ];
+        for candidate in install_candidates.into_iter().flatten() {
+            let install_clean = std::fs::canonicalize(&candidate)
+                .map(|p| crate::process::strip_windows_verbatim(&p))
+                .unwrap_or_else(|_| crate::process::strip_windows_verbatim(&candidate));
+            if paths_overlap_ci(&clean, &install_clean) {
+                return Err("PGS 存档目录不能与织形程序安装目录重合或互相包含，请选择单独的游戏存档文件夹".into());
+            }
         }
         Some(clean)
     } else {
@@ -795,11 +856,50 @@ pub async fn change_delivery_location(app: AppHandle, host: State<'_, Host>, dir
     }))).await
 }
 
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM0"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT0"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn delivery_name(name: &str) -> Result<(), String> {
-    if name.is_empty() || name.len() > 250 || name == "." || name == ".."
+    if name.is_empty()
+        || name.len() > 250
+        || name == "."
+        || name == ".."
+        || name.trim().is_empty()
+        || name.ends_with(' ')
+        || name.ends_with('.')
         || name.chars().any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
+        || is_windows_reserved_name(name)
     {
-        return Err("请提供文件名".into());
+        return Err("请提供有效文件名（不可使用系统保留名称或以空格/点结尾）".into());
     }
     Ok(())
 }

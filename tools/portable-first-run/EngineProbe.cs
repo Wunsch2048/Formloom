@@ -151,9 +151,9 @@ namespace Formloom.Portable
 
         internal static Adapter CudaAdapter(string name, int driver, int major, int minor)
         {
-            string issue = name.IndexOf("RTX", StringComparison.OrdinalIgnoreCase) < 0 ? "标准版需要 NVIDIA RTX 独显" :
-                driver < 12000 ? "需更新 NVIDIA 驱动以支持 CUDA 12" :
-                (major < 7 || (major == 7 && minor < 5)) ? "标准版需要 CUDA 算力 7.5 及以上" : "";
+            bool smOk = major > 7 || (major == 7 && minor >= 5);
+            string issue = !smOk ? "标准版需要算力 7.5 及以上的 NVIDIA 显卡" :
+                driver < 12000 ? "需更新 NVIDIA 驱动以支持 CUDA 12" : "";
             return new Adapter { Name = name, Type = 2, PortraitIssue = issue, MarkIssue = issue };
         }
 

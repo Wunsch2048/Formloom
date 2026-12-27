@@ -13,7 +13,10 @@ mod portable_setup;
 #[cfg(windows)]
 mod webview_recovery;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use tauri::webview::{Color, PageLoadEvent};
 use tauri::{
     webview::NewWindowResponse, AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize,
@@ -200,6 +203,10 @@ fn apply_initial_bounds(
         } else {
             bounds
         }
+    } else if (effective_scale - scale_for_min).abs() > 1e-3 || effective_work != work_area {
+        effective_work
+            .map(|work| fit_window_to_work_area(work, effective_scale, desired_logical, min_logical))
+            .unwrap_or(bounds)
     } else {
         bounds
     };
@@ -265,7 +272,8 @@ fn open_main_window(
     let host_theme = serde_json::json!({ "mode": mode, "system": system_tone });
     let install_mode = crate::data_location::startup_install_mode();
     let theme_script = format!("window.__FORMLOOM_BOOT_THEME__ = {host_theme};window.__FORMLOOM_INSTALL_MODE__ = {install_mode:?};");
-    let show_when_loaded = AtomicBool::new(config.visible);
+    let show_when_loaded = Arc::new(AtomicBool::new(config.visible));
+    let show_on_load = Arc::clone(&show_when_loaded);
     let maximize_when_loaded = recovery.is_some_and(|g| g.maximized);
     let focus_when_loaded = recovery.is_some();
     let window = WebviewWindowBuilder::from_config(app, config)?
@@ -274,7 +282,7 @@ fn open_main_window(
         .initialization_script(theme_script)
         .on_page_load(move |window, page| {
             if page.event() == PageLoadEvent::Finished && page.url().scheme() != "about"
-                && show_when_loaded.swap(false, Ordering::Relaxed) {
+                && show_on_load.swap(false, Ordering::AcqRel) {
                 let _ = window.show();
                 if maximize_when_loaded {
                     let _ = window.maximize();
@@ -295,6 +303,22 @@ fn open_main_window(
         .on_new_window(|_, _| NewWindowResponse::Deny)
         .build()?;
     apply_initial_bounds(&window, desired_logical, min_logical, recovery);
+    if config.visible {
+        let watchdog_flag = Arc::clone(&show_when_loaded);
+        let watchdog_window = window.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            if watchdog_flag.swap(false, Ordering::AcqRel) {
+                let _ = watchdog_window.show();
+                if maximize_when_loaded {
+                    let _ = watchdog_window.maximize();
+                }
+                if focus_when_loaded {
+                    let _ = watchdog_window.set_focus();
+                }
+            }
+        });
+    }
     #[cfg(windows)]
     webview_recovery::watch(&window)?;
     Ok(window)
@@ -328,7 +352,7 @@ pub fn run() {
             #[cfg(not(feature = "host-acceptance"))]
             {
                 tauri::generate_handler![
-                    save_theme, arm_close_guard, diagnostics::export_diagnostic_bundle, bridge::portrait_checkpoint, bridge::host_ready, bridge::http_json, bridge::http_binary,
+                    save_theme, arm_close_guard, diagnostics::export_diagnostic_bundle, bridge::portrait_checkpoint, bridge::host_ready, bridge::http_json, bridge::http_binary, bridge::http_binary_raw,
                     bridge::choose_path, bridge::read_picked_file, bridge::save_file, bridge::select_delivery_destination, bridge::change_delivery_location,
                     bridge::import_png, screen_color::pick_screen_color, screen_color::cancel_screen_color, bridge::job_stream_open, bridge::job_stream_close,
                     bridge::read_export_bundle, bridge::open_export_folder, bridge::open_data_folder,
@@ -344,7 +368,7 @@ pub fn run() {
             #[cfg(feature = "host-acceptance")]
             {
                 tauri::generate_handler![
-                    save_theme, arm_close_guard, diagnostics::export_diagnostic_bundle, bridge::portrait_checkpoint, bridge::host_ready, bridge::http_json, bridge::http_binary,
+                    save_theme, arm_close_guard, diagnostics::export_diagnostic_bundle, bridge::portrait_checkpoint, bridge::host_ready, bridge::http_json, bridge::http_binary, bridge::http_binary_raw,
                     bridge::choose_path, bridge::read_picked_file, bridge::save_file, bridge::select_delivery_destination, bridge::change_delivery_location,
                     bridge::import_png, screen_color::pick_screen_color, screen_color::cancel_screen_color, bridge::job_stream_open, bridge::job_stream_close,
                     bridge::read_export_bundle, bridge::open_export_folder, bridge::open_data_folder,
