@@ -43,7 +43,7 @@ const LiveryEditor3D = lazy(() => import('./livery3d/LiveryEditor3D').then((m) =
 const GarageTelemetry = lazy(() => import('./GarageTelemetry').then((m) => ({ default: m.GarageTelemetry })))
 import { markFailure } from './errorMessages'
 import { formatUpgradeSummary, type UpdateInfo } from './Settings'
-import { DiagnosticButton } from './DiagnosticButton'
+import { DiagnosticButton, FailureHelpActions } from './DiagnosticButton'
 import { recordDiagnostic } from './diagnostics'
 import { useModalFocus } from './useModalFocus'
 import { BootBackdrop } from './BootBackdrop'
@@ -2047,6 +2047,11 @@ function Queue({
                   {j.kind === 'mark' && st === 'failed' && <span className="section-meta" style={{display:'block'}}>
                     {markFailure(j.row.error)}
                   </span>}
+                  {st === 'failed' && (
+                    <div style={{ marginTop: 6 }}>
+                      <FailureHelpActions page={j.kind === 'mark' ? '04' : '03'} compact stopPropagation />
+                    </div>
+                  )}
                 </div>
                 {j.kind === 'mark' && j.row.pollIssue && (
                   <button type="button" className="btn-secondary btn-compact"

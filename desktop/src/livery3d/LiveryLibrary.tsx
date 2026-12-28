@@ -3278,6 +3278,24 @@ export function LiveryLibrary() {
               >
                 清理
               </button>
+              {item.triage === 'trash_candidate' && item.in_game && !item.archived && (
+                <button
+                  type="button"
+                  className="fl-liv-icon-btn is-trash"
+                  disabled={busy || !canWriteGameSave}
+                  data-tooltip={
+                    !canWriteGameSave
+                      ? gameStatus.detail || '请先关闭游戏再清理游戏存档槽位'
+                      : '从游戏存档清理此待删涂装（弹出确认）'
+                  }
+                  onClick={() => {
+                    if (busy || !canWriteGameSave) return
+                    setDeleteConfirm({ account, items: [item] })
+                  }}
+                >
+                  删除
+                </button>
+              )}
               <button
                 type="button"
                 className="fl-liv-icon-btn"
@@ -3977,6 +3995,28 @@ export function LiveryLibrary() {
                 </span>
               ))}
             </div>
+            {triageFilter === 'trash_candidate' && (() => {
+              const trashGameItems = filteredItems.filter((it) => it.in_game && !it.archived)
+              if (trashGameItems.length === 0) return null
+              return (
+                <button
+                  type="button"
+                  className="btn-secondary btn-compact fl-menu-danger"
+                  disabled={busy || !canWriteGameSave}
+                  data-tooltip={
+                    !canWriteGameSave
+                      ? gameStatus.detail || '请先关闭游戏再清理游戏存档槽位'
+                      : `清理当前筛选出的 ${trashGameItems.length} 套待删游戏涂装（弹出确认）`
+                  }
+                  onClick={() => {
+                    if (busy || !canWriteGameSave) return
+                    setDeleteConfirm({ account, items: trashGameItems })
+                  }}
+                >
+                  清理待删项 ({trashGameItems.length})
+                </button>
+              )
+            })()}
             <button
               type="button"
               className="fl-liv-active-clear"

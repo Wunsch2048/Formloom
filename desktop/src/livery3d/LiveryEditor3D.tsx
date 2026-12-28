@@ -1975,9 +1975,18 @@ export function LiveryEditor3D() {
   }, [crossSeamEnabled])
   const [snap45, setSnap45] = useState(false)
   const [flashPathKey, setFlashPathKey] = useState<string | null>(null)
-  const [busy, setBusy] = useState(false)
+  const [busy, setBusyState] = useState(false)
   const busyRef = useRef(false)
-  busyRef.current = busy
+  const setBusy = useCallback((next: boolean | ((prev: boolean) => boolean)) => {
+    setBusyState((prev) => {
+      const resolved = typeof next === 'function' ? next(prev) : next
+      busyRef.current = resolved
+      return resolved
+    })
+    if (typeof next === 'boolean') {
+      busyRef.current = next
+    }
+  }, [])
 
   useEffect(() => {
     if (!active) {

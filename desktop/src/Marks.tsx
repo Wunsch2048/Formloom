@@ -26,6 +26,7 @@ import {
   type PosterTile,
 } from './markMedia'
 import { markFailure } from './errorMessages'
+import { FailureHelpActions } from './DiagnosticButton'
 import { LoadingIndicator, RollingNumber, ThoughtLine, type MicroStatus } from './motion/MicroPrimitives'
 import { ShinyText, triggerClickSpark } from './motion/MotionPrimitives'
 import { useMarkPlayback } from './useMarkPlayback'
@@ -1565,6 +1566,7 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                         selectJob(next.id)
                       }
                     })}>仅重试此项</button>}
+                  <FailureHelpActions page="04" compact />
                 </div>
                 )
               })()}

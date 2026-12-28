@@ -1,6 +1,77 @@
 import { useEffect, useRef, useState } from 'react'
-import { inHost, exportDiagnosticBundle } from './api'
+import { api, inHost, exportDiagnosticBundle } from './api'
 import { Info } from './controls'
+import { useApp } from './store'
+
+export const FEEDBACK_ISSUES_URL = 'https://github.com/Wunsch2048/Formloom/issues/new/choose'
+
+export function FailureHelpActions({
+  page,
+  compact,
+  stopPropagation,
+  className,
+}: {
+  page: string
+  compact?: boolean
+  stopPropagation?: boolean
+  className?: string
+}) {
+  const { notify } = useApp()
+  const pending = useRef(false)
+  const [busy, setBusy] = useState(false)
+
+  const openFeedbackPage = () => {
+    void api('/system/open-url', { url: FEEDBACK_ISSUES_URL }).catch(() => {
+      const opened = window.open(FEEDBACK_ISSUES_URL, '_blank', 'noopener,noreferrer')
+      if (!opened) notify('无法自动打开反馈页：' + FEEDBACK_ISSUES_URL)
+    })
+  }
+
+  const handleExportAndFeedback = async () => {
+    if (pending.current) return
+    if (!inHost) {
+      openFeedbackPage()
+      return
+    }
+    pending.current = true
+    setBusy(true)
+    try {
+      const saved = await exportDiagnosticBundle(page)
+      if (saved) {
+        notify('诊断包已保存，正在打开反馈页（直接拖入刚保存的压缩包即可最快定位）')
+        openFeedbackPage()
+      }
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err || '')
+      notify(detail.trim() ? `诊断包保存失败：${detail.trim().slice(0, 100)}` : '诊断包保存失败，请稍后在设置页导出')
+    } finally {
+      pending.current = false
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div
+      className={`fl-fail-actions${compact ? ' is-compact' : ''}${className ? ' ' + className : ''}`}
+      onClick={stopPropagation ? (e) => e.stopPropagation() : undefined}
+    >
+      <button
+        type="button"
+        className="btn-secondary btn-compact"
+        disabled={busy}
+        aria-busy={busy}
+        data-tooltip={
+          inHost
+            ? '先保存脱敏诊断包（含显卡环境与报错日志），保存后自动打开反馈页'
+            : '前往 GitHub Issues 反馈问题'
+        }
+        onClick={() => void handleExportAndFeedback()}
+      >
+        {busy ? '正在导出…' : '导出诊断并反馈'}
+      </button>
+    </div>
+  )
+}
 
 export function DiagnosticButton({ page }: { page: string }) {
   const pending = useRef(false)

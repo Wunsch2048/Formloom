@@ -20,6 +20,7 @@ import { installedEngine, portraitDevice } from './computeCapabilities'
 import { flushFaceEffects } from './effectQueue'
 import { useReplay } from './useReplay'
 import { isActivePatchJob, PortraitPatch, type ActivePatchTask, type PatchJob, type PatchProgress } from './PortraitPatch'
+import { FailureHelpActions } from './DiagnosticButton'
 import { refreshSplitDelivery, splitDeliveryState } from './studioTasks'
 import { fitArtworkWidth, placementFrame } from './studioPlacement'
 import { RoboMaxMark, RoboText } from './RoboMaxBadge'
@@ -2764,6 +2765,19 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                       showTimer
                       label={(states[jobState] || '读取中') + ' · ' + (phase?.summary || '等待首帧')}
                     />
+                  ) : jobId && (jobState === 'failed' || jobState === 'interrupted') ? (
+                    <div className="fl-studio-fail-card" role="alert">
+                      <span className="fl-studio-fail-head">
+                        <span className="fl-studio-fail-dot" aria-hidden="true" />
+                        <span>
+                          {(states[jobState] || '生成失败') + ' · ' + (phase?.summary || '生成异常中止')}
+                        </span>
+                      </span>
+                      <span className="fl-studio-fail-hint">
+                        点击下方按钮保存脱敏诊断包（含显卡环境与报错日志），保存后会自动打开反馈页。
+                      </span>
+                      <FailureHelpActions page="03" />
+                    </div>
                   ) : (
                     <span className="studio-canvas-label">
                       {jobId
@@ -2773,6 +2787,15 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                         : '尚无生成记录'}
                     </span>
                   )}
+                </div>
+              )}
+              {Boolean(displayFrameImg) && jobId && (jobState === 'failed' || jobState === 'interrupted') && (
+                <div className="fl-studio-fail-bar" role="alert">
+                  <span className="fl-studio-fail-bar-text">
+                    <span className="fl-studio-fail-dot" aria-hidden="true" />
+                    <span>{(states[jobState] || '生成失败') + ' · ' + (phase?.summary || '生成异常中止')}</span>
+                  </span>
+                  <FailureHelpActions page="03" compact />
                 </div>
               )}
               {splitJobs.length > 0 && (
