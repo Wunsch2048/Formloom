@@ -560,7 +560,7 @@ export function exportLiveryAll(
 
 // ── Livery Library (涂装库) ──────────────────────────────────────────────
 
-export async function fetchLiveryAccounts(): Promise<{ accounts: LiveryAccountInfo[]; active?: string }> {
+export async function fetchLiveryAccounts(): Promise<{ accounts: LiveryAccountInfo[]; active?: string; message?: string }> {
   const res = await api<Data>('/livery-library/accounts')
   const list: Data[] = Array.isArray(res?.accounts) ? res.accounts : Array.isArray(res) ? res : []
   const accounts: LiveryAccountInfo[] = list.map((a) => {
@@ -568,7 +568,8 @@ export async function fetchLiveryAccounts(): Promise<{ accounts: LiveryAccountIn
     const label = String(a.gamertag || a.label || a.profile || key)
     return { ...a, key, label }
   })
-  return { accounts, active: res?.active || accounts[0]?.key }
+  const active = accounts.find((a) => a.key === res?.active)?.key
+  return { accounts, active, message: typeof res?.message === 'string' ? res.message : undefined }
 }
 
 export function fetchLiveryGameStatus(): Promise<{ running: boolean | null; detail?: string; can_write?: boolean }> {

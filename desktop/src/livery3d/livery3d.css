@@ -2631,6 +2631,14 @@
   color: var(--text-2);
 }
 
+.fl-ed3d-write-select {
+  width: 100%;
+}
+
+.fl-ed3d-field-warn {
+  color: var(--warn-ink, var(--warn));
+}
+
 .fl-ed3d-mono {
   font-family: var(--font-num, 'Inter', var(--font-sans));
   font-weight: 600;

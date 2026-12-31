@@ -582,10 +582,12 @@ export function LiveryLibrary() {
   const initialSnap = useMemo(() => readLiverySnapshot(), [])
 
   const [accounts, setAccounts] = useState<LiveryAccountInfo[]>(() => initialSnap?.accounts ?? [])
+  const [accountIssue, setAccountIssue] = useState('')
   const accountsRef = useRef<LiveryAccountInfo[]>(initialSnap?.accounts ?? [])
   accountsRef.current = accounts
   const [account, setAccount] = useState(() => initialSnap?.account ?? '')
-  const [gameStatus, setGameStatus] = useState<LiveryGameWriteStatus>({
+  const [verifiedAccount, setVerifiedAccount] = useState('')
+  const [gameProbe, setGameStatus] = useState<LiveryGameWriteStatus>({
     access: 'unknown',
     running: null,
     canWrite: null,
@@ -595,6 +597,11 @@ export function LiveryLibrary() {
   const [vaultHealth, setVaultHealth] = useState<LiveryVaultHealth>({ vault_available: true })
   const [teleOrdinal, setTeleOrdinal] = useState<number | null>(null)
 
+  // 游戏已退出只说明进程空闲，不能证明所选账号的当前存档仍可访问。
+  const gameStatus: LiveryGameWriteStatus =
+    gameProbe.access === 'writable' && (!backendReady || accountIssue || !account || verifiedAccount !== account)
+      ? { access: 'unknown', running: gameProbe.running, canWrite: null, detail: accountIssue || '尚未核实当前存档账号，请刷新后重试' }
+      : gameProbe
   const canWriteGameSave = gameStatus.access === 'writable'
   const writeBlockedReason =
     gameStatus.access === 'readonly'
@@ -1136,12 +1143,20 @@ export function LiveryLibrary() {
       setBackendReady(true)
       setVaultHealth(healthRes)
       const list = accRes.accounts || []
+      setAccountIssue(list.length ? '' : accRes.message || '')
       setAccounts(list)
       const chosen = accRes.active || list[0]?.key || ''
-      if (!chosen) writeLiverySnapshot(null)
+      if (!chosen) {
+        writeLiverySnapshot(null)
+        listCacheRef.current.clear()
+        setItems([])
+        setFolders([])
+        setVerifiedAccount('')
+      }
       setAccount((prev) => (prev && list.some((a) => a.key === prev) ? prev : chosen))
     } catch (err: any) {
       if (seq !== accountsSeqRef.current || !activeRef.current) return
+      setAccountIssue('未能核实游戏存档账号，请刷新后重试')
       if (err?.status === 404) {
         setBackendReady(false)
       }
@@ -1195,6 +1210,7 @@ export function LiveryLibrary() {
     if (prevAccountRef.current !== account) {
       prevAccountRef.current = account
       accountEpochRef.current += 1
+      setVerifiedAccount('')
     }
     accountRef.current = account
     scopeRef.current = scope
@@ -1252,6 +1268,7 @@ export function LiveryLibrary() {
         ) {
           return
         }
+        setVerifiedAccount(reqAccount)
         const prevCachedFolders = listCacheRef.current.get(reqKey)?.folders
         const nextFolders = folRes !== null ? folRes.folders || [] : (prevCachedFolders ?? foldersRef.current)
         const rawNextItems = livRes.items || []
@@ -1358,8 +1375,9 @@ export function LiveryLibrary() {
         ) {
           return
         }
-        if (err?.status === 404) setBackendReady(false)
-        else if (!silent) notify(err instanceof Error ? err.message : '读取涂装库失败')
+        setVerifiedAccount('')
+        if (err?.status === 404 || err?.status === 409) void loadAccountsAndFolders()
+        if (!silent) notify(err instanceof Error ? err.message : '读取涂装库失败')
       } finally {
         if (
           seq === loadSeqRef.current &&
@@ -1376,7 +1394,7 @@ export function LiveryLibrary() {
         }
       }
     },
-    [account, backendReady, scope, notify, exitFolder],
+    [account, backendReady, scope, notify, exitFolder, loadAccountsAndFolders],
   )
   loadLiveriesRef.current = loadLiveries
 
@@ -1388,6 +1406,7 @@ export function LiveryLibrary() {
 
   useEffect(() => {
     if (!active || !account || !backendReady) {
+      setVerifiedAccount('')
       setLoading(false)
       return
     }
@@ -2127,19 +2146,19 @@ export function LiveryLibrary() {
   }, [])
 
   const handleManualRefresh = useCallback(async () => {
-    if (manualRefreshing || !account || !backendReady) return
+    if (manualRefreshing) return
     clearFloatingTooltips()
     setManualRefreshing(true)
     try {
       await Promise.all([
-        refreshGameStatus(),
+        loadAccountsAndFolders(),
         loadDrafts(),
         loadLiveries(items.length > 0, { forceNew: true }),
       ])
     } finally {
       setManualRefreshing(false)
     }
-  }, [manualRefreshing, account, backendReady, refreshGameStatus, loadDrafts, loadLiveries, items.length])
+  }, [manualRefreshing, loadAccountsAndFolders, loadDrafts, loadLiveries, items.length])
 
   const currentSortMeta = useMemo(
     () => LIVERY_SORT_OPTIONS.find((opt) => opt.value === sortBy) || LIVERY_SORT_OPTIONS[0],
@@ -4016,7 +4035,7 @@ export function LiveryLibrary() {
             <button
               type="button"
               className={`fl-liv-refresh-btn${manualRefreshing || loading ? ' is-spinning' : ''}`}
-              disabled={!account || !backendReady}
+              disabled={manualRefreshing}
               aria-label="刷新涂装库与存档状态"
               data-tooltip="刷新涂装库与存档状态"
               onClick={() => void handleManualRefresh()}
@@ -4340,9 +4359,9 @@ export function LiveryLibrary() {
                       <path d="M5 19.5c1.4-3.3 4.1-5 7-5s5.6 1.7 7 5" />
                     </svg>
                   }
-                  kicker="NO ACCOUNT"
-                  title="尚未选择涂装库账号"
-                  description="请先在上方选择本机游戏存档账号，或重新扫描检测 FH6 存档目录。"
+                  kicker={accountIssue ? 'SAVE UNAVAILABLE' : 'NO ACCOUNT'}
+                  title={accountIssue ? '暂时无法访问游戏存档' : '尚未选择涂装库账号'}
+                  description={accountIssue || '请先在上方选择本机游戏存档账号，或重新扫描检测 FH6 存档目录。'}
                   actions={[
                     {
                       label: '刷新扫描游戏涂装',

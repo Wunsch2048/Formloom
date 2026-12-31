@@ -10,6 +10,7 @@ type SeasonalBannerMeta = {
   title?: string
   caption?: string
   image_url?: string
+  expires_at?: string | null
 }
 
 const SEASONAL_SEEN_PREFIX = 'formloom:seasonal-seen:'
@@ -35,17 +36,37 @@ type LoadedBanner = {
   blobUrl: string
 }
 
-let cachedMetaPromise: Promise<SeasonalBannerMeta | null> | null = null
+const SEASONAL_CHECK_MS = 60_000
+let pendingMeta: Promise<SeasonalBannerMeta | null> | null = null
+let cachedMeta: SeasonalBannerMeta | null = null
+let metaValidUntil = 0
 let cachedBlobPromise: Map<string, Promise<string | null>> = new Map()
 let cachedBlobUrls: Map<string, string> = new Map()
 
-function loadSeasonalMeta(): Promise<SeasonalBannerMeta | null> {
-  if (!cachedMetaPromise) {
-    cachedMetaPromise = api<SeasonalBannerMeta>('/seasonal-banner')
-      .then((res) => (res && res.active && res.id && res.image_url ? res : null))
-      .catch(() => null)
-  }
-  return cachedMetaPromise
+export function nextSeasonalCheckDelay(): number {
+  return metaValidUntil ? Math.max(1, metaValidUntil - Date.now()) : SEASONAL_CHECK_MS
+}
+
+export function loadSeasonalMeta(recheck = false): Promise<SeasonalBannerMeta | null> {
+  if (pendingMeta) return pendingMeta
+  if (!recheck && Date.now() < metaValidUntil) return Promise.resolve(cachedMeta)
+  // Only recheck the local service. It owns the remote cache and the event window.
+  pendingMeta = api<SeasonalBannerMeta>('/seasonal-banner')
+    .then((res) => {
+      const now = Date.now()
+      // The service interprets ISO timestamps without an offset as UTC.
+      const expiry = res?.expires_at?.trim() || ''
+      const end = Date.parse(!expiry || /(?:Z|[+-]\d\d:?\d\d)$/i.test(expiry) ? expiry : expiry + 'Z')
+      cachedMeta = res?.active && res.id && res.image_url && (!Number.isFinite(end) || end > now) ? res : null
+      metaValidUntil = cachedMeta && Number.isFinite(end) ? Math.min(end, now + SEASONAL_CHECK_MS) : now + SEASONAL_CHECK_MS
+      return cachedMeta
+    })
+    .catch(() => {
+      metaValidUntil = 0
+      return null
+    })
+    .finally(() => { pendingMeta = null })
+  return pendingMeta
 }
 
 function sniffMime(data: Uint8Array): string {

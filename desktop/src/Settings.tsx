@@ -1,5 +1,5 @@
 import { version as appVersion } from '../package.json'
-import release from '../../docs/release-2.4.1.json'
+import release from '../../docs/release-2.4.2.json'
 import { SeasonalBannerCard } from './SeasonalBannerCard'
 import { Check, Choice, Info, Range, SelectMenu, SliderReset } from './controls'
 import { RoboText, RoboUltraPill } from './RoboMaxBadge'
@@ -183,7 +183,7 @@ const PREVIEW_NOTES: Record<number, typeof CURRENT_RELEASE_NOTES> = {
   1: CURRENT_RELEASE_NOTES,
 }
 
-type PgsLocation = { path?: string | null; configured: boolean; available: boolean; next_path?: string | null }
+type PgsLocation = { path?: string | null; configured: boolean; available: boolean; next_path?: string | null; error?: string }
 
 const CUSTOM_ACCENT_QUICK = [
   ['#F472B6', '樱花粉'],
@@ -996,7 +996,7 @@ export function Preferences({
       if (pgs && !pgs.available) {
         return {
           id: 'pgs', label: 'FH6 本地存档目录', level: 'warn',
-          detail: pgs.configured && pgs.path ? `指定目录不可用（${pgs.path}）` : '未检测到本地存档，不影响手绘与离线导出',
+          detail: pgs.error || (pgs.configured && pgs.path ? `指定目录不可用（${pgs.path}）` : '未检测到本地存档，不影响手绘与离线导出'),
           actionLabel: '定位设置', onAction: () => focusSettingInput('settings-pgsPath'),
         }
       }
@@ -2015,7 +2015,7 @@ export function Preferences({
                     style={{minWidth: 0, overflowWrap: 'anywhere'}} role="status">
                     {pgsError ? '无法确认当前存档目录，请先核对再写入' : !pgs ? '正在核对存档目录…' :
                       (pgs.path?.trim() ? (pgs.available ? '当前使用 ' : '当前目录不可用 ') + pgs.path : '未检测到可用的游戏存档目录') +
-                      (!pgs.available && pgs.configured ? '。请接回原磁盘或重新指定目录' : '') +
+                      (pgs.error ? '。' + pgs.error : !pgs.available && pgs.configured ? '。请接回原磁盘或重新指定目录' : '') +
                       (pgs.next_path === null ? '。无法核对下次启动的目录设置' :
                         pgsPending ? '。上方的目录设置将在重启后生效' : '')}
                   </span>

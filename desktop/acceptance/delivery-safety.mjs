@@ -18,6 +18,7 @@ const bundle = await build({
       builder.onLoad({filter:/.*/, namespace:'fixture'}, ({path}) => ({
         resolveDir:cwd, contents:path==='store' ? `
           export const useApp = () => window.ctx, persist = () => {}, recall = (_, value) => value
+          export const pageAvailable = () => true
         ` : `
           export * from './api.ts'
           export const api = (...args) => window.request(...args)
@@ -50,7 +51,12 @@ const bundle = await build({
       return zipSync({'group/C_group':new Uint8Array([1,2,3])})
     }
     window.request = async (path,body) => {
-      if (path.endsWith('/write-options')) return {accounts:accounts.slice(0,ctrl.count)}
+      if (path.endsWith('/write-options')) return {accounts:accounts.slice(ctrl.start || 0,ctrl.count)}
+      if (path==='/livery-library/accounts') return ctrl.invalid
+        ? {accounts:[],message:'当前存档映射超出本账号，请重新检测'}
+        : {accounts:accounts.slice(ctrl.start || 0,ctrl.count)}
+      if (path==='/livery-library/health') return {vault_available:true}
+      if (path==='/livery-documents') return {documents:[]}
       if (path==='/vehicles/player-garage') return {selected:ctrl.garage}
       if (path.includes('/export-preflight')) return {project:path.split('/')[2],revision:1,faces:{}}
       if (path.endsWith('/paint-recipe') || path.endsWith('/exports')) return {}
@@ -73,7 +79,10 @@ const bundle = await build({
     window.show()
   `},
 })
-const browser = await chromium.launch({channel:'msedge',headless:true})
+const browser = await chromium.launch({
+  ...(process.env.FORMLOOM_TEST_BROWSER ? {executablePath:process.env.FORMLOOM_TEST_BROWSER} : {channel:'msedge'}),
+  headless:true, args:['--disable-gpu','--disable-background-networking'],
+})
 try {
   const page = await browser.newPage({viewport:{width:1440,height:900},reducedMotion:'reduce'})
   const errors = []
@@ -85,7 +94,7 @@ try {
   const write = page.getByRole('button',{name:'直接写入游戏',exact:true})
   const receipt = page.locator('.fl-persistent-receipt')
   const detail = page.getByText('上次写入',{exact:true})
-  const changed = page.getByRole('checkbox',{name:/与 01 车库账号不同/})
+  const changed = page.getByRole('checkbox',{name:/与车库账号不同/})
   const select = async name => {
     await page.getByRole('combobox',{name:'游戏账号',exact:true}).click()
     await page.getByRole('option',{name,exact:true}).click()
@@ -108,7 +117,7 @@ try {
   assert.deepEqual(await writes(),['A'])
   await configure({outcome:'throw'})
   await write.click()
-  await page.getByText('隔离写入失败',{exact:true}).waitFor()
+  await page.getByRole('alert').filter({hasText:'隔离写入失败'}).waitFor()
   await noReceipt()
   await configure({outcome:'failed'})
   await write.click()
@@ -116,7 +125,7 @@ try {
   assert.match(await receipt.innerText(),/1 组未写入/)
   await configure({outcome:'empty'})
   await write.click()
-  await page.getByText(/写入未返回任何图组/).waitFor()
+  await page.getByRole('alert').filter({hasText:'写入未返回任何图组'}).waitFor()
   await noReceipt()
   console.log('PASS single target, ignored legacy receipt, failed and empty responses')
   await configure({count:2,outcome:'written'})
@@ -163,8 +172,42 @@ try {
   await write.click()
   await page.getByRole('alertdialog').waitFor()
   assert.match(await receipt.innerText(),/已存在/)
-  assert.deepEqual(errors,[])
   console.log('PASS project switch before dispatch and after dispatch, scoped duplicate alert')
+  await page.keyboard.press('Escape')
+  await project('five')
+  const before = await writes()
+  await configure({start:1,count:2,garage:'B',outcome:'written'})
+  await page.evaluate(()=>window.dispatchEvent(new Event('focus')))
+  await page.getByText('上次账号不可用，请核对后重新选择目标存档。',{exact:true}).waitFor()
+  assert.equal(await write.isDisabled(),true)
+  await page.evaluate(()=>window.dispatchEvent(new Event('focus')))
+  await page.getByRole('button',{name:'重新检测游戏账号'}).click()
+  assert.equal(await write.isDisabled(),true)
+  assert.deepEqual(await writes(),before)
+  await select('玩家B')
+  await write.click()
+  await receipt.waitFor()
+  assert.deepEqual(await writes(),[...before,'B'])
+  assert.deepEqual(errors,[])
+  console.log('PASS lost selected account requires manual reselection, including a single remaining save')
+  await configure({start:0,count:1})
+  await page.getByText('整车涂装导入',{exact:true}).click()
+  const liveryAccount = page.getByRole('combobox',{name:'选择整车导入账号'})
+  const refresh = page.getByRole('button',{name:'重新检测游戏账号'})
+  await liveryAccount.getByText('玩家A',{exact:true}).waitFor()
+  await configure({invalid:true})
+  await refresh.click()
+  await page.getByText('当前存档映射超出本账号，请重新检测',{exact:true}).waitFor()
+  assert.equal(await liveryAccount.count(),0)
+  await configure({invalid:false,start:1,count:2})
+  await refresh.click()
+  await page.getByText('上次账号不可用，请核对后重新选择目标存档。',{exact:true}).waitFor()
+  await liveryAccount.click()
+  await page.getByRole('option',{name:'玩家B'}).click()
+  await liveryAccount.getByText('玩家B',{exact:true}).waitFor()
+  assert.deepEqual(await writes(),[...before,'B'])
+  assert.deepEqual(errors,[])
+  console.log('PASS livery import keeps the invalid mapping reason and does not substitute a different account')
 } finally {
   await browser.close()
 }

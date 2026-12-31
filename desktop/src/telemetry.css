@@ -1318,7 +1318,6 @@
   flex-direction: column;
   gap: 6px;
   width: 100%;
-  max-width: 960px;
   margin-inline: auto;
 }
 
@@ -1486,6 +1485,11 @@
 .fl-tel-cal-month.is-end {
   justify-self: end;
   text-align: right;
+}
+
+.fl-tel-cal-month.is-year-turn {
+  color: var(--text-1);
+  font-weight: 600;
 }
 
 /* Weekly Bars */
@@ -2222,10 +2226,14 @@
   display: inline-grid;
   place-items: center;
   flex: none;
-  font-size: 16px;
   color: #e6b865;
   background: color-mix(in srgb, #e5b869 16%, var(--surface-elevated));
   border: 1px solid color-mix(in srgb, #e5b869 42%, var(--border));
+}
+
+.fl-tel-seasonal-emblem svg {
+  display: block;
+  flex: none;
 }
 
 :root[data-theme="light"] .fl-tel-seasonal-emblem {
@@ -2328,4 +2336,94 @@
 .fl-tel-seasonal-btn:hover {
   border-color: color-mix(in srgb, #e5b869 78%, var(--border-strong));
   background: color-mix(in srgb, #e5b869 14%, var(--surface-elevated));
+}
+
+.fl-tel-seasonal-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--r-pill);
+  border: 1px solid color-mix(in srgb, #e5b869 44%, var(--border));
+  background: color-mix(in srgb, #e5b869 10%, var(--surface-subtle));
+  color: #f0cc84;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+}
+
+.fl-tel-seasonal-toggle > span {
+  line-height: 1;
+  text-box: trim-both cap alphabetic;
+  white-space: nowrap;
+}
+
+.fl-tel-seasonal-toggle svg {
+  display: block;
+  flex: none;
+}
+
+.fl-tel-seasonal-toggle-caret {
+  opacity: 0.72;
+  transition: transform 180ms var(--ease-out-expo, ease), opacity 140ms ease;
+}
+
+.fl-tel-seasonal-toggle.is-open .fl-tel-seasonal-toggle-caret {
+  transform: rotate(180deg);
+  opacity: 1;
+}
+
+.fl-tel-seasonal-toggle:hover,
+.fl-tel-seasonal-toggle.is-open {
+  border-color: color-mix(in srgb, #e5b869 76%, var(--border-strong));
+  background: color-mix(in srgb, #e5b869 18%, var(--surface-subtle));
+  color: #f7dc9e;
+}
+
+:root[data-theme="light"] .fl-tel-seasonal-toggle {
+  color: #8f5c0d;
+  border-color: color-mix(in srgb, #c99232 45%, var(--border));
+  background: color-mix(in srgb, #e5b869 16%, #ffffff);
+}
+
+:root[data-theme="light"] .fl-tel-seasonal-toggle:hover,
+:root[data-theme="light"] .fl-tel-seasonal-toggle.is-open {
+  color: #704505;
+  border-color: color-mix(in srgb, #c99232 76%, var(--border-strong));
+  background: color-mix(in srgb, #e5b869 26%, #ffffff);
+}
+
+.fl-tel-seasonal-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.fl-tel-seasonal-fold {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, #e5b869 28%, var(--border));
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+  flex: none;
+  transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+}
+
+.fl-tel-seasonal-fold svg {
+  display: block;
+}
+
+.fl-tel-seasonal-fold:hover {
+  color: var(--text-1);
+  border-color: color-mix(in srgb, #e5b869 62%, var(--border-strong));
+  background: color-mix(in srgb, #e5b869 12%, var(--surface-elevated));
 }

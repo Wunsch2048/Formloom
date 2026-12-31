@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { api, bytes, inHost, saveFile } from './api'
 import { Info } from './controls'
-import { SeasonalHonorBannerAction } from './SeasonalBannerCard'
+import { loadSeasonalMeta, nextSeasonalCheckDelay, SeasonalHonorBannerAction } from './SeasonalBannerCard'
 import { DarkSilkBackdrop } from './DarkSilkBackdrop'
 import { LightSilkCardBackdrop } from './HomeSilkCorner'
 import { LatticeLoader, RollingNumber } from './motion/MicroPrimitives'
@@ -14,6 +14,22 @@ import { editorProjectsRemovedEvent } from './editorModel'
 import './telemetry.css'
 
 const TELEMETRY_DIRTY_EVENT = 'formloom:telemetry-dirty'
+const SEASONAL_FOLD_PREFIX = 'formloom:seasonal-folded:'
+
+function isSeasonalBannerFolded(id: string): boolean {
+  try {
+    return localStorage.getItem(SEASONAL_FOLD_PREFIX + id) === '1'
+  } catch {
+    return false
+  }
+}
+
+function setSeasonalBannerFolded(id: string, folded: boolean): void {
+  try {
+    if (folded) localStorage.setItem(SEASONAL_FOLD_PREFIX + id, '1')
+    else localStorage.removeItem(SEASONAL_FOLD_PREFIX + id)
+  } catch {}
+}
 
 interface CreatorTitle {
   level?: number
@@ -868,7 +884,9 @@ export function GarageTelemetry() {
 
   const animatedLayers = useCountUp(stats?.summary?.total_layers ?? 0, 720)
 
+  const [seasonalRefresh, setSeasonalRefresh] = useState(0)
   const fetchStats = useCallback(async (force = false) => {
+    if (force) setSeasonalRefresh((n) => n + 1)
     const seq = ++reqSeqRef.current
     const gen = dirtyGenRef.current
     setLoading(true)
@@ -1095,40 +1113,54 @@ export function GarageTelemetry() {
     const peakDay = Math.max(1, stats?.activity?.peak_day_count ?? maxDay)
     const maxWeek = Math.max(1, ...weeks.map((w) => w.count))
     const colMonths: number[] = []
-    if (weeks.length > 0) {
-      weeks.forEach((w, idx) => {
-        if (idx < totalCols) colMonths.push(w.month)
-      })
-    } else {
-      for (let c = 0; c < totalCols; c++) {
-        const d = days[c * 7]
-        const m = d?.date ? Number(d.date.slice(5, 7)) : 0
-        colMonths.push(Number.isFinite(m) && m >= 1 && m <= 12 ? m : 0)
-      }
+    const colYears: number[] = []
+    const colHasNewYear: boolean[] = []
+    for (let c = 0; c < totalCols; c++) {
+      const slice = days.slice(c * 7, c * 7 + 7)
+      const nonFuture = slice.filter((d) => !d.future && d.date)
+      const jan1 = nonFuture.find((d) => d.date.endsWith('-01-01'))
+      const refDate = jan1?.date || weeks[c]?.start || slice[0]?.date || ''
+      const y = refDate ? Number(refDate.slice(0, 4)) : 0
+      const m = jan1 ? 1 : (weeks[c]?.month || (refDate ? Number(refDate.slice(5, 7)) : 0))
+      colYears.push(Number.isFinite(y) ? y : 0)
+      colMonths.push(Number.isFinite(m) && m >= 1 && m <= 12 ? m : 0)
+      colHasNewYear.push(Boolean(jan1))
     }
-    const rawMonths: Array<{ col: number; label: string }> = []
+    const rawMonths: Array<{ col: number; label: string; yearTurn?: boolean }> = []
     let lastMonth = -1
+    let lastYear = -1
     let lastCol = -99
     colMonths.forEach((month, idx) => {
       if (!month) return
+      const year = colYears[idx] || 0
+      const isNewYearTurn = colHasNewYear[idx] || (lastYear > 0 && year > lastYear)
       // Skip a partial leading tail week (e.g. Dec 29 right before Jan 1) so 1月 displays cleanly at start
-      if (idx === 0 && colMonths[1] && colMonths[1] !== month) {
+      if (idx === 0 && !isNewYearTurn && colMonths[1] && colMonths[1] !== month) {
         lastMonth = month
+        lastYear = year
         return
       }
-      if (month !== lastMonth) {
-        if (idx - lastCol >= 3) {
-          rawMonths.push({ col: idx, label: `${month}月` })
+      if (month !== lastMonth || isNewYearTurn) {
+        const minGap = isNewYearTurn ? 2 : 3
+        if (idx - lastCol >= minGap) {
+          const isFirst = rawMonths.length === 0
+          const showYear = Boolean(year && (isFirst || isNewYearTurn))
+          rawMonths.push({
+            col: idx,
+            label: showYear ? `${year} · ${month}月` : `${month}月`,
+            yearTurn: isNewYearTurn && !isFirst,
+          })
           lastCol = idx
         }
         lastMonth = month
+        if (year) lastYear = year
       }
     })
     const monthLabels = rawMonths.map((m, i) => {
       const nextCol = i + 1 < rawMonths.length ? rawMonths[i + 1].col : totalCols
       const remain = Math.max(1, totalCols - m.col)
       const span = Math.max(1, Math.min(4, nextCol - m.col, remain))
-      const alignEnd = i === rawMonths.length - 1 && remain <= 2
+      const alignEnd = i === rawMonths.length - 1 && remain <= 3
       return { ...m, span, alignEnd }
     })
     return { days, weeks, totalCols, maxDay, peakDay, maxWeek, monthLabels }
@@ -1242,6 +1274,78 @@ export function GarageTelemetry() {
     ? stats.achievements_summary?.tiers_max ?? safeAchievements.reduce((s, a) => s + (a.max_tier ?? 4), 0)
     : 0
   const allFlipped = Boolean(safeAchievements.length > 0 && safeAchievements.every((a) => flippedIds[a.id]))
+
+  const [activeSeasonalId, setActiveSeasonalId] = useState<string | null>(null)
+  const [seasonalDrawerMode, setSeasonalDrawerMode] = useState<'auto' | 'open' | 'closed'>('auto')
+
+  useEffect(() => {
+    if (!active) return
+    let alive = true
+    let timer: number | undefined
+    const check = () => {
+      window.clearTimeout(timer)
+      if (document.hidden) return
+      void loadSeasonalMeta(true).then((meta) => {
+        if (!alive || document.hidden) return
+        setActiveSeasonalId(meta?.id || null)
+        window.clearTimeout(timer)
+        timer = window.setTimeout(check, nextSeasonalCheckDelay())
+      })
+    }
+    check()
+    window.addEventListener('focus', check)
+    document.addEventListener('visibilitychange', check)
+    return () => {
+      alive = false
+      window.clearTimeout(timer)
+      window.removeEventListener('focus', check)
+      document.removeEventListener('visibilitychange', check)
+    }
+  }, [active, seasonalRefresh])
+
+  useEffect(() => {
+    setSeasonalDrawerMode('auto')
+  }, [activeSeasonalId])
+
+  const seasonalHonors = useMemo(
+    () => (Array.isArray(stats?.seasonal_honors) ? stats.seasonal_honors : []),
+    [stats?.seasonal_honors],
+  )
+  // The banner request can unlock a medal after the stats snapshot was taken.
+  const checkedHonorRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (!active || loading || !stats || checkedHonorRef.current === activeSeasonalId) return
+    checkedHonorRef.current = activeSeasonalId
+    if (activeSeasonalId && !seasonalHonors.some((honor) => honor.id === activeSeasonalId)) {
+      void fetchStats()
+    }
+  }, [active, loading, stats, activeSeasonalId, seasonalHonors, fetchStats])
+  const visibleSeasonalHonors = useMemo(() => {
+    if (!seasonalHonors.length) return []
+    if (seasonalDrawerMode === 'open') return seasonalHonors
+    if (seasonalDrawerMode === 'closed') return []
+    if (!activeSeasonalId || isSeasonalBannerFolded(activeSeasonalId)) return []
+    const activeHonor = seasonalHonors.find((h) => h.id === activeSeasonalId)
+    return activeHonor ? [activeHonor] : []
+  }, [seasonalHonors, seasonalDrawerMode, activeSeasonalId])
+  const seasonalPanelOpen = visibleSeasonalHonors.length > 0
+  const seasonalChipLabel =
+    seasonalHonors.length === 1 && seasonalHonors[0].title.length <= 6
+      ? seasonalHonors[0].title
+      : `限定 ${seasonalHonors.length}`
+
+  const collapseSeasonalDrawer = useCallback(() => {
+    if (activeSeasonalId) setSeasonalBannerFolded(activeSeasonalId, true)
+    setSeasonalDrawerMode('closed')
+  }, [activeSeasonalId])
+
+  const toggleSeasonalDrawer = useCallback(() => {
+    if (seasonalPanelOpen) {
+      collapseSeasonalDrawer()
+    } else {
+      setSeasonalDrawerMode('open')
+    }
+  }, [seasonalPanelOpen, collapseSeasonalDrawer])
 
   const toggleAllFlipped = useCallback(() => {
     if (!safeAchievements.length) return
@@ -1953,7 +2057,7 @@ export function GarageTelemetry() {
                         {calendarData.monthLabels.map((m) => (
                           <span
                             key={`${m.col}-${m.label}`}
-                            className={`fl-tel-cal-month${m.alignEnd ? ' is-end' : ''}`}
+                            className={`fl-tel-cal-month${m.alignEnd ? ' is-end' : ''}${m.yearTurn ? ' is-year-turn dot-num' : ''}`}
                             style={{ gridColumn: `${m.col + 1} / span ${m.span}` }}
                           >
                             {m.label}
@@ -2009,7 +2113,7 @@ export function GarageTelemetry() {
                       {calendarData.monthLabels.map((m) => (
                         <span
                           key={`${m.col}-${m.label}`}
-                          className={`fl-tel-cal-month${m.alignEnd ? ' is-end' : ''}`}
+                          className={`fl-tel-cal-month${m.alignEnd ? ' is-end' : ''}${m.yearTurn ? ' is-year-turn dot-num' : ''}`}
                           style={{ gridColumn: `${m.col + 1} / span ${m.span}` }}
                         >
                           {m.label}
@@ -2145,6 +2249,23 @@ export function GarageTelemetry() {
                       引擎 <strong>{formatDuration(stats.compute?.total_compute_sec ?? 0)}</strong>
                     </span>
                   </div>
+                  {seasonalHonors.length > 0 && (
+                    <button
+                      type="button"
+                      className={`fl-tel-seasonal-toggle${seasonalPanelOpen ? ' is-open' : ''}`}
+                      aria-expanded={seasonalPanelOpen}
+                      data-tooltip={seasonalPanelOpen ? '收起限定纪念陈列' : `查看已收藏的 ${seasonalHonors.length} 枚限定纪念勋章`}
+                      onClick={toggleSeasonalDrawer}
+                    >
+                      <svg className="fl-tel-seasonal-toggle-star" width="11" height="11" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                        <path d="M8 1.25c.42 3.12 1.63 5.33 6.75 6.75-5.12 1.42-6.33 3.63-6.75 6.75-.42-3.12-1.63-5.33-6.75-6.75 5.12-1.42 6.33-3.63 6.75-6.75Z" />
+                      </svg>
+                      <span className="dot-num">{seasonalChipLabel}</span>
+                      <svg className="fl-tel-seasonal-toggle-caret" width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <path d="M4.2 6.2 8 10l3.8-3.8" />
+                      </svg>
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="fl-tel-flip-all"
@@ -2155,16 +2276,20 @@ export function GarageTelemetry() {
                 </div>
               </div>
 
-              {Array.isArray(stats.seasonal_honors) && stats.seasonal_honors.length > 0 && (
+              {visibleSeasonalHonors.length > 0 && (
                 <div className="fl-tel-seasonal-strip" aria-label="限定纪念荣誉">
-                  {stats.seasonal_honors.map((honor) => {
+                  {visibleSeasonalHonors.map((honor, idx) => {
                     const d = honor.unlocked_at ? new Date(honor.unlocked_at * 1000) : null
                     const dateLabel = d && !Number.isNaN(d.getTime())
                       ? `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
                       : ''
                     return (
                       <div key={honor.id} className="fl-tel-seasonal-badge">
-                        <span className="fl-tel-seasonal-emblem" aria-hidden="true">✦</span>
+                        <span className="fl-tel-seasonal-emblem" aria-hidden="true">
+                          <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                            <path d="M8 1.25c.42 3.12 1.63 5.33 6.75 6.75-5.12 1.42-6.33 3.63-6.75 6.75-.42-3.12-1.63-5.33-6.75-6.75 5.12-1.42 6.33-3.63 6.75-6.75Z" />
+                          </svg>
+                        </span>
                         <div className="fl-tel-seasonal-main">
                           <div className="fl-tel-seasonal-title-row">
                             <span className="fl-tel-seasonal-code dot-num">{honor.code || 'LIMITED'}</span>
@@ -2178,7 +2303,22 @@ export function GarageTelemetry() {
                             </p>
                           )}
                         </div>
-                        <SeasonalHonorBannerAction honorId={honor.id} />
+                        <div className="fl-tel-seasonal-actions">
+                          {honor.id === activeSeasonalId && <SeasonalHonorBannerAction honorId={honor.id} />}
+                          {idx === 0 && (
+                            <button
+                              type="button"
+                              className="fl-tel-seasonal-fold"
+                              aria-label="收起限定纪念"
+                              data-tooltip="收起至顶部胶囊"
+                              onClick={collapseSeasonalDrawer}
+                            >
+                              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                <path d="M4.2 10 8 6.2 11.8 10" />
+                              </svg>
+                            </button>
+                          )}
+                        </div>
                       </div>
                     )
                   })}

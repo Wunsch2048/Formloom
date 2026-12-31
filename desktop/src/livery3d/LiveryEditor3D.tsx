@@ -2023,9 +2023,11 @@ export function LiveryEditor3D() {
   }, [busy, saving])
 
   // Write-to-game modal state
-  const [writeOpen, setWriteOpen] = useState(false)
+  const [writeDocId, setWriteDocId] = useState('')
+  const writeOpen = active && !!writeDocId && doc?.id === writeDocId
   const [writeAccounts, setWriteAccounts] = useState<LiveryAccountInfo[]>([])
   const [writeAccount, setWriteAccount] = useState('')
+  const [writeAccountLost, setWriteAccountLost] = useState(false)
   const [writeMode, setWriteMode] = useState<WriteToGameMode>('create_new')
   const [writeName, setWriteName] = useState('')
   const [writeThumbPreview, setWriteThumbPreview] = useState('')
@@ -2038,13 +2040,16 @@ export function LiveryEditor3D() {
   })
   const [writeBadgedPreview, setWriteBadgedPreview] = useState('')
   const [writeTargetCandidates, setWriteTargetCandidates] = useState<LiveryLibraryItem[]>([])
-  const [writeTargetSlot, setWriteTargetSlot] = useState('')
+  const [writeTarget, setWriteTarget] = useState<LiveryLibraryItem | null>(null)
   const [writeTargetsLoading, setWriteTargetsLoading] = useState(false)
-  const [writeTargetsError, setWriteTargetsError] = useState('')
+  const [writeTargetsError, setWriteTargetsError] = useState<{ detail: string; blocking: boolean } | null>(null)
   const [writeSourceIsShared, setWriteSourceIsShared] = useState(false)
+  const [writeSourceVerified, setWriteSourceVerified] = useState(false)
+  const [writeStatusLoading, setWriteStatusLoading] = useState(false)
+  const [writeTargetReloadNonce, setWriteTargetReloadNonce] = useState(0)
   const writeModeUserTouchedRef = useRef(false)
   const writeTargetSeqRef = useRef(0)
-  const [writeGameStatus, setWriteGameStatus] = useState<LiveryGameWriteStatus>({
+  const [writeProbe, setWriteGameStatus] = useState<LiveryGameWriteStatus>({
     access: 'unknown',
     running: null,
     canWrite: null,
@@ -2054,9 +2059,20 @@ export function LiveryEditor3D() {
   const [ultraWriteConfirmed, setUltraWriteConfirmed] = useState(false)
   const writeModalRef = useRef<HTMLDivElement>(null)
   const closeWriteModal = useCallback(() => {
-    if (!busyRef.current && !savingRef.current) setWriteOpen(false)
+    if (busyRef.current || savingRef.current) return
+    writeStatusSeqRef.current += 1
+    writeTargetSeqRef.current += 1
+    setWriteStatusLoading(false)
+    setWriteDocId('')
   }, [])
-  useModalFocus(writeModalRef, active && writeOpen, closeWriteModal)
+  useEffect(() => {
+    if (writeDocId && !writeOpen) {
+      writeStatusSeqRef.current += 1
+      setWriteStatusLoading(false)
+      setWriteDocId('')
+    }
+  }, [writeDocId, writeOpen])
+  useModalFocus(writeModalRef, writeOpen, closeWriteModal)
 
   useEffect(() => {
     try {
@@ -2083,16 +2099,19 @@ export function LiveryEditor3D() {
   useEffect(() => {
     const carOrdinal = doc?.vehicle?.ordinal
     setWriteTargetCandidates([])
-    setWriteTargetSlot('')
-    setWriteTargetsError('')
+    setWriteTargetsError(null)
     setWriteSourceIsShared(false)
+    setWriteSourceVerified(false)
     if (!writeOpen || !writeAccount || !carOrdinal) {
+      setWriteTarget(null)
       setWriteTargetsLoading(false)
       return () => {
         writeTargetSeqRef.current += 1
       }
     }
     const seq = ++writeTargetSeqRef.current
+    // Snapshot the selection at the start of this scan. Selecting a row must not trigger a scan.
+    const previous = writeMode === 'replace_slot' ? writeTarget : null
     setWriteTargetsLoading(true)
     browseLiveries(writeAccount, { view: 'own_original', car_ordinal: carOrdinal })
       .then((res) => {
@@ -2102,11 +2121,11 @@ export function LiveryEditor3D() {
           doc?.source_livery_slot && doc.source_account === writeAccount
             ? allItems.find((it) => it.in_game && !it.archived && it.slot === doc.source_livery_slot)
             : undefined
-        const sourceShared = Boolean(sourceMatch?.is_shared)
-        setWriteSourceIsShared(sourceShared)
-        if (sourceShared && !writeModeUserTouchedRef.current) {
-          setWriteMode((prev) => (prev === 'overwrite_source' ? 'create_new' : prev))
-        }
+        const verified = !!sourceMatch?.own_original && !!doc?.source_revision &&
+          sourceMatch.stamp === doc.source_revision && sourceMatch.guid === doc.source_livery_guid &&
+          doc.source_car_id === carOrdinal
+        setWriteSourceVerified(verified)
+        setWriteSourceIsShared(verified && !!sourceMatch?.is_shared)
         const filtered = allItems.filter(
           (it) =>
             it.in_game &&
@@ -2123,24 +2142,34 @@ export function LiveryEditor3D() {
           return Number(b.updated_at || 0) - Number(a.updated_at || 0)
         })
         setWriteTargetCandidates(filtered)
-        setWriteTargetSlot((prev) => {
-          if (prev && filtered.some((c) => c.slot === prev)) return prev
-          const applied = filtered.find((c) => c.applied_on_car === true)
-          return applied?.slot || filtered[0]?.slot || ''
-        })
-        if (filtered.length === 0) {
-          setWriteMode((prev) => (prev === 'replace_slot' ? 'create_new' : prev))
+        const stamp = previous?.stamp || previous?.revision
+        const next = previous
+          ? filtered.find((it) => it.slot === previous.slot && !!stamp && (it.stamp || it.revision) === stamp)
+          : filtered[0]
+        setWriteTarget(next ?? null)
+        if (!writeModeUserTouchedRef.current) {
+          setWriteMode(verified && !sourceMatch?.is_shared ? 'overwrite_source' : 'create_new')
+        } else if ((writeMode === 'replace_slot' && !next) || (writeMode === 'overwrite_source' && !verified)) {
+          setWriteMode('create_new')
+          setUltraWriteConfirmed(false)
+          if (previous) notify('目标涂装已变化，请重新选择或另存为新涂装')
         }
       })
       .catch((err) => {
         if (seq !== writeTargetSeqRef.current) return
         setWriteTargetCandidates([])
-        setWriteTargetSlot('')
-        setWriteTargetsError(
-          err instanceof Error && err.message
-            ? `读取同款车涂装槽位失败：${err.message}`
-            : '读取同款车涂装槽位失败，请重试或改选「另存为新涂装」',
-        )
+        setWriteTarget(null)
+        // A later retry must not silently promote this fallback to overwrite.
+        writeModeUserTouchedRef.current = true
+        setWriteMode('create_new')
+        setUltraWriteConfirmed(false)
+        // A failed listing alone does not prevent allocating a new slot. The write
+        // endpoint still checks the account, game state, sync and slot occupancy.
+        const blocking = [401, 403, 404, 409].includes(err?.status)
+        setWriteTargetsError({
+          blocking,
+          detail: blocking ? err?.message || '无法核实目标存档，请重新检测。' : '同车涂装列表暂不可用，仍可另存为新涂装。',
+        })
       })
       .finally(() => {
         if (seq === writeTargetSeqRef.current) setWriteTargetsLoading(false)
@@ -2148,16 +2177,27 @@ export function LiveryEditor3D() {
     return () => {
       writeTargetSeqRef.current += 1
     }
-  }, [writeOpen, writeAccount, doc?.vehicle?.ordinal, doc?.source_livery_slot, doc?.source_account])
+  }, [writeOpen, writeAccount, writeTargetReloadNonce, doc?.vehicle?.ordinal, doc?.source_livery_slot, doc?.source_account,
+      doc?.source_revision, doc?.source_livery_guid, doc?.source_car_id])
 
-  const selectedReplaceTarget = useMemo(
-    () => writeTargetCandidates.find((c) => c.slot === writeTargetSlot) || null,
-    [writeTargetCandidates, writeTargetSlot],
-  )
+  const selectedReplaceTarget = writeTarget && writeTargetCandidates.includes(writeTarget) ? writeTarget : null
 
+  const writeGameStatus: LiveryGameWriteStatus =
+    writeProbe.access === 'writable' && writeTargetsError?.blocking
+      ? { access: 'unknown', running: writeProbe.running, canWrite: null, detail: writeTargetsError.detail }
+      : writeProbe
+  const writeAccountValid = !!writeAccount && writeAccounts.some((a) => a.key === writeAccount)
+  const writeAccountHint = writeAccountValid
+    ? (writeGameStatus.access === 'writable' ? writeTargetsError?.detail : '')
+    : writeAccountLost
+      ? '上次选择已失效，请重新选择存档账号。'
+      : doc?.source_account
+        ? '来源账号当前不可用，请核对后重新选择目标存档。'
+        : '检测到多个游戏存档，请先选择目标账号后再写入。'
+  const canOverwriteSource = writeAccountValid && doc?.source_account === writeAccount && writeSourceVerified
   const writeModeOptions = useMemo(() => {
     const opts: Array<{ value: WriteToGameMode; label: string }> = []
-    if (doc?.source_livery_slot) {
+    if (canOverwriteSource) {
       opts.push({ value: 'overwrite_source', label: '覆盖原槽位' })
     }
     if (writeTargetCandidates.length > 0 || writeMode === 'replace_slot') {
@@ -2165,7 +2205,7 @@ export function LiveryEditor3D() {
     }
     opts.push({ value: 'create_new', label: '另存为新涂装' })
     return opts
-  }, [doc?.source_livery_slot, writeTargetCandidates.length, writeMode])
+  }, [canOverwriteSource, writeTargetCandidates.length, writeMode])
 
   const activeWritePreview = writeCornerBadge && writeBadgedPreview ? writeBadgedPreview : writeThumbPreview
 
@@ -7092,6 +7132,77 @@ export function LiveryEditor3D() {
     }
   }, [collectUnloadedPreflightSections, fetchSectionLayers, notify, runCurrentPreflightReport])
 
+  const refreshWriteModalStatus = async (
+    targetDoc: { id: string; source_account?: string | null },
+    preserveSelection = false,
+  ) => {
+    const previousAccount = preserveSelection ? writeAccount : ''
+    const loseAccount = () => {
+      if (previousAccount) setWriteAccountLost(true)
+      setWriteAccount('')
+      setWriteTarget(null)
+      setWriteMode('create_new')
+      setUltraWriteConfirmed(false)
+    }
+    writeTargetSeqRef.current += 1
+    setWriteTargetsError(null)
+    setWriteSourceVerified(false)
+    setWriteSourceIsShared(false)
+    setWriteTargetCandidates([])
+    setWriteTargetsLoading(false)
+    setWriteStatusLoading(true)
+    setWriteGameStatus({
+      access: 'unknown',
+      running: null,
+      canWrite: null,
+      detail: '正在核实游戏运行与存档可写状态…',
+    })
+    const statusSeq = ++writeStatusSeqRef.current
+    try {
+      const [accRes, statusRes] = await Promise.all([fetchLiveryAccounts(), fetchLiveryGameStatus()])
+      if (statusSeq !== writeStatusSeqRef.current || docRef.current?.id !== targetDoc.id) return
+      const { accounts } = accRes
+      setWriteAccounts(accounts)
+      if (!accounts.length) {
+        loseAccount()
+        setWriteGameStatus({
+          access: 'unknown', running: null, canWrite: null,
+          detail: accRes.message || '未检测到可用的游戏存档账号，请检查存档目录后再试。',
+        })
+        return
+      }
+      // Rechecking a lost target must never guess a replacement, even across an empty scan.
+      if (preserveSelection && (writeAccountLost || (previousAccount && !accounts.some((a) => a.key === previousAccount)))) {
+        loseAccount()
+        setWriteGameStatus(resolveLiveryGameWriteStatus(statusRes))
+        return
+      }
+      const selected = previousAccount || (targetDoc.source_account
+        ? accounts.find((a) => a.key === targetDoc.source_account)?.key
+        : accRes.active || (accounts.length === 1 ? accounts[0].key : ''))
+      setWriteTargetsLoading(!!selected)
+      setWriteAccount(selected || '')
+      if (preserveSelection && selected) {
+        setWriteTargetReloadNonce((n) => n + 1)
+      }
+      setWriteGameStatus(resolveLiveryGameWriteStatus(statusRes))
+    } catch {
+      if (statusSeq !== writeStatusSeqRef.current || docRef.current?.id !== targetDoc.id) return
+      loseAccount()
+      setWriteAccounts([])
+      setWriteGameStatus({
+        access: 'unknown',
+        running: null,
+        canWrite: null,
+        detail: '无法核实游戏运行与存档可写状态，已暂停写入游戏存档。',
+      })
+    } finally {
+      if (statusSeq === writeStatusSeqRef.current && docRef.current?.id === targetDoc.id) {
+        setWriteStatusLoading(false)
+      }
+    }
+  }
+
   // Open write-to-game modal and auto-capture 670x376 45° showroom cover + check FH6 running status!
   const proceedOpenWriteModal = async () => {
     if (!doc) return
@@ -7102,40 +7213,16 @@ export function LiveryEditor3D() {
     const thumb = showroomRef.current?.captureThumb() || ''
     setWriteThumbPreview(thumb)
     setWriteBadgedPreview('')
-    setWriteTargetCandidates([])
-    setWriteTargetSlot('')
-    setWriteSourceIsShared(false)
+    setWriteAccounts([])
+    setWriteAccount('')
+    setWriteAccountLost(false)
+    setWriteTarget(null)
     writeModeUserTouchedRef.current = false
     setWriteName((docName.trim() || doc.name).slice(0, 32))
-    setWriteMode(doc.source_livery_slot ? 'overwrite_source' : 'create_new')
+    setWriteMode('create_new')
     setUltraWriteConfirmed(false)
-    setWriteGameStatus({
-      access: 'unknown',
-      running: null,
-      canWrite: null,
-      detail: '正在核实游戏运行与存档可写状态…',
-    })
-    const statusSeq = ++writeStatusSeqRef.current
-    setWriteOpen(true)
-    try {
-      const [accRes, statusRes] = await Promise.all([
-        fetchLiveryAccounts().catch(() => ({ accounts: [], active: '' })),
-        fetchLiveryGameStatus().catch(() => null),
-      ])
-      if (statusSeq !== writeStatusSeqRef.current) return
-      setWriteAccounts(accRes.accounts || [])
-      setWriteAccount(doc.source_account || accRes.active || accRes.accounts?.[0]?.key || '')
-      setWriteGameStatus(resolveLiveryGameWriteStatus(statusRes))
-    } catch {
-      if (statusSeq !== writeStatusSeqRef.current) return
-      setWriteAccounts([])
-      setWriteGameStatus({
-        access: 'unknown',
-        running: null,
-        canWrite: null,
-        detail: '无法核实游戏运行与存档可写状态，已暂停写入游戏存档。',
-      })
-    }
+    setWriteDocId(doc.id)
+    await refreshWriteModalStatus(doc, false)
   }
 
   // Run 1-second Factory Preflight before writeback; pass silently when clean, or show actionable report modal
@@ -7187,8 +7274,8 @@ export function LiveryEditor3D() {
       notify('正在切换外观改件，请稍候再写入游戏')
       return
     }
-    if (!writeAccount) {
-      notify('未检测到可用的游戏存档账号')
+    if (!writeOpen || writeTargetsLoading || !writeAccountValid || (writeMode === 'overwrite_source' && !canOverwriteSource)) {
+      notify('请先核对目标存档账号和涂装槽位')
       return
     }
     if (writeGameStatus.access !== 'writable') {
@@ -7257,7 +7344,7 @@ export function LiveryEditor3D() {
         if (next) docRef.current = next
         return next
       })
-      setWriteOpen(false)
+      setWriteDocId('')
       dispatchLiveryLibraryRefresh()
       notify(
         writeMode === 'replace_slot'
@@ -12779,9 +12866,10 @@ export function LiveryEditor3D() {
                     onKeyDown={(e) => {
                       if (
                         e.key === 'Enter' &&
-                        !busy &&
+                        !busy && !saving &&
                         !writeTargetsLoading &&
-                        writeAccount &&
+                        writeAccountValid &&
+                        (writeMode !== 'overwrite_source' || canOverwriteSource) &&
                         writeGameStatus.access === 'writable' &&
                         !(writeMode === 'replace_slot' && !selectedReplaceTarget) &&
                         !(overNativeSections.length > 0 && (!ultraMode || !ultraWriteConfirmed))
@@ -12794,20 +12882,46 @@ export function LiveryEditor3D() {
                 </div>
                 {writeAccounts.length > 0 && (
                   <div className="fl-ed3d-field">
-                    <label htmlFor="fl-ed3d-write-account-lbl" className="fl-ed3d-field-row">目标存档账号</label>
-                    <div id="fl-ed3d-write-account-lbl">
-                      <SelectMenu
-                        aria-label="目标存档账号"
-                        value={writeAccount}
-                        onValueChange={(v) => setWriteAccount(v)}
-                      >
-                        {writeAccounts.map((a) => (
-                          <Choice key={a.key} value={a.key}>
-                            {a.gamertag || a.label}
-                          </Choice>
-                        ))}
-                      </SelectMenu>
-                    </div>
+                    <span className="fl-ed3d-field-row">目标存档账号</span>
+                    <SelectMenu
+                      aria-label="目标存档账号"
+                      className="fl-ed3d-write-select"
+                      value={writeAccount}
+                      disabled={busy || saving || writeStatusLoading}
+                      onValueChange={(v) => {
+                        if (v === writeAccount) return
+                        writeTargetSeqRef.current += 1
+                        writeModeUserTouchedRef.current = true
+                        setWriteSourceVerified(false)
+                        setWriteSourceIsShared(false)
+                        setWriteTargetCandidates([])
+                        setWriteTarget(null)
+                        setWriteAccountLost(false)
+                        setWriteTargetsError(null)
+                        setWriteTargetsLoading(true)
+                        setWriteMode('create_new')
+                        setUltraWriteConfirmed(false)
+                        setWriteAccount(v)
+                      }}
+                    >
+                      {!writeAccountValid && <Choice value="" disabled>
+                        {doc?.source_account && !writeAccountLost ? '来源账号不可用，请选择目标存档' : '请选择目标存档账号'}
+                      </Choice>}
+                      {writeAccounts.map((a) => (
+                        <Choice key={a.key} value={a.key}>
+                          {a.gamertag || a.label}
+                        </Choice>
+                      ))}
+                    </SelectMenu>
+                    {writeAccountHint && (
+                      <div className="fl-ed3d-field-row" role="status">
+                        <span className="section-meta fl-ed3d-field-warn">{writeAccountHint}</span>
+                        {(writeAccountLost || writeTargetsError) && writeGameStatus.access === 'writable' && (
+                          <button type="button" className="btn-secondary btn-compact" disabled={busy || saving}
+                            onClick={() => void refreshWriteModalStatus(doc, true)}>重新检测</button>
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
                 {writeModeOptions.length > 1 && (
@@ -12822,6 +12936,10 @@ export function LiveryEditor3D() {
                     options={writeModeOptions}
                   />
                 )}
+                {writeMode === 'create_new' && writeAccountValid && !writeTargetsLoading && !writeTargetsError &&
+                  doc?.source_livery_slot && !canOverwriteSource && (
+                    <span className="section-meta">未核实此账号下的原槽位，将另存为新涂装。</span>
+                  )}
                 {writeMode === 'create_new' && writeSourceIsShared && (
                   <div style={{ fontSize: 11.5, color: 'var(--text-2)', lineHeight: 1.55 }}>
                     原涂装已上传社区，已默认另存以保留原槽位；如需原地替换可切至「覆盖原槽位」。
@@ -12848,18 +12966,10 @@ export function LiveryEditor3D() {
                       <div style={{ padding: '10px 2px' }}>
                         <LoadingIndicator label="正在扫描同款车在游戏中的涂装槽位…" size={15} inline />
                       </div>
-                    ) : writeTargetsError ? (
-                      <div className="fl-persistent-receipt is-warn" role="alert">
-                        <span className="fl-receipt-dot">!</span>
-                        <div className="fl-receipt-body">
-                          <strong>无法加载同款实车槽位列表</strong>
-                          <span>{writeTargetsError}</span>
-                        </div>
-                      </div>
                     ) : (
                       <div className="fl-ed3d-replace-list" role="listbox" aria-label="选择要顶替的同款实车涂装">
                         {writeTargetCandidates.map((item) => {
-                          const selected = item.slot === writeTargetSlot
+                          const selected = item === selectedReplaceTarget
                           return (
                             <button
                               key={item.slot}
@@ -12867,7 +12977,7 @@ export function LiveryEditor3D() {
                               role="option"
                               aria-selected={selected}
                               className={`fl-ed3d-replace-row${selected ? ' selected' : ''}`}
-                              onClick={() => setWriteTargetSlot(item.slot)}
+                              onClick={() => setWriteTarget(item)}
                             >
                               <div className="fl-ed3d-replace-thumb">
                                 <ReplaceSlotThumb url={item.thumb_url} alt={item.name} />
@@ -12900,7 +13010,7 @@ export function LiveryEditor3D() {
                   </div>
                 )}
                 {writeGameStatus.access !== 'writable' && (
-                  <div className="fl-persistent-receipt is-warn">
+                  <div className="fl-persistent-receipt is-warn" role="alert">
                     <span className="fl-receipt-dot">!</span>
                     <div className="fl-receipt-body">
                       <strong>
@@ -12908,13 +13018,26 @@ export function LiveryEditor3D() {
                           ? writeGameStatus.running
                             ? '检测到地平线 6 正在运行'
                             : '游戏存档当前为只读保护状态'
-                          : '正在核实或未能确认存档可写状态'}
+                          : writeStatusLoading
+                            ? '正在核实存档可写状态'
+                            : '存档状态异常，暂不可写入'}
                       </strong>
                       <span>
                         {writeGameStatus.detail ||
                           '为防止游戏与存档写入冲突，须确认游戏未运行且存档可写后才能写入。'}
                       </span>
                     </div>
+                    {!writeStatusLoading && doc && (
+                      <button
+                        type="button"
+                        className="btn-secondary btn-compact"
+                        style={{ flex: 'none' }}
+                        disabled={busy || saving}
+                        onClick={() => void refreshWriteModalStatus(doc, true)}
+                      >
+                        重新检测
+                      </button>
+                    )}
                   </div>
                 )}
                 {overNativeSections.length > 0 && (
@@ -12960,7 +13083,7 @@ export function LiveryEditor3D() {
                     className="btn-secondary"
                     disabled={busy || saving}
                     onClick={() => {
-                      setWriteOpen(false)
+                      closeWriteModal()
                       void handleExportSection(false)
                     }}
                   >
@@ -12974,7 +13097,8 @@ export function LiveryEditor3D() {
                     busy ||
                     saving ||
                     writeTargetsLoading ||
-                    !writeAccount ||
+                    !writeAccountValid ||
+                    (writeMode === 'overwrite_source' && !canOverwriteSource) ||
                     writeGameStatus.access !== 'writable' ||
                     (writeMode === 'replace_slot' && !selectedReplaceTarget) ||
                     (overNativeSections.length > 0 && (!ultraMode || !ultraWriteConfirmed))
@@ -12988,14 +13112,18 @@ export function LiveryEditor3D() {
                         ? '请先退出游戏'
                         : '存档只读不可写'
                       : writeGameStatus.access === 'unknown'
-                        ? '待核实存档状态'
-                        : overNativeSections.length > 0
-                          ? ultraMode
-                            ? '确认直写'
-                            : '需先开启 MAX | 30K'
-                          : writeMode === 'replace_slot'
-                            ? '确认备份并顶替'
-                            : '确认写入游戏'}
+                        ? writeStatusLoading
+                          ? '正在核实状态…'
+                          : '存档暂不可写'
+                        : !writeAccountValid
+                          ? '请先选择账号'
+                          : overNativeSections.length > 0
+                            ? ultraMode
+                              ? '确认直写'
+                              : '需先开启 MAX | 30K'
+                            : writeMode === 'replace_slot'
+                              ? '确认备份并顶替'
+                              : '确认写入游戏'}
                 </button>
               </div>
             </div>

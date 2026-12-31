@@ -349,7 +349,8 @@ export function Delivery() {
   const liveTrackRef = useRef({ page, importTrack })
   liveTrackRef.current = { page, importTrack }
   const [liveryAccounts, setLiveryAccounts] = useState<LiveryAccountInfo[]>([])
-  const [liveryAccount, setLiveryAccount] = useState('')
+  const [liverySelection, setLiveryAccount] = useState('')
+  const liveryAccount = liveryAccounts.find((a) => a.key === liverySelection)?.key || ''
   const liveryAccountRef = useRef('')
   liveryAccountRef.current = liveryAccount
   const [liveryMode, setLiveryMode] = useState<'draft' | 'archive'>('draft')
@@ -398,8 +399,11 @@ export function Delivery() {
   const [checkingAccounts, setCheckingAccounts] = useState(true)
   const [accountCheckFailed, setAccountCheckFailed] = useState(false)
   const [account, setAccount] = useState(() => recall<string>('deliveryAccount', ''))
-  const accountUnavailable = !!account && !!options && !options.accounts.some(row => row.account === account)
-  const targetAccount = (!accountUnavailable && account) || (options?.accounts.length === 1 ? options.accounts[0].account : '')
+  // Never silently switch the target if the selected or previously sole save disappears.
+  const [firstSoleAccount, setFirstSoleAccount] = useState('')
+  const preferredAccount = account || (options?.accounts.length === 1 ? firstSoleAccount : '')
+  const accountUnavailable = !!preferredAccount && !!options && !options.accounts.some(row => row.account === preferredAccount)
+  const targetAccount = accountUnavailable ? '' : preferredAccount
   const target = options?.accounts.find(row => row.account === targetAccount)
   const [garageAccount, setGarageAccount] = useState('')
   const [approvedPair, setApprovedPair] = useState('')
@@ -423,7 +427,7 @@ export function Delivery() {
   const duplicateWriteAlertRef = useRef<HTMLDivElement>(null)
   useModalFocus(removalDialog, page === '05' && pendingRemoval !== null, () => { if (!busy && !importingFile) setPendingRemoval(null) })
   useModalFocus(duplicateWriteAlertRef, page === '05' && !!duplicateWriteAlert, () => setDuplicateWriteAlert(null))
-  const receipt = !(accountUnavailable && (options?.accounts.length ?? 0) !== 1) && lastWrite?.context === context ? lastWrite : undefined
+  const receipt = !accountUnavailable && lastWrite?.context === context ? lastWrite : undefined
   const writeReceipt = receipt?.dismissed ? undefined : receipt
   const written = receipt?.groups ?? []
   function chooseAccount(value: string) {
@@ -453,6 +457,7 @@ export function Delivery() {
       if (seq !== writeOptSeq.current) return
       setAccountCheckFailed(false)
       setGarageAccount(garage.selected || '')
+      if (value.accounts.length === 1) setFirstSoleAccount((prev) => prev || value.accounts[0].account)
       setOptions(value)
     } catch {
       if (seq !== writeOptSeq.current) return
@@ -1093,18 +1098,13 @@ export function Delivery() {
       if (!accRes.ok) {
         setLiveryLoadError(accRes.err instanceof Error ? accRes.err.message : '读取游戏存档账号失败，请重试')
         setLiveryAccounts([])
-        setLiveryAccount('')
         setLiveryVaultOk(false)
         setLiveryMode('draft')
       } else {
-        setLiveryLoadError('')
         const accs = accRes.val.accounts || []
+        setLiveryLoadError(accs.length ? '' : accRes.val.message || '')
         setLiveryAccounts(accs)
-        setLiveryAccount((prev) => {
-          if (prev && accs.some((a) => a.key === prev)) return prev
-          if (accRes.val.active && accs.some((a) => a.key === accRes.val.active)) return accRes.val.active
-          return accs.length === 1 ? accs[0].key : ''
-        })
+        setLiveryAccount((prev) => prev || accRes.val.active || (accs.length === 1 ? accs[0].key : ''))
         const vaultReady = healthRes.ok ? Boolean(healthRes.val.vault_available) : false
         setLiveryVaultOk(vaultReady)
         if (!vaultReady) setLiveryMode('draft')
@@ -1144,10 +1144,10 @@ export function Delivery() {
       return
     }
     const batchSeq = liveryConfirmedSeqRef.current
-    const acc = liveryAccountRef.current || (liveryAccounts.length === 1 ? liveryAccounts[0].key : '')
+    const acc = liveryAccountRef.current
     const modeSnap: 'draft' | 'archive' = liveryMode === 'archive' && liveryVaultOk ? 'archive' : 'draft'
     if (!acc) {
-      notify(liveryAccounts.length > 1 ? '请先在右侧选择目标游戏账号' : '未检测到可用的 FH6 游戏存档账号')
+      notify(liveryAccounts.length ? '请先在右侧选择目标游戏账号' : '未检测到可用的 FH6 游戏存档账号')
       return
     }
     const MAX_LIVERY_BYTES = 32 * 1024 * 1024
@@ -1432,7 +1432,7 @@ export function Delivery() {
   const canArtwork = pageAvailable('02', settings)
 
   const liverySteps = useMemo<StepNode[]>(() => {
-    const activeAcc = liveryAccount || (liveryAccounts.length === 1 ? liveryAccounts[0].key : '')
+    const activeAcc = liveryAccount
     const accLabel = liveryAccounts.find((a) => a.key === activeAcc)?.label || activeAcc
     const isDraftMode = liveryMode === 'draft'
     const hasDrafts = liveryDrafts.length > 0
@@ -1695,8 +1695,10 @@ export function Delivery() {
                       value={liveryAccount}
                       onValueChange={setLiveryAccount}
                     >
-                      {liveryAccounts.length > 1 && (
-                        <Choice value="" disabled>请选择目标游戏账号</Choice>
+                      {!liveryAccount && (
+                        <Choice value="" disabled>
+                          {liverySelection ? '上次账号不可用，请选择' : '请选择目标游戏账号'}
+                        </Choice>
                       )}
                       {liveryAccounts.map((a) => {
                         const accLabel = a.gamertag || a.label
@@ -1707,14 +1709,14 @@ export function Delivery() {
                         )
                       })}
                     </SelectMenu>
-                    {liveryAccounts.length > 1 && !liveryAccount && (
+                    {!liveryAccount && (
                       <span className="section-meta fl-exp-livery-warn">
-                        检测到多个游戏存档，请先选择目标账号后再导入。
+                        {liverySelection ? '上次账号不可用，请核对后重新选择目标存档。' : '检测到多个游戏存档，请先选择目标账号后再导入。'}
                       </span>
                     )}
                   </>
                 ) : (
-                  <span className="section-meta">未检测到 FH6 存档账号</span>
+                  <span className="section-meta">{liveryLoadError || '未检测到 FH6 存档账号'}</span>
                 )}
               </div>
               <div className="ctrl-card">
@@ -2184,15 +2186,10 @@ export function Delivery() {
                   {formatAccountHint(target) && (
                     <span className="section-meta">{formatAccountHint(target)}</span>
                   )}
-                  {accountUnavailable && (
-                    <span className="section-meta fl-exp-livery-warn">
-                      上次记录的存档已变更，当前将使用此唯一可用存档。
-                    </span>
-                  )}
                 </>
               : <>
                   <SelectMenu aria-label="游戏账号" disabled={busy || importingFile || checkingAccounts}
-                    value={accountUnavailable ? '' : account} onValueChange={chooseAccount}>
+                    value={targetAccount} onValueChange={chooseAccount}>
                     <Choice value="" disabled>{accountUnavailable ? '上次账号不可用，请选择' : '请选择游戏账号'}</Choice>
                     {options.accounts.map(row => {
                       const hint = formatAccountHint(row)
@@ -2204,7 +2201,9 @@ export function Delivery() {
                       )
                     })}
                   </SelectMenu>
-                  <span className="section-meta">检测到多个游戏存档，请按图组数与活跃时间核对主账号。</span>
+                  <span className={accountUnavailable ? 'section-meta fl-exp-livery-warn' : 'section-meta'}>
+                    {accountUnavailable ? '上次账号不可用，请核对后重新选择目标存档。' : '检测到多个游戏存档，请按图组数与活跃时间核对主账号。'}
+                  </span>
                 </>}
             {pair && <label className="fl-inline">
               <Check
