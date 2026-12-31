@@ -1,5 +1,5 @@
 import { version as appVersion } from '../package.json'
-import release from '../../docs/release-2.3.1.json'
+import release from '../../docs/release-2.4.0.json'
 import { Check, Choice, Info, Range, SelectMenu, SliderReset } from './controls'
 import { RoboText, RoboUltraPill } from './RoboMaxBadge'
 import wechatRewardQr from './design/wechat-reward-qr.webp'
@@ -10,6 +10,7 @@ import { MarkEvolutionModal } from './MarkEvolutionModal'
 import { DevChronicleModal } from './DevChronicleModal'
 import { describeAiModelsInstall, fetchAiModelsStatus, runInstallAiModels, type AiModelsProgress, type AiModelsStatus } from './aiModels'
 import { StorageSettings } from './StorageSettings'
+import { SmoothCollapse } from './motion/MicroPrimitives'
 import { useState, useEffect, useLayoutEffect, useRef } from 'react'
 import { createPortal } from 'react-dom'
 import { HsvControls, colorHex, rgbHex, type RGB } from './editorTools'
@@ -426,7 +427,7 @@ export function Preferences({
   update: UpdateInfo
   checkUpdate: () => Promise<UpdateInfo>
 }) {
-  const { settings, setSettings, caps, notify, refreshCapabilities, refreshModels, retryModels, applyInstallMode, page: useAppPage, editorWorkspace } = useApp(),
+  const { settings, setSettings, caps, capabilityReady, notify, refreshCapabilities, refreshModels, retryModels, applyInstallMode, page: useAppPage, editorWorkspace } = useApp(),
     [busy, setBusy] = useState(false)
   const [sources, setSources] = useState<{media_dir:string}[]>([])
   const [notesOpen, setNotesOpen] = useState(false)
@@ -440,6 +441,7 @@ export function Preferences({
   const [deliveryRefresh, setDeliveryRefresh] = useState(0)
   const [deliveryStatus, setDeliveryStatus] = useState<{ available: boolean; error?: string | null }>({ available: true, error: null })
   const [mediaReadError, setMediaReadError] = useState('')
+  const [mediaChecked, setMediaChecked] = useState(false)
   const [mediaStatus, setMediaStatus] = useState<{ dir: string; available: boolean | null; error?: string | null }>({ dir: '', available: null, error: null })
   const [mediaRefresh, setMediaRefresh] = useState(0)
   const [pendingDir, setPendingDir] = useState<Relocation | null>(null)
@@ -563,7 +565,21 @@ export function Preferences({
     void fetchAiModelsStatus().then((st) => {
       if (alive) setModelsStatus(st)
     })
-    return () => { alive = false }
+    const onModelsChanged = (ev: Event) => {
+      const detail = (ev as CustomEvent<AiModelsStatus | null>).detail
+      if (detail) {
+        setModelsStatus(detail)
+      } else {
+        void fetchAiModelsStatus().then((st) => {
+          if (alive && st) setModelsStatus(st)
+        })
+      }
+    }
+    window.addEventListener('formloom:ai-models-changed', onModelsChanged)
+    return () => {
+      alive = false
+      window.removeEventListener('formloom:ai-models-changed', onModelsChanged)
+    }
   }, [useAppPage])
 
   async function installOptionalModels() {
@@ -579,6 +595,7 @@ export function Preferences({
       const keepManual = prevMode !== 'full' && settings.simpleModePreference === 'manual'
       applyInstallMode(next.mode)
       await retryModels()
+      window.dispatchEvent(new CustomEvent('formloom:ai-models-changed', { detail: next }))
       notify(keepManual
         ? '本地 AI 抠图模型已补装，可在设置中切回完整工作站使用抠图配色'
         : '本地 AI 抠图模型已补装完成，抠图配色现已可用')
@@ -700,9 +717,13 @@ export function Preferences({
           available: typeof data.media_available === 'boolean' ? data.media_available : null,
           error: data.media_error || null,
         })
+        setMediaChecked(true)
       })
       .catch(() => {
-        if (active) setMediaReadError('未能读取游戏安装目录（media），请检查本地引擎后重新检测。')
+        if (active) {
+          setMediaReadError('未能读取游戏安装目录（media），请检查本地引擎后重新检测。')
+          setMediaChecked(true)
+        }
       })
     return () => { active = false }
   }, [useAppPage, mediaRefresh])
@@ -835,27 +856,29 @@ export function Preferences({
     const target = pendingDir?.kind === kind ? pendingDir : null
     const message = pathMessage?.kind === kind ? pathMessage : null
     return <>
-      {target && <div className="fl-storage-preview" role="group" aria-label={kind === 'library' ? '确认切换贴图库' : '确认迁移已有导出'}>
-        <div className="toggle-row fl-storage-path">
-          <span className="ctrl-label">目标目录</span>
-          <span>{target.directory || localLibLoc?.default_directory}</span>
-        </div>
-        <p className="fl-storage-status">{kind === 'library'
-          ? localLibLoc?.available ? '复制当前贴图备份并切换到目标库，原库保留。'
-            : '原贴图库不可用，无法复制备份。可仅切换到默认库，若默认库缺失会新建空库。'
-          : settings.deliveryPath
-            ? '复制并核对能确认来自织形的成品，随后切换导出目录。旧目录中的文件全部保留。'
-            : '从系统下载目录复制并核对能确认来自织形的成品。原文件全部保留。'}</p>
-        <div className="fl-storage-actions">
-          <button type="button" className="btn-secondary" disabled={busy}
-            onClick={() => { setPendingDir(null); setPathMessage(null) }}>取消</button>
-          {kind === 'library' && !target.directory && <button type="button" className="btn-secondary" disabled={busy}
-            onClick={() => void applyLocation(target, false)}>仅切换到默认库</button>}
-          <button type="button" className="btn-primary" disabled={busy || (kind === 'library' ? !localLibLoc?.available : !deliveryReady)} onClick={() => void applyLocation(target, true)}>
-            {busy ? '处理中…' : kind === 'library' ? '复制备份并切换' : '确认迁移已有导出'}
-          </button>
-        </div>
-      </div>}
+      <SmoothCollapse open={Boolean(target)}>
+        {target && <div className="fl-storage-preview" role="group" aria-label={kind === 'library' ? '确认切换贴图库' : '确认迁移已有导出'}>
+          <div className="toggle-row fl-storage-path">
+            <span className="ctrl-label">目标目录</span>
+            <span>{target.directory || localLibLoc?.default_directory}</span>
+          </div>
+          <p className="fl-storage-status">{kind === 'library'
+            ? localLibLoc?.available ? '复制当前贴图备份并切换到目标库，原库保留。'
+              : '原贴图库不可用，无法复制备份。可仅切换到默认库，若默认库缺失会新建空库。'
+            : settings.deliveryPath
+              ? '复制并核对能确认来自织形的成品，随后切换导出目录。旧目录中的文件全部保留。'
+              : '从系统下载目录复制并核对能确认来自织形的成品。原文件全部保留。'}</p>
+          <div className="fl-storage-actions">
+            <button type="button" className="btn-secondary" disabled={busy}
+              onClick={() => { setPendingDir(null); setPathMessage(null) }}>取消</button>
+            {kind === 'library' && !target.directory && <button type="button" className="btn-secondary" disabled={busy}
+              onClick={() => void applyLocation(target, false)}>仅切换到默认库</button>}
+            <button type="button" className="btn-primary" disabled={busy || (kind === 'library' ? !localLibLoc?.available : !deliveryReady)} onClick={() => void applyLocation(target, true)}>
+              {busy ? '处理中…' : kind === 'library' ? '复制备份并切换' : '确认迁移已有导出'}
+            </button>
+          </div>
+        </div>}
+      </SmoothCollapse>
       {message && <div className="fl-storage-status" role={message.error ? 'alert' : 'status'}>{message.text}</div>}
     </>
   }
@@ -911,14 +934,12 @@ export function Preferences({
         return {
           id: 'program', label: '程序目录与空间', level: 'error',
           detail: `当前位于系统临时目录（${hostEnv.program_dir}），请完整解压到普通文件夹（如 D:\\Formloom）`,
-          actionLabel: '复制白名单路径', onAction: () => void copyWhitelistPaths(),
         }
       }
       if (hostEnv.program_disk_free_bytes != null && hostEnv.program_disk_free_bytes < 2 * 1024 ** 3) {
         return {
           id: 'program', label: '程序目录与空间', level: 'warn',
           detail: `所在磁盘剩余空间偏低（剩 ${freeText}）`,
-          actionLabel: '复制白名单路径', onAction: () => void copyWhitelistPaths(),
         }
       }
       return {
@@ -995,6 +1016,12 @@ export function Preferences({
           actionLabel: '定位设置', onAction: () => focusSettingInput('settings-mediaPath'),
         }
       }
+      if (!mediaChecked) {
+        return {
+          id: 'media', label: 'FH6 游戏安装目录（media）', level: 'ok',
+          detail: '正在检查…',
+        }
+      }
       if (mediaStatus.available === false) {
         return {
           id: 'media', label: 'FH6 游戏安装目录（media）', level: 'warn',
@@ -1017,7 +1044,7 @@ export function Preferences({
     (() => {
       const needPortrait = pageAvailable('03', settings)
       const needModels = activeMode === 'full'
-      if (needPortrait && (!portrait.ready || !(caps?.modes?.quality?.max_capacity > 0))) {
+      if (needPortrait && capabilityReady && (!portrait.ready || !(caps?.modes?.quality?.max_capacity > 0))) {
         return {
           id: 'engine', label: '计算引擎与 AI 模型', level: 'error',
           detail: portrait.ready ? '立绘计算能力尚未就绪' : portrait.warning || '立绘生图引擎未就绪',
@@ -1032,7 +1059,7 @@ export function Preferences({
           onAction: modelsBusy ? undefined : () => void installOptionalModels(),
         }
       }
-      if (deliveryReadError || !deliveryStatus.available) {
+      if (deliveryReadError || (deliveryReady && !deliveryStatus.available)) {
         return {
           id: 'engine', label: '导出交付与引擎', level: 'warn',
           detail: deliveryReadError || deliveryStatus.error || '导出保存目录不可用',
@@ -1041,7 +1068,9 @@ export function Preferences({
       }
       return {
         id: 'engine', label: '计算引擎与 AI 模型', level: 'ok',
-        detail: `${enginePkg.shortLabel}${modelsStatus?.status === 'installed' ? ' · AI 模型就绪' : ''}`,
+        detail: capabilityReady
+          ? `${enginePkg.shortLabel}${modelsStatus?.status === 'installed' ? ' · AI 模型就绪' : ''}`
+          : '正在检查计算引擎…',
       }
     })(),
   ]
@@ -1080,7 +1109,7 @@ export function Preferences({
             </button>
           </div>
         </div>
-        {showHealthDetails && (
+        <SmoothCollapse open={showHealthDetails} gapTop={12}>
           <div className="fl-env-health-grid" role="list" aria-label="本机环境体检项">
             {healthRows.map(row => (
               <div key={row.id} className={'fl-env-health-item is-' + row.level} role="listitem">
@@ -1099,7 +1128,7 @@ export function Preferences({
               </div>
             ))}
           </div>
-        )}
+        </SmoothCollapse>
       </div>
       <div className="panel fl-settings-panel">
         <div className="section-head">
@@ -1297,58 +1326,60 @@ export function Preferences({
               ]}
             />
           </div>
-          {activeMode === 'custom' && (() => {
-            const activePages = normalizeCustomPages(settings.customPages)
-            const toggleModule = (id: Page) => {
-              void (async () => {
-                const has = activePages.includes(id)
-                if (has && activePages.length <= 1) {
-                  notify('至少保留一个工作区模块')
-                  return
-                }
-                const nextPages = has ? activePages.filter((p) => p !== id) : [...activePages, id]
-                if (!(await guardHiddenPages({ workspaceMode: 'custom', simpleMode: false, customPages: nextPages }))) {
-                  return
-                }
-                setSettings({ workspaceMode: 'custom', customPages: nextPages })
-              })()
-            }
-            return (
-              <div className="fl-custom-ws" aria-label="自定义侧栏模块">
-                <div className="fl-custom-ws-head">
-                  <span className="fl-custom-ws-title">
-                    侧栏模块勾选
-                    <Info text="勾选需要在左侧导航栏显示的功能模块（设置始终常驻，取消勾选不会删除已有工程或贴图数据）。" />
-                  </span>
-                  <span className="fl-custom-ws-count dot-num">{activePages.length} / 11</span>
-                </div>
-                {WORKSPACE_MODULE_GROUPS.map((group) => (
-                  <div key={group.title} className="fl-custom-ws-group">
-                    <span className="fl-custom-ws-group-label">{group.title}</span>
-                    <div className="fl-custom-ws-chips">
-                      {group.items.map((item) => {
-                        const checked = activePages.includes(item.id)
-                        return (
-                          <button
-                            key={item.id}
-                            type="button"
-                            role="checkbox"
-                            aria-checked={checked}
-                            className={'fl-custom-ws-chip' + (checked ? ' active' : '')}
-                            onClick={() => toggleModule(item.id)}
-                          >
-                            <i className="fl-custom-ws-dot" aria-hidden="true" />
-                            <span>{item.label}</span>
-                          </button>
-                        )
-                      })}
-                    </div>
+          <SmoothCollapse open={activeMode === 'custom'}>
+            {activeMode === 'custom' && (() => {
+              const activePages = normalizeCustomPages(settings.customPages)
+              const toggleModule = (id: Page) => {
+                void (async () => {
+                  const has = activePages.includes(id)
+                  if (has && activePages.length <= 1) {
+                    notify('至少保留一个工作区模块')
+                    return
+                  }
+                  const nextPages = has ? activePages.filter((p) => p !== id) : [...activePages, id]
+                  if (!(await guardHiddenPages({ workspaceMode: 'custom', simpleMode: false, customPages: nextPages }))) {
+                    return
+                  }
+                  setSettings({ workspaceMode: 'custom', customPages: nextPages })
+                })()
+              }
+              return (
+                <div className="fl-custom-ws" aria-label="自定义侧栏模块">
+                  <div className="fl-custom-ws-head">
+                    <span className="fl-custom-ws-title">
+                      侧栏模块勾选
+                      <Info text="勾选需要在左侧导航栏显示的功能模块（设置始终常驻，取消勾选不会删除已有工程或贴图数据）。" />
+                    </span>
+                    <span className="fl-custom-ws-count dot-num">{activePages.length} / 11</span>
                   </div>
-                ))}
-              </div>
-            )
-          })()}
-          {modelsStatus && modelsStatus.status !== 'installed' && (
+                  {WORKSPACE_MODULE_GROUPS.map((group) => (
+                    <div key={group.title} className="fl-custom-ws-group">
+                      <span className="fl-custom-ws-group-label">{group.title}</span>
+                      <div className="fl-custom-ws-chips">
+                        {group.items.map((item) => {
+                          const checked = activePages.includes(item.id)
+                          return (
+                            <button
+                              key={item.id}
+                              type="button"
+                              role="checkbox"
+                              aria-checked={checked}
+                              className={'fl-custom-ws-chip' + (checked ? ' active' : '')}
+                              onClick={() => toggleModule(item.id)}
+                            >
+                              <i className="fl-custom-ws-dot" aria-hidden="true" />
+                              <span>{item.label}</span>
+                            </button>
+                          )
+                        })}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )
+            })()}
+          </SmoothCollapse>
+          {modelsStatus && modelsStatus.status !== 'installed' && !(activeMode === 'full' && showHealthDetails && healthRows.some(r => r.id === 'engine' && r.level === 'warn' && r.detail.includes('未安装本地 AI 抠图模型'))) && (
             <div className="fl-models-banner">
               <div className="fl-models-banner-top">
                 <div className="fl-models-banner-info">
@@ -1591,7 +1622,7 @@ export function Preferences({
                         <>
                           <span className="fl-about-status-sep" aria-hidden="true">·</span>
                           <span className="section-meta fl-about-tile-dev">
-                            {markRouteInfo.gpuAvailable ? '自动切换 · GPU / CPU' : '文字直出 · CPU'}
+                            {markRouteInfo.gpuAvailable ? '自动切换 · GPU / CPU' : '文字直出'}
                           </span>
                         </>
                       )}
@@ -1641,18 +1672,6 @@ export function Preferences({
               <span>小黑盒</span>
               <span className="fl-about-link-sub">红棱镜RedPrism · 43957618</span>
             </button>
-            <button
-              type="button"
-              className="fl-about-link-pill"
-              onClick={() => void openExternal(AFDIAN_URL)}
-              data-tooltip="打开爱发电主页支持作者开发"
-            >
-              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <path d="M13 2 4.5 13.5H12L11 22l8.5-11.5H12L13 2Z" />
-              </svg>
-              <span>爱发电</span>
-              <span className="fl-about-link-sub">Wunsch2048</span>
-            </button>
           </div>
           <div className="fl-sponsor-card">
             <div className="fl-sponsor-copy">
@@ -1666,7 +1685,7 @@ export function Preferences({
                 <span className="fl-about-ver-pill"><span>开源免费 · 无广告</span></span>
               </div>
               <p className="fl-sponsor-desc">
-                织形始终开源免费。如果它帮你省下了痛车时间，欢迎在爱发电或右侧微信扫码请作者喝杯快乐水（满 ¥30 可在软件内留名，满 ¥50 可附一句寄语，微信赞赏可在留言里备注）。
+                如果它帮你省下了痛车时间，欢迎在爱发电或右侧微信扫码请作者喝杯快乐水（满 ¥30 可在软件内留名，满 ¥50 可附一句寄语，微信赞赏可在留言里备注）。
               </p>
               <div className="fl-sponsor-actions">
                 <button
@@ -2031,7 +2050,7 @@ export function Preferences({
                 </div>
               )}
               {field === 'deliveryPath' && deliveryReadError && <div className="fl-storage-actions"><span role="alert" className="fl-storage-status">{deliveryReadError}</span>
-                <button type="button" className="btn-secondary btn-compact" onClick={() => setDeliveryRefresh(value => value + 1)}>重试读取导出目录</button></div>}
+                <button type="button" className="btn-secondary btn-compact" onClick={() => setDeliveryRefresh(value => value + 1)}>重试</button></div>}
             </div>
           ))}
           <div className="prop-field">
@@ -2104,7 +2123,7 @@ export function Preferences({
               </div>
             )}
             {libraryReadError && <div className="fl-storage-actions"><span role="alert" className="fl-storage-status">{libraryReadError}</span>
-              <button type="button" className="btn-secondary btn-compact" onClick={() => setLibraryRefresh(value => value + 1)}>重试读取贴图库</button></div>}
+              <button type="button" className="btn-secondary btn-compact" onClick={() => setLibraryRefresh(value => value + 1)}>重试</button></div>}
           </div>
           <div className="divider" />
           <div className="prop-field">
@@ -2223,7 +2242,11 @@ export function Preferences({
                 <ul className="fl-hard-alert-list">
                   <li>游戏默认单个贴图组和单侧车面均限制为 3000 层。</li>
                   {ultraMax > 3000 ? (
-                    <li>实验室最高支持 30000 层，本机单面预算可放宽至 {ultraMax.toLocaleString()} 层。</li>
+                    <li>
+                      {ultraMax >= 30000
+                        ? `开启后单面预算可放宽至 ${ultraMax.toLocaleString()} 层。`
+                        : `实验室最高支持 30,000 层，本机单面预算可放宽至 ${ultraMax.toLocaleString()} 层。`}
+                    </li>
                   ) : (
                     <li>当前设备或引擎暂不支持超出 3000 层的立绘预算。</li>
                   )}

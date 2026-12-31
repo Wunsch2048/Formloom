@@ -1,8 +1,192 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useMemo, useRef } from 'react'
 import { api, ApiError } from './api'
-import { useApp } from './store'
+import { jobState, useApp } from './store'
 import { applyBackingColor } from './backingColor'
+import { StepTrack, type StepNode, type StepStatus } from './StepTrack'
+import { describeMarkStage } from './useMarkPlayback'
 import { sideNames, type Data, type DeliveryItem, type JobRef, type Side } from './types'
+
+const DONE_STATUSES = new Set(['complete', 'completed', 'succeeded', 'finished', 'done'])
+const ERROR_STATUSES = new Set([
+  'failed',
+  'cancelled',
+  'canceled',
+  'interrupted',
+  'unreachable',
+  'stopping',
+  'cancelling',
+])
+const QUEUED_STATUSES = new Set(['queued', 'waiting', 'pending'])
+const PREPARE_STATUSES = new Set(['starting', 'preparing'])
+const PACKAGE_STATUSES = new Set(['packaging', 'exporting', 'saving', 'verifying'])
+
+const PREPARE_STAGES = new Set([
+  'prepare',
+  'cuda_prepare',
+  'vulkan_prepare',
+  'compact_probe',
+  'init',
+  'initializing',
+  'loading',
+  'setup',
+  'crop',
+  'split_prepare',
+])
+const GENERATE_STAGES = new Set([
+  'generate',
+  'cpu_cover',
+  'arbitrate',
+  'cuda_optimize',
+  'vulkan_optimize',
+  'recovery',
+  'search',
+  'optimize',
+  'fitting',
+  'render',
+  'tail_hardening',
+  'running',
+])
+const PACKAGE_STAGES = new Set([
+  'package',
+  'pack',
+  'pack_polish',
+  'verify',
+  'export',
+  'finalize',
+  'writing',
+])
+
+const JOB_STEP_SPECS: ReadonlyArray<{ id: string; label: string }> = [
+  { id: 'queue', label: '排队' },
+  { id: 'prepare', label: '准备' },
+  { id: 'generate', label: '拟合生成' },
+  { id: 'deliver', label: '落盘成品' },
+]
+
+function inferErrorStepIndex(job: JobRef, st: string, stage: string): number {
+  const row = job.row
+  if (row.deliveryState === 'review' || PACKAGE_STAGES.has(stage) || PACKAGE_STATUSES.has(st)) {
+    return 3
+  }
+  if (
+    GENERATE_STAGES.has(stage) ||
+    (typeof row.progress?.step === 'number' && row.progress.step > 0) ||
+    Boolean(row.result)
+  ) {
+    return 2
+  }
+  if (PREPARE_STAGES.has(stage) || PREPARE_STATUSES.has(st)) {
+    return 1
+  }
+  if (stage === 'queued') {
+    return 0
+  }
+  const hasStarted = Boolean(row.started || row.started_at || row.running_since)
+  if ((st === 'cancelled' || st === 'canceled') && !hasStarted) {
+    return 0
+  }
+  if (hasStarted || st === 'stopping' || st === 'cancelling') {
+    return 2
+  }
+  return st === 'failed' || st === 'interrupted' || st === 'unreachable' ? 1 : 0
+}
+
+function errorDetailText(job: JobRef, st: string): string {
+  if (job.row.pollIssue) return String(job.row.pollIssue)
+  if (job.row.deliveryState === 'review') return '成品待复核'
+  if (st === 'stopping' || st === 'cancelling') return '正在中止'
+  if (st === 'cancelled' || st === 'canceled') return '已中止'
+  if (st === 'interrupted') return '任务中断'
+  if (st === 'unreachable') return '状态失联'
+  return '任务失败'
+}
+
+export function buildJobStepNodes(job: JobRef): StepNode[] {
+  const row = job.row
+  const st = jobState(row).toLowerCase()
+  const rawStage = String(row.progress?.stage ?? row.stage ?? row.phase ?? '').toLowerCase()
+
+  // 1. Completed tasks (with portrait studio auto-adopt handoff awareness)
+  if (DONE_STATUSES.has(st)) {
+    if (job.kind === 'portrait' && row.deliveryState === 'review') {
+      return JOB_STEP_SPECS.map((spec, idx) => ({
+        ...spec,
+        status: (idx < 3 ? 'done' : 'error') as StepStatus,
+        detail: idx === 3 ? '成品待复核' : undefined,
+      }))
+    }
+    if (job.kind === 'portrait' && row.studio && !row.deliveryState) {
+      return JOB_STEP_SPECS.map((spec, idx) => ({
+        ...spec,
+        status: (idx < 3 ? 'done' : 'active') as StepStatus,
+        detail: idx === 3 ? (row.studio.split ? '等待分区汇总入库' : '正在采纳并入库') : undefined,
+      }))
+    }
+    return JOB_STEP_SPECS.map((spec) => ({
+      ...spec,
+      status: 'done' as StepStatus,
+    }))
+  }
+
+  // 2. Failed / cancelled / interrupted / unreachable tasks
+  if (ERROR_STATUSES.has(st)) {
+    const errIdx = inferErrorStepIndex(job, st, rawStage)
+    const errDetail = errorDetailText(job, st)
+    return JOB_STEP_SPECS.map((spec, idx) => ({
+      ...spec,
+      status: (idx < errIdx ? 'done' : idx === errIdx ? 'error' : 'pending') as StepStatus,
+      detail: idx === errIdx ? errDetail : undefined,
+    }))
+  }
+
+  // 3. Active / queued / paused tasks
+  let activeIdx = 0
+  if (QUEUED_STATUSES.has(st) || rawStage === 'queued') {
+    activeIdx = 0
+  } else if (PACKAGE_STATUSES.has(st) || PACKAGE_STAGES.has(rawStage)) {
+    activeIdx = 3
+  } else if (PREPARE_STATUSES.has(st) || PREPARE_STAGES.has(rawStage)) {
+    activeIdx = 1
+  } else if (
+    st === 'running' ||
+    st === 'processing' ||
+    st === 'generating' ||
+    st === 'paused' ||
+    GENERATE_STAGES.has(rawStage)
+  ) {
+    activeIdx = 2
+  }
+
+  const activeDetail =
+    job.kind === 'mark' && rawStage
+      ? describeMarkStage(rawStage, st, row.progress?.route)
+      : activeIdx === 0
+        ? '排队等待中'
+        : activeIdx === 1
+          ? '准备素材与环境'
+          : activeIdx === 2
+            ? row.studio?.split
+              ? '车壳分区拟合中'
+              : '正在迭代拟合'
+            : '正在打包写入成品'
+
+  return JOB_STEP_SPECS.map((spec, idx) => ({
+    ...spec,
+    status: (idx < activeIdx ? 'done' : idx === activeIdx ? 'active' : 'pending') as StepStatus,
+    detail: idx === activeIdx ? activeDetail : undefined,
+  }))
+}
+
+export function JobStepTrack({ job, className }: { job: JobRef; className?: string }) {
+  const steps = useMemo(() => buildJobStepNodes(job), [job])
+  return (
+    <StepTrack
+      compact
+      steps={steps}
+      className={className ? `fl-job-step-track ${className}` : 'fl-job-step-track'}
+    />
+  )
+}
 
 const finishing = new Set<string>()
 const projectWriteQueues = new Map<string, Promise<unknown>>()

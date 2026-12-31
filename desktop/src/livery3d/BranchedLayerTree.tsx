@@ -397,7 +397,7 @@ function isDarkNodeInk(node: Layer): boolean {
 
 function nodeLabel(node: Layer): string {
   if (node.name && node.name.trim()) return node.name.trim()
-  if (node.type === 'group') return `图层组 (${countLayers([node])})`
+  if (node.type === 'group') return '图层组'
   const nw = (node as { native_word?: number }).native_word
   if (typeof nw === 'number' && nw !== 0) {
     return `原厂贴纸 #${node.type}`

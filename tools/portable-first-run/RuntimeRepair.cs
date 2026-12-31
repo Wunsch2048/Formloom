@@ -5,6 +5,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -28,11 +29,16 @@ namespace Formloom.Portable
             try
             {
                 bool models = args.Length == 3 && args[2] == "ai-models";
-                if (args.Length != 2 && !models) throw new ArgumentException("缺少组件目录或数据目录。");
+                bool removeModels = (args.Length == 4 || args.Length == 5)
+                    && args[2] == "ai-models-remove"
+                    && (args[3] == "minimal" || args[3] == "handdraw")
+                    && (args.Length == 4 || args[4] == "clear-cache");
+                if (args.Length != 2 && !models && !removeModels) throw new ArgumentException("缺少组件目录或数据目录。");
                 var root = Path.GetFullPath(Installer.StripVerbatimPrefix(args[0]));
                 var data = Path.GetFullPath(Installer.StripVerbatimPrefix(args[1]));
                 WithLock("Install", root, () => {
                     if (models) InstallModels(root, data);
+                    else if (removeModels) RemoveModels(root, data, args[3], args.Length == 5 && args[4] == "clear-cache");
                     else Repair(root, data);
                 });
                 return 0;
@@ -259,7 +265,427 @@ namespace Formloom.Portable
                 });
             }
             Program.SaveInstallMode(data, "full");
+            TryRefreshReadyReceipt(root, data, "full", inventory);
             ModelProgress("complete", "本地 AI 模型已校验并安装", module.unpacked_bytes, module.unpacked_bytes);
+        }
+
+        static void RemoveModels(string root, string data, string targetMode, bool clearCache)
+        {
+            if (targetMode != "minimal" && targetMode != "handdraw")
+                throw new ArgumentException("不支持的目标工作区模式。");
+            Installer.CheckAncestors(root);
+            Installer.CheckAncestors(data);
+            Installer.NoLink(Path.Combine(data, "install-mode.txt"));
+            Program.InstallMode(data);
+            var module = new JavaScriptSerializer().Deserialize<ReleaseModule>(Resource("ai-models.json"));
+            var catalog = Path.Combine(root, "FILES.json");
+            Installer.NoLink(catalog);
+            if (!File.Exists(catalog) || new FileInfo(catalog).Length > 12 * 1024 * 1024)
+                throw new InvalidDataException("找不到本版织形的完整组件清单。");
+            var inventory = new JavaScriptSerializer { MaxJsonLength = 12 * 1024 * 1024 }
+                .Deserialize<Inventory>(File.ReadAllText(catalog));
+            if (inventory == null || inventory.schema != 1 || inventory.files == null)
+                throw new InvalidDataException("织形组件清单无效。");
+            var entries = inventory.files.Where(item => item != null && item.path != null &&
+                Installer.Classify(item.path) == "ai-models").ToArray();
+            if (entries.Length != module.file_count || module.members == null ||
+                !new HashSet<string>(module.members, StringComparer.Ordinal).SetEquals(
+                    entries.Select(item => item.path.Substring(Installer.ModelWeights.Length))) ||
+                entries.Any(item => !Installer.SafeRelative(item.path)
+                || item.path.Length == Installer.ModelWeights.Length
+                || item.path.Substring(Installer.ModelWeights.Length).Contains("/")))
+                throw new InvalidDataException("本版模型清单和官方模型包不匹配。");
+
+            var weights = Installer.Destination(root, Installer.ModelWeights.TrimEnd('/'));
+            Installer.CheckAncestors(weights);
+
+            // Pre-check cache ancestor chain and archive before touching any weight file (P0-02).
+            string cacheDir = null;
+            string cacheArchive = null;
+            if (clearCache && !String.IsNullOrEmpty(module.asset_name) && !module.asset_name.Contains("/") && !module.asset_name.Contains("\\"))
+            {
+                cacheDir = Path.Combine(data, "runtime-repair", "cache");
+                Installer.CheckAncestors(cacheDir);
+                cacheArchive = Path.Combine(cacheDir, module.asset_name);
+                Installer.NoLink(cacheArchive);
+            }
+            string receiptDir = Path.Combine(data, "portable-first-run");
+            Installer.CheckAncestors(receiptDir);
+
+            // Pre-verify every existing official weight: must be verified single-link and match official manifest hash (P1-03 / R08).
+            var targets = new List<Tuple<InventoryEntry, string>>();
+            foreach (var item in entries)
+            {
+                var target = Installer.Destination(root, item.path);
+                Installer.NoLink(target);
+                if (File.Exists(target))
+                {
+                    uint links = GetHardLinkCount(target);
+                    if (links == 0u)
+                        throw new IOException("无法核实模型权重硬链接状态，为防止误改属性已暂停卸载：" + Path.GetFileName(target));
+                    if (links > 1u)
+                        throw new InvalidDataException("模型权重存在外部硬链接，为防止影响其他文件已中止卸载：" + Path.GetFileName(target));
+                    if (!ModelMatches(target, item))
+                        throw new InvalidDataException("检测到同名非官方文件，已保留原文件并中止卸载：" + Path.GetFileName(target));
+                    targets.Add(Tuple.Create(item, target));
+                }
+            }
+
+            long total = entries.Sum(item => item.bytes);
+            long removed = 0;
+            ModelProgress("remove", "正在卸载本地 AI 抠图模型…", 0, total);
+
+            // Stage 1: reversibly move all weights into a same-volume staging folder BEFORE committing mode (R08).
+            string stageDir = null;
+            var moved = new List<Tuple<string, string, bool>>();
+            if (targets.Count > 0)
+            {
+                string weightsParent = Path.GetDirectoryName(weights);
+                Installer.EnsureWritableDirectory(weightsParent, "本地 AI 模型目录");
+                stageDir = Path.Combine(weightsParent, ".ai-models-remove-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(stageDir);
+            }
+
+            Action rollbackStaged = () => {
+                var rbErrors = new List<string>();
+                for (int i = moved.Count - 1; i >= 0; i--)
+                {
+                    var rec = moved[i];
+                    try
+                    {
+                        if (File.Exists(rec.Item2) && !File.Exists(rec.Item1))
+                        {
+                            File.Move(rec.Item2, rec.Item1);
+                            if (rec.Item3)
+                                File.SetAttributes(rec.Item1, File.GetAttributes(rec.Item1) | FileAttributes.ReadOnly);
+                        }
+                    }
+                    catch (Exception rbEx)
+                    {
+                        rbErrors.Add(Path.GetFileName(rec.Item1) + ": " + rbEx.Message);
+                    }
+                }
+                if (stageDir != null && rbErrors.Count == 0)
+                {
+                    try { if (Directory.Exists(stageDir)) Directory.Delete(stageDir, false); } catch { }
+                }
+                if (rbErrors.Count > 0)
+                {
+                    throw new IOException(
+                        "卸载中断且部分模型文件未能自动恢复，未恢复原件保留在暂存目录 " + stageDir + "（" + string.Join("; ", rbErrors) + "）");
+                }
+            };
+
+            try
+            {
+                foreach (var pair in targets)
+                {
+                    var item = pair.Item1;
+                    var target = pair.Item2;
+                    Installer.NoLink(target);
+                    uint links = GetHardLinkCount(target);
+                    if (links == 0u)
+                        throw new IOException("无法核实模型权重硬链接状态，已中止卸载：" + Path.GetFileName(target));
+                    if (links > 1u)
+                        throw new InvalidDataException("模型权重存在外部硬链接，已中止卸载：" + Path.GetFileName(target));
+                    string stagedPath = Path.Combine(stageDir, Path.GetFileName(target));
+                    bool wasReadOnly = MoveFileWithRetry(target, stagedPath);
+                    moved.Add(Tuple.Create(target, stagedPath, wasReadOnly));
+                    removed += item.bytes;
+                    ModelProgress("remove", "正在卸载本地 AI 抠图模型…", removed, total);
+                }
+
+                // Stage 2: commit target mode & receipt while staged files are still intact for full rollback (R08).
+                Program.SaveInstallMode(data, targetMode);
+                TryRefreshReadyReceipt(root, data, targetMode, inventory);
+            }
+            catch (Exception commitErr)
+            {
+                try
+                {
+                    rollbackStaged();
+                }
+                catch (Exception rbErr)
+                {
+                    throw new IOException(commitErr.Message + "；" + rbErr.Message, commitErr);
+                }
+                throw;
+            }
+
+            // Stage 3: mode is committed; now delete staged weights and optional cache archive (residual errors reported without corrupting state).
+            var residuals = new List<string>();
+            if (moved.Count > 0)
+            {
+                foreach (var rec in moved)
+                {
+                    try
+                    {
+                        if (File.Exists(rec.Item2)) DeleteFileWithRetry(rec.Item2);
+                    }
+                    catch
+                    {
+                        residuals.Add(Path.GetFileName(rec.Item2));
+                    }
+                }
+                if (stageDir != null && residuals.Count == 0)
+                {
+                    try { Directory.Delete(stageDir, true); } catch { residuals.Add(Path.GetFileName(stageDir)); }
+                }
+            }
+
+            if (clearCache && cacheDir != null && cacheArchive != null && Directory.Exists(cacheDir))
+            {
+                try
+                {
+                    Installer.CheckAncestors(cacheDir);
+                    WithLock("RuntimeCache", cacheDir, () => {
+                        Installer.CheckAncestors(cacheDir);
+                        Installer.NoLink(cacheArchive);
+                        if (File.Exists(cacheArchive))
+                        {
+                            if (GetHardLinkCount(cacheArchive) == 1u &&
+                                new FileInfo(cacheArchive).Length == module.size_bytes &&
+                                String.Equals(Installer.HashFile(cacheArchive, Token), module.sha256, StringComparison.OrdinalIgnoreCase))
+                            {
+                                DeleteFileWithRetry(cacheArchive);
+                            }
+                        }
+                    });
+                }
+                catch
+                {
+                    residuals.Add(Path.GetFileName(cacheArchive));
+                }
+            }
+
+            string doneMessage = residuals.Count > 0
+                ? "本地 AI 抠图模型已卸载（部分暂存残留待后续清理：" + string.Join("、", residuals.Take(3)) + "）"
+                : "本地 AI 抠图模型已卸载";
+            ModelProgress("complete", doneMessage, total, total);
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct BY_HANDLE_FILE_INFORMATION
+        {
+            public uint FileAttributes;
+            public System.Runtime.InteropServices.ComTypes.FILETIME CreationTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME LastAccessTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME LastWriteTime;
+            public uint VolumeSerialNumber;
+            public uint FileSizeHigh;
+            public uint FileSizeLow;
+            public uint NumberOfLinks;
+            public uint FileIndexHigh;
+            public uint FileIndexLow;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(
+            string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes,
+            uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool GetFileInformationByHandle(
+            Microsoft.Win32.SafeHandles.SafeFileHandle hFile, out BY_HANDLE_FILE_INFORMATION lpFileInformation);
+
+        static uint GetHardLinkCount(string path)
+        {
+            const uint FILE_SHARE_ALL = 0x7u;
+            const uint OPEN_EXISTING = 3u;
+            const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000u;
+            using (var handle = CreateFileW(path, 0u, FILE_SHARE_ALL, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, IntPtr.Zero))
+            {
+                if (handle.IsInvalid) return 0u;
+                BY_HANDLE_FILE_INFORMATION info;
+                if (!GetFileInformationByHandle(handle, out info)) return 0u;
+                return info.NumberOfLinks;
+            }
+        }
+
+        static bool MoveFileWithRetry(string source, string destination)
+        {
+            int[] delays = { 120, 240, 420 };
+            bool wasReadOnly = false;
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    Installer.NoLink(source);
+                    var attrs = File.GetAttributes(source);
+                    if ((attrs & FileAttributes.ReadOnly) != 0)
+                    {
+                        wasReadOnly = true;
+                        File.SetAttributes(source, attrs & ~FileAttributes.ReadOnly);
+                    }
+                    File.Move(source, destination);
+                    return wasReadOnly;
+                }
+                catch (Exception error)
+                {
+                    if (wasReadOnly)
+                    {
+                        try
+                        {
+                            if (File.Exists(source))
+                                File.SetAttributes(source, File.GetAttributes(source) | FileAttributes.ReadOnly);
+                        }
+                        catch { }
+                    }
+                    if ((error is IOException || error is UnauthorizedAccessException) && attempt < delays.Length)
+                    {
+                        Thread.Sleep(delays[attempt]);
+                        continue;
+                    }
+                    throw;
+                }
+            }
+        }
+
+        static void DeleteFileWithRetry(string path)
+        {
+            int[] delays = { 120, 240, 420 };
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    Installer.NoLink(path);
+                    var attrs = File.GetAttributes(path);
+                    if ((attrs & FileAttributes.ReadOnly) != 0)
+                        File.SetAttributes(path, attrs & ~FileAttributes.ReadOnly);
+                    File.Delete(path);
+                    return;
+                }
+                catch (Exception error)
+                {
+                    if ((error is IOException || error is UnauthorizedAccessException) && attempt < delays.Length)
+                    {
+                        Thread.Sleep(delays[attempt]);
+                        continue;
+                    }
+                    throw;
+                }
+            }
+        }
+
+        static void TryRefreshReadyReceipt(string root, string data, string mode, Inventory inventory)
+        {
+            string receipt = null;
+            try
+            {
+                string normRoot = Path.GetFullPath(root).TrimEnd('\\', '/');
+                Installer.CheckAncestors(normRoot);
+                Installer.CheckAncestors(data);
+                string catalogPath = Path.Combine(normRoot, "FILES.json");
+                Installer.NoLink(catalogPath);
+                string catalogHash = Installer.HashFile(catalogPath, Token);
+                string key;
+                using (var sha = SHA256.Create())
+                    key = BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(normRoot.ToUpperInvariant()))).Replace("-", "").ToLowerInvariant();
+                string suffix = mode == "minimal" ? ".minimal.checked" : mode == "handdraw" ? ".handdraw.checked" : ".checked";
+                string receiptDir = Path.Combine(data, "portable-first-run");
+                Installer.CheckAncestors(receiptDir);
+                receipt = Path.Combine(receiptDir, key + suffix);
+                Installer.NoLink(receipt);
+
+                // Read core_overrides from adjacent starter manifest if available so bucket order matches Installer.cs exactly.
+                var overrides = new HashSet<string>(StringComparer.Ordinal);
+                string parentDir = Path.GetDirectoryName(normRoot);
+                if (!String.IsNullOrEmpty(parentDir))
+                {
+                    bool isVk = File.Exists(Path.Combine(normRoot, "engine-profile.json"))
+                        || Directory.Exists(Installer.Destination(normRoot, "service/unified/portrait-vulkan"));
+                    string manifestPath = isVk
+                        ? Path.Combine(parentDir, "starter", "vulkan", "manifest.json")
+                        : Path.Combine(parentDir, "starter", "manifest.json");
+                    if (File.Exists(manifestPath))
+                    {
+                        Installer.CheckAncestors(manifestPath);
+                        Installer.NoLink(manifestPath);
+                        var manifestObj = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 }
+                            .Deserialize<ReleaseManifest>(File.ReadAllText(manifestPath));
+                        if (manifestObj != null && manifestObj.core_overrides != null)
+                        {
+                            foreach (var ov in manifestObj.core_overrides)
+                                if (!String.IsNullOrEmpty(ov)) overrides.Add(ov);
+                        }
+                    }
+                }
+
+                var buckets = new Dictionary<string, List<InventoryEntry>>(StringComparer.Ordinal) {
+                    { "runtime-base", new List<InventoryEntry>() },
+                    { "ai-models", new List<InventoryEntry>() },
+                    { "app-core", new List<InventoryEntry>() },
+                    { "prereq-webview2", new List<InventoryEntry>() },
+                };
+                foreach (var item in inventory.files)
+                {
+                    if (item == null || String.IsNullOrEmpty(item.path)) continue;
+                    string bucket = overrides.Contains(item.path) ? "app-core" : Installer.Classify(item.path);
+                    if (buckets.ContainsKey(bucket)) buckets[bucket].Add(item);
+                }
+
+                var requiredModules = mode == "minimal" || mode == "handdraw"
+                    ? new[] { "runtime-base", "app-core" }
+                    : new[] { "runtime-base", "ai-models", "app-core" };
+                var stamps = new List<long>();
+                foreach (var modId in requiredModules)
+                {
+                    foreach (var item in buckets[modId])
+                    {
+                        string filePath = Installer.Destination(normRoot, item.path);
+                        if (Installer.IsReparseLink(filePath)) return;
+                        var fi = new FileInfo(filePath);
+                        if (!fi.Exists || fi.Length != item.bytes) return;
+                        // Verify full SHA-256 so same-length tampered files are never certified (P1-04).
+                        if (!String.Equals(Installer.HashFile(filePath, Token), item.sha256, StringComparison.OrdinalIgnoreCase))
+                        {
+                            TryDeleteStaleReceipt(receipt);
+                            return;
+                        }
+                        stamps.Add(fi.LastWriteTimeUtc.Ticks);
+                    }
+                }
+
+                Installer.CheckAncestors(receiptDir);
+                Directory.CreateDirectory(receiptDir);
+                Installer.NoLink(receipt);
+                string temp = receipt + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    using (var stream = new FileStream(temp, FileMode.CreateNew))
+                    using (var writer = new BinaryWriter(stream))
+                    {
+                        writer.Write(1);
+                        writer.Write(catalogHash);
+                        writer.Write(false);
+                        foreach (long stamp in stamps) writer.Write(stamp);
+                    }
+                    Installer.NoLink(receipt);
+                    if (File.Exists(receipt)) File.Replace(temp, receipt, null);
+                    else File.Move(temp, receipt);
+                }
+                finally
+                {
+                    if (File.Exists(temp)) try { File.Delete(temp); } catch { }
+                }
+            }
+            catch
+            {
+                // Non-fatal: Installer.Setup can still verify on next root launch.
+            }
+        }
+
+        static void TryDeleteStaleReceipt(string receipt)
+        {
+            if (String.IsNullOrEmpty(receipt)) return;
+            try
+            {
+                Installer.CheckAncestors(Path.GetDirectoryName(receipt));
+                Installer.NoLink(receipt);
+                if (File.Exists(receipt)) File.Delete(receipt);
+            }
+            catch { }
         }
 
         static bool ModelMatches(string path, InventoryEntry entry)

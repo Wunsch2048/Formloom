@@ -107,8 +107,10 @@ def vulkan_manifest(root, manifest, *, require_current_runtime=True):
     return alt
 
 
-def verify_candidate(root, manifest, selected, *, starter_only=False, require_current_runtime=True):
+def verify_candidate(root, manifest, selected, *, starter_only=False, require_current_runtime=True, require_dual_engine=False):
     alt = vulkan_manifest(root, manifest, require_current_runtime=require_current_runtime)
+    if require_dual_engine and alt is None:
+        raise ValueError("Release candidate is missing the sealed Vulkan engine variant")
     app = root / "app"
     use_vk = ((app / "engine-profile.json").is_file() or (app / "service/unified/portrait-vulkan").is_dir())
     if use_vk and not alt and not starter_only:

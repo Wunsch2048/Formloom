@@ -1,6 +1,7 @@
 import { Children, isValidElement, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { CSSProperties, InputHTMLAttributes, ReactNode } from 'react'
 import { createPortal } from 'react-dom'
+import { usePresence } from './motion/MicroPrimitives'
 import './controls.css'
 
 type ChoiceProps = { value: string | number; children: ReactNode; disabled?: boolean; title?: string }
@@ -27,6 +28,9 @@ export function SelectMenu({ value, children, onValueChange, disabled, className
   const selected = options.findIndex(item => String(item.value) === String(value))
   const [menu, setMenu] = useState<{ left: number; top: number; width: number; maxHeight: number }>()
   const [active, setActive] = useState(-1)
+  const lastMenuRef = useRef<{ left: number; top: number; width: number; maxHeight: number } | undefined>(undefined)
+  if (menu) lastMenuRef.current = menu
+  const menuPresence = usePresence(Boolean(menu), 145)
   const id = useId(), button = useRef<HTMLButtonElement>(null), list = useRef<HTMLDivElement>(null), glide = useRef<HTMLDivElement>(null), placedGlide = useRef(false)
   const pointerInListRef = useRef(false)
   useEffect(() => {
@@ -143,7 +147,7 @@ export function SelectMenu({ value, children, onValueChange, disabled, className
       }}>
       <span>{options[selected]?.children ?? '请选择'}</span><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 4l4 4 4-4" fill="none" stroke="currentColor" /></svg>
     </button>
-    {menu && createPortal(<div id={id} ref={list} role="listbox" tabIndex={-1} className="fl-select-list" style={menu} aria-label={label}
+    {menuPresence.mounted && createPortal(<div id={id} ref={list} role="listbox" tabIndex={-1} className={'fl-select-list' + (menuPresence.exiting ? ' fl-pop-exiting' : '')} style={menu ?? lastMenuRef.current} aria-label={label}
       onPointerDown={(e) => {
         pointerInListRef.current = true
         e.preventDefault()

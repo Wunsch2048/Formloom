@@ -1276,18 +1276,12 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                             : '输入字标'}
                       </button>
                     )}
-                    {(deliver || (selected && playback.running && playback.liveUrl) || (!selected && (orig || text || view === 'split'))) && (
+                    {((deliver && view === 'split') || (selected && playback.running && playback.liveUrl) || (!selected && (orig || text || view === 'split'))) && (
                       <small>
                         {deliver
-                          ? (view === 'preview' && playback.showingPrefix && playback.currentLayers != null
-                              ? `图层回放 · 第 ${playback.currentLayers} / ${playback.totalLayers ?? row?.result?.layers ?? ''} 层${playback.loadingFrame && playback.targetLayers != null ? `（正在加载第 ${playback.targetLayers} 层…）` : ''}`
-                              : `成品预览${view === 'preview' && playback.loadingFrame && playback.targetLayers != null ? `（正在加载第 ${playback.targetLayers} 层…）` : ''}`)
+                          ? '成品'
                           : selected && playback.running && playback.liveUrl
-                            ? [
-                                playback.stageLabel,
-                                playback.stepPct != null ? `${playback.step}/${playback.totalSteps} 步` : '',
-                                playback.activeLayers != null ? `当前 ${playback.activeLayers} 层` : '',
-                              ].filter(Boolean).join(' · ')
+                            ? '实时预览'
                             : view === 'split'
                               ? '成品'
                               : mode === 'type'
@@ -1311,7 +1305,7 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                         <div className="fl-mark-progress-wrap">
                           <div className="studio-replay-meta">
                             <span className="studio-replay-label">
-                              <span>Mark 2.1 · {playback.stageCode === 'queued' ? '队列就绪' : '实时过程'}</span>
+                              <span>{playback.stageCode === 'queued' ? '队列就绪' : '实时过程'}</span>
                               {playback.route && <span className="fl-mark-route-tag">{playback.route.toUpperCase()}</span>}
                             </span>
                             <span className="dot-num">
@@ -1514,7 +1508,7 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                         })
                       }}
                     >
-                      {EXPORT_FORMAT_LABELS[exportFormat].button}
+                      导出
                     </button>
                   </div>
                 </div>
@@ -1615,10 +1609,10 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                         <RoboText text="MARK 2.1" height={10} accent label="Mark 2.1" />
                       </span>
                     }
-                    title="· 游戏字形已完成排版与检查"
+                    title={`· 游戏字形排版完成 · ${row.result.glyph_count} 字 / ${row.result.layers} 层`}
                     steps={[
-                      { label: 'Arial 游戏字形排版', detail: `${row.result.glyph_count} 个可见字形`, status: 'complete' },
-                      { label: '成品质量检查', detail: `已完成 · ${row.result.layers} 层`, status: 'complete' },
+                      { label: 'Arial 游戏字形排版', status: 'complete' },
+                      { label: '成品质量检查', status: 'complete' },
                     ]}
                   />
                 }
@@ -1675,7 +1669,7 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                           : 'idle',
                   },
                   {
-                    label: 'Mark 2.1 图形生成',
+                    label: '图形生成',
                     detail: solveDetail || (noPackage && !haltedBeforeSolve && !isVerifyFail
                       ? (isInterrupted ? '引擎已中断' : '生成未完成')
                       : undefined),
@@ -1721,7 +1715,7 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                         playback.running
                           ? `· ${playback.stageLabel}`
                           : deliver
-                            ? routeTag ? `· ${routeTag} 已完成` : '· 已完成生成与检查'
+                            ? `${routeTag ? `· ${routeTag} ` : '· '}已完成`
                             : `· ${statusLabel}`
                       }
                       duration={elapsedLabel}
@@ -1793,7 +1787,7 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                 <div className="fl-mark-poster">
                   <span className="ctrl-label fl-help-label">海报拆字 <Info text="导入含文字的图片后，按识别到的字块分别预览和生成。" /></span>
                   <button type="button" className="btn-secondary"
-                    disabled={busy} onClick={() => work(specimen)}>选图拆字</button>
+                    disabled={busy} onClick={() => work(specimen)}>选择图片</button>
                 </div>
               </div>
               {!nativeReady && <div className="ctrl-card">
@@ -1940,7 +1934,7 @@ export function Marks({ queueSelection }: { queueSelection: { id: string; scope:
                       </div>
                     )})
                   ) : (
-                    <span className="section-meta">生成图标后点「+ 加入候选列表」，可累积多个图标一次合并导出（≤ {packLimit} 层）</span>
+                    <span className="section-meta">生成图标后点「+ 加入候选列表」，可累积多个图标一次合并导出</span>
                   )}
                 </div>
                 {total > packLimit && (

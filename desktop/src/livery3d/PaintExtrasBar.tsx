@@ -791,7 +791,7 @@ export function PaintExtrasBar({
                 onClick={() => void handleRefreshDictionary()}
               >
                 <Icon name="refresh" size={12} />
-                <span>{refreshingDict ? '检查中…' : '检查新车漆字典'}</span>
+                <span>{refreshingDict ? '检查中…' : '检查更新'}</span>
               </button>
             </div>
 
@@ -989,7 +989,7 @@ export function PaintExtrasBar({
                           disabled={isSaving || isDeleting || !draft.label.trim()}
                           onClick={() => void handleSaveLearned(preset)}
                         >
-                          {isSaving ? '保存中…' : '保存命名'}
+                          {isSaving ? '保存中…' : '保存'}
                         </button>
                       </div>
                     </div>

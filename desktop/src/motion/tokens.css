@@ -13,7 +13,7 @@
   --rb-spotlight: rgba(255, 255, 255, 0.085);
   --rb-spotlight-border: rgba(255, 255, 255, 0.14);
   --rb-glare: rgba(255, 255, 255, 0.18);
-  --rb-shiny-base: rgba(255, 255, 255, 0.42);
+  --rb-shiny-base: rgba(255, 255, 255, 0.54);
   --rb-shiny-peak: #ffffff;
   --rb-star: var(--nothing-red, #d71921);
   --rb-spark: var(--nothing-red, #d71921);
@@ -23,8 +23,8 @@
   --rb-spotlight: rgba(17, 17, 19, 0.048);
   --rb-spotlight-border: rgba(17, 17, 19, 0.11);
   --rb-glare: rgba(255, 255, 255, 0.48);
-  --rb-shiny-base: rgba(24, 24, 27, 0.42);
-  --rb-shiny-peak: #000000;
+  --rb-shiny-base: rgba(24, 24, 27, 0.52);
+  --rb-shiny-peak: #09090b;
   --rb-star: var(--nothing-red, #d71921);
   --rb-spark: var(--nothing-red, #d71921);
 }

@@ -141,12 +141,15 @@ impl Host {
         serde_json::from_slice(&read_body(reply).await?).map_err(|_| "模型状态响应格式无效。".into())
     }
 
-    pub async fn set_model_maintenance(&self, active: bool) -> Result<(), String> {
+    pub async fn set_model_maintenance(&self, active: bool, owner: &str, ttl_secs: u32) -> Result<(), String> {
         let session = self.session().await?;
-        let route = if active { "/artwork-models/maintenance?active=true" }
-                    else { "/artwork-models/maintenance?active=false" };
-        let reply = send(&session, Method::POST, route, None).await?;
-        if !reply.status().is_success() { return Err("无法切换模型补装状态，请重试。".into()); }
+        let route = if active {
+            format!("/artwork-models/maintenance?active=true&owner={owner}&ttl={ttl_secs}")
+        } else {
+            format!("/artwork-models/maintenance?active=false&owner={owner}")
+        };
+        let reply = send(&session, Method::POST, &route, None).await?;
+        if !reply.status().is_success() { return Err("无法切换模型维护状态，请重试。".into()); }
         Ok(())
     }
 

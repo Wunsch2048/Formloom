@@ -421,7 +421,7 @@ export function MarkEvolutionModal({
       <div
         ref={dialogRef}
         role="dialog"
-        aria-modal="true"
+        aria-modal={closing ? undefined : 'true'}
         aria-label="织形图标引擎 · 演进档案"
         className="fl-hard-alert-card fl-engine-evo-modal"
         data-closing={closing ? 'true' : undefined}

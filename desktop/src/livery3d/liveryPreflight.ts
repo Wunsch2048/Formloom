@@ -515,7 +515,7 @@ export function analyzeLiveryPreflight(
       kind: 'unloaded_sections',
       severity: 'error',
       title: `${unloadedSections.length} 个分区未能完成图层深度体检`,
-      detail: `${summaryList}。未能读取完整图层树，无法核验其中的废层与镜像倒字，建议返回重试读取后再写回。`,
+      detail: `${summaryList}。未能读取完整图层树，无法核验其中的废层与镜像倒字，请先重试读取。`,
       count: unloadedSections.length,
       sections: unloadedSections.map((s) => s.section),
       fixable: false,
@@ -537,10 +537,10 @@ export function analyzeLiveryPreflight(
           ? `${overNativeSections.length} 个分区高于游戏原生上限（已启用 MAX 超限模式）`
           : `${overNativeSections.length} 个分区超出游戏原生层数上限`,
       detail: anyOverUltra
-        ? `${summaryList}，已超出单面 30,000 层极限，请精简后再写回。`
+        ? `${summaryList}，请精简后再写回。`
         : maxMode
           ? `${summaryList}，当前将按 MAX 超限模式写回游戏。`
-          : `${summaryList}。可一键清理废层释放名额，或在设置中开启 MAX 超限模式。`,
+          : `${summaryList}。可清理废层释放名额，或在设置中开启 MAX 超限模式。`,
       count: overNativeSections.length,
       sections: overNativeSections.map((s) => s.section),
       fixable: false,
@@ -558,7 +558,7 @@ export function analyzeLiveryPreflight(
       kind: 'mirrored_text',
       severity: 'warning',
       title: `检测到 ${mirroredTextCount} 个镜像倒字原生文字层`,
-      detail: `${hitLabels}${suffix} 经过了奇数次镜像翻转，游戏内文字将左右倒置，可一键就地翻正。`,
+      detail: `${hitLabels}${suffix} 经过了奇数次镜像翻转，游戏内文字将左右倒置。`,
       count: mirroredTextCount,
       sections: sectionsList,
       fixable: true,
@@ -571,7 +571,7 @@ export function analyzeLiveryPreflight(
       kind: 'hidden_layers',
       severity: 'warning',
       title: `发现 ${hiddenLayers.toLocaleString()} 个隐藏废层`,
-      detail: `分布在 ${sectionsList.map(sectionLabelOf).join('、')}，隐藏层不会显示但仍占草稿名额，可一键清理瘦身。`,
+      detail: `分布在 ${sectionsList.map(sectionLabelOf).join('、')}，隐藏层不会显示但仍占草稿名额。`,
       count: hiddenLayers,
       sections: sectionsList,
       fixable: true,
@@ -584,7 +584,7 @@ export function analyzeLiveryPreflight(
       kind: 'zero_alpha_layers',
       severity: 'warning',
       title: `发现 ${zeroAlphaLayers.toLocaleString()} 个全透明废层`,
-      detail: `分布在 ${sectionsList.map(sectionLabelOf).join('、')}（已自动跳过遮罩层），透明度为 0 不可见，可一键清理省名额。`,
+      detail: `分布在 ${sectionsList.map(sectionLabelOf).join('、')}（已自动跳过遮罩层），透明度为 0 不可见。`,
       count: zeroAlphaLayers,
       sections: sectionsList,
       fixable: true,
@@ -597,7 +597,7 @@ export function analyzeLiveryPreflight(
       kind: 'zero_scale_layers',
       severity: 'warning',
       title: `发现 ${zeroScaleLayers.toLocaleString()} 个零尺寸退化废层`,
-      detail: `分布在 ${sectionsList.map(sectionLabelOf).join('、')}，缩放接近 0 无法渲染，可一键清理省名额。`,
+      detail: `分布在 ${sectionsList.map(sectionLabelOf).join('、')}，缩放接近 0 无法渲染。`,
       count: zeroScaleLayers,
       sections: sectionsList,
       fixable: true,

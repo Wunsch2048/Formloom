@@ -362,7 +362,8 @@ pub fn run() {
                     bridge::host_environment_paths,
                     native_upgrade::available, native_upgrade::launch_versioned_upgrade,
                     runtime_repair::check_startup_repair, runtime_repair::repair_runtime, runtime_repair::open_recovery_release,
-                    runtime_repair::ai_models_status, runtime_repair::install_ai_models
+                    runtime_repair::ai_models_status, runtime_repair::install_ai_models,
+                    runtime_repair::uninstall_ai_models
                 ]
             }
             #[cfg(feature = "host-acceptance")]

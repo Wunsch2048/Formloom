@@ -29,7 +29,7 @@ import {
 import { faceLimit, initialFaceBudget } from './faceBudget'
 import { useMatteZoom } from './useMatteZoom'
 import { useModalFocus } from './useModalFocus'
-import { LatticeLoader, MorphHeight, RollingNumber } from './motion/MicroPrimitives'
+import { LatticeLoader, MorphHeight, RollingNumber, SmoothCollapse } from './motion/MicroPrimitives'
 import { triggerClickSpark } from './motion/MotionPrimitives'
 
 declare global {
@@ -1028,7 +1028,7 @@ function PalettePanel({
                   setOpen('')
                 }}
               >
-                应用{roleLabel(open)}
+                应用
               </button>
             </div>
           </div>
@@ -2846,7 +2846,7 @@ export function Artwork() {
             {face.backing && (
               <span className="m02-backing-pill">
                 <i aria-hidden="true" />
-                底影 {face.backing.layers} 层
+                <span>底影 {face.backing.layers} 层</span>
               </span>
             )}
             {(face.asset_id || !hasShell) && (
@@ -2885,7 +2885,7 @@ export function Artwork() {
                 重置原图
               </button>
             )}
-            {mirrorOpposite && (
+            {mirrorOpposite && Boolean(visibleUrl || url) && (
               <button
                 type="button"
                 className="btn-secondary"
@@ -2917,7 +2917,7 @@ export function Artwork() {
         <div
           className="m02-live-stage fl-stage-art"
           ref={zoom.frame}
-          data-stage-bg={stageBg}
+          data-stage-bg={(visibleUrl || url) ? stageBg : undefined}
           style={{ '--m02-paint-bg': paintBgHex } as React.CSSProperties}
         >
           {url && !busy && (
@@ -3239,23 +3239,21 @@ export function Artwork() {
             <div className="m02-empty-stage">
               <button
                 type="button"
-                className="m02-empty-drop"
+                className="studio-canvas-label is-action"
                 disabled={busy}
+                data-tooltip={
+                  hasShell
+                    ? '支持 PNG / JPG / WEBP / BMP / SVG · 也可直接拖到上方任意车面槽位'
+                    : '支持 PNG / JPG / WEBP / BMP / SVG'
+                }
                 onClick={() => void pickAndImportArt(side)}
               >
-                <span className="m02-empty-icon" aria-hidden="true">
-                  <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
-                    <path d="M12 16V4m0 0-4 4m4-4 4 4" />
-                    <path d="M4 16.5v1.5A2 2 0 0 0 6 20h12a2 2 0 0 0 2-2v-1.5" />
-                  </svg>
-                </span>
-                <strong>{hasShell ? `点击选择或拖入图片到「${sideLabel}」` : '点击选择或拖入立绘图片'}</strong>
-                <span className="section-meta">支持 PNG / JPG / WEBP / BMP / SVG · 也可直接拖到上方任意车面槽位</span>
+                {hasShell ? `拖入图片或点击导入到「${sideLabel}」` : '拖入图片或点击导入立绘'}
               </button>
               {mirrorOpposite && (
                 <button
                   type="button"
-                  className="btn-secondary"
+                  className="studio-canvas-label is-action m02-empty-mirror"
                   disabled={busy}
                   onClick={mirrorOpposite.apply}
                 >
@@ -3275,7 +3273,7 @@ export function Artwork() {
                 ['bg', '自动去底'],
                 ['subject', '手动画笔'],
                 ['local', '框选修补'],
-                ['fx', hasShell ? '边缘与效果' : '边缘与装饰'],
+                ['fx', hasShell ? '边缘效果' : '边缘装饰'],
               ])}
               onChange={next => {
                 if (next === mode) return
@@ -3362,7 +3360,7 @@ export function Artwork() {
                     <div className="m02-model-recovery-actions">
                       {isTauriEnv && <button type="button" className="btn-primary"
                         disabled={installingModels} onClick={() => void installMissingModels()}>
-                        {installingModels ? '正在补装模型…' : '一键补装 AI 模型'}
+                        {installingModels ? '补装中…' : '一键补装'}
                       </button>}
                       <button type="button" className="btn-secondary" disabled={installingModels}
                         onClick={() => void app.retryModels()}>重试检查</button>
@@ -3531,7 +3529,7 @@ export function Artwork() {
                         disabled={deleteRegions.length === 0 || busy}
                         onClick={() => { setDeleteRegions([]); setLiveLasso(null); setRegionDeleteState(null) }}
                       >
-                        清空{deleteRegions.length > 0 ? ` (${deleteRegions.length})` : ''}
+                        清空
                       </button>
                       <button
                         type="button"
@@ -3606,7 +3604,7 @@ export function Artwork() {
                   )}
                   {(strokeMode === 'structured' || structuredStrokeCount > 0) && (
                     <div className="m02-stroke-quota">
-                      <span className="section-meta">沿边扩选笔数</span>
+                      <span className="section-meta">{strokeMode === 'structured' ? '已画笔数' : '沿边笔数'}</span>
                       <span className={'dot-num' + (structuredStrokeCount >= 40 ? ' fl-warn' : '')}>
                         {structuredStrokeCount} / {MAX_STRUCTURED_STROKES}
                       </span>
@@ -3697,7 +3695,7 @@ export function Artwork() {
                       </div>
                     )}
                     <Slider
-                      label="边缘收边"
+                      label="向内收边"
                       min={-2}
                       max={12}
                       defaultValue={0}
@@ -3706,7 +3704,7 @@ export function Artwork() {
                       onChange={setShrink}
                     />
                     <Slider
-                      label="去杂色边"
+                      label="去溢色"
                       min={0}
                       max={100}
                       defaultValue={0}
@@ -3752,11 +3750,13 @@ export function Artwork() {
                     孤立碎点
                     <Info text="红框标出画面外可见的孤立碎块；「边缘隐形微尘」是不透明度低于 6% 的肉眼难见残影噪点，清理可防止描边起毛刺或撑大画布边界。" />
                   </span>
-                  <span className="m02-card-tag dot-num">
-                    {summaryBits.length > 0 ? summaryBits.join(' · ') : '画面干净'}
-                  </span>
+                  {summaryBits.length > 0 && (
+                    <span className="m02-card-tag dot-num">
+                      {summaryBits.join(' · ')}
+                    </span>
+                  )}
                 </div>
-                {hasActiveEdgeFx && hasAnything && (
+                {hasActiveEdgeFx && hasAnything && mode === 'auto' && (
                   <div className="m02-status-line" role="status">
                     <span>已开启收边消融，建议先关闭再清碎点</span>
                     <button type="button" className="btn-secondary btn-compact"
@@ -3778,30 +3778,32 @@ export function Artwork() {
                         />
                         <span>清理边缘隐形微尘</span>
                         <small className="section-meta dot-num">
-                          {dustInfo.count.toLocaleString()} 处 · {dustInfo.pixels.toLocaleString()}px
+                          {dustInfo.pixels.toLocaleString()}px
                         </small>
                       </label>
                     )}
-                    {chooser && debrisParts.length > 0 && (
-                      <div className="fl-parts">
-                        {debrisParts.map((p) => (
-                          <label key={p.id}>
-                            <Check
-                              aria-label={'移除碎点 ' + p.id}
-                              checked={remove.includes(p.id)}
-                              onChange={() =>
-                                setRemove((a) =>
-                                  a.includes(p.id)
-                                    ? a.filter((n) => n !== p.id)
-                                    : [...a, p.id],
-                                )
-                              }
-                            />
-                            <span>#{p.id} · {p.area_px}px</span>
-                          </label>
-                        ))}
-                      </div>
-                    )}
+                    <SmoothCollapse open={chooser && debrisParts.length > 0}>
+                      {chooser && debrisParts.length > 0 && (
+                        <div className="fl-parts">
+                          {debrisParts.map((p) => (
+                            <label key={p.id}>
+                              <Check
+                                aria-label={'移除碎点 ' + p.id}
+                                checked={remove.includes(p.id)}
+                                onChange={() =>
+                                  setRemove((a) =>
+                                    a.includes(p.id)
+                                      ? a.filter((n) => n !== p.id)
+                                      : [...a, p.id],
+                                  )
+                                }
+                              />
+                              <span>#{p.id} · {p.area_px}px</span>
+                            </label>
+                          ))}
+                        </div>
+                      )}
+                    </SmoothCollapse>
                   </>
                 )}
                 <div className="m02-dock-actions">

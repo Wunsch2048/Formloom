@@ -628,7 +628,7 @@ export function Scene({
         abortMotion()
         if (live) {
           setContextLost(true)
-          const msg = '3D 渲染上下文已中断，请点击重建视口'
+          const msg = '3D 渲染上下文已中断'
           setError(msg)
           current.current.onError?.(msg)
         }

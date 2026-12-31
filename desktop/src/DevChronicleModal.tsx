@@ -610,21 +610,34 @@ function ComputeFootprintPanel() {
       </div>
 
       <div className="fl-chronicle-plat-grid">
-        {PLATFORM_SHARES.map((p) => (
-          <div key={p.id} className="fl-chronicle-plat-item">
-            <div className="fl-chronicle-plat-top">
-              <span className="fl-chronicle-plat-name">
-                <i className={`is-${p.tone}`} aria-hidden="true" />
-                {p.name}
-              </span>
-              <strong className="dot-num">{p.tokensB.toFixed(2)}B</strong>
+        {PLATFORM_SHARES.map((p) => {
+          const costParts = p.costText.split(' · ')
+          return (
+            <div key={p.id} className="fl-chronicle-plat-item">
+              <div className="fl-chronicle-plat-top">
+                <span className="fl-chronicle-plat-name">
+                  <i className={`is-${p.tone}`} aria-hidden="true" />
+                  {p.name}
+                </span>
+                <span className="fl-chronicle-plat-val dot-num">
+                  <strong>{p.tokensB.toFixed(2)}B</strong>
+                  <small>{p.pct.toFixed(1)}%</small>
+                </span>
+              </div>
+              <div className="fl-chronicle-plat-sub">{p.sub}</div>
+              <div className="fl-chronicle-plat-cost dot-num">
+                {costParts.length >= 2 ? (
+                  <>
+                    <span>{costParts[0]}</span>
+                    <em>{costParts.slice(1).join(' · ')}</em>
+                  </>
+                ) : (
+                  <em>{p.costText}</em>
+                )}
+              </div>
             </div>
-            <div className="fl-chronicle-plat-meta">
-              <span>{p.sub}</span>
-              <em className="dot-num">{p.costText}</em>
-            </div>
-          </div>
-        ))}
+          )
+        })}
       </div>
 
       <div className="fl-chronicle-insight">
@@ -723,7 +736,7 @@ export function DevChronicleModal({
       <div
         ref={dialogRef}
         role="dialog"
-        aria-modal="true"
+        aria-modal={closing ? undefined : 'true'}
         aria-label="织形研发纪事"
         className="fl-hard-alert-card fl-chronicle-modal"
         data-closing={closing ? 'true' : undefined}

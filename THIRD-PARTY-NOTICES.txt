@@ -354,6 +354,8 @@ Full package licenses and NOTICE files are preserved inside each package's
   Copyright 2016 The Inter Project Authors (https://github.com/rsms/inter)
 - Doto 1.000 (WOFF2, SIL OFL 1.1) — https://github.com/oliverlalan/Doto
   Copyright 2024-2024 The Doto Project Authors (https://github.com/oliverlalan/Doto)
+- JetBrains Mono 2.211 (WOFF2, SIL OFL 1.1) — https://github.com/JetBrains/JetBrainsMono
+  Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)
 
 ------------------------------------------------------------------------------
 5. STANDARD LICENSE TEXTS (MIT, APACHE 2.0 & SIL OFL 1.1)
@@ -390,13 +392,14 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 === SIL Open Font License, Version 1.1 ===
-Applies to Sarasa UI SC 1.0.44, Inter 4.001, and Doto 1.000 bundled in Formloom:
+Applies to Sarasa UI SC 1.0.44, Inter 4.001, Doto 1.000, and JetBrains Mono 2.211 bundled in Formloom:
 - Sarasa UI SC: Copyright (c) 2015-2025, Renzhi Li (aka. Belleve Invis, belleve@typeof.net).
   Portions Copyright (c) 2016 The Inter Project Authors.
   Portions Copyright (c) 2014-2021 Adobe Systems Incorporated (http://www.adobe.com/).
   Portions Copyright (c) 2012 Google Inc.
 - Inter: Copyright 2016 The Inter Project Authors (https://github.com/rsms/inter)
 - Doto: Copyright 2024-2024 The Doto Project Authors (https://github.com/oliverlalan/Doto)
+- JetBrains Mono: Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)
 
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
 This license is copied below, and is also available with a FAQ at:

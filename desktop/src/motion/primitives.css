@@ -8,7 +8,7 @@
   }
   to {
     opacity: 1;
-    transform: translateY(0);
+    transform: none;
   }
 }
 
@@ -24,7 +24,7 @@
   }
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: none;
   }
 }
 
@@ -88,36 +88,31 @@
   transition: transform 440ms var(--ease-out-expo);
 }
 
-/* 5. React Bits: ShinyText (compositor-only sweep for active status labels) */
+/* 5. React Bits: ShinyText (clean text-clipped metallic sweep for active status labels) */
 @keyframes rb-shiny-sweep {
   0% {
-    transform: translate3d(-130%, 0, 0) skewX(-18deg);
+    background-position: 100% 0;
   }
   100% {
-    transform: translate3d(260%, 0, 0) skewX(-18deg);
+    background-position: -100% 0;
   }
 }
 
 .rb-shiny-text {
-  position: relative;
   display: inline-block;
-  overflow: hidden;
-  color: var(--rb-shiny-base);
-}
-
-.rb-shiny-text::after {
-  content: '';
-  position: absolute;
-  inset: 0;
-  width: 48%;
-  pointer-events: none;
-  background: linear-gradient(
-    110deg,
-    transparent 12%,
-    color-mix(in srgb, var(--rb-shiny-peak) 52%, transparent) 50%,
-    transparent 88%
+  color: var(--rb-shiny-base, var(--text-2));
+  background-image: linear-gradient(
+    115deg,
+    var(--rb-shiny-base, var(--text-2)) 35%,
+    var(--rb-shiny-peak, var(--text-1)) 50%,
+    var(--rb-shiny-base, var(--text-2)) 65%
   );
-  animation: rb-shiny-sweep 2.1s linear infinite;
+  background-size: 240% 100%;
+  background-repeat: no-repeat;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  animation: rb-shiny-sweep 2.2s linear infinite;
 }
 
 /* 6. React Bits: StarBorder (restrained 1px orbiting highlight for milestone CTA / active job) */
@@ -260,13 +255,17 @@
   .spring-thumb,
   .switch::after,
   .rb-sm-pill,
-  .rb-shiny-text::after,
+  .rb-shiny-text,
   .rb-fuse-bar,
   .rb-swipe-front {
     transition: none !important;
     animation: none !important;
   }
-  .rb-shiny-text::after { opacity: 0; }
+  .rb-shiny-text {
+    background: none !important;
+    -webkit-text-fill-color: currentColor !important;
+    color: var(--text-1) !important;
+  }
   .rb-sm-pill.is-a { transform: translate3d(0, 0, 0) scale(1, 1); }
   .rb-sm-pill.is-b { transform: translate3d(var(--travel), var(--travel), 0) scale(1, 1); }
 }
@@ -494,7 +493,7 @@
   transition: border-color 220ms ease, background-color 220ms ease;
 }
 .rb-thought-line.is-running {
-  border-color: color-mix(in srgb, var(--nothing-red-ink, var(--nothing-red)) 24%, var(--border-strong));
+  border-color: color-mix(in srgb, var(--nothing-red) 28%, var(--border-strong));
 }
 .rb-thought-line.is-running::before {
   content: "";
@@ -504,7 +503,7 @@
   right: 14px;
   height: 1px;
   pointer-events: none;
-  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--nothing-red-ink, var(--nothing-red)) 62%, transparent), transparent);
+  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--nothing-red) 64%, transparent), transparent);
   animation: rb-thought-rail-pulse 2.2s ease-in-out infinite;
 }
 .rb-thought-line.is-ultra {
@@ -616,6 +615,13 @@
 }
 .rb-thought-line.is-standby.is-ultra {
   padding: 7px 9px;
+  --fl-robo-h: 7.4px;
+}
+.rb-thought-line.is-standby.is-ultra .rb-thought-head {
+  gap: 4px;
+}
+.rb-thought-line.is-standby.is-ultra .rb-thought-sep {
+  height: 9px;
 }
 .rb-thought-line.is-ultra .rb-thought-head,
 .rb-thought-line.is-ultra .rb-thought-head-top {
@@ -660,6 +666,10 @@
   color: var(--text-2);
   white-space: nowrap;
   flex: none;
+}
+.rb-thought-standby-status > span:not(.rb-thought-dot) {
+  line-height: 1;
+  text-box: trim-both cap alphabetic;
 }
 .rb-thought-dot {
   width: 5.5px;
@@ -729,8 +739,8 @@
 }
 .rb-thought-list {
   list-style: none;
-  margin: 8px 0 0;
-  padding: 7px 0 0;
+  margin: 0;
+  padding: 7px 0 2px;
   border-top: 1px solid var(--border);
   display: flex;
   flex-direction: column;
@@ -1584,9 +1594,9 @@ body.fl-shredder-grabbing .rb-warm-peek-shell {
   text-overflow: ellipsis;
 }
 .fl-shredder-count {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+  display: inline-block;
+  align-content: center;
+  text-align: center;
   height: 18px;
   padding: 0 6px;
   border-radius: 999px;
@@ -1595,6 +1605,8 @@ body.fl-shredder-grabbing .rb-warm-peek-shell {
   font-size: 10px;
   font-weight: 700;
   line-height: 1;
+  text-box: trim-both cap alphabetic;
+  white-space: nowrap;
   flex-shrink: 0;
 }
 .fl-shredder-sub {
@@ -1654,8 +1666,124 @@ body.fl-shredder-grabbing .rb-warm-peek-shell {
 .ed-bm-tree.is-reordering .ed-bm-row {
   will-change: transform;
 }
+/* Universal SmoothCollapse (0fr <-> 1fr + subtle fade & glide) */
+.rb-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 180ms ease;
+}
+.rb-collapse.is-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+.rb-collapse-inner {
+  min-height: 0;
+  overflow: hidden;
+}
+.rb-collapse-body {
+  display: flow-root;
+  min-height: 0;
+  transform: translateY(-4px);
+  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.rb-collapse.is-open > .rb-collapse-inner > .rb-collapse-body {
+  transform: translateY(0);
+}
+:root[data-gpu-busy="true"] .rb-collapse,
+:root[data-gpu-busy="true"] .rb-collapse-body {
+  transition-duration: 95ms;
+}
+
+/* Unified Popover / Drawer / Tab / Key-Echo Motion Primitives */
+@keyframes fl-pop-out {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.972);
+  }
+}
+.fl-pop-exiting {
+  animation: fl-pop-out 145ms cubic-bezier(0.4, 0, 1, 1) forwards !important;
+  pointer-events: none !important;
+}
+
+@keyframes fl-drawer-slide-in {
+  from {
+    opacity: 0;
+    transform: translate3d(18px, -2px, 0) scale(0.986);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+@keyframes fl-drawer-slide-out {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(18px, -2px, 0) scale(0.986);
+  }
+}
+.fl-drawer-slide {
+  animation: fl-drawer-slide-in 210ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.fl-drawer-slide.is-exiting {
+  animation: fl-drawer-slide-out 155ms cubic-bezier(0.4, 0, 1, 1) forwards !important;
+  pointer-events: none !important;
+}
+
+@keyframes fl-tab-swap-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.fl-tab-swap {
+  animation: fl-tab-swap-in 150ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+:root[data-gpu-busy="true"] .fl-tab-swap {
+  animation: none !important;
+}
+
+@keyframes fl-key-echo-pulse {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--nothing-red, #E8352E) 55%, transparent);
+    border-color: var(--nothing-red, #E8352E);
+  }
+  45% {
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--nothing-red, #E8352E) 22%, transparent);
+    border-color: var(--nothing-red, #E8352E);
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+.is-key-echo-accent {
+  animation: fl-key-echo-pulse 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .rb-lattice-dot { animation: none !important; opacity: 0.65 !important; }
   .rb-scrub-ghost { transition: none !important; }
   .fl-shredder-slot-guide { transition: none !important; }
+  .rb-collapse,
+  .rb-collapse-body { transition: none !important; }
+  .fl-pop-exiting,
+  .fl-drawer-slide,
+  .fl-drawer-slide.is-exiting,
+  .fl-tab-swap,
+  .is-key-echo-accent { animation: none !important; }
 }

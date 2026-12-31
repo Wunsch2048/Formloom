@@ -146,15 +146,17 @@
 }
 
 .fl-liv-nav-count {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+  display: inline-block;
+  align-content: center;
+  text-align: center;
   height: 18px;
   font-family: var(--font-num, 'Inter', var(--font-sans));
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   font-size: 11px;
   line-height: 1;
+  text-box: trim-both cap alphabetic;
+  white-space: nowrap;
   color: var(--text-3);
   padding: 0 6px;
   border-radius: 999px;
@@ -764,9 +766,14 @@
   border-radius: 999px;
   font-size: 11.5px;
   font-weight: 500;
+  line-height: 1;
   color: var(--text-1);
   background: var(--surface-solid);
   border: 1px solid var(--border-strong);
+}
+.fl-liv-active-pill > span {
+  line-height: 1;
+  text-box: trim-both cap alphabetic;
 }
 
 .fl-liv-active-pill.is-amber {
@@ -1004,16 +1011,17 @@
 }
 
 .fl-liv-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+  display: inline-block;
+  align-content: center;
+  text-align: center;
   height: 20px;
-  gap: 3px;
   padding: 0 6px;
   border-radius: 5px;
   font-size: 11px;
   font-weight: 600;
   line-height: 1;
+  text-box: trim-both cap alphabetic;
+  white-space: nowrap;
   font-variant-numeric: tabular-nums;
   background: rgba(15, 18, 24, 0.9);
   color: #e6ebf4;
@@ -1100,6 +1108,13 @@
   border-top: 1px solid var(--border);
 }
 
+.fl-liv-card-action-group {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
 .fl-liv-icon-btn {
   display: inline-flex;
   align-items: center;
@@ -1112,8 +1127,24 @@
   background: transparent;
   color: var(--text-2);
   font-size: 11.5px;
+  white-space: nowrap;
+  flex: none;
   cursor: pointer;
   transition: background 120ms ease, color 120ms ease;
+}
+
+.fl-liv-card-actions.has-trash-delete {
+  gap: 2px;
+}
+
+.fl-liv-card-actions.has-trash-delete .fl-liv-card-action-group {
+  gap: 1px;
+}
+
+.fl-liv-card-actions.has-trash-delete .fl-liv-icon-btn {
+  min-width: 22px;
+  padding: 0 4.5px;
+  font-size: 11px;
 }
 
 .fl-liv-icon-btn:hover {
@@ -1548,7 +1579,7 @@
 .fl-ed3d-face-btn.is-hero {
   color: var(--text-1);
   font-weight: 600;
-  font-family: var(--font-code);
+  font-family: var(--font-num);
 }
 
 .fl-ed3d-face-btn:disabled {
@@ -2023,7 +2054,8 @@
 }
 
 .fl-ed3d-adv-item small {
-  font-family: var(--font-code);
+  font-family: var(--font-num);
+  font-variant-numeric: tabular-nums;
   font-size: 11px;
   color: var(--text-3);
 }
@@ -2272,7 +2304,7 @@
   background: color-mix(in srgb, var(--surface-solid) 88%, transparent);
   backdrop-filter: blur(8px);
   color: var(--text-1);
-  font-family: var(--font-code);
+  font-family: var(--font-num);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   cursor: pointer;
@@ -2656,7 +2688,8 @@
   border: 1px solid var(--border);
   background: var(--surface-subtle);
   color: var(--text-1);
-  font-family: var(--font-code);
+  font-family: var(--font-num);
+  font-variant-numeric: tabular-nums;
   font-size: 11.5px;
   box-sizing: border-box;
   outline: none;
@@ -3383,7 +3416,8 @@
 }
 
 .fl-ed3d-surface-pick-head small {
-  font-family: var(--font-code);
+  font-family: var(--font-num);
+  font-variant-numeric: tabular-nums;
   font-weight: 500;
   color: var(--text-3);
 }
@@ -3429,7 +3463,8 @@
 }
 
 .fl-ed3d-surface-pick-meta {
-  font-family: var(--font-code);
+  font-family: var(--font-num);
+  font-variant-numeric: tabular-nums;
   font-size: 11px;
   color: var(--text-3);
   flex: none;
@@ -3677,7 +3712,8 @@
 }
 
 .fl-liv-veh-opt small {
-  font-family: var(--font-code);
+  font-family: var(--font-num);
+  font-variant-numeric: tabular-nums;
   font-size: 10.5px;
   color: var(--text-3);
   flex: none;
@@ -4165,7 +4201,8 @@
 }
 
 .fl-ed3d-veh-menu-item small {
-  font-family: var(--font-code);
+  font-family: var(--font-num);
+  font-variant-numeric: tabular-nums;
   font-size: 10.5px;
   color: var(--text-3);
 }
@@ -5019,7 +5056,8 @@
 }
 
 .fl-ed3d-disclosure-meta {
-  font-family: var(--font-code);
+  font-family: var(--font-num);
+  font-variant-numeric: tabular-nums;
   font-size: 11px;
   color: var(--text-3);
 }
@@ -6199,8 +6237,8 @@
 .fl-ed3d-env-group-title {
   display: block;
   margin-bottom: 6px;
-  font-size: 10.5px;
-  font-weight: 600;
+  font-size: 11px;
+  font-weight: 500;
   color: var(--text-3);
   letter-spacing: 0.04em;
 }
@@ -6259,7 +6297,7 @@
 }
 
 .fl-ed3d-env-copy small {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--text-3);
   line-height: 1.25;
 }
@@ -6324,6 +6362,11 @@
   font-weight: 500;
   line-height: 1.25;
   white-space: nowrap;
+}
+
+.fl-ed3d-stage-pill > span:not(.fl-ed3d-stage-pill-dot) {
+  line-height: 1;
+  text-box: trim-both cap alphabetic;
 }
 
 .fl-ed3d-stage-pill.is-group {

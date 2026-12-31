@@ -475,7 +475,7 @@ export function EngineEvolutionModal({
       <div
         ref={dialogRef}
         role="dialog"
-        aria-modal="true"
+        aria-modal={closing ? undefined : 'true'}
         aria-label="织形立绘引擎 · 演进档案"
         className="fl-hard-alert-card fl-engine-evo-modal"
         data-closing={closing ? 'true' : undefined}

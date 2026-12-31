@@ -12,6 +12,7 @@ import type { Card } from './deliveryPack'
 import { defaultExportFilename, EXPORT_FORMAT_LABELS, saveFormattedBundle, useExportFormat } from './exportFormat'
 import { openDocument, validName } from './editorModel'
 import { useModalFocus } from './useModalFocus'
+import { StepTrack, type StepNode, type StepStatus } from './StepTrack'
 import type { Data, DeliveryItem, Side } from './types'
 import './editorDelivery.css'
 import { deliveryReason } from './errorMessages'
@@ -31,6 +32,14 @@ import {
 const sideOrder = Object.keys(faceNames) as Side[]
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e))
 const projectUrl = (p: Data) => '/projects/' + p.id
+function shortPathName(path: string) {
+  const parts = path.split(/[\\/]/).filter(Boolean)
+  return parts[parts.length - 1] || path
+}
+function shortDeliveryError(text: string) {
+  const clean = text.replace(/\s+/g, ' ').trim()
+  return clean.length > 24 ? clean.slice(0, 23) + '…' : clean || '执行失败'
+}
 function previewSource(c: Card) {
   if (c.meta?.externalZipBase64 && c.preview) return c.preview
   if ((c.meta?.splitId || c.meta?.vehicleSurface) && c.preview) return c.preview
@@ -341,12 +350,23 @@ export function Delivery() {
   liveTrackRef.current = { page, importTrack }
   const [liveryAccounts, setLiveryAccounts] = useState<LiveryAccountInfo[]>([])
   const [liveryAccount, setLiveryAccount] = useState('')
+  const liveryAccountRef = useRef('')
+  liveryAccountRef.current = liveryAccount
   const [liveryMode, setLiveryMode] = useState<'draft' | 'archive'>('draft')
-  const [liveryVaultOk, setLiveryVaultOk] = useState(true)
+  const [liveryVaultOk, setLiveryVaultOk] = useState(false)
+  const [liveryLoadError, setLiveryLoadError] = useState('')
   const [liveryDrafts, setLiveryDrafts] = useState<LiveryDocument[]>([])
   const [liveryLoading, setLiveryLoading] = useState(false)
+  const [liveryChecked, setLiveryChecked] = useState(false)
   const [liveryRefreshing, setLiveryRefreshing] = useState(false)
+  const liveryBusyCheckingRef = useRef(false)
+  liveryBusyCheckingRef.current = liveryLoading || liveryRefreshing || !liveryChecked
   const [liveryImporting, setLiveryImporting] = useState(false)
+  const [liveryOutcome, setLiveryOutcome] = useState<{
+    status: 'done' | 'error'
+    detail: string
+    mode: 'draft' | 'archive'
+  } | null>(null)
   const liveryImportingRef = useRef(false)
   const [liveryDropOver, setLiveryDropOver] = useState(false)
   const liveryFileInputRef = useRef<HTMLInputElement>(null)
@@ -392,6 +412,13 @@ export function Delivery() {
     detail: string; tone: 'ok' | 'warn'; dismissed?: boolean
     merged?: boolean; hasSplit?: boolean; hasAppearance?: boolean; targets?: string[]
   }>()
+  const [deliveryOutcome, setDeliveryOutcome] = useState<{
+    context: string
+    kind: 'write' | 'export'
+    status: 'done' | 'error'
+    stage?: 'pack' | 'deliver'
+    detail: string
+  } | null>(null)
   const [duplicateWriteAlert, setDuplicateWriteAlert] = useState<WrittenGroup[] | null>(null)
   const duplicateWriteAlertRef = useRef<HTMLDivElement>(null)
   useModalFocus(removalDialog, page === '05' && pendingRemoval !== null, () => { if (!busy && !importingFile) setPendingRemoval(null) })
@@ -406,6 +433,7 @@ export function Delivery() {
   }
   useEffect(() => {
     setLastWrite(undefined)
+    setDeliveryOutcome(null)
     setDuplicateWriteAlert(null)
     setApprovedPair('')
     setError('')
@@ -879,103 +907,141 @@ export function Delivery() {
       )
       if (activeContext.current !== context) return false
       if (picked == null) return false
-      const output = await prepareExport(
-        selected,
-        project,
-        merge,
-        exportStem,
-        effectiveSafeLimit,
-        next => { if (activeContext.current === context) setProject(next) },
-        resolvedGameNames,
-      )
-      if (activeContext.current !== context) return true
-      let bundleZip = output.zip
-      if (exportFormat === 'zip' && !merge && Object.keys(output.nameOverrides).length > 0) {
-        const renamed = await api<{ zip_base64: string }>('/editor/documents/rename-bundle', {
-          zip_base64: asBase64(output.zip),
-          name_overrides: output.nameOverrides,
-        })
+      setDeliveryOutcome(null)
+      let deliveryPhase: 'pack' | 'deliver' = 'pack'
+      try {
+        const output = await prepareExport(
+          selected,
+          project,
+          merge,
+          exportStem,
+          effectiveSafeLimit,
+          next => { if (activeContext.current === context) setProject(next) },
+          resolvedGameNames,
+        )
         if (activeContext.current !== context) return true
-        bundleZip = fromBase64(renamed.zip_base64)
+        let bundleZip = output.zip
+        if (exportFormat === 'zip' && !merge && Object.keys(output.nameOverrides).length > 0) {
+          const renamed = await api<{ zip_base64: string }>('/editor/documents/rename-bundle', {
+            zip_base64: asBase64(output.zip),
+            name_overrides: output.nameOverrides,
+          })
+          if (activeContext.current !== context) return true
+          bundleZip = fromBase64(renamed.zip_base64)
+        }
+        deliveryPhase = 'deliver'
+        const saved = await saveFormattedBundle(output.name, bundleZip, exportFormat, false, picked)
+        if (activeContext.current !== context) return true
+        if (saved.path) {
+          setRecent(saved.path)
+          setSurfaceNote(output.notes.join(' '))
+          setDeliveryOutcome({
+            context,
+            kind: 'export',
+            status: 'done',
+            detail: `已导出 ${saved.count || selected.length} 项 · ${shortPathName(saved.path)}`,
+          })
+          const extraNote = exportFormat !== 'zip' && saved.count > 1 ? `（${saved.count} 组已打包为 ZIP）` : ''
+          const rasterNote = saved.rasterized > 0 ? `，${saved.rasterized} 组 SVG 内嵌原生位图` : ''
+          notify(`已导出 ${selected.length} 项，${layers} 层${extraNote}${rasterNote}`)
+        }
+        return true
+      } catch (e) {
+        if (activeContext.current === context) {
+          setDeliveryOutcome({
+            context,
+            kind: 'export',
+            status: 'error',
+            stage: deliveryPhase,
+            detail: shortDeliveryError(msg(e)),
+          })
+        }
+        throw e
       }
-      const saved = await saveFormattedBundle(output.name, bundleZip, exportFormat, false, picked)
-      if (activeContext.current !== context) return true
-      if (saved.path) {
-        setRecent(saved.path)
-        setSurfaceNote(output.notes.join(' '))
-        const extraNote = exportFormat !== 'zip' && saved.count > 1 ? `（${saved.count} 组已打包为 ZIP）` : ''
-        const rasterNote = saved.rasterized > 0 ? `，${saved.rasterized} 组 SVG 内嵌原生位图` : ''
-        notify(`已导出 ${selected.length} 项，${layers} 层${extraNote}${rasterNote}`)
-      }
-      return true
     })
   const writeNow = () => void run('write', async () => {
     if (!writeEnabled) return false
     setLastWrite(undefined)
+    setDeliveryOutcome(null)
     setDuplicateWriteAlert(null)
-    const selectedAccount = targetAccount
-    const [targets, garage] = await Promise.all([
-      api<WriteOptions>('/vinyl-library/write-options'), api('/vehicles/player-garage'),
-    ])
-    if (activeContext.current !== context) throw Error('目标已变化，请重新核对')
-    setGarageAccount(garage.selected || '')
-    setOptions(targets)
-    if (targets.message) throw Error(targets.message)
-    if (selectedAccount && !targets.accounts.some(row => row.account === selectedAccount))
-      throw Error('所选游戏账号已不可用，请重新选择')
-    if (!selectedAccount) throw Error('请核对要写入的游戏账号后重试')
-    if (garage.selected && garage.selected !== selectedAccount && approvedPair !== garage.selected + '/' + selectedAccount)
-      throw Error('写入账号与车库读取的账号不同，请核对后确认')
-    const writeBaseName = merge ? name.trim() : (primaryNameValue.trim() || 'Formloom')
-    const output = await prepareExport(
-      selected,
-      project,
-      merge,
-      writeBaseName,
-      effectiveSafeLimit,
-      next => { if (activeContext.current === context) setProject(next) },
-      resolvedGameNames,
-    )
-    if (activeContext.current !== context) throw Error('目标已变化，本次未写入')
-    if (output.zip.byteLength > 64 * 1024 * 1024) throw Error('图组包超过 64 MB，请分批写入')
-    const payload: Data = {
-      account: selectedAccount,
-      data_base64: asBase64(output.zip),
+    let deliveryPhase: 'pack' | 'deliver' = 'pack'
+    try {
+      const selectedAccount = targetAccount
+      const [targets, garage] = await Promise.all([
+        api<WriteOptions>('/vinyl-library/write-options'), api('/vehicles/player-garage'),
+      ])
+      if (activeContext.current !== context) throw Error('目标已变化，请重新核对')
+      setGarageAccount(garage.selected || '')
+      setOptions(targets)
+      if (targets.message) throw Error(targets.message)
+      if (selectedAccount && !targets.accounts.some(row => row.account === selectedAccount))
+        throw Error('所选游戏账号已不可用，请重新选择')
+      if (!selectedAccount) throw Error('请核对要写入的游戏账号后重试')
+      if (garage.selected && garage.selected !== selectedAccount && approvedPair !== garage.selected + '/' + selectedAccount)
+        throw Error('写入账号与车库读取的账号不同，请核对后确认')
+      const writeBaseName = merge ? name.trim() : (primaryNameValue.trim() || 'Formloom')
+      const output = await prepareExport(
+        selected,
+        project,
+        merge,
+        writeBaseName,
+        effectiveSafeLimit,
+        next => { if (activeContext.current === context) setProject(next) },
+        resolvedGameNames,
+      )
+      if (activeContext.current !== context) throw Error('目标已变化，本次未写入')
+      if (output.zip.byteLength > 64 * 1024 * 1024) throw Error('图组包超过 64 MB，请分批写入')
+      const payload: Data = {
+        account: selectedAccount,
+        data_base64: asBase64(output.zip),
+      }
+      if (!merge && Object.keys(output.nameOverrides).length > 0) {
+        payload.name_overrides = output.nameOverrides
+      }
+      deliveryPhase = 'deliver'
+      const result = await api<{ groups: WrittenGroup[] }>('/vinyl-library/write-selected', payload)
+      if (activeContext.current !== context) return true
+      if (!result.groups?.length) throw Error('写入未返回任何图组，请核对游戏存档')
+      if (selected.some(isUltraCard)) notify('请按编号从小到大，在相同位置与缩放下依次叠放。')
+      const added = result.groups.filter(group => group.status === 'written').length
+      const failed = result.groups.filter(group => group.status === 'failed').length
+      const existingGroups = result.groups.filter(group => group.status === 'existing')
+      const existing = existingGroups.length
+      const summaryText = [added ? `已写入游戏 ${added} 组` : '', existing ? `${existing} 组已存在（未重复写入）` : '', failed ? `${failed} 组未写入` : ''].filter(Boolean).join('，')
+      notify(summaryText || '写入完成')
+      const writeTargets = [...new Set(
+        selected.map(cardTargetSurface)
+          .filter((s): s is string => Boolean(s))
+          .map((s) => targetSectionLabels[s] ?? s),
+      )]
+      const latestTarget = targets.accounts.find(row => row.account === selectedAccount)
+      setLastWrite({
+        context, groups: result.groups,
+        time: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+        summary: (latestTarget?.label || latestTarget?.profile || target?.label || target?.profile || '') + '　' + (summaryText || '写入完成'),
+        detail: result.groups.map(g => `${g.name} (${g.layers} 层)`).slice(0, 4).join('、'),
+        tone: failed > 0 || (existing > 0 && added === 0) ? 'warn' : 'ok',
+        merged: merge,
+        hasSplit: selected.some(card => Boolean(card.meta?.splitId)),
+        hasAppearance: Boolean(project?.vehicle?.appearance),
+        targets: writeTargets,
+      })
+      if (existingGroups.length > 0) {
+        setDuplicateWriteAlert(existingGroups)
+      }
+      return true
+    } catch (e) {
+      if (activeContext.current === context) {
+        setDeliveryOutcome({
+          context,
+          kind: 'write',
+          status: 'error',
+          stage: deliveryPhase,
+          detail: shortDeliveryError(msg(e)),
+        })
+      }
+      throw e
     }
-    if (!merge && Object.keys(output.nameOverrides).length > 0) {
-      payload.name_overrides = output.nameOverrides
-    }
-    const result = await api<{ groups: WrittenGroup[] }>('/vinyl-library/write-selected', payload)
-    if (activeContext.current !== context) return true
-    if (!result.groups?.length) throw Error('写入未返回任何图组，请核对游戏存档')
-    if (selected.some(isUltraCard)) notify('请按编号从小到大，在相同位置与缩放下依次叠放。')
-    const added = result.groups.filter(group => group.status === 'written').length
-    const failed = result.groups.filter(group => group.status === 'failed').length
-    const existingGroups = result.groups.filter(group => group.status === 'existing')
-    const existing = existingGroups.length
-    const summaryText = [added ? `已写入游戏 ${added} 组` : '', existing ? `${existing} 组已存在（未重复写入）` : '', failed ? `${failed} 组未写入` : ''].filter(Boolean).join('，')
-    notify(summaryText || '写入完成')
-    const writeTargets = [...new Set(
-      selected.map(cardTargetSurface)
-        .filter((s): s is string => Boolean(s))
-        .map((s) => targetSectionLabels[s] ?? s),
-    )]
-    const latestTarget = targets.accounts.find(row => row.account === selectedAccount)
-    setLastWrite({
-      context, groups: result.groups,
-      time: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
-      summary: (latestTarget?.label || latestTarget?.profile || target?.label || target?.profile || '') + '　' + (summaryText || '写入完成'),
-      detail: result.groups.map(g => `${g.name} (${g.layers} 层)`).slice(0, 4).join('、'),
-      tone: failed > 0 || (existing > 0 && added === 0) ? 'warn' : 'ok',
-      merged: merge,
-      hasSplit: selected.some(card => Boolean(card.meta?.splitId)),
-      hasAppearance: Boolean(project?.vehicle?.appearance),
-      targets: writeTargets,
-    })
-    if (existingGroups.length > 0) {
-      setDuplicateWriteAlert(existingGroups)
-    }
-    return true
   })
   const openHistory = (row: Data, action: 'folder' | 'download') =>
     void run('history', async () => {
@@ -1002,34 +1068,54 @@ export function Delivery() {
       return false
     })
   const liverySeqRef = useRef(0)
+  const liveryConfirmedSeqRef = useRef(0)
   const refreshLiveryTrack = useCallback(async (silent = false) => {
     const seq = ++liverySeqRef.current
     if (silent) {
       setLiveryRefreshing(true)
     } else {
       setLiveryLoading(true)
+      setLiveryLoadError('')
     }
     try {
       const [accRes, healthRes, docsRes] = await Promise.all([
-        fetchLiveryAccounts().catch(() => ({ accounts: [] as LiveryAccountInfo[], active: '' })),
-        fetchLiveryVaultHealth().catch(() => ({ vault_available: true })),
+        fetchLiveryAccounts().then(
+          (val) => ({ ok: true as const, val }),
+          (err) => ({ ok: false as const, err }),
+        ),
+        fetchLiveryVaultHealth().then(
+          (val) => ({ ok: true as const, val }),
+          () => ({ ok: false as const }),
+        ),
         listLiveryDocuments().catch(() => ({ documents: [] as LiveryDocument[] })),
       ])
       if (seq !== liverySeqRef.current) return
-      const accs = accRes.accounts || []
-      setLiveryAccounts(accs)
-      setLiveryAccount((prev) => {
-        if (prev && accs.some((a) => a.key === prev)) return prev
-        if (accRes.active && accs.some((a) => a.key === accRes.active)) return accRes.active
-        return accs.length === 1 ? accs[0].key : ''
-      })
-      setLiveryVaultOk(Boolean(healthRes.vault_available))
-      if (!healthRes.vault_available) setLiveryMode('draft')
+      if (!accRes.ok) {
+        setLiveryLoadError(accRes.err instanceof Error ? accRes.err.message : '读取游戏存档账号失败，请重试')
+        setLiveryAccounts([])
+        setLiveryAccount('')
+        setLiveryVaultOk(false)
+        setLiveryMode('draft')
+      } else {
+        setLiveryLoadError('')
+        const accs = accRes.val.accounts || []
+        setLiveryAccounts(accs)
+        setLiveryAccount((prev) => {
+          if (prev && accs.some((a) => a.key === prev)) return prev
+          if (accRes.val.active && accs.some((a) => a.key === accRes.val.active)) return accRes.val.active
+          return accs.length === 1 ? accs[0].key : ''
+        })
+        const vaultReady = healthRes.ok ? Boolean(healthRes.val.vault_available) : false
+        setLiveryVaultOk(vaultReady)
+        if (!vaultReady) setLiveryMode('draft')
+        liveryConfirmedSeqRef.current = seq
+      }
       setLiveryDrafts(docsRes.documents || [])
     } finally {
       if (seq === liverySeqRef.current) {
         setLiveryLoading(false)
         setLiveryRefreshing(false)
+        setLiveryChecked(true)
       }
     }
   }, [])
@@ -1048,7 +1134,18 @@ export function Delivery() {
 
   const handleImportLiveryFiles = async (files: FileList | null) => {
     if (!files?.length || liveryImportingRef.current) return
-    const acc = liveryAccount || (liveryAccounts.length === 1 ? liveryAccounts[0].key : '')
+    // Block import while accounts/vault health are still refreshing or failed (P1-13).
+    if (liveryBusyCheckingRef.current || liveryConfirmedSeqRef.current !== liverySeqRef.current) {
+      notify('正在同步游戏存档账号与本地库状态，请稍候再导入')
+      return
+    }
+    if (liveryLoadError) {
+      notify('存档账号状态读取失败，请先刷新后再导入')
+      return
+    }
+    const batchSeq = liveryConfirmedSeqRef.current
+    const acc = liveryAccountRef.current || (liveryAccounts.length === 1 ? liveryAccounts[0].key : '')
+    const modeSnap: 'draft' | 'archive' = liveryMode === 'archive' && liveryVaultOk ? 'archive' : 'draft'
     if (!acc) {
       notify(liveryAccounts.length > 1 ? '请先在右侧选择目标游戏账号' : '未检测到可用的 FH6 游戏存档账号')
       return
@@ -1058,6 +1155,7 @@ export function Delivery() {
     const ultra = ultraActive
     liveryImportingRef.current = true
     setLiveryImporting(true)
+    setLiveryOutcome(null)
     let openedDocId = ''
     let draftCount = 0
     let archivedCount = 0
@@ -1078,17 +1176,22 @@ export function Delivery() {
         } else {
           try {
             const [clBuf, hdBuf] = await Promise.all([rawLivery.arrayBuffer(), rawHeader.arrayBuffer()])
-            const res = await importLiveryPack(acc, {
-              c_livery_base64: fileToBase64(new Uint8Array(clBuf)),
-              header_base64: fileToBase64(new Uint8Array(hdBuf)),
-              mode: liveryMode,
-              allow_ultra_layers: ultra,
-            })
-            if (liveryMode === 'draft' && (res?.id || res?.document?.id)) {
-              openedDocId = res.id || res.document.id
-              draftCount += 1
+            // Re-verify account & refresh batch after async file read (P1-13).
+            if (liverySeqRef.current !== batchSeq || (liveryAccountRef.current && liveryAccountRef.current !== acc)) {
+              failedErrors.push('导入前目标账号已刷新变更，已中止本次导入，请确认账号后重试')
             } else {
-              archivedCount += 1
+              const res = await importLiveryPack(acc, {
+                c_livery_base64: fileToBase64(new Uint8Array(clBuf)),
+                header_base64: fileToBase64(new Uint8Array(hdBuf)),
+                mode: modeSnap,
+                allow_ultra_layers: ultra,
+              })
+              if (modeSnap === 'draft' && (res?.id || res?.document?.id)) {
+                openedDocId = res.id || res.document.id
+                draftCount += 1
+              } else {
+                archivedCount += 1
+              }
             }
           } catch (err) {
             failedErrors.push(err instanceof Error ? err.message : '导入原件失败')
@@ -1103,12 +1206,16 @@ export function Delivery() {
           }
           try {
             const buf = new Uint8Array(await zf.arrayBuffer())
+            if (liverySeqRef.current !== batchSeq || (liveryAccountRef.current && liveryAccountRef.current !== acc)) {
+              failedErrors.push(`${zf.name}：目标账号已刷新变更，已中止导入，请确认账号后重试`)
+              break
+            }
             const res = await importLiveryPack(acc, {
               zip_base64: fileToBase64(buf),
-              mode: liveryMode,
+              mode: modeSnap,
               allow_ultra_layers: ultra,
             })
-            if (liveryMode === 'draft' && (res?.id || res?.document?.id)) {
+            if (modeSnap === 'draft' && (res?.id || res?.document?.id)) {
               openedDocId = res.id || res.document.id
               draftCount += 1
             } else {
@@ -1131,8 +1238,10 @@ export function Delivery() {
           if (failedErrors.length > 0) {
             const docsRes = await listLiveryDocuments().catch(() => ({ documents: [] as LiveryDocument[] }))
             setLiveryDrafts(docsRes.documents || [])
+            setLiveryOutcome({ status: 'error', detail: `成功 ${okCount} 份，${failedErrors.length} 份失败`, mode: liveryMode })
             notify(`已成功导入 ${okCount} 份，另有 ${failedErrors.length} 份失败：${failedErrors[0]}`)
           } else if (openedDocId) {
+            setLiveryOutcome({ status: 'done', detail: `已生成 3D 整车草稿（${draftCount} 份）`, mode: 'draft' })
             if (stillOnLiveryTrack && pageAvailable('livery3d', settings)) {
               notify('整车涂装已导入为 3D 草稿，正在打开涂装编辑器…')
               dispatchLivery3DTransfer({ kind: 'open_document', documentId: openedDocId })
@@ -1147,11 +1256,13 @@ export function Delivery() {
               setLiveryDrafts(docsRes.documents || [])
             }
           } else if (archivedCount > 0) {
+            setLiveryOutcome({ status: 'done', detail: `已存入本地备份库（${archivedCount} 份）`, mode: 'archive' })
             notify(`已将 ${archivedCount} 份整车涂装包存入本地备份库`)
             const docsRes = await listLiveryDocuments().catch(() => ({ documents: [] as LiveryDocument[] }))
             setLiveryDrafts(docsRes.documents || [])
           }
         } else if (failedErrors.length > 0) {
+          setLiveryOutcome({ status: 'error', detail: failedErrors[0], mode: liveryMode })
           notify(failedErrors[0])
         }
       } finally {
@@ -1170,18 +1281,242 @@ export function Delivery() {
       return copy
     })
   }
+  const selectedSignature = selected.map((c) => c.id).join(',')
+  useEffect(() => {
+    setDeliveryOutcome((prev) => (prev?.status === 'error' ? null : prev))
+  }, [selectedSignature, merge, name, cardNames, options?.close_game, approvedPair])
+
+  const exportSteps = useMemo<StepNode[]>(() => {
+    const activeOutcome = deliveryOutcome?.context === context ? deliveryOutcome : null
+    const inFlight = busyAction === 'write' || busyAction === 'export'
+
+    let selectStatus: StepStatus = 'active'
+    let selectDetail = cards.length > 0 ? '请勾选待导入项' : '暂无可导入成品'
+    if (loading && cards.length === 0) {
+      selectStatus = 'active'
+      selectDetail = '正在预检工程…'
+    } else if (preflightError && cards.length === 0) {
+      selectStatus = 'error'
+      selectDetail = '工程预检失败'
+    } else if (selected.length > 0) {
+      selectStatus = 'done'
+      selectDetail = `已选 ${selected.length} 项 · ${layers} 层`
+    }
+
+    let checkStatus: StepStatus = 'pending'
+    let checkDetail = '等待选取成品'
+    if (selected.length > 0) {
+      if (tooMany) {
+        checkStatus = 'error'
+        checkDetail = `超限 ${layers}/${effectiveSafeLimit} 层`
+      } else if (mergeTooFew) {
+        checkStatus = 'error'
+        checkDetail = '合并单组至少 3 层'
+      } else if (ultraConflictReason) {
+        checkStatus = 'error'
+        checkDetail = '超限立绘需单独导出'
+      } else if (gameNameProblem || !nameOK) {
+        checkStatus = 'error'
+        checkDetail = duplicateGameNames.size > 0 ? '图组名称存在重复' : '名称须为 1–11 字符'
+      } else if (options?.game_running || options?.close_game) {
+        checkStatus = 'error'
+        checkDetail = '请先退出游戏再直写'
+      } else if (surfaceOverLimitWarnings.length > 0) {
+        checkStatus = 'error'
+        checkDetail = `${surfaceOverLimitWarnings[0].label}超单面层数上限`
+      } else if (pair && approvedPair !== pair) {
+        checkStatus = 'active'
+        checkDetail = '请核对目标写入账号'
+      } else if (checkingAccounts) {
+        checkStatus = 'active'
+        checkDetail = '正在检测游戏存档…'
+      } else {
+        checkStatus = 'done'
+        const targetLabel = target?.label || target?.profile
+        checkDetail = targetLabel ? `就绪 · ${targetLabel}` : '校验通过 · 可导出文件'
+      }
+    }
+
+    const writtenGroups = receipt?.groups ?? []
+    const addedCount = writtenGroups.filter((g) => g.status === 'written').length
+    const existingCount = writtenGroups.filter((g) => g.status === 'existing').length
+    const failedCount = writtenGroups.filter((g) => g.status === 'failed').length
+
+    let packStatus: StepStatus = 'pending'
+    let packDetail = checkStatus === 'done' ? '待触发写入或导出' : '等待体检通过'
+    let deliverStatus: StepStatus = 'pending'
+    let deliverDetail = '直写存档或导出文件'
+
+    if (inFlight) {
+      packStatus = 'active'
+      packDetail = busyAction === 'write' ? '正在编码并写入存档…' : '正在编码导出文件…'
+      deliverStatus = 'pending'
+      deliverDetail = busyAction === 'write' ? '等待写入回执' : '等待落盘保存'
+    } else if (activeOutcome?.status === 'error') {
+      if (activeOutcome.stage === 'deliver') {
+        packStatus = 'done'
+        packDetail = '图组包编码完成'
+        deliverStatus = 'error'
+        deliverDetail = activeOutcome.detail
+      } else {
+        packStatus = 'error'
+        packDetail = activeOutcome.detail
+        deliverStatus = 'error'
+        deliverDetail = '未完成交付'
+      }
+    } else if (writtenGroups.length > 0) {
+      packStatus = 'done'
+      packDetail = '图组包编码完成'
+      const targetLabel = target?.label || target?.profile
+      if (failedCount > 0) {
+        deliverStatus = 'error'
+        deliverDetail =
+          addedCount > 0
+            ? `写入 ${addedCount} 组 · ${failedCount} 组失败`
+            : `${failedCount} 组写入失败`
+      } else {
+        deliverStatus = 'done'
+        deliverDetail =
+          addedCount > 0
+            ? `已写入${targetLabel ? ' ' + targetLabel : '游戏'} · ${addedCount} 组`
+            : `游戏内已有 ${existingCount} 组`
+      }
+    } else if (activeOutcome?.status === 'done') {
+      packStatus = 'done'
+      packDetail = '文件编码完成'
+      deliverStatus = 'done'
+      deliverDetail = activeOutcome.detail
+    } else if (recent) {
+      packStatus = 'done'
+      packDetail = '文件编码完成'
+      deliverStatus = 'done'
+      deliverDetail = `已落盘 · ${shortPathName(recent)}`
+    }
+
+    return [
+      { id: 'select', label: '选取成品', detail: selectDetail, status: selectStatus },
+      { id: 'check', label: '命名与体检', detail: checkDetail, status: checkStatus },
+      { id: 'pack', label: '编码打包', detail: packDetail, status: packStatus },
+      { id: 'deliver', label: '完成交付', detail: deliverDetail, status: deliverStatus },
+    ]
+  }, [
+    deliveryOutcome,
+    context,
+    busyAction,
+    cards.length,
+    loading,
+    preflightError,
+    selected.length,
+    layers,
+    tooMany,
+    effectiveSafeLimit,
+    mergeTooFew,
+    ultraConflictReason,
+    gameNameProblem,
+    nameOK,
+    duplicateGameNames.size,
+    options?.game_running,
+    options?.close_game,
+    surfaceOverLimitWarnings,
+    pair,
+    approvedPair,
+    checkingAccounts,
+    target?.label,
+    target?.profile,
+    receipt,
+    recent,
+  ])
+
   const canLivery3D = pageAvailable('livery3d', settings)
   const canLiveries = pageAvailable('liveries', settings)
   const canArtwork = pageAvailable('02', settings)
+
+  const liverySteps = useMemo<StepNode[]>(() => {
+    const activeAcc = liveryAccount || (liveryAccounts.length === 1 ? liveryAccounts[0].key : '')
+    const accLabel = liveryAccounts.find((a) => a.key === activeAcc)?.label || activeAcc
+    const isDraftMode = liveryMode === 'draft'
+    const hasDrafts = liveryDrafts.length > 0
+
+    let selectStatus: StepStatus = 'active'
+    let selectDetail = '等待拖入或选择'
+    let parseStatus: StepStatus = 'pending'
+    let parseDetail = activeAcc ? `目标账号 · ${accLabel}` : '等待检测 FH6 存档账号'
+    let stageStatus: StepStatus = 'pending'
+    let stageDetail = isDraftMode
+      ? (hasDrafts ? `已有 ${liveryDrafts.length} 份 3D 草稿` : '待导入生成')
+      : '待校验入库'
+    let publishStatus: StepStatus = 'pending'
+    let publishDetail = isDraftMode ? '编辑器预览后发布' : '涂装库随时恢复'
+
+    if (liveryImporting) {
+      selectStatus = 'done'
+      selectDetail = '已接收整车涂装包'
+      parseStatus = 'active'
+      parseDetail = '正在解析车漆与 11 面图层…'
+      stageStatus = 'pending'
+      stageDetail = isDraftMode ? '等待生成 3D 草稿' : '等待写入备份库'
+    } else if (liveryOutcome?.status === 'error') {
+      selectStatus = 'done'
+      selectDetail = '已选择整车包'
+      parseStatus = 'error'
+      parseDetail = liveryOutcome.detail
+    } else if (liveryOutcome?.status === 'done') {
+      selectStatus = 'done'
+      selectDetail = '整车包已导入'
+      parseStatus = 'done'
+      parseDetail = '车漆与全车图层校验通过'
+      stageStatus = 'done'
+      stageDetail = liveryOutcome.detail
+      publishStatus = 'active'
+      publishDetail = liveryOutcome.mode === 'draft'
+        ? '可点下方草稿去涂装编辑器发布'
+        : '前往「涂装库 → 本地备份库」恢复'
+    } else if (liveryLoading || liveryRefreshing || !liveryChecked) {
+      selectDetail = '正在同步本地草稿与账号…'
+      parseDetail = '正在检测游戏存档账号…'
+    } else if (liveryLoadError) {
+      parseStatus = 'error'
+      parseDetail = '存档账号查询失败，请刷新重试'
+    } else if (!activeAcc && liveryAccounts.length === 0) {
+      parseStatus = 'error'
+      parseDetail = '未检测到 FH6 本地存档账号'
+    } else if (hasDrafts && isDraftMode) {
+      selectStatus = 'done'
+      selectDetail = '可继续拖入新包或复用草稿'
+      parseStatus = 'done'
+      parseDetail = activeAcc ? `已就绪 · ${accLabel}` : '整车解析就绪'
+      stageStatus = 'active'
+      stageDetail = `已有 ${liveryDrafts.length} 份本地 3D 草稿`
+    }
+
+    return [
+      { id: 'livery-select', label: '选择整车包', detail: selectDetail, status: selectStatus },
+      { id: 'livery-parse', label: '解析与校验', detail: parseDetail, status: parseStatus },
+      { id: 'livery-stage', label: isDraftMode ? '生成 3D 草稿' : '存入备份库', detail: stageDetail, status: stageStatus },
+      { id: 'livery-publish', label: '发布写入游戏', detail: publishDetail, status: publishStatus },
+    ]
+  }, [
+    liveryAccount,
+    liveryAccounts,
+    liveryMode,
+    liveryDrafts.length,
+    liveryImporting,
+    liveryOutcome,
+    liveryLoading,
+    liveryRefreshing,
+    liveryChecked,
+    liveryLoadError,
+  ])
   return (
     <div className="m05-grid">
       {importTrack === 'livery' ? (
         <>
           <section
-            className={'panel export-stage fl-file-drop' + (liveryDropOver ? ' fl-file-over' : '')}
+            key="livery-stage"
+            className={'panel export-stage fl-file-drop fl-tab-swap' + (liveryDropOver ? ' fl-file-over' : '')}
             data-drop-label="拖放整车涂装包（.zip 或 C_livery + header）"
             onDragOver={(e) => {
-              if (liveryImporting || liveryImportingRef.current) return
+              if (liveryImporting || liveryImportingRef.current || liveryBusyCheckingRef.current || Boolean(liveryLoadError)) return
               if (e.dataTransfer.types.includes('Files')) {
                 e.preventDefault()
                 e.dataTransfer.dropEffect = 'copy'
@@ -1195,7 +1530,7 @@ export function Delivery() {
               if (!e.dataTransfer.types.includes('Files')) return
               e.preventDefault()
               setLiveryDropOver(false)
-              if (liveryImporting || liveryImportingRef.current) return
+              if (liveryImporting || liveryImportingRef.current || liveryBusyCheckingRef.current || Boolean(liveryLoadError)) return
               void handleImportLiveryFiles(e.dataTransfer.files)
             }}
           >
@@ -1220,40 +1555,40 @@ export function Delivery() {
                     { value: 'livery', label: '整车涂装导入' },
                   ]}
                 />
-                <span className="section-meta">支持拖放整车 .zip 或原件 C_livery + header</span>
               </div>
               <button
                 type="button"
                 className="btn-secondary btn-compact"
-                disabled={liveryImporting}
+                disabled={liveryImporting || liveryLoading || liveryRefreshing || !liveryChecked || Boolean(liveryLoadError)}
                 onClick={() => liveryFileInputRef.current?.click()}
               >
-                {liveryImporting ? '正在解析…' : '选择整车涂装包'}
+                {liveryImporting ? '正在解析…' : '选择文件'}
               </button>
             </div>
+            <StepTrack steps={liverySteps} className="fl-exp-step-track" />
 
             <div
               className={'fl-exp-livery-drop' + (liveryDropOver ? ' is-over' : '')}
               role="button"
-              tabIndex={liveryImporting ? -1 : 0}
-              aria-disabled={liveryImporting || undefined}
+              tabIndex={liveryImporting || liveryLoading || liveryRefreshing || !liveryChecked || Boolean(liveryLoadError) ? -1 : 0}
+              aria-disabled={liveryImporting || liveryLoading || liveryRefreshing || !liveryChecked || Boolean(liveryLoadError) || undefined}
               onClick={() => {
-                if (liveryImporting || liveryImportingRef.current) return
+                if (liveryImporting || liveryImportingRef.current || liveryBusyCheckingRef.current || Boolean(liveryLoadError)) return
                 liveryFileInputRef.current?.click()
               }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' || e.key === ' ') {
                   e.preventDefault()
-                  if (liveryImporting || liveryImportingRef.current) return
+                  if (liveryImporting || liveryImportingRef.current || liveryBusyCheckingRef.current || Boolean(liveryLoadError)) return
                   liveryFileInputRef.current?.click()
                 }
               }}
             >
-              <strong>拖入整车涂装包（.zip）或点击选择文件</strong>
+              <strong>拖入 .zip 或 C_livery + header，或点击选择</strong>
               <span>
                 {liveryMode === 'draft'
-                  ? '导入后将直接生成 3D 整车草稿并在「涂装编辑器」中打开，可预览全车 11 面与车漆后再发布到游戏。'
-                  : '导入后将安全检查并存入「涂装库 → 本地备份库」，随时可一键恢复回游戏存档。'}
+                  ? '导入后生成 3D 草稿，可预览全车后再发布到游戏。'
+                  : '导入后存入本地备份库，随时可在涂装库恢复回游戏。'}
               </span>
               {ultraActive && (
                 <span className="badge ok">已开启超限模式 · 支持单面最高 30,000 层整车包</span>
@@ -1262,7 +1597,7 @@ export function Delivery() {
 
             <div className="divider" />
             <div className="section-head">
-              <span className="section-title">本地 3D 整车涂装草稿（去涂装编辑器发布到游戏）</span>
+              <span className="section-title">本地 3D 整车草稿</span>
               <div className="fl-inline">
                 <button
                   type="button"
@@ -1281,7 +1616,7 @@ export function Delivery() {
                 )}
               </div>
             </div>
-            {liveryLoading ? (
+            {liveryLoading || !liveryChecked ? (
               <div className="fl-exp-empty" style={{ minHeight: 140 }}>
                 <LoadingIndicator label="正在读取本地 3D 整车草稿…" size={16} />
               </div>
@@ -1322,7 +1657,7 @@ export function Delivery() {
                         {docMeta}
                       </span>
                       <span className="fl-exp-livery-cta">
-                        {canLivery3D ? '打开 3D 编辑器并发布 →' : '请先在设置开启涂装编辑器'}
+                        {canLivery3D ? '编辑并发布 →' : '请先在设置开启涂装编辑器'}
                       </span>
                     </div>
                   )
@@ -1331,7 +1666,7 @@ export function Delivery() {
             )}
           </section>
 
-          <aside className="panel inspector">
+          <aside key="livery-inspector" className="panel inspector">
             <div className="fl-exp-settings">
               <div className="section-head">
                 <span className="section-title">整车导入设置</span>
@@ -1350,7 +1685,7 @@ export function Delivery() {
                     <Icon name="refresh" size={14} />
                   </button>
                 </div>
-                {liveryLoading ? (
+                {liveryLoading || !liveryChecked ? (
                   <LoadingIndicator label="检测游戏账号中…" size={15} inline />
                 ) : liveryAccounts.length > 0 ? (
                   <>
@@ -1428,7 +1763,8 @@ export function Delivery() {
       ) : (
       <>
       <section
-        className={'panel export-stage fl-file-drop' + (dragOver ? ' fl-file-over' : '')}
+        key="vinyl-stage"
+        className={'panel export-stage fl-file-drop fl-tab-swap' + (dragOver ? ' fl-file-over' : '')}
         data-drop-label="拖放贴图包（.zip / .json / 原版游戏贴图文件）准备写入游戏"
         onDragOver={(e) => {
           if (working.current || importingRef.current || busy || importingFile) return
@@ -1477,6 +1813,7 @@ export function Delivery() {
             </span>
           </div>
         </div>
+        <StepTrack steps={exportSteps} className="fl-exp-step-track" />
         {writeReceipt && (
           <div className={'fl-persistent-receipt ' + (writeReceipt.tone === 'ok' ? 'is-ok' : 'is-warn')} role="status">
             <span className="fl-receipt-dot" aria-hidden="true">{writeReceipt.tone === 'ok' ? '✓' : '!'}</span>
@@ -1650,7 +1987,7 @@ export function Delivery() {
                   disabled={busy || importingFile}
                   onClick={() => void pickExternalPackage()}
                 >
-                  {importingFile ? '正在解析…' : '选择或拖入本地贴图包'}
+                  {importingFile ? '正在解析…' : '选择本地贴图包'}
                 </button>
               </>
             )}
@@ -1690,20 +2027,10 @@ export function Delivery() {
           </div>
         )}
       </section>
-      <aside className="panel inspector">
+      <aside key="vinyl-inspector" className="panel inspector">
         <div className="fl-exp-settings">
         <div className="section-head">
           <span className="section-title">导入与导出设置</span>
-          {project && preflightError && (
-            <button
-              type="button"
-              className="btn-secondary btn-compact"
-              disabled={loading || busy || importingFile}
-              onClick={() => refresh((x) => x + 1)}
-            >
-              重新检查
-            </button>
-          )}
         </div>
         <div className="ctrl-card">
           <span className="ctrl-label fl-help-label">图组打包 <Info text="图组包包含可编辑图组和摆位清单。" /></span>
@@ -1734,7 +2061,7 @@ export function Delivery() {
                     </div>
                     {tooMany && (
                       <span className="section-meta fl-ed-danger" role="alert">
-                        合并后超出单组上限，请取消部分勾选项或关闭「合并为单组导入」。
+                        请取消部分勾选项或关闭合并。
                       </span>
                     )}
                     {mergeTooFew && (
@@ -1966,7 +2293,7 @@ export function Delivery() {
             <span className="section-meta">暂无导出记录</span>
           )}
         </div>
-        {error && (
+        {error && error !== preflightError && (
           <div className="fl-ed-note" role="alert">
             {error}
           </div>
@@ -1999,7 +2326,7 @@ export function Delivery() {
               <Choice value="zip">{EXPORT_FORMAT_LABELS.zip.menu}</Choice>
             </SelectMenu>
             <button type="button" className="btn-secondary" disabled={!enabled} onClick={exportNow}>
-              {busyAction === 'export' ? '正在导出…' : EXPORT_FORMAT_LABELS[exportFormat].button}
+              {busyAction === 'export' ? '正在导出…' : '导出'}
             </button>
           </div>
           {exportFormat === 'fp_json' && (
@@ -2030,13 +2357,13 @@ export function Delivery() {
               <strong className="fl-hard-alert-title">游戏存档中已存在相同贴图</strong>
             </div>
             <p className="fl-hard-alert-body">
-              以下 {duplicateWriteAlert.length} 组贴图内容已存在于当前游戏存档中，本次已自动跳过，未产生重复槽位：
+              以下 {duplicateWriteAlert.length} 组已自动跳过，未重复占用槽位：
             </p>
             <ul className="fl-hard-alert-list is-kv">
               {duplicateWriteAlert.map((g, idx) => (
                 <li key={(g.slot || idx) + '/' + idx}>
                   <strong>{g.name}</strong>
-                  <span className="section-meta">{g.layers} 层，已在游戏内</span>
+                  <span className="section-meta">{g.layers} 层</span>
                 </li>
               ))}
             </ul>

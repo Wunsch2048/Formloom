@@ -11,7 +11,7 @@ import { FuseButton, LatticeLoader, LoadingIndicator, RollingNumber, StatusMark,
 import type { Data, Side } from './types'
 import { Scene, useScene, sideNames } from './Scene'
 import { appearanceKey } from './Appearance'
-import { ResourceImage, useImage } from './sceneAssets'
+import { ResourceImage, useImage, useImageState } from './sceneAssets'
 import { useArtImage } from './artTools'
 import { clearAppliedFaceFx, EffectsPanel } from './Artwork'
 import { clearBackingColor } from './backingColor'
@@ -489,16 +489,8 @@ function RunMetrics({
   const seconds = Math.max(0, Math.floor(elapsed ?? 0))
   const duration = elapsed == null ? '—' : Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0')
   const percent = fit && source === fit.source && native === fit.native ? fit.percent : undefined
-  const liveEta = state === 'running' ? formatLiveEta(liveMeta?.eta_sec) : ''
-  const hasSteps = state === 'running' && Boolean(liveMeta?.total_steps)
   return (
     <div className="metric-panel" role="group" aria-label="生成指标">
-      {hasSteps && (
-        <div className="metric-live-head dot-num">
-          <span>步 {liveMeta?.step ?? 0} / {liveMeta?.total_steps}</span>
-          <span>{liveEta ? `剩余 ${liveEta}` : `已用 ${duration}`}</span>
-        </div>
-      )}
       <div className="metric-strip">
         <div className="metric-cell">
           <div className="dot-num v">
@@ -513,8 +505,8 @@ function RunMetrics({
           <div className="k fl-help-label">还原度 <Info text="与原图对齐后，比较成品的颜色和透明度。"/></div>
         </div>
         <div className="metric-cell">
-          <div className="dot-num v">{liveEta || duration}</div>
-          <div className="k">{liveEta ? '预计剩余' : '耗时'}</div>
+          <div className="dot-num v">{duration}</div>
+          <div className="k">{state === 'running' ? '已用时' : '耗时'}</div>
         </div>
       </div>
     </div>
@@ -570,6 +562,25 @@ type PreGenAlert = {
   lowRes: boolean
   width: number
   height: number
+}
+
+type StudioHistorySnapshot = {
+  id: string
+  label: string
+  previewUrl: string
+  layerCount?: number
+  timestamp: number
+  kind: 'gen' | 'patch'
+  dedupeKey: string
+}
+
+const MAX_STUDIO_HISTORY = 8
+const studioHistoryStore = new Map<string, StudioHistorySnapshot[]>()
+const studioHistorySeq = new Map<string, { gen: number; patch: number }>()
+
+function formatHistoryTime(ts: number) {
+  const d = new Date(ts)
+  return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0')
 }
 
 export function Generation() {
@@ -994,7 +1005,8 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
   const patchQuery = new URLSearchParams()
   if (jobId) patchQuery.set('base_job',jobId)
   if (patchSplit && patchSection) { patchQuery.set('split',patchSplit); patchQuery.set('section',patchSection) }
-  const patchImage = useImage(patchVersion ? patchPath + '/' + patchVersion + '/preview.png?' + patchQuery : undefined)
+  const patchPreviewPath = patchVersion ? patchPath + '/' + patchVersion + '/preview.png?' + patchQuery : undefined
+  const patchImage = useImage(patchPreviewPath)
   const replay = useReplay(jobId, jobState, studioActive),
     nativeImg = useImage(replay.native),
     otherFrameImg = useImage(
@@ -1011,8 +1023,33 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
       : view === 'split' && jobState === 'complete' ? finalFrameImg
       : patchImage && replay.index >= replay.frames - 1 ? patchImage : frameImg,
     sourceImg = useImage(replay.original)
+  const historyScopeAsset = typeof face.asset_id === 'string' && face.asset_id ? face.asset_id : 'none'
+  const historyScopeSection = patchSection || 'main'
+  const historyKey = project?.id ? `${project.id}/${side}/${historyScopeAsset}/${historyScopeSection}` : ''
+  const [historyVersion, setHistoryVersion] = useState(0)
+  const [selectedHistoryId, setSelectedHistoryId] = useState<string | null>(null)
+  void historyVersion
+  const historyList = historyKey ? (studioHistoryStore.get(historyKey) || []) : []
+  const activeSnapshotPath = jobState === 'complete' ? (patchPreviewPath || replay.native) : undefined
+  const latestHistoryEntry =
+    (activeSnapshotPath ? historyList.find((item) => item.previewUrl === activeSnapshotPath) : undefined) ||
+    (historyList.length > 0 ? historyList[historyList.length - 1] : undefined)
+  const selectedHistory =
+    selectedHistoryId && latestHistoryEntry && selectedHistoryId !== latestHistoryEntry.id
+      ? historyList.find((item) => item.id === selectedHistoryId) || null
+      : null
+  const historyImgState = useImageState(selectedHistory?.previewUrl)
+  const viewingHistory = Boolean(selectedHistory && view !== '3d')
+  const historyReady = Boolean(viewingHistory && historyImgState.status === 'loaded' && historyImgState.src)
+  const historyLoading = Boolean(viewingHistory && historyImgState.status === 'loading')
+  const historyError = Boolean(viewingHistory && historyImgState.status === 'error')
+  // Never fall back to current frame pixels when a historical snapshot is loading or failed (P1-18).
+  const stageDisplayImg = viewingHistory ? (historyReady ? historyImgState.src : '') : displayFrameImg
+  useEffect(() => {
+    setSelectedHistoryId(null)
+  }, [historyKey])
   const workingAspect = replay.workingAspect ?? 1000 / 688
-  const compare = view === 'split' && !!sourceImg && !!displayFrameImg
+  const compare = view === 'split' && !!sourceImg && !!stageDisplayImg
   const topMax = ultra
     ? Math.min(activeSplit?.ultra_top_limit ?? activeSplit?.top_limit ?? 0, hardware)
     : Math.min(activeSplit?.top_limit ?? 0, hardware, effectiveSafeLimit, 3000)
@@ -1659,10 +1696,71 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     typeof rawDeliveredLayers === 'number' && Number.isFinite(rawDeliveredLayers) && rawDeliveredLayers > 0
       ? rawDeliveredLayers
       : undefined
-  const stageLayers = completed
-    ? (deliveredLayers != null ? `成品 ${deliveredLayers} 层` : '正在读取层数')
-    : `预算 ${job?.row.capacity ?? budget} 层`
+  const activeSnapshotReady = Boolean(activeSnapshotPath && (patchPreviewPath ? patchImage : nativeImg))
+  const activeSnapshotKind: 'gen' | 'patch' = patchPreviewPath ? 'patch' : 'gen'
+  const activeSnapshotDedupeKey = activeSnapshotPath
+    ? `${activeSnapshotKind}:${jobId || ''}:${patchSection || ''}:${patchVersion || replay.native || ''}`
+    : ''
+  useEffect(() => {
+    if (!historyKey || !activeSnapshotReady || !activeSnapshotPath || !activeSnapshotDedupeKey) return
+    const current = studioHistoryStore.get(historyKey) || []
+    const existingIdx = current.findIndex(
+      (item) => item.dedupeKey === activeSnapshotDedupeKey || item.previewUrl === activeSnapshotPath,
+    )
+    if (existingIdx >= 0) {
+      const existing = current[existingIdx]
+      if (deliveredLayers != null && existing.layerCount !== deliveredLayers) {
+        const updated = current.slice()
+        updated[existingIdx] = { ...existing, layerCount: deliveredLayers }
+        studioHistoryStore.set(historyKey, updated)
+        setHistoryVersion((v) => v + 1)
+      }
+      return
+    }
+    const seq = studioHistorySeq.get(historyKey) || { gen: 0, patch: 0 }
+    let label: string
+    if (activeSnapshotKind === 'patch') {
+      seq.patch += 1
+      label = `补画 #${seq.patch}`
+    } else {
+      seq.gen += 1
+      label = seq.gen === 1 ? '初始生成' : `重绘 #${seq.gen - 1}`
+    }
+    studioHistorySeq.set(historyKey, seq)
+    const entry: StudioHistorySnapshot = {
+      id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+      label,
+      previewUrl: activeSnapshotPath,
+      layerCount: deliveredLayers,
+      timestamp: Date.now(),
+      kind: activeSnapshotKind,
+      dedupeKey: activeSnapshotDedupeKey,
+    }
+    const next = [...current, entry].slice(-MAX_STUDIO_HISTORY)
+    studioHistoryStore.delete(historyKey)
+    studioHistoryStore.set(historyKey, next)
+    while (studioHistoryStore.size > 64) {
+      const oldestKey = studioHistoryStore.keys().next().value
+      if (!oldestKey) break
+      studioHistoryStore.delete(oldestKey)
+      studioHistorySeq.delete(oldestKey)
+    }
+    setSelectedHistoryId(null)
+    setHistoryVersion((v) => v + 1)
+  }, [historyKey, activeSnapshotReady, activeSnapshotPath, activeSnapshotDedupeKey, activeSnapshotKind, deliveredLayers])
+  const stageLayers = viewingHistory && selectedHistory
+    ? historyReady
+      ? (selectedHistory.layerCount != null ? `快照 ${selectedHistory.layerCount} 层` : `历史快照 · ${selectedHistory.label}`)
+      : historyError
+        ? '历史快照加载失败'
+        : '正在加载历史快照…'
+    : completed
+      ? (deliveredLayers != null ? `成品 ${deliveredLayers} 层` : '正在读取层数')
+      : `预算 ${job?.row.capacity ?? budget} 层`
   function handleViewChange(nextView: string) {
+    if (nextView === '3d' && selectedHistoryId) {
+      setSelectedHistoryId(null)
+    }
     if (nextView === 'split' && completed && (!replay.atEnd || replay.playing)) {
       replay.snapToEnd()
     }
@@ -1816,7 +1914,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
   }
   const resultZoomRef = useRef(zoom)
   resultZoomRef.current = zoom
-  const showResultStage = view !== '3d' && Boolean(displayFrameImg)
+  const showResultStage = view !== '3d' && Boolean(stageDisplayImg)
   const clampResultPan = (px: number, py: number, targetZoom = resultZoomRef.current): [number, number] => {
     const stage = resultStageRef.current
     const frame = resultFrameRef.current
@@ -1924,6 +2022,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
     const readyForHd =
       studioActive &&
       view !== '3d' &&
+      !viewingHistory &&
       zoom > 1.25 &&
       completed &&
       !runningJob &&
@@ -2094,7 +2193,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
       window.clearTimeout(timer)
       if (studioHdPendingRef.current?.token === token) studioHdPendingRef.current = null
     }
-  }, [studioActive, view, zoom, resultPan, resultBoxTick, compare, completed, runningJob, replay.atEnd, deliveredLayers, project?.id, side, jobId, patchPath, patchVersion, patchSplit, patchSection, big])
+  }, [studioActive, view, viewingHistory, zoom, resultPan, resultBoxTick, compare, completed, runningJob, replay.atEnd, deliveredLayers, project?.id, side, jobId, patchPath, patchVersion, patchSplit, patchSection, big])
 
   const drop = useImageDrop(
     isStudioPage && !generating && !busy && !patchRunning,
@@ -2251,16 +2350,6 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
             >
               {face.asset_id ? '更换原图' : '导入'}
             </button>
-            {canReuseMirror && (
-              <button
-                type="button"
-                className="btn-secondary"
-                disabled={busy || generating || patchRunning}
-                onClick={() => void operation(() => reuseFromOpposite(true))}
-              >
-                镜像复用{mirrorSourceLabel}
-              </button>
-            )}
           </div>
         </div>
         <div className="budget-summary-box">
@@ -2468,13 +2557,12 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
             />
             {project?.vehicle?.ordinal ? sideNames[side] : '二维画布'}
             {view !== '3d' && atLiveHead && livePreview.meta && ' · 实时预览 1fps'}
-            {view === '3d' && manualMode && (hasShell ? ' · 二维手工摆位' : ' · 原图预览')}
-            {view === '3d' && !manualMode && shellAvailable && !exactPlacement && ' · 3D 摆位示意'}
+            {view === '3d' && !manualMode && shellAvailable && !exactPlacement && ' · 近似示意'}
             {view === '3d' && crop && (crossBody ? ' · 跨车身裁切' : ' · 仅车漆')}
             {view === '3d' && Boolean(shellFailure || (hasShell && scene.error)) && ' · ' + (shellFailure || scene.error)}
           </span>
           <span className="stage-corner tr">
-            {view === '3d' ? (!project?.vehicle?.ordinal || manualMode ? '' : '3D 摆位 · ') + `预算 ${budget} 层` : stageLayers}
+            {view === '3d' ? `预算 ${budget} 层` : stageLayers}
           </span>
           {view === '3d' ? (
             <>
@@ -2631,7 +2719,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
             </>
           ) : (
             <>
-              {displayFrameImg ? (
+              {stageDisplayImg ? (
                 <div
                   ref={resultStageRef}
                   className={
@@ -2656,8 +2744,48 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                     }}
                   >
                     <div className="studio-after" style={compare ? { clipPath: `inset(0 0 0 ${split}%)` } : undefined}>
-                      <img src={displayFrameImg} alt={atLiveHead && livePreview.url ? '实时生成预览' : '正式任务回放'} draggable={false} />
-                      {studioHdAfter && (
+                      {viewingHistory && !historyReady ? (
+                        <div
+                          className="studio-history-placeholder"
+                          style={{
+                            position: 'absolute',
+                            inset: 0,
+                            display: 'flex',
+                            flexDirection: 'column',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            gap: 10,
+                            background: 'var(--bg-1, #141519)',
+                            color: 'var(--text-2, #A0A5B1)',
+                            fontSize: 13,
+                          }}
+                        >
+                          <span>{historyError ? `无法读取历史快照「${selectedHistory?.label || ''}」` : '正在加载历史快照…'}</span>
+                          {historyError && (
+                            <div style={{ display: 'flex', gap: 8 }}>
+                              <button type="button" className="btn-secondary btn-compact" onClick={() => historyImgState.retry()}>
+                                重试加载
+                              </button>
+                              <button type="button" className="btn-primary btn-compact" onClick={() => setSelectedHistoryId(null)}>
+                                返回最新成品
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <img
+                          src={stageDisplayImg}
+                          alt={
+                            viewingHistory && selectedHistory
+                              ? `历史快照 · ${selectedHistory.label}`
+                              : atLiveHead && livePreview.url
+                                ? '实时生成预览'
+                                : '正式任务回放'
+                          }
+                          draggable={false}
+                        />
+                      )}
+                      {!viewingHistory && studioHdAfter && (
                         <img
                           src={studioHdAfter.url}
                           alt=""
@@ -2789,7 +2917,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                   )}
                 </div>
               )}
-              {Boolean(displayFrameImg) && jobId && (jobState === 'failed' || jobState === 'interrupted') && (
+              {Boolean(stageDisplayImg) && jobId && (jobState === 'failed' || jobState === 'interrupted') && !viewingHistory && (
                 <div className="fl-studio-fail-bar" role="alert">
                   <span className="fl-studio-fail-bar-text">
                     <span className="fl-studio-fail-dot" aria-hidden="true" />
@@ -2798,11 +2926,22 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                   <FailureHelpActions page="03" compact />
                 </div>
               )}
+              {viewingHistory && selectedHistory && historyReady && (
+                <button
+                  type="button"
+                  className="fl-studio-history-banner"
+                  onClick={() => setSelectedHistoryId(null)}
+                >
+                  <span className="fl-studio-history-banner-dot" aria-hidden="true" />
+                  <span>正在对比历史快照（{selectedHistory.label}）· 点击返回最新成品</span>
+                </button>
+              )}
               {splitJobs.length > 0 && (
                 <div className="studio-section-select">
                   <Seg
                     value={job?.row.studio?.section ?? section}
                     onChange={next => {
+                      setSelectedHistoryId(null)
                       setSection(next)
                       if (latest?.row.studio?.split) app.rememberPortraitSection(latest.row.studio.split, next)
                     }}
@@ -2818,6 +2957,51 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
             </>
           )}
         </div>
+        {historyList.length >= 2 && (
+          <div className="fl-studio-history-strip" role="region" aria-label="本面生成历史对比">
+            <div className="fl-studio-history-head">
+              <span className="fl-studio-history-title">历史对比</span>
+              <span className="fl-studio-history-count dot-num">{historyList.length}</span>
+            </div>
+            <div className="fl-studio-history-list" role="listbox" aria-label="选择历史快照">
+              {historyList.map((snap) => {
+                const isLatest = latestHistoryEntry?.id === snap.id
+                const isSelected = selectedHistory
+                  ? selectedHistory.id === snap.id
+                  : isLatest
+                return (
+                  <button
+                    key={snap.id}
+                    type="button"
+                    role="option"
+                    aria-selected={isSelected}
+                    className={
+                      'fl-studio-history-card' +
+                      (isSelected ? ' is-selected' : '') +
+                      (isLatest ? ' is-latest' : '')
+                    }
+                    onClick={() => {
+                      if (view === '3d') setView('result')
+                      setSelectedHistoryId(isLatest ? null : snap.id)
+                    }}
+                  >
+                    <span className="fl-studio-history-thumb">
+                      <ResourceImage eager path={snap.previewUrl} alt={snap.label} />
+                      {isLatest && <span className="fl-studio-history-latest">最新</span>}
+                      {snap.layerCount != null && (
+                        <span className="fl-studio-history-layers dot-num">{snap.layerCount}L</span>
+                      )}
+                    </span>
+                    <span className="fl-studio-history-meta">
+                      <span className="fl-studio-history-label">{snap.label}</span>
+                      <span className="fl-studio-history-time dot-num">{formatHistoryTime(snap.timestamp)}</span>
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+        )}
         <div className="stage-dock">
           {runningJob ? (
             <span className="studio-live-indicator" data-tooltip="正在实时生成" aria-hidden="true">
@@ -2829,6 +3013,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
               className="play-btn"
               disabled={replay.frames < 2}
               onClick={() => {
+                if (selectedHistoryId) setSelectedHistoryId(null)
                 if (view !== 'result') setView('result')
                 replay.play()
               }}
@@ -2898,6 +3083,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                       disabled: replay.frames < 2,
                       ariaLabel: replay.isLayerBuildup ? '图层堆叠进度' : '回放进度',
                       onChange: (nextVal) => {
+                        if (selectedHistoryId) setSelectedHistoryId(null)
                         if (view !== 'result') setView('result')
                         replay.seek(nextVal)
                       },
@@ -2977,7 +3163,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                       )
                     }
                   }}
-                  visible={completed && view !== '3d'} />
+                  visible={completed && view !== '3d' && !(patchRunning && activePatch?.side === side)} />
               )
             })()}
             {pageAvailable('06', settings) && <button
@@ -3167,16 +3353,6 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
               </span>
             </div>
             <div className="studio-delivery-actions">
-              {canCompare && (
-                <button
-                  type="button"
-                  className={'btn-secondary' + (view === 'split' ? ' is-active' : '')}
-                  aria-pressed={view === 'split'}
-                  onClick={() => handleViewChange(view === 'split' ? 'result' : 'split')}
-                >
-                  {view === 'split' ? '返回成品' : '与原图对照'}
-                </button>
-              )}
               {exportReady && pageAvailable('05', settings) && (
                 <button
                   type="button"
@@ -3323,16 +3499,16 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
               const ultraLayersRef = Math.max(jobCap, deliveredLayers ?? 0, ultra ? budget : 0)
               const ultraGroups = ultraLayersRef > 3000 ? Math.ceil(ultraLayersRef / 3000) : 0
               const statusText = runningJob
-                ? inTail ? '细节精修中' : '正在生成画面'
+                ? `${inTail ? '细节精修中' : '正在生成画面'}${stepStr ? ` · ${stepStr}` : ''}`
                 : isDone
                   ? (splitIssue || (reviewDelivery
                     ? '建议检查预览'
                     : exportReady
-                      ? '生成并检查完成'
+                      ? '成品检查通过，可导出'
                       : waitingOtherSections
-                        ? '当前分区已完成'
+                        ? '当前分区已完成 · 等待其余分区'
                         : verifyingDelivery
-                          ? '正在检查成品'
+                          ? '正在检查成品…'
                           : '生成完成'))
                   : (states[jobState] || '任务记录')
               return (
@@ -3358,7 +3534,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                     ) : undefined
                   }
                   title={`· ${statusText}`}
-                  duration={etaText || (isUltraThought && ultraGroups > 1 ? `${ultraGroups} 组对齐` : undefined)}
+                  duration={etaText ? `剩余 ${etaText}` : (isUltraThought && ultraGroups > 1 ? `${ultraGroups} 组对齐` : undefined)}
                   running={runningJob}
                   defaultOpen={runningJob}
                   steps={steps}
@@ -3473,18 +3649,20 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                     <div className="fl-budget-meter-head">
                       <span className={'section-meta' + (overLimit ? ' fl-ed-danger' : ratio >= 0.85 ? ' fl-warn' : '')}>
                         本面合计 {totalPlanned} / {physicalLimit} 层
-                        {overLimit ? `（超出 ${excess} 层）` : deviceReady && ratio >= 0.85 ? '（接近上限）' : ''}
+                        {!overLimit && deviceReady && ratio >= 0.85 ? '（接近上限）' : ''}
                       </span>
                       <span className="section-meta dot-num">{pct}%</span>
                     </div>
                     <div className={'fl-budget-meter' + stateCls} role="progressbar" aria-label="本面层数占用比例" aria-valuenow={totalPlanned} aria-valuemin={0} aria-valuemax={physicalLimit}>
                       <span className="fl-budget-meter-fill" style={{ width: `${pct}%` }} />
                     </div>
-                    <span className="section-meta">{parts}</span>
+                    {(backing > 0 || markLayers > 0 || occ > 0) && (
+                      <span className="section-meta">{parts}</span>
+                    )}
                     {!deviceReady && <span className="section-meta">立绘设备或能力尚未就绪，请在设置的环境体检中重新检测。</span>}
                     {overLimit && (
                       <span className="section-meta fl-ed-danger" role="alert">
-                        本面总层数超出可用上限，请调低立绘预算或减少车标 / 已占层数。
+                        超出可用上限 {excess} 层，请调低立绘预算或减少车标 / 已占层数。
                       </span>
                     )}
                   </div>
@@ -3673,7 +3851,7 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                     +
                   </button>
                 </div>
-                <div className="studio-pose-actions">
+                <div className="studio-pose-actions is-two-col">
                   <button
                     type="button"
                     className={'btn-secondary' + (place.flip_x ? ' on' : '')}
@@ -3682,14 +3860,6 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                     onClick={() => updatePose('flip_x', !place.flip_x)}
                   >
                     水平翻转
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    disabled={generating || patchRunning || !place.rotation_deg}
-                    onClick={() => updatePose('rotation_deg', 0)}
-                  >
-                    摆正 0°
                   </button>
                   <button
                     type="button"

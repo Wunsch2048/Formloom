@@ -46,7 +46,7 @@
   --font-sans: 'Sarasa UI SC', 'Inter', 'Segoe UI Variable', 'Microsoft YaHei UI', sans-serif;
   --font-num: 'Inter', 'Sarasa UI SC', 'Segoe UI Variable', sans-serif;
   --font-dot: 'FormloomNdot', 'Doto', 'Sarasa UI SC', 'Inter', sans-serif;
-  --font-code: var(--font-mono, 'JetBrains Mono', 'Cascadia Mono', 'Consolas', 'Sarasa Mono SC', monospace);
+  --font-code: 'JetBrains Mono', 'Sarasa UI SC', ui-monospace, monospace;
 }
 
 [data-theme="dark"]{
@@ -228,8 +228,8 @@ dialog.panel{ backdrop-filter: blur(22px); -webkit-backdrop-filter: blur(22px); 
 .page{ display: none; flex: 1; min-height: 0; }
 .page.active{ display: flex; flex-direction: column; gap: 12px; animation: pageEnter 200ms cubic-bezier(.22,1,.36,1) both; }
 @keyframes fl-fade-in{ from{ opacity: 0; } to{ opacity: 1; } }
-@keyframes pageEnter{ from{ opacity: 0; transform: translateY(6px); } to{ opacity: 1; transform: translateY(0); } }
-@keyframes popReveal{ from{ opacity: 0; transform: translateY(-6px) scale(0.97); } to{ opacity: 1; transform: translateY(0) scale(1); } }
+@keyframes pageEnter{ from{ opacity: 0; transform: translateY(6px); } to{ opacity: 1; transform: none; } }
+@keyframes popReveal{ from{ opacity: 0; transform: translateY(-6px) scale(0.97); } to{ opacity: 1; transform: none; } }
 @keyframes favPop{ 0%{ transform: scale(0.72); } 55%{ transform: scale(1.24); } 100%{ transform: scale(1); } }
 @keyframes ledPulse{ 0%, 100%{ opacity: 1; transform: scale(1); } 50%{ opacity: 0.45; transform: scale(0.82); } }
 .btn-primary, .btn-secondary, .preset-chip, .sys-icon-btn, .car-fav-btn, .car-card, .art-slot, .face-item, .exp-card, .lib-card{
@@ -282,7 +282,17 @@ input[type="range"]::-webkit-slider-thumb{ -webkit-appearance: none; appearance:
 .switch[aria-checked="true"]{ background: var(--accent); }
 .switch[aria-checked="true"]::after{ transform: translateX(14px); background: var(--accent-inv); }
 
-.badge{ display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-height: 22px; padding: 0 8px; border-radius: var(--r-pill); font-size: 11.5px; font-weight: 600; line-height: 1; background: var(--surface-solid); border: 1px solid var(--border); color: var(--text-2); }
+/* ===== Reusable Compact Pill Optical-Centering Primitives =====
+ * Chromium flexbox cannot apply `text-box-trim` to anonymous flex text nodes, and
+ * `text-box-trim` does not inherit into child elements. Use:
+ *   - `.fl-pill-tag` for pure-text single-line pills/badges/kbds (inline-block + align-content)
+ *   - `.fl-pill` for multi-element inline-flex pills (dot/icon + <span>)
+ */
+.fl-pill-tag{ display: inline-block; align-content: center; text-align: center; line-height: 1; white-space: nowrap; text-box: trim-both cap alphabetic; }
+.fl-pill{ display: inline-flex; align-items: center; justify-content: center; line-height: 1; white-space: nowrap; }
+.fl-pill > :is(span, strong, small, b, em, code, kbd):not([aria-hidden="true"]){ line-height: 1; text-box: trim-both cap alphabetic; }
+
+.badge{ display: inline-block; align-content: center; text-align: center; min-height: 22px; padding: 0 8px; border-radius: var(--r-pill); font-size: 11.5px; font-weight: 600; line-height: 1; text-box: trim-both cap alphabetic; background: var(--surface-solid); border: 1px solid var(--border); color: var(--text-2); }
 .badge.ok{ color: var(--ok-ink, var(--ok)); border-color: color-mix(in srgb, var(--ok-ink, var(--ok)) 38%, transparent); }
 .badge.warn{ color: var(--warn-ink, var(--warn)); border-color: color-mix(in srgb, var(--warn-ink, var(--warn)) 38%, transparent); }
 .badge.red{ color: var(--nothing-red-ink, var(--nothing-red)); border-color: color-mix(in srgb, var(--nothing-red-ink, var(--nothing-red)) 38%, transparent); }

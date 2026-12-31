@@ -11,7 +11,7 @@
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useApp } from '../store'
-import { LoadingIndicator } from '../motion/MicroPrimitives'
+import { LoadingIndicator, SmoothCollapse } from '../motion/MicroPrimitives'
 import type { Data } from '../types'
 import { Icon, Seg, Switch } from '../ui'
 import { SpringCheck } from '../SpringCheck'
@@ -788,7 +788,7 @@ export function TransplantLiveryModal({
                     <div className="fl-tp-switch-desc">
                       {summary.portraitGroupsDetected > 0
                         ? `已识别 ${summary.portraitGroupsDetected} 组疑似立绘（共 ${summary.portraitLayersDetected.toLocaleString()} 层），下方仍可单独勾回`
-                        : '当前源涂装未检测到 ≥ 300 层的立绘大组'}
+                        : '未检测到疑似立绘大组'}
                     </div>
                   </div>
                   <Switch
@@ -988,90 +988,92 @@ export function TransplantLiveryModal({
                       </div>
 
                       {/* Expanded Top-Level Items */}
-                      {expanded && (
-                        <div className="fl-tp-sec-items">
-                          {sec.top_items.map((item) => {
-                            const checked = picked.has(item.index)
-                            return (
-                              <label
-                                key={item.index}
-                                style={{
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  justifyContent: 'space-between',
-                                  gap: 8,
-                                  padding: '4px 6px',
-                                  borderRadius: 7,
-                                  cursor: 'pointer',
-                                  background: checked ? 'transparent' : 'color-mix(in srgb, var(--border) 22%, transparent)',
-                                  opacity: checked ? 1 : 0.72,
-                                }}
-                              >
-                                <span
+                      <SmoothCollapse open={expanded}>
+                        {expanded && (
+                          <div className="fl-tp-sec-items">
+                            {sec.top_items.map((item) => {
+                              const checked = picked.has(item.index)
+                              return (
+                                <label
+                                  key={item.index}
                                   style={{
-                                    display: 'inline-flex',
+                                    display: 'flex',
                                     alignItems: 'center',
-                                    gap: 7,
-                                    minWidth: 0,
-                                    flex: 1,
+                                    justifyContent: 'space-between',
+                                    gap: 8,
+                                    padding: '4px 6px',
+                                    borderRadius: 7,
+                                    cursor: 'pointer',
+                                    background: checked ? 'transparent' : 'color-mix(in srgb, var(--border) 22%, transparent)',
+                                    opacity: checked ? 1 : 0.72,
                                   }}
                                 >
-                                  <SpringCheck
-                                    checked={checked}
-                                    size={15}
-                                    ariaLabel={`选择${item.name}`}
-                                    onChange={() => toggleTopItem(sec.section, item.index)}
-                                  />
                                   <span
                                     style={{
-                                      fontSize: 11.5,
-                                      color: 'var(--text-1)',
-                                      whiteSpace: 'nowrap',
-                                      overflow: 'hidden',
-                                      textOverflow: 'ellipsis',
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: 7,
+                                      minWidth: 0,
+                                      flex: 1,
                                     }}
-                                    data-tooltip={item.name}
                                   >
-                                    {item.name}
+                                    <SpringCheck
+                                      checked={checked}
+                                      size={15}
+                                      ariaLabel={`选择${item.name}`}
+                                      onChange={() => toggleTopItem(sec.section, item.index)}
+                                    />
+                                    <span
+                                      style={{
+                                        fontSize: 11.5,
+                                        color: 'var(--text-1)',
+                                        whiteSpace: 'nowrap',
+                                        overflow: 'hidden',
+                                        textOverflow: 'ellipsis',
+                                      }}
+                                      data-tooltip={item.name}
+                                    >
+                                      {item.name}
+                                    </span>
+                                    {item.hidden && (
+                                      <span style={{ fontSize: 10, color: 'var(--text-3)' }}>已隐藏</span>
+                                    )}
                                   </span>
-                                  {item.hidden && (
-                                    <span style={{ fontSize: 10, color: 'var(--text-3)' }}>已隐藏</span>
-                                  )}
-                                </span>
-                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flex: 'none' }}>
-                                  {item.is_portrait_like && (
-                                    <span
-                                      style={{
-                                        fontSize: 10.5,
-                                        padding: '1px 6px',
-                                        borderRadius: 999,
-                                        background: 'color-mix(in srgb, var(--accent) 16%, var(--surface-solid))',
-                                        border: '1px solid color-mix(in srgb, var(--accent) 34%, transparent)',
-                                        color: 'var(--nothing-red-ink, var(--accent))',
-                                        fontWeight: 600,
-                                        fontVariantNumeric: 'tabular-nums',
-                                      }}
-                                    >
-                                      疑似立绘 · {item.leaf_count.toLocaleString()} 层
-                                    </span>
-                                  )}
-                                  {!item.is_portrait_like && (
-                                    <span
-                                      style={{
-                                        fontSize: 11,
-                                        color: 'var(--text-3)',
-                                        fontVariantNumeric: 'tabular-nums',
-                                      }}
-                                    >
-                                      {item.leaf_count.toLocaleString()} 层
-                                    </span>
-                                  )}
-                                </span>
-                              </label>
-                            )
-                          })}
-                        </div>
-                      )}
+                                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flex: 'none' }}>
+                                    {item.is_portrait_like && (
+                                      <span
+                                        style={{
+                                          fontSize: 10.5,
+                                          padding: '1px 6px',
+                                          borderRadius: 999,
+                                          background: 'color-mix(in srgb, var(--accent) 16%, var(--surface-solid))',
+                                          border: '1px solid color-mix(in srgb, var(--accent) 34%, transparent)',
+                                          color: 'var(--nothing-red-ink, var(--accent))',
+                                          fontWeight: 600,
+                                          fontVariantNumeric: 'tabular-nums',
+                                        }}
+                                      >
+                                        疑似立绘 · {item.leaf_count.toLocaleString()} 层
+                                      </span>
+                                    )}
+                                    {!item.is_portrait_like && (
+                                      <span
+                                        style={{
+                                          fontSize: 11,
+                                          color: 'var(--text-3)',
+                                          fontVariantNumeric: 'tabular-nums',
+                                        }}
+                                      >
+                                        {item.leaf_count.toLocaleString()} 层
+                                      </span>
+                                    )}
+                                  </span>
+                                </label>
+                              )
+                            })}
+                          </div>
+                        )}
+                      </SmoothCollapse>
                     </div>
                   )
                 })
@@ -1108,7 +1110,7 @@ export function TransplantLiveryModal({
             </div>
             <div style={{ fontSize: 11, color: 'var(--text-3)' }}>
               {selectedVehicle
-                ? `目标车型：${selectedVehicle.name}（将生成全新本机草稿，不影响原涂装）`
+                ? `目标：${selectedVehicle.name} · 生成新草稿，不影响原涂装`
                 : '请先在左侧选择目标车型'}
             </div>
           </div>
@@ -1129,7 +1131,7 @@ export function TransplantLiveryModal({
               disabled={!canSubmit}
               onClick={() => void handleSubmit()}
             >
-              {submitting ? '正在生成新车草稿…' : '生成新车草稿并进入 3D 编辑器'}
+              {submitting ? '正在移植…' : '确认移植'}
             </button>
           </div>
         </div>

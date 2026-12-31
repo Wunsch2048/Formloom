@@ -479,17 +479,16 @@ export function ThoughtLine({
           </>
         )}
       </button>
-      {open && (
+      <SmoothCollapse open={open} gapTop={8}>
         <ul className="rb-thought-list">
           {steps.map((s, idx) => (
             <li key={idx} className={`rb-thought-step is-${s.status}`}>
               <StatusMark status={s.status} size={13} />
               <span className={`rb-thought-step-label${s.status === 'running' ? ' rb-shiny-text' : ''}`}>{s.label}</span>
-              {s.detail && <span className="rb-thought-step-detail dot-num">{s.detail}</span>}
             </li>
           ))}
         </ul>
-      )}
+      </SmoothCollapse>
     </div>
   )
 }
@@ -769,6 +768,149 @@ export function RollingNumber({
         {suffix && <span className="fl-odo-sep">{suffix}</span>}
       </span>
     </span>
+  )
+}
+
+/**
+ * React Bits Micro: usePresence
+ * Keeps conditional popovers/drawers mounted briefly during exit so close transitions
+ * play smoothly without delaying enter focus/measurement or leaving ghost clicks.
+ */
+export function usePresence(
+  open: boolean,
+  exitMs = 155,
+): { mounted: boolean; exiting: boolean } {
+  const [kept, setKept] = useState(open)
+  const timerRef = useRef(0)
+
+  useEffect(() => {
+    window.clearTimeout(timerRef.current)
+    if (open) {
+      setKept(true)
+      return
+    }
+    const reduced =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+    if (reduced) {
+      setKept(false)
+      return
+    }
+    const gpuBusy = document.documentElement.dataset.gpuBusy === 'true'
+    const dur = gpuBusy ? Math.min(80, exitMs) : exitMs
+    timerRef.current = window.setTimeout(() => {
+      setKept(false)
+    }, dur)
+    return () => {
+      window.clearTimeout(timerRef.current)
+    }
+  }, [open, exitMs])
+
+  const mounted = open || kept
+  return { mounted, exiting: !open && kept }
+}
+
+/**
+ * React Bits Micro: Smooth Collapse
+ * Universal zero-jitter CSS Grid (0fr <-> 1fr) expand/collapse wrapper with opacity + subtle vertical glide,
+ * exit-frame presence retention (so null-cleared panels animate closed smoothly), inert focus shielding,
+ * reduced-motion and GPU-busy degradation.
+ */
+export function SmoothCollapse({
+  open,
+  children,
+  className = '',
+  bodyClassName = '',
+  gapTop,
+  unmountOnExit = true,
+}: {
+  open: boolean
+  children: ReactNode
+  className?: string
+  bodyClassName?: string
+  gapTop?: number
+  unmountOnExit?: boolean
+}) {
+  const [mounted, setMounted] = useState(open)
+  const [shown, setShown] = useState(open)
+  const hostRef = useRef<HTMLDivElement>(null)
+  const lastChildrenRef = useRef<ReactNode>(open ? children : null)
+  const raf1Ref = useRef(0)
+  const raf2Ref = useRef(0)
+  const timerRef = useRef(0)
+
+  if (open && children !== null && children !== undefined && children !== false) {
+    lastChildrenRef.current = children
+  }
+
+  useEffect(() => {
+    cancelAnimationFrame(raf1Ref.current)
+    cancelAnimationFrame(raf2Ref.current)
+    window.clearTimeout(timerRef.current)
+
+    const reduced =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+
+    if (open) {
+      setMounted(true)
+      if (reduced) {
+        setShown(true)
+      } else {
+        raf1Ref.current = requestAnimationFrame(() => {
+          raf2Ref.current = requestAnimationFrame(() => {
+            setShown(true)
+          })
+        })
+      }
+    } else {
+      setShown(false)
+      if (unmountOnExit) {
+        if (reduced) {
+          setMounted(false)
+        } else {
+          const gpuBusy = document.documentElement.dataset.gpuBusy === 'true'
+          timerRef.current = window.setTimeout(() => {
+            setMounted(false)
+          }, gpuBusy ? 115 : 255)
+        }
+      }
+    }
+
+    return () => {
+      cancelAnimationFrame(raf1Ref.current)
+      cancelAnimationFrame(raf2Ref.current)
+      window.clearTimeout(timerRef.current)
+    }
+  }, [open, unmountOnExit])
+
+  const shouldRender = open || mounted || !unmountOnExit
+
+  useEffect(() => {
+    const el = hostRef.current as (HTMLDivElement & { inert?: boolean }) | null
+    if (!el) return
+    el.inert = !shown
+  }, [shown, shouldRender])
+
+  if (!shouldRender) return null
+
+  const content = open ? children : lastChildrenRef.current
+
+  return (
+    <div
+      ref={hostRef}
+      className={`rb-collapse${shown ? ' is-open' : ''}${className ? ` ${className}` : ''}`}
+      aria-hidden={!shown || undefined}
+    >
+      <div className="rb-collapse-inner">
+        <div
+          className={`rb-collapse-body${bodyClassName ? ` ${bodyClassName}` : ''}`}
+          style={gapTop ? { paddingTop: gapTop } : undefined}
+        >
+          {content}
+        </div>
+      </div>
+    </div>
   )
 }
 

@@ -397,6 +397,10 @@
   white-space: nowrap;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.22);
 }
+.fl-mark-live-pill > span {
+  line-height: 1;
+  text-box: trim-both cap alphabetic;
+}
 .fl-mark-live-pill-meta {
   color: var(--nothing-red-ink, var(--nothing-red));
   font-weight: 600;
@@ -421,14 +425,17 @@
   gap: 4px;
 }
 .fl-mark-route-tag {
-  display: inline-flex;
-  align-items: center;
+  display: inline-block;
+  align-content: center;
+  text-align: center;
   height: 18px;
   padding: 0 6px;
   border-radius: 999px;
   font-size: 11px;
   font-weight: 600;
   line-height: 1;
+  text-box: trim-both cap alphabetic;
+  white-space: nowrap;
   letter-spacing: 0.04em;
   background: color-mix(in srgb, var(--nothing-red) 16%, transparent);
   color: var(--nothing-red-ink, var(--nothing-red));
@@ -764,7 +771,7 @@
 #page-m02 .m02-grid {
   height: 100%;
   min-height: 0;
-  grid-template-columns: minmax(0, 1fr) 368px;
+  grid-template-columns: minmax(0, 1fr) clamp(264px, 24vw, 316px);
   grid-template-rows: minmax(0, 1fr);
 }
 #page-m02 .m02-stage-col {
@@ -929,6 +936,10 @@
   font-size: 11.5px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+#page-m02 .m02-backing-pill > span {
+  line-height: 1;
+  text-box: trim-both cap alphabetic;
 }
 #page-m02 .m02-backing-pill i {
   width: 6px;
@@ -1100,53 +1111,14 @@
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 12px;
+  gap: 10px;
   padding: 20px;
   width: 100%;
   height: 100%;
 }
-#page-m02 .m02-empty-drop {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  width: min(400px, 86%);
-  padding: 28px 24px;
-  border-radius: var(--r-lg, 14px);
-  border: 1.5px dashed var(--border-strong);
-  background: color-mix(in srgb, var(--surface-solid) 86%, transparent);
-  color: var(--text-1);
-  cursor: pointer;
-  transition: border-color 160ms ease, background-color 160ms ease, transform 160ms ease;
-}
-#page-m02 .m02-empty-drop:hover:not(:disabled) {
-  border-color: var(--nothing-red-ink, var(--nothing-red));
-  background: color-mix(in srgb, var(--surface-solid) 94%, var(--nothing-red) 6%);
-}
-#page-m02 .m02-empty-drop strong {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text-1);
-}
-#page-m02 .m02-empty-drop .section-meta {
-  font-size: 11.5px;
-  text-align: center;
-}
-#page-m02 .m02-empty-icon {
-  width: 42px;
-  height: 42px;
-  border-radius: 50%;
-  display: grid;
-  place-items: center;
-  background: var(--surface-subtle);
-  border: 1px solid var(--border);
+#page-m02 .m02-empty-mirror {
   color: var(--text-2);
-  transition: color 160ms ease, border-color 160ms ease;
-}
-#page-m02 .m02-empty-drop:hover:not(:disabled) .m02-empty-icon {
-  color: var(--nothing-red-ink, var(--nothing-red));
-  border-color: color-mix(in srgb, var(--nothing-red-ink, var(--nothing-red)) 45%, var(--border));
+  font-size: 11.5px;
 }
 #page-m02 .m02-parts-card {
   gap: 8px;
@@ -1189,8 +1161,18 @@
 }
 #page-m02 .m02-dock-head .seg-item {
   min-width: 0;
-  padding: 5px 6px;
+  padding: 5px 4px;
   font-size: 11.5px;
+}
+@container m02-tools (max-width: 286px) {
+  #page-m02 .m02-dock-head .seg-item {
+    padding: 5px 2px;
+    font-size: 11px;
+  }
+  #page-m02 .m02-util-bar .btn-secondary {
+    padding: 0 3px;
+    font-size: 11px;
+  }
 }
 #page-m02 .m02-dock-scroll {
   flex: 1 1 0;
@@ -1259,10 +1241,17 @@
   gap: 8px;
 }
 #page-m02 .m02-card-tag {
+  display: inline-block;
+  align-content: center;
+  text-align: center;
+  height: 18px;
   font-size: 10.5px;
-  font-family: var(--font-mono, monospace);
+  font-family: var(--font-code);
+  line-height: 1;
+  text-box: trim-both cap alphabetic;
+  white-space: nowrap;
   color: var(--text-3);
-  padding: 2px 7px;
+  padding: 0 7px;
   border-radius: var(--r-pill);
   border: 1px solid var(--border);
   background: var(--surface-solid);
@@ -1604,11 +1593,6 @@
   white-space: nowrap;
   border-inline-start: 1px solid var(--border-strong);
   padding-inline-start: 10px;
-}
-@media (min-width: 961px) and (max-width: 1200px) {
-  #page-m02 .m02-grid {
-    grid-template-columns: minmax(0, 1fr) 336px;
-  }
 }
 @media (max-width: 960px) {
   .fl-logo-stage {

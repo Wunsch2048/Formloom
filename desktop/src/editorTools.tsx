@@ -4,6 +4,7 @@ import { Range, SliderReset } from './controls'
 import {api} from './api'
 import type {flatten} from './editorModel'
 import { Seg, Switch } from './ui'
+import { SmoothCollapse } from './motion/MicroPrimitives'
 import type {Box, Layer, Path, Point} from './editorModel'
 import { localMatrix, lookup, parentMatrix, reindex, setLocalMatrix, siblings } from './editorModel'
 
@@ -927,7 +928,9 @@ export function ColorPanel({value,apply,palettes,replace,setReplace,screen,opaci
         <ToolGlyph path={showPalettes?'M5 15l7-7 7 7':'M5 9l7 7 7-7'}/>
       </button>}
     </div>
-    {showPalettes&&<PaletteSwatches palettes={palettes} apply={apply} replace={replace} setReplace={setReplace}/>}
+    <SmoothCollapse open={showPalettes}>
+      {showPalettes&&<PaletteSwatches palettes={palettes} apply={apply} replace={replace} setReplace={setReplace}/>}
+    </SmoothCollapse>
   </div>
 }
 

@@ -6,32 +6,27 @@ import { useEffect, useState } from 'react'
  * Mirrors the `data-open` -> `data-closed` lifecycle without external motion deps.
  */
 export function useModalPresence(open: boolean, exitMs = 145): { mounted: boolean; closing: boolean } {
-  const [mounted, setMounted] = useState(open)
-  const [closing, setClosing] = useState(false)
+  const [kept, setKept] = useState(open)
 
   useEffect(() => {
     if (open) {
-      setMounted(true)
-      setClosing(false)
+      setKept(true)
       return
     }
-    if (!mounted) return
+    if (!kept) return
     const reduced =
       typeof window !== 'undefined' &&
       typeof window.matchMedia === 'function' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches
     if (reduced || exitMs <= 0) {
-      setClosing(false)
-      setMounted(false)
+      setKept(false)
       return
     }
-    setClosing(true)
     const timer = window.setTimeout(() => {
-      setClosing(false)
-      setMounted(false)
+      setKept(false)
     }, exitMs)
     return () => window.clearTimeout(timer)
-  }, [open, mounted, exitMs])
+  }, [open, kept, exitMs])
 
-  return { mounted, closing }
+  return { mounted: open || kept, closing: !open && kept }
 }

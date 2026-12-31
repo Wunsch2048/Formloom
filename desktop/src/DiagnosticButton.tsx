@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { api, inHost, exportDiagnosticBundle } from './api'
 import { Info } from './controls'
-import { useApp } from './store'
+import { pushToast } from './toastBus'
 
 export const FEEDBACK_ISSUES_URL = 'https://github.com/Wunsch2048/Formloom/issues/new/choose'
 
@@ -16,14 +16,20 @@ export function FailureHelpActions({
   stopPropagation?: boolean
   className?: string
 }) {
-  const { notify } = useApp()
   const pending = useRef(false)
   const [busy, setBusy] = useState(false)
 
   const openFeedbackPage = () => {
     void api('/system/open-url', { url: FEEDBACK_ISSUES_URL }).catch(() => {
       const opened = window.open(FEEDBACK_ISSUES_URL, '_blank', 'noopener,noreferrer')
-      if (!opened) notify('无法自动打开反馈页：' + FEEDBACK_ISSUES_URL)
+      if (!opened) {
+        pushToast({
+          text: '无法自动打开反馈页',
+          detail: FEEDBACK_ISSUES_URL,
+          tone: 'warn',
+          durationMs: 5000,
+        })
+      }
     })
   }
 
@@ -38,12 +44,22 @@ export function FailureHelpActions({
     try {
       const saved = await exportDiagnosticBundle(page)
       if (saved) {
-        notify('诊断包已保存，正在打开反馈页（直接拖入刚保存的压缩包即可最快定位）')
+        pushToast({
+          text: '诊断包已保存，正在打开反馈页',
+          detail: '把刚保存的诊断压缩包拖进 Issue 即可最快定位问题',
+          tone: 'success',
+          durationMs: 5600,
+        })
         openFeedbackPage()
       }
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err || '')
-      notify(detail.trim() ? `诊断包保存失败：${detail.trim().slice(0, 100)}` : '诊断包保存失败，请稍后在设置页导出')
+      pushToast({
+        text: '诊断包保存失败',
+        detail: detail.trim().slice(0, 120) || '请稍后重试或在设置页导出',
+        tone: 'error',
+        durationMs: 5200,
+      })
     } finally {
       pending.current = false
       setBusy(false)

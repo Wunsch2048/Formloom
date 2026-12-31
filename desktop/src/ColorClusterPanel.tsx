@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Range, SliderReset } from './controls'
+import { SmoothCollapse } from './motion/MicroPrimitives'
 import type { Layer, Path } from './editorModel'
 
 function walkLayers(nodes: Layer[], fn: (node: Layer, path: Path) => void, prefix: Path = []) {
@@ -185,11 +186,6 @@ export function ColorClusterPanel({
 
   const body = isExpanded ? (
     <div className={embedded ? 'ed-cluster-body ed-cluster-embedded' : 'ed-cluster-body'}>
-      {embedded && (
-        <span className="section-meta">
-          作用域：{selectedPaths.length ? `当前选区（${selectedPaths.length} 项）` : '整图可见图层'}
-        </span>
-      )}
       {!clusters.length ? (
         <span className="section-meta">无可调色的可见图层</span>
       ) : (
@@ -220,7 +216,6 @@ export function ColorClusterPanel({
                   <span className="ed-cluster-dot" style={{ background: current.hex }} />
                   <span>→</span>
                   <span className="ed-cluster-dot" style={{ background: previewHex }} />
-                  <small className="section-meta">{current.paths.length} 层</small>
                 </span>
                 <button
                   type="button"
@@ -267,7 +262,7 @@ export function ColorClusterPanel({
                     setDH(0); setDS(0); setDL(0)
                   }}
                 >
-                  应用相对调色
+                  应用调色
                 </button>
               </div>
             </div>
@@ -292,7 +287,9 @@ export function ColorClusterPanel({
         </span>
         <span className="section-meta">{open ? '收起' : '展开'}</span>
       </button>
-      {body}
+      <SmoothCollapse open={open}>
+        {body}
+      </SmoothCollapse>
     </section>
   )
 }

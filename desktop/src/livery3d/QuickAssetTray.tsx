@@ -635,20 +635,21 @@ export function QuickAssetTray({
                         >
                           {item.name}
                         </strong>
-                        <span
-                          style={{
-                            fontSize: 10,
-                            color: 'var(--text-3)',
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
-                          }}
-                        >
-                          {item.layers != null
-                            ? `${item.layers} 层`
-                            : '点击盖章'}
-                          {isOtherAccount ? ' · 跨账号' : ''}
-                        </span>
+                        {(item.layers != null || isOtherAccount) && (
+                          <span
+                            style={{
+                              fontSize: 10,
+                              color: 'var(--text-3)',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            {[item.layers != null ? `${item.layers} 层` : '', isOtherAccount ? '跨账号' : '']
+                              .filter(Boolean)
+                              .join(' · ')}
+                          </span>
+                        )}
                       </div>
                     </button>
                     <button
@@ -793,7 +794,7 @@ export function QuickAssetTray({
         }}
       >
         <span style={{ fontSize: 10.5, color: 'var(--text-3)' }}>
-          点击缩略图即刻盖章
+          {(tab === 'favorites' ? orderedFavorites.length > 0 : projectAssets.length > 0) ? '点击缩略图即刻盖章' : ''}
         </span>
         <button
           type="button"

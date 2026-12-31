@@ -3,7 +3,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { api, pickDirectory, setPgsRoot } from './api'
 import { fetchAiModelsStatus } from './aiModels'
 import { defaultPageForSettings, pageAvailable, resolveWorkspaceMode, useApp } from './store'
-import { installedEngine, portraitDevice } from './computeCapabilities'
+import { installedEngine, portraitDevice, stripLeadingPortraitNotice } from './computeCapabilities'
 import { Icon, RailGlyph } from './ui'
 import { useModalFocus } from './useModalFocus'
 import type { Data, Page, ThemeMode, WorkspaceMode } from './types'
@@ -253,7 +253,7 @@ export function Onboarding({
           ? pgsInfo.error
           : pgsInfo?.configured
             ? '当前指定的存档目录不可用：' + pgsInfo.path + '；请接回原磁盘或重新指定。'
-            : '未自动找到 Steam / Xbox 版 FH6 本地存档目录；可手动指定，稍后也可在设置中补充。'
+            : '未自动找到 Steam / Xbox 版 FH6 本地存档目录，可手动指定。'
   const portrait = portraitDevice(caps)
   const engine = installedEngine(caps)
 
@@ -400,7 +400,7 @@ export function Onboarding({
         {step === 2 && (
           <section className="fl-onboard-card">
             <div className="fl-onboard-card-head">
-              <span className="fl-onboard-badge">STEP 02 · 使用约定</span>
+              <span className="fl-onboard-badge">STEP 02</span>
               <h2>使用约定与风险提示</h2>
               <p>首次使用前请阅读并确认以下约定，后续常规更新不会重复弹出。</p>
             </div>
@@ -458,7 +458,7 @@ export function Onboarding({
               <h2>本机环境与游戏目录</h2>
               <p>
                 {modeChoice === 'handdraw'
-                  ? '纯手绘模式无需 GPU 生图引擎；配置游戏与存档目录后即可畅用 3D 涂装预览与存档读写，未配置也可先离线手绘。'
+                  ? '配置游戏与存档目录即可畅用 3D 涂装预览与存档读写，未配置也可先离线手绘。'
                   : '已自动检查常用路径与硬件状态，缺项可现在指定，也可以稍后在设置里补充。'}
               </p>
             </div>
@@ -515,7 +515,7 @@ export function Onboarding({
                       </span>
                     </div>
                     <div className="fl-onboard-env-path">
-                      {portrait.ready ? portrait.name : portrait.warning}
+                      {portrait.ready ? portrait.name : stripLeadingPortraitNotice(portrait.warning)}
                     </div>
                   </div>
                 </div>
@@ -536,14 +536,16 @@ export function Onboarding({
               )}
             </div>
             <div className="fl-onboard-card-actions">
-              <button
-                type="button"
-                className="fl-onboard-ghost"
-                disabled={picking !== null}
-                onClick={() => setStep(4)}
-              >
-                稍后配置
-              </button>
+              {((needsMedia && !mediaDir) || (!pgsPending && !pgsInfo?.available && !pgsInfo?.configured)) ? (
+                <button
+                  type="button"
+                  className="fl-onboard-ghost"
+                  disabled={picking !== null}
+                  onClick={() => setStep(4)}
+                >
+                  稍后配置
+                </button>
+              ) : <span />}
               <button
                 type="button"
                 className="fl-onboard-cta is-sm"
@@ -577,12 +579,12 @@ export function Onboarding({
                 </strong>
                 <span>
                   {modeChoice === 'handdraw'
-                    ? '已准备好贴图库、涂装库、双编辑器与车库仪表盘；随时可在「设置」切回完整模式。'
+                    ? '左侧栏随时切换以下模块，随时可在「设置」切回完整模式。'
                     : modeChoice === 'minimal'
-                      ? '已准备好立绘生图、车标字标、导入游戏、双库、3D 涂装与仪表盘；随时可在「设置」调整。'
+                      ? '左侧栏随时切换以下模块，随时可在「设置」调整工作区模式。'
                       : modeChoice === 'custom'
                         ? '已保留你在设置中手动勾选的侧栏模块与启动页；随时可在「设置」继续微调。'
-                        : `${portrait.ready ? `${engine.shortLabel}已就绪` : '本地环境检查完成'} · 左侧栏随时可切换任意模块，也可以在「设置」切换工作区模式。`}
+                        : `${portrait.ready ? `${engine.shortLabel}可用` : '本地环境检查完成'} · 左侧栏随时可切换任意模块，也可以在「设置」调整工作区模式。`}
                 </span>
               </div>
             </div>

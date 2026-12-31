@@ -633,7 +633,7 @@ export function PhotoExtract({ input, cancel, keepOriginal, commit }: {
       <div aria-live="polite" className="fl-photo-status">
         {error || (needsPointHint
           ? (hasVisibleForeground
-            ? '边缘或背景较复杂，可继续补点；若预览满意也可直接确认提取'
+            ? '边缘或背景较复杂，可继续补点；若预览满意也可直接确认'
             : '未检测到有效前景，请调整选框或补充前景点')
           : result && result.status !== 'preview' ? '提取需补标' :
           anchor ? '已定起点，请移到对角并按 Enter。' :

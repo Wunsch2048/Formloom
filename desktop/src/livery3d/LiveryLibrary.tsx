@@ -15,10 +15,15 @@ import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, use
 import { createPortal } from 'react-dom'
 import { api, fileToBase64, inHost, saveFile } from '../api'
 import { Choice, Info, SelectMenu } from '../controls'
-import { LatticeLoader } from '../motion/MicroPrimitives'
+import { LatticeLoader, SmoothCollapse, usePresence } from '../motion/MicroPrimitives'
 import { pageAvailable, useApp } from '../store'
 import type { Data } from '../types'
 import { Icon } from '../ui'
+import {
+  isPendingDelete,
+  scheduleUndoableDelete,
+  subscribePendingDeletes,
+} from '../undoDelete'
 import { useModalFocus } from '../useModalFocus'
 import { useToolbarFlip } from '../useToolbarFlip'
 import {
@@ -65,6 +70,7 @@ import {
   type LiveryView,
 } from './liveryApi'
 import { TransplantLiveryModal, type TransplantSource } from './TransplantLiveryModal'
+import { EmptyStarterCard, type EmptyStarterAction } from '../EmptyStarterCard'
 import './livery3d.css'
 
 const LIVERY_REORDER_MIME = 'application/x-formloom-livery-reorder'
@@ -212,6 +218,24 @@ function clearFloatingTooltips(): void {
 
 function isSlotOccupied(item: LiveryLibraryItem): boolean {
   return (item as { slot_occupied?: boolean }).slot_occupied === true
+}
+
+function pendingFolderDeleteKey(acct: string, fid: string): string {
+  return `livery-folder:${acct}:${fid}`
+}
+
+function applyPendingFolderDeletes(targetAccount: string, list: LiveryFolder[]): LiveryFolder[] {
+  if (!targetAccount || list.length === 0) return list
+  const hiddenIds = new Set<string>()
+  for (const f of list) {
+    if (isPendingDelete(pendingFolderDeleteKey(targetAccount, f.id))) {
+      hiddenIds.add(f.id)
+    }
+  }
+  if (hiddenIds.size === 0) return list
+  return list
+    .filter((f) => !hiddenIds.has(f.id))
+    .map((f) => (f.parent_id && hiddenIds.has(f.parent_id) ? { ...f, parent_id: null } : f))
 }
 
 /** 稳定的自定义排序键：在线涂装仅绑账号+槽位（跨改名/编辑/覆盖/置顶恢复不变），归档备份保留版本戳 */
@@ -589,6 +613,8 @@ export function LiveryLibrary() {
   const [folders, setFolders] = useState<LiveryFolder[]>(() => initialSnap?.folders ?? [])
   const foldersRef = useRef<LiveryFolder[]>(folders)
   foldersRef.current = folders
+  const [pendingDeleteTick, setPendingDeleteTick] = useState(0)
+  useEffect(() => subscribePendingDeletes(() => setPendingDeleteTick((n) => n + 1)), [])
   const vaultAvailableRef = useRef(vaultHealth.vault_available)
   vaultAvailableRef.current = vaultHealth.vault_available
 
@@ -649,6 +675,8 @@ export function LiveryLibrary() {
 
   const [filterOpen, setFilterOpen] = useState(false)
   const [viewOpen, setViewOpen] = useState(false)
+  const filterPresence = usePresence(active && filterOpen, 145)
+  const viewPresence = usePresence(active && viewOpen, 145)
   const filterBtnRef = useRef<HTMLButtonElement>(null)
   const toolbarRef = useRef<HTMLDivElement>(null)
   const filterPopoverRef = useRef<HTMLDivElement>(null)
@@ -713,19 +741,12 @@ export function LiveryLibrary() {
   const [newFolderName, setNewFolderName] = useState('')
   const [newFolderParentId, setNewFolderParentId] = useState<string>('')
   const [editFolderTarget, setEditFolderTarget] = useState<{ id: string; name: string; parentId: string } | null>(null)
-  const [folderDeleteConfirm, setFolderDeleteConfirm] = useState<{
-    id: string
-    name: string
-    parentId?: string | null
-    isChild?: boolean
-  } | null>(null)
   const [dropOver, setDropOver] = useState(false)
   const [busy, setBusy] = useState(false)
 
   const previewModalRef = useRef<HTMLDivElement>(null)
   const previewStageRef = useRef<HTMLDivElement>(null)
   const deleteModalRef = useRef<HTMLDivElement>(null)
-  const folderDeleteModalRef = useRef<HTMLDivElement>(null)
   const renameModalRef = useRef<HTMLDivElement>(null)
   const newDraftModalRef = useRef<HTMLDivElement>(null)
   const newFolderModalRef = useRef<HTMLDivElement>(null)
@@ -831,7 +852,6 @@ export function LiveryLibrary() {
 
   useModalFocus(previewModalRef, active && !!previewItem, () => setPreviewItem(null))
   useModalFocus(deleteModalRef, active && !!deleteConfirm, () => setDeleteConfirm(null))
-  useModalFocus(folderDeleteModalRef, active && !!folderDeleteConfirm, () => setFolderDeleteConfirm(null))
   useModalFocus(renameModalRef, active && Boolean(renameTarget), () => setRenameTarget(null))
   useModalFocus(newDraftModalRef, active && newDraftOpen, () => setNewDraftOpen(false))
   useModalFocus(newFolderModalRef, active && newFolderOpen, () => { if (!busy) setNewFolderOpen(false) })
@@ -862,7 +882,6 @@ export function LiveryLibrary() {
     setTransplantSource(null)
     setRenameTarget(null)
     setDeleteConfirm(null)
-    setFolderDeleteConfirm(null)
     setNewFolderOpen(false)
     setEditFolderTarget(null)
     setCardCtxMenu(null)
@@ -887,7 +906,6 @@ export function LiveryLibrary() {
       setNewDraftOpen(false)
       setNewFolderOpen(false)
       setEditFolderTarget(null)
-      setFolderDeleteConfirm(null)
       setTransplantSource(null)
       setDropOver(false)
       setPinCtxMenu(null)
@@ -1313,7 +1331,11 @@ export function LiveryLibrary() {
         if (lastAnchorKeyRef.current && !validKeys.has(lastAnchorKeyRef.current)) {
           lastAnchorKeyRef.current = ''
         }
-        if (folRes !== null && folderIdRef.current && !nextFolders.some((f) => f.id === folderIdRef.current)) {
+        if (
+          folRes !== null &&
+          folderIdRef.current &&
+          !applyPendingFolderDeletes(reqAccount, nextFolders).some((f) => f.id === folderIdRef.current)
+        ) {
           exitFolder({
             vaultAvailable: typeof livRes.vault_available === 'boolean' ? livRes.vault_available : undefined,
           })
@@ -1463,24 +1485,28 @@ export function LiveryLibrary() {
       .catch(() => {})
   }, [newDraftOpen, vehicles.length, newDraftCar, udpCarOrdinal])
 
-  const rootFolders = useMemo(() => folders.filter((f) => !f.parent_id), [folders])
+  const visibleFolders = useMemo(
+    () => applyPendingFolderDeletes(account, folders),
+    [account, folders, pendingDeleteTick],
+  )
+  const rootFolders = useMemo(() => visibleFolders.filter((f) => !f.parent_id), [visibleFolders])
   const childFoldersByParent = useMemo(() => {
     const map = new Map<string, LiveryFolder[]>()
-    for (const f of folders) {
+    for (const f of visibleFolders) {
       if (!f.parent_id) continue
       const arr = map.get(f.parent_id) || []
       arr.push(f)
       map.set(f.parent_id, arr)
     }
     return map
-  }, [folders])
-  const folderById = useMemo(() => new Map(folders.map((f) => [f.id, f])), [folders])
+  }, [visibleFolders])
+  const folderById = useMemo(() => new Map(visibleFolders.map((f) => [f.id, f])), [visibleFolders])
   const activeFolder = folderId ? folderById.get(folderId) || null : null
   const activeFolderParent = activeFolder?.parent_id ? folderById.get(activeFolder.parent_id) || null : null
 
   const folderItemsMap = useMemo(() => {
     const map = new Map<string, LiveryLibraryItem[]>()
-    for (const f of folders) map.set(f.id, [])
+    for (const f of visibleFolders) map.set(f.id, [])
     for (const it of items) {
       for (const fid of it.folder_ids || []) {
         const list = map.get(fid)
@@ -1499,7 +1525,7 @@ export function LiveryLibrary() {
       map.set(root.id, [...combined.values()])
     }
     return map
-  }, [folders, items, rootFolders, childFoldersByParent, itemKeyOf])
+  }, [visibleFolders, items, rootFolders, childFoldersByParent, itemKeyOf])
 
   const shelfFolders = useMemo(() => {
     if (!vaultHealth.vault_available) return []
@@ -2197,7 +2223,6 @@ export function LiveryLibrary() {
           e.defaultPrevented ||
           previewItem ||
           deleteConfirm ||
-          folderDeleteConfirm ||
           newDraftOpen ||
           renameTarget ||
           newFolderOpen ||
@@ -2288,7 +2313,6 @@ export function LiveryLibrary() {
         !pinCtxMenu &&
         !cardCtxMenu &&
         !deleteConfirm &&
-        !folderDeleteConfirm &&
         !newDraftOpen &&
         !renameTarget &&
         !newFolderOpen &&
@@ -2321,7 +2345,6 @@ export function LiveryLibrary() {
     viewOpen,
     pinCtxMenu,
     visibleList,
-    folderDeleteConfirm,
     itemKeyOf,
     newDraftOpen,
     newFolderOpen,
@@ -2870,34 +2893,80 @@ export function LiveryLibrary() {
     }
   }
 
-  const handleConfirmDeleteFolder = async () => {
-    if (busyCountRef.current > 0 || !folderDeleteConfirm || !account) return
-    const target = folderDeleteConfirm
+  const handleScheduleDeleteFolder = (target: LiveryFolder) => {
+    if (busyCountRef.current > 0 || !account || !vaultHealth.vault_available) return
     const reqAccount = account
     const reqEpoch = accountEpochRef.current
-    beginBusy()
-    try {
-      await deleteLiveryFolder(reqAccount, target.id)
-      notifyExternalLibraryRefresh()
-      if (!isSameContext(reqAccount, reqEpoch)) {
+    const deleteKey = pendingFolderDeleteKey(reqAccount, target.id)
+    if (isPendingDelete(deleteKey)) return
+
+    const isChild = Boolean(target.parent_id)
+    const snapshotIndex = foldersRef.current.findIndex((f) => f.id === target.id)
+    const childIds = foldersRef.current.filter((f) => f.parent_id === target.id).map((f) => f.id)
+
+    clearFloatingTooltips()
+    scheduleUndoableDelete<{
+      account: string
+      folder: LiveryFolder
+      index: number
+      childIds: string[]
+    }>({
+      key: deleteKey,
+      label: `已删除${isChild ? '子' : ''}文件夹「${target.name}」`,
+      detail: '仅移除分类，不删除涂装或游戏槽位',
+      durationMs: 5000,
+      payload: {
+        account: reqAccount,
+        folder: target,
+        index: snapshotIndex,
+        childIds,
+      },
+      onOptimisticRemove: () => {
+        if (accountRef.current !== reqAccount) return
+        if (folderIdRef.current === target.id) {
+          if (target.parent_id && !isPendingDelete(pendingFolderDeleteKey(reqAccount, target.parent_id))) {
+            setFolderId(target.parent_id)
+          } else {
+            exitFolder()
+          }
+        }
+        setEditFolderTarget((prev) => (prev?.id === target.id ? null : prev))
+        setNewFolderParentId((prev) => (prev === target.id ? '' : prev))
+        setPendingDeleteTick((n) => n + 1)
+      },
+      onRestore: ({ account: restoreAccount, folder, index, childIds: restoreChildIds }) => {
+        if (accountRef.current !== restoreAccount) return
+        setFolders((prev) => {
+          const restored = prev.map((f) =>
+            restoreChildIds.includes(f.id) ? { ...f, parent_id: folder.id } : f,
+          )
+          if (restored.some((f) => f.id === folder.id)) return restored
+          const next = [...restored]
+          const insertAt = index >= 0 && index <= next.length ? index : next.length
+          next.splice(insertAt, 0, folder)
+          return next
+        })
+        setPendingDeleteTick((n) => n + 1)
+      },
+      onCommit: async () => {
+        await deleteLiveryFolder(reqAccount, target.id)
+      },
+      onCommitSuccess: () => {
+        if (accountRef.current === reqAccount) {
+          setFolders((prev) =>
+            prev
+              .filter((f) => f.id !== target.id)
+              .map((f) => (f.parent_id === target.id ? { ...f, parent_id: null } : f)),
+          )
+        }
         invalidateAccountCaches(reqAccount)
-        return
-      }
-      if (folderId === target.id) {
-        if (target.parentId) setFolderId(target.parentId)
-        else exitFolder()
-      }
-      setFolderDeleteConfirm(null)
-      notify(`已删除${target.isChild ? '子' : ''}文件夹「${target.name}」`)
-      invalidateAccountCaches(reqAccount)
-      await loadLiveriesRef.current?.(true, { forceNew: true, expectedAccountEpoch: reqEpoch })
-    } catch (err) {
-      if (isSameContext(reqAccount, reqEpoch)) {
-        notify(err instanceof Error ? err.message : String(err))
-      }
-    } finally {
-      endBusy()
-    }
+        notifyExternalLibraryRefresh()
+        window.dispatchEvent(new Event('formloom:telemetry-dirty'))
+        if (isSameContext(reqAccount, reqEpoch)) {
+          void loadLiveriesRef.current?.(true, { forceNew: true, expectedAccountEpoch: reqEpoch })
+        }
+      },
+    })
   }
 
   const handleSaveEditFolder = async () => {
@@ -3121,7 +3190,7 @@ export function LiveryLibrary() {
       <article
         key={key}
         className={`fl-liv-card${isSel ? ' selected' : ''}${item.pinned ? ' is-pinned' : ''}${dragReorderKey === orderKey ? ' is-dragging' : ''}${dragOverKey === orderKey ? ' is-drag-over' : ''}`}
-        draggable={vaultHealth.vault_available && (folders.length > 0 || canReorder)}
+        draggable={vaultHealth.vault_available && (visibleFolders.length > 0 || canReorder)}
         onDragStart={(e) => {
           const dragKeys = isSel && selectedItems.length > 1 ? selectedItems.map((it) => itemKeyOf(it)) : [key]
           e.dataTransfer.effectAllowed = canReorder ? 'copyMove' : 'copy'
@@ -3233,11 +3302,11 @@ export function LiveryLibrary() {
             <span className="fl-liv-card-layers">{item.total_layers} 层</span>
           </div>
           <div
-            className="fl-liv-card-actions"
+            className={`fl-liv-card-actions${item.triage === 'trash_candidate' && item.in_game && !item.archived ? ' has-trash-delete' : ''}`}
             onClick={(e) => e.stopPropagation()}
             onDoubleClick={(e) => e.stopPropagation()}
           >
-            <div style={{ display: 'flex', gap: 2 }}>
+            <div className="fl-liv-card-action-group">
               <button
                 type="button"
                 className={`fl-liv-icon-btn${item.pinned ? ' is-pin' : ''}`}
@@ -3527,9 +3596,7 @@ export function LiveryLibrary() {
                         className="fl-liv-icon-btn is-trash"
                         data-tooltip={`删除文件夹「${f.name}」（不删涂装）`}
                         style={{ height: 22, minWidth: 20, padding: 0 }}
-                        onClick={() => {
-                          setFolderDeleteConfirm({ id: f.id, name: f.name, isChild: false })
-                        }}
+                        onClick={() => handleScheduleDeleteFolder(f)}
                       >
                         ×
                       </button>
@@ -3585,9 +3652,7 @@ export function LiveryLibrary() {
                             className="fl-liv-icon-btn is-trash"
                             data-tooltip={`删除子文件夹「${ch.name}」`}
                             style={{ height: 22, minWidth: 20, padding: 0 }}
-                            onClick={() => {
-                              setFolderDeleteConfirm({ id: ch.id, name: ch.name, parentId: f.id, isChild: true })
-                            }}
+                            onClick={() => handleScheduleDeleteFolder(ch)}
                           >
                             ×
                           </button>
@@ -4105,84 +4170,97 @@ export function LiveryLibrary() {
                   )}
                 </div>
               </div>
-              {!shelfCollapsed && shelfFolders.length > 0 && (
-                <div className="fl-liv-folder-shelf">
-                  {shelfFolders.map((f) => {
-                    const fItems = folderItemsMap.get(f.id) || []
-                    const subCount = (childFoldersByParent.get(f.id) || []).length
-                    const thumbs = fItems.filter((it) => it.thumb_url).slice(0, 4)
-                    return (
-                      <div
-                        key={f.id}
-                        role="button"
-                        tabIndex={0}
-                        className={`fl-liv-folder-card${dragFolderTarget === f.id ? ' is-drop-target' : ''}`}
-                        onClick={() => {
-                          if (scope !== 'all') prevNonFolderScopeRef.current = scope
-                          setScope('all')
-                          setFolderId(f.id)
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault()
+              <SmoothCollapse open={!shelfCollapsed && shelfFolders.length > 0}>
+                {!shelfCollapsed && shelfFolders.length > 0 && (
+                  <div className="fl-liv-folder-shelf">
+                    {shelfFolders.map((f) => {
+                      const fItems = folderItemsMap.get(f.id) || []
+                      const subCount = (childFoldersByParent.get(f.id) || []).length
+                      const thumbs = fItems.filter((it) => it.thumb_url).slice(0, 4)
+                      return (
+                        <div
+                          key={f.id}
+                          role="button"
+                          tabIndex={0}
+                          className={`fl-liv-folder-card${dragFolderTarget === f.id ? ' is-drop-target' : ''}`}
+                          onClick={() => {
                             if (scope !== 'all') prevNonFolderScopeRef.current = scope
                             setScope('all')
                             setFolderId(f.id)
-                          }
-                        }}
-                        onDragOver={(e) => {
-                          if (e.dataTransfer.types.includes(LIVERY_DRAG_MIME)) {
-                            e.preventDefault()
-                            e.dataTransfer.dropEffect = 'copy'
-                            setDragFolderTarget(f.id)
-                          }
-                        }}
-                        onDragLeave={() => setDragFolderTarget((cur) => (cur === f.id ? null : cur))}
-                        onDrop={(e) => void handleDropSlotsToFolder(e, f.id)}
-                      >
-                        <div className="fl-liv-folder-mosaic">
-                          {[0, 1, 2, 3].map((slotIdx) => {
-                            const sample = thumbs[slotIdx]
-                            return (
-                              <div key={slotIdx} className="fl-liv-folder-mosaic-cell">
-                                {sample ? <LiveryThumb url={sample.thumb_url} alt={sample.name} /> : null}
-                              </div>
-                            )
-                          })}
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault()
+                              if (scope !== 'all') prevNonFolderScopeRef.current = scope
+                              setScope('all')
+                              setFolderId(f.id)
+                            }
+                          }}
+                          onDragOver={(e) => {
+                            if (e.dataTransfer.types.includes(LIVERY_DRAG_MIME)) {
+                              e.preventDefault()
+                              e.dataTransfer.dropEffect = 'copy'
+                              setDragFolderTarget(f.id)
+                            }
+                          }}
+                          onDragLeave={() => setDragFolderTarget((cur) => (cur === f.id ? null : cur))}
+                          onDrop={(e) => void handleDropSlotsToFolder(e, f.id)}
+                        >
+                          <div className="fl-liv-folder-mosaic">
+                            {[0, 1, 2, 3].map((slotIdx) => {
+                              const sample = thumbs[slotIdx]
+                              return (
+                                <div key={slotIdx} className="fl-liv-folder-mosaic-cell">
+                                  {sample ? <LiveryThumb url={sample.thumb_url} alt={sample.name} /> : null}
+                                </div>
+                              )
+                            })}
+                          </div>
+                          <div className="fl-liv-folder-card-meta">
+                            <strong data-tooltip={f.name}>{f.name}</strong>
+                            <span>
+                              {fItems.length} 套{subCount > 0 ? ` · ${subCount} 子夹` : ''}
+                            </span>
+                          </div>
                         </div>
-                        <div className="fl-liv-folder-card-meta">
-                          <strong data-tooltip={f.name}>{f.name}</strong>
-                          <span>
-                            {fItems.length} 套{subCount > 0 ? ` · ${subCount} 子夹` : ''}
-                          </span>
-                        </div>
-                      </div>
-                    )
-                  })}
-                </div>
-              )}
+                      )
+                    })}
+                  </div>
+                )}
+              </SmoothCollapse>
             </div>
           )}
           {!backendReady ? (
             <div className="fl-liv-empty">
-              <strong>涂装库后端服务正在接入中</strong>
-              <span>当前引擎尚未启用涂装库服务；你可以先前往「工程与草稿」管理本地 3D 涂装草稿。</span>
-              {canOpenProjects && (
-                <button
-                  type="button"
-                  className="btn-primary"
-                  onClick={() => {
-                    if (!pageAvailable('projects', settings)) {
-                      notify('请先在设置中启用「工程列表」模块')
-                      return
-                    }
-                    openProjectsTab('liveries')
-                    go('projects')
-                  }}
-                >
-                  前往整车涂装草稿
-                </button>
-              )}
+              <EmptyStarterCard
+                icon={
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+                    <rect x="3.5" y="5" width="17" height="14" rx="3" />
+                    <path d="M8 10h8M8 14h5" />
+                  </svg>
+                }
+                kicker="SERVICE STANDBY"
+                title="涂装库后端服务暂未就绪"
+                description="当前引擎尚未启用涂装库服务；你可以先前往「工程与草稿」管理本地 3D 涂装草稿。"
+                actions={
+                  canOpenProjects
+                    ? [
+                        {
+                          label: '前往整车涂装草稿',
+                          primary: true,
+                          onClick: () => {
+                            if (!pageAvailable('projects', settings)) {
+                              notify('请先在设置中启用「工程列表」模块')
+                              return
+                            }
+                            openProjectsTab('liveries')
+                            go('projects')
+                          },
+                        },
+                      ]
+                    : undefined
+                }
+              />
             </div>
           ) : loading && items.length === 0 ? (
             <div className="fl-liv-empty">
@@ -4191,44 +4269,143 @@ export function LiveryLibrary() {
           ) : dupMode ? (
             duplicateGroups.length === 0 ? (
               <div className="fl-liv-empty">
-                <strong>未发现疑似重复或同车多版本涂装</strong>
-                <span>当前筛选下每套涂装都是独一无二的~</span>
+                <EmptyStarterCard
+                  icon={<Icon name="check" size={20} />}
+                  kicker="ALL UNIQUE"
+                  title="未发现疑似重复或多版本涂装"
+                  description="当前视图下的每套涂装都是独一无二的，没有需要清理的重复副本。"
+                  actions={[
+                    { label: '退出查重视图', primary: true, onClick: () => setDupMode(false) },
+                  ]}
+                />
               </div>
             ) : (
-              duplicateGroups.map((group, idx) => (
-                <div key={idx} className="fl-liv-dup-group">
-                  <div className="fl-liv-dup-header">
-                    <strong>
-                      第 {idx + 1} 组 · {group[0].car_name || `车型 #${group[0].car_id}`}（{group.length} 套相似/多版本）
-                    </strong>
-                    <span>优先保留「已上车 / 已上传」版本，其余多余副本建议先移入本地备份库腾出游戏槽位</span>
-                  </div>
-                  <div
-                    className="fl-liv-grid"
-                    onClick={(e) => {
-                      if (e.target === e.currentTarget && selectedKeys.length > 0) setSelectedKeys([])
-                    }}
-                  >
-                    {group.map(renderCard)}
-                  </div>
+              <>
+                <div className="fl-liv-group-bar">
+                  <span>共发现 {duplicateGroups.length} 组疑似重复 · 优先保留「已上车 / 已上传」版本，其余建议移入本地备份库腾出游戏槽位</span>
                 </div>
-              ))
+                {duplicateGroups.map((group, idx) => (
+                  <div key={idx} className="fl-liv-dup-group">
+                    <div className="fl-liv-dup-header">
+                      <strong>
+                        第 {idx + 1} 组 · {group[0].car_name || `车型 #${group[0].car_id}`}（{group.length} 套相似/多版本）
+                      </strong>
+                    </div>
+                    <div
+                      className="fl-liv-grid"
+                      onClick={(e) => {
+                        if (e.target === e.currentTarget && selectedKeys.length > 0) setSelectedKeys([])
+                      }}
+                    >
+                      {group.map(renderCard)}
+                    </div>
+                  </div>
+                ))}
+              </>
             )
           ) : filteredItems.length === 0 ? (
             <div className="fl-liv-empty">
-              <strong>当前筛选下没有匹配的涂装</strong>
-              <span>试试调整筛选条件、清空关键字或切换左侧视图。</span>
-              {(activeFilterCount > 0 || query.trim()) && (
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  onClick={() => {
-                    setQuery('')
-                    resetAllFilters()
-                  }}
-                >
-                  重置筛选与搜索
-                </button>
+              {activeFilterCount > 0 || query.trim() ? (
+                <EmptyStarterCard
+                  icon={<Icon name="search" size={20} />}
+                  kicker="NO MATCHES"
+                  title="没有匹配的涂装"
+                  description="试试更换关键词或清除筛选条件。"
+                  actions={[
+                    {
+                      label: '重置筛选条件',
+                      primary: true,
+                      onClick: () => {
+                        setQuery('')
+                        resetAllFilters()
+                      },
+                    },
+                  ]}
+                />
+              ) : activeFolder ? (
+                <EmptyStarterCard
+                  icon={<Icon name="folder" size={20} />}
+                  kicker="EMPTY FOLDER"
+                  title={`文件夹「${activeFolder.name}」还是空的`}
+                  description="可以从全部涂装里直接把涂装卡片拖进此文件夹归类整理。"
+                  actions={[
+                    { label: '返回全部涂装', primary: true, onClick: () => exitFolder() },
+                  ]}
+                />
+              ) : !account ? (
+                <EmptyStarterCard
+                  icon={
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+                      <circle cx="12" cy="8.5" r="3.5" />
+                      <path d="M5 19.5c1.4-3.3 4.1-5 7-5s5.6 1.7 7 5" />
+                    </svg>
+                  }
+                  kicker="NO ACCOUNT"
+                  title="尚未选择涂装库账号"
+                  description="请先在上方选择本机游戏存档账号，或重新扫描检测 FH6 存档目录。"
+                  actions={[
+                    {
+                      label: '刷新扫描游戏涂装',
+                      primary: true,
+                      disabled: loading || manualRefreshing,
+                      onClick: () => void loadAccountsAndFolders(),
+                    },
+                    { label: '前往设置', onClick: () => go('settings') },
+                  ]}
+                />
+              ) : scope === 'archived' ? (
+                <EmptyStarterCard
+                  icon={
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M4 7.5h16v11a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-11Z" />
+                      <path d="M3 4.5h18v3H3v-3Z" />
+                      <path d="M9.5 12.5h5" />
+                    </svg>
+                  }
+                  kicker="ARCHIVE VAULT"
+                  title="本地备份库还是空的"
+                  description="在游戏涂装卡片右键选择「归档备份」，或直接导入外部涂装包后就会保存在这里。"
+                  actions={[
+                    { label: '返回游戏涂装', primary: true, onClick: () => setScope('own_original') },
+                    {
+                      label: '导入涂装',
+                      disabled: busy || !account || !backendReady,
+                      onClick: () => importInputRef.current?.click(),
+                    },
+                  ]}
+                  hint="提示：也可以直接把 .zip 涂装包拖进窗口导入。"
+                />
+              ) : (
+                <EmptyStarterCard
+                  icon={
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M3.5 14.5 5.4 9.1A2 2 0 0 1 7.3 7.8h9.4a2 2 0 0 1 1.9 1.3l1.9 5.4v3a1.2 1.2 0 0 1-1.2 1.2h-1.3a1.2 1.2 0 0 1-1.2-1.2v-.8H7.2v.8a1.2 1.2 0 0 1-1.2 1.2H4.7a1.2 1.2 0 0 1-1.2-1.2v-3Z" />
+                      <circle cx="7.2" cy="14" r="1.1" fill="currentColor" stroke="none" />
+                      <circle cx="16.8" cy="14" r="1.1" fill="currentColor" stroke="none" />
+                    </svg>
+                  }
+                  kicker="READY TO CREATE"
+                  title="涂装库还是空的"
+                  description="还没有扫描到当前账号的原创整车涂装，可刷新扫描存档，或前往涂装编辑器开始创作。"
+                  actions={(() => {
+                    const acts: EmptyStarterAction[] = [
+                      {
+                        label: '刷新扫描游戏涂装',
+                        primary: true,
+                        disabled: manualRefreshing || loading || !account || !backendReady,
+                        onClick: () => void handleManualRefresh(),
+                      },
+                    ]
+                    if (canOpenLivery3D) {
+                      acts.push({
+                        label: '打开涂装编辑器',
+                        onClick: () => go('livery3d'),
+                      })
+                    }
+                    return acts
+                  })()}
+                  hint="提示：也可以点击右上角「导入涂装」或直接把 .zip 涂装包拖进窗口导入。"
+                />
               )}
             </div>
           ) : groupByCar ? (
@@ -4429,7 +4606,7 @@ export function LiveryLibrary() {
                 清理游戏槽位
               </button>
             )}
-            {folders.length > 0 && vaultHealth.vault_available && (
+            {visibleFolders.length > 0 && vaultHealth.vault_available && (
               <SelectMenu
                 className="fl-select-compact"
                 aria-label="批量归入自定义文件夹"
@@ -4474,11 +4651,11 @@ export function LiveryLibrary() {
       </section>
 
       {/* Advanced Filter Popover (Pure Filter Conditions Only) */}
-      {active && filterOpen &&
+      {filterPresence.mounted &&
         createPortal(
           <div
             ref={filterPopoverRef}
-            className={`fl-liv-popover${editingPins ? ' is-edit-pins' : ''}${draggingPinId !== null && draggingPinSource === 'popover' ? ' is-pin-dragging' : ''}`}
+            className={`fl-liv-popover${editingPins ? ' is-edit-pins' : ''}${draggingPinId !== null && draggingPinSource === 'popover' ? ' is-pin-dragging' : ''}${filterPresence.exiting ? ' fl-pop-exiting' : ''}`}
             role="dialog"
             aria-label="条件筛选"
             style={{ top: filterPos.top, left: filterPos.left, width: filterPos.width }}
@@ -4769,11 +4946,11 @@ export function LiveryLibrary() {
         )}
 
       {/* View Popover (Sort + Mutually Exclusive Display Mode) */}
-      {active && viewOpen &&
+      {viewPresence.mounted &&
         createPortal(
           <div
             ref={viewPopoverRef}
-            className={`fl-liv-popover fl-liv-view-popover${editingPins ? ' is-edit-pins' : ''}${draggingPinId !== null && draggingPinSource === 'popover' ? ' is-pin-dragging' : ''}`}
+            className={`fl-liv-popover fl-liv-view-popover${editingPins ? ' is-edit-pins' : ''}${draggingPinId !== null && draggingPinSource === 'popover' ? ' is-pin-dragging' : ''}${viewPresence.exiting ? ' fl-pop-exiting' : ''}`}
             role="dialog"
             aria-label="排序与展示视图"
             style={{ top: viewPos.top, left: viewPos.left, width: viewPos.width }}
@@ -5274,17 +5451,30 @@ export function LiveryLibrary() {
                     </div>
                   </div>
                 )}
+                {deleteConfirm.items.some((i) => Boolean(i.readonly_external || !i.own_original)) && (
+                  <div className="fl-persistent-receipt is-warn">
+                    <span className="fl-receipt-dot">!</span>
+                    <div className="fl-receipt-body">
+                      <strong>注意：选中项中包含社区下载的他人涂装！</strong>
+                      <span>清理时不会为外部下载项创建本地备份，移除后无法从织形本地库恢复。</span>
+                    </div>
+                  </div>
+                )}
                 {!canWriteGameSave && (
                   <div style={{ fontSize: 12, color: 'var(--warn-ink, var(--warn))' }}>{writeBlockedReason}</div>
                 )}
                 <ul className="fl-hard-alert-list">
-                  {deleteConfirm.items.map((it) => (
-                    <li key={liveryItemKey(deleteConfirm.account, it)}>
-                      {it.name}（{it.car_name || `#${it.car_id}`}）
-                      {it.applied_on_car === true ? ' — 【当前正喷在车上】' : ''}
-                      {it.is_shared === true ? ' — 【已上传社区】' : ''}
-                    </li>
-                  ))}
+                  {deleteConfirm.items.map((it) => {
+                    const isDownloaded = Boolean(it.readonly_external || !it.own_original)
+                    return (
+                      <li key={liveryItemKey(deleteConfirm.account, it)}>
+                        {it.name}（{it.car_name || `#${it.car_id}`}）
+                        {it.applied_on_car === true ? ' — 【已上车】' : ''}
+                        {it.is_shared === true ? ' — 【已上传】' : ''}
+                        {isDownloaded ? ' — 【社区下载 · 不备份】' : ''}
+                      </li>
+                    )
+                  })}
                 </ul>
               </div>
               <div className="fl-ed3d-modal-foot">
@@ -5338,11 +5528,11 @@ export function LiveryLibrary() {
                   />
                 </div>
                 <div className="fl-ed3d-field">
-                  <label className="fl-ed3d-field-row">选择车型（支持搜索名称或编号）</label>
+                  <label className="fl-ed3d-field-row">选择车型</label>
                   <input
                     className="fl-liv-search"
                     style={{ width: '100%', flex: 'none', marginBottom: 6 }}
-                    placeholder="搜车型，例如 Civic / Revuelto / GT-R…"
+                    placeholder="搜索车名或编号，例如 Civic / Revuelto / GT-R…"
                     value={vehicleSearch}
                     onChange={(e) => setVehicleSearch(e.target.value)}
                   />
@@ -5548,7 +5738,7 @@ export function LiveryLibrary() {
                       <span>移出文件夹</span>
                     </button>
                   )}
-                  {vaultHealth.vault_available && folders.length > 0 && (() => {
+                  {vaultHealth.vault_available && visibleFolders.length > 0 && (() => {
                     const assigned = new Set(it.folder_ids || [])
                     const available: Array<{ id: string; label: string }> = []
                     for (const rf of rootFolders) {
@@ -5763,42 +5953,6 @@ export function LiveryLibrary() {
                   onClick={() => void handleCreateFolder()}
                 >
                   创建
-                </button>
-              </div>
-            </div>
-          </div>,
-          document.body,
-        )}
-
-      {/* Delete Custom Folder Confirmation Modal */}
-      {active && folderDeleteConfirm &&
-        createPortal(
-          <div className="fl-hard-alert-backdrop" onClick={() => setFolderDeleteConfirm(null)}>
-            <div
-              ref={folderDeleteModalRef}
-              className="fl-hard-alert-card"
-              role="alertdialog"
-              aria-modal="true"
-              aria-label="确认删除涂装文件夹"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <strong style={{ fontSize: 15 }}>
-                确认删除{folderDeleteConfirm.isChild ? '子' : ''}文件夹「{folderDeleteConfirm.name}」？
-              </strong>
-              <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-2)', lineHeight: 1.55 }}>
-                仅移除该分类文件夹，不会删除文件夹内的任何涂装或存档槽位。
-              </p>
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                <button type="button" className="btn-secondary" onClick={() => setFolderDeleteConfirm(null)}>
-                  取消
-                </button>
-                <button
-                  type="button"
-                  className="btn-primary fl-liv-danger-solid"
-                  disabled={busy}
-                  onClick={() => void handleConfirmDeleteFolder()}
-                >
-                  确认删除
                 </button>
               </div>
             </div>

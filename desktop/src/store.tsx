@@ -13,6 +13,7 @@ import { openProjectsTab } from './livery3d/liveryApi'
 import { observeDiagnosticResponse, observeModelReadiness } from './diagnostics'
 import { clearProjectFaceEffects, finishFaceEffects, flushFaceEffects, hasPendingFaceEffects } from './effectQueue'
 import { editorDraftKey } from './editorModel'
+import { pushToast } from './toastBus'
 import { recovery, rememberPortraits, savePortraitRecovery } from './portraitRecovery'
 import type {
   Data,
@@ -433,10 +434,12 @@ const ToastDispatchContext = createContext<(message: string) => void>(() => {})
 
 function ToastProvider({ children }: { children: ReactNode }) {
   const [toast, setToast] = useState<ToastState>({ id: 0, text: '' })
-  const notify = useCallback(
-    (message: string) => setToast((t) => ({ id: t.id + 1, text: message })),
-    [],
-  )
+  const notify = useCallback((message: string) => {
+    setToast((t) => ({ id: t.id + 1, text: message }))
+    if (message && message.trim()) {
+      pushToast(message)
+    }
+  }, [])
   return (
     <ToastDispatchContext.Provider value={notify}>
       <ToastContext.Provider value={toast}>{children}</ToastContext.Provider>

@@ -40,7 +40,7 @@ export class AppRecovery extends Component<{ children: ReactNode }, { failed: bo
     return (
       <div className="splash-overlay fl-splash-static" data-tauri-drag-region>
         <div className="fl-splash-status" role="alert">
-          <span>页面显示异常，可尝试恢复页面、导出诊断包或关闭窗口后重开。</span>
+          <span>页面显示异常，请尝试恢复或导出诊断后重开。</span>
           <div className="fl-diagnostic-actions">
             <button type="button" className="btn-primary" onClick={() => location.reload()}>恢复页面</button>
             <DiagnosticButton page="recovery" />

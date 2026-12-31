@@ -2,12 +2,24 @@ import { useEffect, useState, useRef } from 'react'
 import { bytes, blobUrl } from './api'
 import { useArtImageStatus } from './artTools'
 
-export function useImage(path?: string) {
-  const [state, setState] = useState({ path: '', src: '' })
+export type ImageLoadStatus = 'idle' | 'loading' | 'loaded' | 'error'
+
+export function useImageState(path?: string): { src: string; status: ImageLoadStatus; retry: () => void } {
+  const [nonce, setNonce] = useState(0)
+  const [state, setState] = useState<{ path: string; nonce: number; src: string; status: ImageLoadStatus }>({
+    path: '',
+    nonce: 0,
+    src: '',
+    status: 'idle',
+  })
   useEffect(() => {
-    if (!path) return
+    if (!path) {
+      setState({ path: '', nonce: 0, src: '', status: 'idle' })
+      return
+    }
     let live = true,
       resource = ''
+    setState({ path, nonce, src: '', status: 'loading' })
     const mime = /\.webp($|\?)|\/thumbnail$/.test(path)
       ? 'image/webp'
       : 'image/png'
@@ -15,18 +27,25 @@ export function useImage(path?: string) {
       .then((data) => {
         if (live) {
           resource = blobUrl(data, mime)
-          setState({ path, src: resource })
+          setState({ path, nonce, src: resource, status: 'loaded' })
         }
       })
       .catch(() => {
-        if (live) setState({ path, src: '' })
+        if (live) setState({ path, nonce, src: '', status: 'error' })
       })
     return () => {
       live = false
       if (resource) URL.revokeObjectURL(resource)
     }
-  }, [path])
-  return path && state.path === path ? state.src : ''
+  }, [path, nonce])
+  const retry = () => setNonce((n) => n + 1)
+  if (!path) return { src: '', status: 'idle', retry }
+  if (state.path !== path || state.nonce !== nonce) return { src: '', status: 'loading', retry }
+  return { src: state.src, status: state.status, retry }
+}
+
+export function useImage(path?: string) {
+  return useImageState(path).src
 }
 
 const resourceImageCallbacks = new WeakMap<Element, () => void>()

@@ -132,12 +132,10 @@ export function AppearancePanel({ ordinal, value, onSave }: {
   return <section className="appearance-panel" aria-busy={saving}>
     <div className="section-head appearance-head">
       <strong className="section-title">外观改件</strong>
-      {modified ? (
+      {modified && (
         <button type="button" className="appearance-reset" disabled={saving} onClick={() => void save({ upgrades: {} })}>
           恢复原厂
         </button>
-      ) : (
-        <span className="appearance-state">原厂</span>
       )}
     </div>
     <div className="appearance-fields">

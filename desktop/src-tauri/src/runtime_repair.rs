@@ -168,25 +168,123 @@ pub async fn ai_models_status(host: tauri::State<'_, crate::bridge::Host>) -> Re
     host.model_install_status().await
 }
 
+static MODEL_MAINT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_maintenance_owner() -> String {
+    let seq = MODEL_MAINT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("tauri-{}-{}", std::process::id(), seq)
+}
+
+async fn release_maintenance_with_retry(host: &crate::bridge::Host, owner: &str) -> Result<(), String> {
+    let mut last_err = None;
+    for attempt in 0..3u8 {
+        match host.set_model_maintenance(false, owner, 0).await {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| "无法退出模型维护状态，请重试。".into()))
+}
+
+async fn run_with_maintenance_renewal<F>(
+    host: &crate::bridge::Host,
+    owner: &str,
+    ttl_secs: u32,
+    renew_every_secs: u64,
+    work: F,
+) -> Result<Result<(), String>, String>
+where
+    F: FnOnce() -> Result<(), String> + Send + 'static,
+{
+    let mut handle = tauri::async_runtime::spawn_blocking(work);
+    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(renew_every_secs));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Skip the immediate first tick so we only renew when approaching TTL expiry.
+    ticker.tick().await;
+    loop {
+        tokio::select! {
+            res = &mut handle => {
+                return res.map_err(|_| "本地 AI 模型维护任务中断。".to_string());
+            }
+            _ = ticker.tick() => {
+                let _ = host.set_model_maintenance(true, owner, ttl_secs).await;
+            }
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn install_ai_models(app: AppHandle, host: tauri::State<'_, crate::bridge::Host>) -> Result<serde_json::Value, String> {
     let _activity = host.data_access()?;
     let _model_install = MODEL_INSTALLING.try_lock().map_err(|_| "正在补装本地 AI 模型。".to_string())?;
     let data = host.model_data_path().await?;
-    host.set_model_maintenance(true).await?;
-    let installed = tauri::async_runtime::spawn_blocking(move || {
+    let owner = next_maintenance_owner();
+    if let Err(err) = host.set_model_maintenance(true, &owner, 600).await {
+        // Best-effort release with the same owner in case server processed active=true but response dropped (P1-10).
+        let _ = release_maintenance_with_retry(&host, &owner).await;
+        return Err(err);
+    }
+    let installed = run_with_maintenance_renewal(&host, &owner, 600, 420, move || {
         let _lock = INSTALLING.try_lock().map_err(|_| "正在补装织形组件。".to_string())?;
         let service = crate::process::service_directory().map_err(|error| error.to_string())?;
         if interrupted(&service) { return Err("程序安装尚不完整，请先修复程序。".into()); }
         let root = service.parent().ok_or("找不到软件安装目录")?;
-        run_helper(&app, root, &data, true)
-    }).await.map_err(|_| "补装本地 AI 模型的任务中断。".to_string());
-    let resumed = host.set_model_maintenance(false).await;
+        run_helper(&app, root, &data, &["ai-models"], true)
+    }).await;
+    let resumed = release_maintenance_with_retry(&host, &owner).await;
     installed??;
     resumed?;
     let status = host.model_install_status().await?;
     if status["status"] != "installed" || status["mode"] != "full" || status["verified"] != true {
         return Err("模型未通过服务复检，请重试。".into());
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn uninstall_ai_models(
+    app: AppHandle,
+    host: tauri::State<'_, crate::bridge::Host>,
+    target_mode: Option<String>,
+    remove_cache: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let mode = match target_mode.as_deref() {
+        Some("handdraw") => "handdraw".to_string(),
+        Some("minimal") | None => "minimal".to_string(),
+        _ => return Err("不支持的目标工作区模式。".into()),
+    };
+    let clear_cache = remove_cache.unwrap_or(false);
+    let _activity = host.data_access()?;
+    let _model_install = MODEL_INSTALLING.try_lock().map_err(|_| "正在维护本地 AI 模型，请稍候。".to_string())?;
+    let data = host.model_data_path().await?;
+    let owner = next_maintenance_owner();
+    if let Err(err) = host.set_model_maintenance(true, &owner, 300).await {
+        let _ = release_maintenance_with_retry(&host, &owner).await;
+        return Err(err);
+    }
+    let mode_for_worker = mode.clone();
+    let removed = run_with_maintenance_renewal(&host, &owner, 300, 200, move || {
+        let _lock = INSTALLING.try_lock().map_err(|_| "正在维护织形组件，请稍候。".to_string())?;
+        let service = crate::process::service_directory().map_err(|error| error.to_string())?;
+        if interrupted(&service) { return Err("程序安装尚不完整，请先修复程序。".into()); }
+        let root = service.parent().ok_or("找不到软件安装目录")?;
+        let mut helper_args: Vec<&str> = vec!["ai-models-remove", &mode_for_worker];
+        if clear_cache {
+            helper_args.push("clear-cache");
+        }
+        run_helper(&app, root, &data, &helper_args, true)
+    }).await;
+    let resumed = release_maintenance_with_retry(&host, &owner).await;
+    removed??;
+    resumed?;
+    let status = host.model_install_status().await?;
+    if status["status"] != "not_installed" {
+        return Err("部分模型文件未能移除，请确认无其他程序占用后重试。".into());
     }
     Ok(status)
 }
@@ -202,14 +300,14 @@ fn install(app: &AppHandle) -> Result<(), String> {
     }
     let root = service.parent().ok_or("找不到软件安装目录")?;
     let data = crate::data_location::location()?.path;
-    run_helper(app, root, &data, false)?;
+    run_helper(app, root, &data, &[], false)?;
     if !missing(&service).is_empty() {
         return Err("仍有启动组件缺失，请重试。".into());
     }
     Ok(())
 }
 
-fn run_helper(app: &AppHandle, root: &Path, data: &Path, models: bool) -> Result<(), String> {
+fn run_helper(app: &AppHandle, root: &Path, data: &Path, extra_args: &[&str], models: bool) -> Result<(), String> {
     let work = tempfile::tempdir().map_err(|_| "无法创建补装临时目录，请检查临时文件夹写入权限。".to_string())?;
     let helper = work.path().join("Formloom.RuntimeRepair.exe");
     fs::write(&helper, include_bytes!(concat!(env!("OUT_DIR"), "/Formloom.RuntimeRepair.exe")))
@@ -221,7 +319,7 @@ fn run_helper(app: &AppHandle, root: &Path, data: &Path, models: bool) -> Result
     for attempt in 0..=delays.len() {
         let mut command = Command::new(&helper);
         command.args([&root, &data]);
-        if models { command.arg("ai-models"); }
+        for arg in extra_args { command.arg(arg); }
         match command
             .current_dir(&root)
             .stdin(Stdio::null())

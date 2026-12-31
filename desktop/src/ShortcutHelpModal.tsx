@@ -17,6 +17,7 @@ type ShortcutItem = {
 
 const SHORTCUTS: ShortcutItem[] = [
   // 全局
+  { scope: 'global', scopeLabel: '全局', keys: ['Ctrl', 'K'], action: '打开全局命令面板', detail: '模糊直达任意模块、快速切换工程、切换深浅主题或唤出工具弹窗' },
   { scope: 'global', scopeLabel: '全局', keys: ['Ctrl', '/'], action: '打开快捷键速查表', detail: '任意页面一键唤出或收起本面板（非贴图编辑页也可按 ?）' },
   { scope: 'global', scopeLabel: '全局', keys: ['Ctrl', 'S'], action: '保存当前工程 / 草稿', detail: '在工程、涂装编辑器与贴图编辑器中同步保存进度' },
   { scope: 'global', scopeLabel: '全局', keys: ['Esc'], action: '关闭弹窗 / 取消当前操作', detail: '收起浮层、退出框选或取消当前拖拽状态' },
@@ -93,7 +94,7 @@ export function ShortcutHelpModal({
       <div
         ref={dialogRef}
         role="dialog"
-        aria-modal="true"
+        aria-modal={closing ? undefined : 'true'}
         aria-label="织形快捷键速查表"
         className="fl-hard-alert-card fl-kbd-modal"
         data-closing={closing ? 'true' : undefined}
@@ -107,7 +108,7 @@ export function ShortcutHelpModal({
               <RoboText text="KEYMAP" height={15} />
               <span className="fl-engine-evo-live-pill">
                 <i aria-hidden="true" />
-                <span>Ctrl + / 随时唤出</span>
+                <span>Ctrl + /</span>
               </span>
             </div>
           </div>
@@ -132,7 +133,7 @@ export function ShortcutHelpModal({
               className="text-input fl-kbd-search"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索按键或功能（如：编组、镜像、Delete、画笔、穿透）…"
+              placeholder="搜索按键或功能（如：编组、镜像、Delete、画笔）"
               aria-label="搜索快捷键"
             />
             <Seg<ShortcutScope>
@@ -159,7 +160,7 @@ export function ShortcutHelpModal({
                 <div key={`${item.scope}-${item.keys.join('-')}-${item.action}`} className="fl-kbd-row" role="listitem">
                   <div className="fl-kbd-row-main">
                     <div className="fl-kbd-row-top">
-                      <span className="fl-kbd-scope">{item.scopeLabel}</span>
+                      {scope === 'all' && <span className="fl-kbd-scope">{item.scopeLabel}</span>}
                       <strong>{item.action}</strong>
                     </div>
                     <span className="fl-kbd-detail">{item.detail}</span>
@@ -180,7 +181,7 @@ export function ShortcutHelpModal({
 
         <div className="fl-engine-evo-foot">
           <span className="section-meta">
-            提示：贴图编辑器的键位还支持在编辑器内按 ? 自定义改键。
+            {scope !== 'editor2d' ? '提示：贴图编辑器的键位还支持在编辑器内按 ? 自定义改键。' : ''}
           </span>
           <button type="button" className="btn-primary" onClick={onClose}>
             知道了

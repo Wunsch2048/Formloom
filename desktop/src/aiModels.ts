@@ -2,11 +2,14 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 
 export interface AiModelsStatus {
-  mode: 'full' | 'minimal' | string
+  mode: 'full' | 'minimal' | 'handdraw' | string
   status: 'not_installed' | 'incomplete' | 'installed' | string
   verified?: boolean
   cached?: boolean
   package_bytes?: number
+  unpacked_bytes?: number
+  installed_bytes?: number
+  cache_bytes?: number
   download_bytes?: number
   missing_bytes?: number
   missing_files?: string[]
@@ -47,6 +50,33 @@ export async function runInstallAiModels(
       })
     }
     return await invoke<AiModelsStatus>('install_ai_models')
+  } finally {
+    unlisten?.()
+    if (win && !prevInstalling) win.__FORMLOOM_MODELS_INSTALLING__ = false
+  }
+}
+
+export async function runUninstallAiModels(
+  opts: { targetMode: 'minimal' | 'handdraw'; removeCache?: boolean },
+  onProgress?: (progress: AiModelsProgress) => void,
+): Promise<AiModelsStatus> {
+  if (!isTauriEnv()) {
+    throw new Error('仅桌面端支持卸载本地 AI 模型')
+  }
+  const win = typeof window !== 'undefined' ? (window as unknown as Record<string, unknown>) : null
+  const prevInstalling = Boolean(win?.__FORMLOOM_MODELS_INSTALLING__)
+  if (win) win.__FORMLOOM_MODELS_INSTALLING__ = true
+  let unlisten: (() => void) | undefined
+  try {
+    if (onProgress) {
+      unlisten = await listen<AiModelsProgress>('formloom://ai-models-install', (event) => {
+        if (event.payload) onProgress(event.payload)
+      })
+    }
+    return await invoke<AiModelsStatus>('uninstall_ai_models', {
+      targetMode: opts.targetMode,
+      removeCache: Boolean(opts.removeCache),
+    })
   } finally {
     unlisten?.()
     if (win && !prevInstalling) win.__FORMLOOM_MODELS_INSTALLING__ = false

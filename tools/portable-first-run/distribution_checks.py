@@ -6,6 +6,8 @@ import json
 import os
 import re
 import subprocess
+import sys
+import tempfile
 from http.client import HTTPException
 from pathlib import Path
 from urllib import request
@@ -16,6 +18,11 @@ from build import HERE, REMOTE_MODULES, REPO, read_channel, sha
 from check_release_version import check_source
 from release_identity import from_manifest, identity, name_for
 from release_inventory import check_member
+
+_PORTABLE_DIR = HERE.parents[1] / "backend" / "portable"
+if str(_PORTABLE_DIR) not in sys.path:
+    sys.path.insert(0, str(_PORTABLE_DIR))
+from source_leak_gate import assert_clean as assert_no_source_leaks, audit_zip
 
 RELEASES = f"https://github.com/{REPO}/releases"
 ALIAS = "Formloom-Windows-x64.zip"
@@ -129,6 +136,15 @@ def verify_bundles(folder, manifest):
     resources = {name: members["starter/" + name] for name in legacy}
     if member_hashes(payload) != resources or embedded_hashes(folder / names["standalone_upgrade"]) != resources:
         raise ValueError("Upgrade payload and standalone upgrade must embed the same three CUDA files")
+    # Mandatory source-leakage hard gate on BOTH embedded CUDA & Vulkan app-core ZIPs.
+    with tempfile.TemporaryDirectory(prefix="formloom-leak-check-") as tmp_str:
+        tmp = Path(tmp_str)
+        with ZipFile(setup) as z:
+            for tag, member in (("cuda", "starter/" + core["asset_name"]),
+                                ("vulkan", "starter/vulkan/" + vk_core["asset_name"])):
+                extracted = tmp / f"{tag}-{Path(member).name}"
+                extracted.write_bytes(z.read(member))
+                assert_no_source_leaks(audit_zip(extracted, require_app_core=True))
 
 
 def verify_local(folder, manifest=None):
@@ -166,6 +182,11 @@ def verify_local(folder, manifest=None):
     check_member(runtime)
     if runtime.stat().st_size != rt["size_bytes"] or sha(runtime) != rt["sha256"]:
         raise ValueError("Staged H2 runtime does not match its pin")
+    assert_no_source_leaks(audit_zip(runtime, require_app_core=False))
+    cuda_rt_name = manifest["modules"]["runtime-base"]["asset_name"]
+    cuda_rt = folder / cuda_rt_name
+    if cuda_rt.is_file():
+        assert_no_source_leaks(audit_zip(cuda_rt, require_app_core=False))
     verify_bundles(folder, manifest)
     return manifest
 

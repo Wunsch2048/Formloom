@@ -682,7 +682,7 @@ export function InsertAssetModal({
 
         <div className="fl-ins-foot">
           <span style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
-            提示：可连续点击多张贴图依次上车，贴完点右侧「完成」回到展厅调摆位。
+            {tab === 'local' ? '' : '可连续贴入多张素材，完成后返回展厅调摆位'}
           </span>
           <button
             type="button"

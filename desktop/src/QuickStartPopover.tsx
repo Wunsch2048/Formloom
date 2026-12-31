@@ -53,7 +53,7 @@ const FLOW_CARDS: readonly FlowCardDef[] = [
     id: 'itasha',
     icon: 'itasha',
     title: '从零做一台痛车',
-    desc: '选车排雷（支持 UDP 5500 实时识车）→ 抠图配色 → 立绘生图 → 一键导入游戏存档。',
+    desc: '从 3D 车壳排雷（支持 UDP 5500 实时识车）到 AI 抠图生图，一步直写游戏存档。',
     nodes: ['01', '02', '03', '05'],
     sequential: true,
   },
@@ -383,6 +383,7 @@ export interface QuickStartPopoverProps {
   page: Page
   settings: Settings
   pinned: boolean
+  exiting?: boolean
   anchorRef: RefObject<HTMLElement | null>
   popoverRef?: RefObject<HTMLElement | null>
   onPin: () => void
@@ -413,6 +414,7 @@ export function QuickStartPopover({
   page,
   settings,
   pinned,
+  exiting = false,
   anchorRef,
   popoverRef,
   onPin,
@@ -490,7 +492,7 @@ export function QuickStartPopover({
   return createPortal(
     <aside
       ref={bindAsideRef}
-      className={'fl-quick-start is-rail-pop' + (pinned ? ' is-pinned' : '')}
+      className={'fl-quick-start is-rail-pop' + (pinned ? ' is-pinned' : '') + (exiting ? ' fl-pop-exiting' : '')}
       id="quick-start"
       role="dialog"
       aria-label="快速上手向导"
@@ -627,7 +629,6 @@ export function QuickStartPopover({
         ) : (
           <div className="fl-quick-start-tips-panel" role="region" aria-label={`${currentPageLabel}实操贴士`}>
             <div className="fl-quick-start-tips-lead">
-              <span className="fl-quick-start-tips-page">{currentPageLabel}</span>
               <span className="fl-quick-start-tips-summary">{tipConfig.summary}</span>
             </div>
             <ol className="fl-quick-start-tips-list">

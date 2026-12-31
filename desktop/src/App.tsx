@@ -6,16 +6,17 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { listen } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
 import { describeMarkStage } from './useMarkPlayback'
-import { portraitDevice, stripLeadingPortraitNotice } from './computeCapabilities'
-import { useApp, useToast, activeJob, contrastForegroundForColor, defaultPageForSettings, finishedJob, jobState, pageAvailable, persist, recall, surfaceReadableAccentColor } from './store'
+import { installedEngine, markRoutes, portraitDevice, stripLeadingPortraitNotice } from './computeCapabilities'
+import { useApp, activeJob, contrastForegroundForColor, defaultPageForSettings, finishedJob, jobState, pageAvailable, persist, recall, surfaceReadableAccentColor } from './store'
 import { api, saveHostTheme } from './api'
 import { appearanceKey } from './Appearance'
 import { editorProjectsRemovedEvent } from './editorModel'
 import { sideNames, type Data, type Page, type ThemeMode, type JobRef } from './types'
 import { Seg, Icon, RailGlyph } from './ui'
 import { staggerStyle } from './motion/MotionPrimitives'
-import { StatusMark, LoadingIndicator, SwipeRow, type MicroStatus, type SwipeAction } from './motion/MicroPrimitives'
-import { StudioTasks } from './studioTasks'
+import { StatusMark, LoadingIndicator, SwipeRow, usePresence, type MicroStatus, type SwipeAction } from './motion/MicroPrimitives'
+import { JobStepTrack, StudioTasks } from './studioTasks'
+import { EmptyStarterCard } from './EmptyStarterCard'
 import { ResourceImage } from './sceneAssets'
 import {
   consumePendingProjectsTab,
@@ -51,6 +52,20 @@ import { HomeSilkCorner } from './HomeSilkCorner'
 import { Onboarding } from './Onboarding'
 import { QuickStartPopover } from './QuickStartPopover'
 import { ShortcutHelpModal } from './ShortcutHelpModal'
+import { CommandPaletteModal } from './CommandPaletteModal'
+import { ToastStack } from './ToastStack'
+import {
+  consumeUnverifiedExitDeletes,
+  flushUndoableDeletesBeforeExit,
+  getPendingDeleteKeys,
+  hasPendingUndoableDeletes,
+  isPendingDelete,
+  scheduleUndoableDelete,
+  subscribePendingDeletes,
+} from './undoDelete'
+import { EngineEvolutionModal } from './EngineEvolutionModal'
+import { MarkEvolutionModal } from './MarkEvolutionModal'
+import { DevChronicleModal } from './DevChronicleModal'
 import { nextSplashQuote } from './splashQuotes'
 import { fetchAiModelsStatus } from './aiModels'
 import { RoboText, RoboUltraPill } from './RoboMaxBadge'
@@ -116,19 +131,7 @@ const KeepAlivePane = memo(
 )
 
 function ToastHost() {
-  const toast = useToast()
-  const [showToast, setShowToast] = useState(false)
-  useEffect(() => {
-    if (!toast.text) return
-    setShowToast(true)
-    const t = setTimeout(() => setShowToast(false), 4000)
-    return () => clearTimeout(t)
-  }, [toast])
-  return (
-    <div className={'toast ' + (showToast ? 'show' : '')} role="status">
-      {toast.text}
-    </div>
-  )
+  return <ToastStack />
 }
 
 class PageErrorBoundary extends Component<
@@ -599,21 +602,40 @@ function Projects({ resume }: { resume: () => void }) {
     [menu, setMenu] = useState<{ x: number; y: number; row: Data; anchor?: HTMLButtonElement } | null>(null),
     [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null),
     [confirmDel, setConfirmDel] = useState<{ rows: Data[]; reason?: 'cleanup' } | null>(null),
-    [confirmDraftDel, setConfirmDraftDel] = useState<
-      | { kind: 'livery'; id: string; revision: number; label: string }
-      | { kind: 'sticker'; id: string; label: string }
-      | null
-    >(null),
-    [deletingDraft, setDeletingDraft] = useState(false),
+    [pendingDraftDeleteTick, setPendingDraftDeleteTick] = useState(0),
     [batch, setBatch] = useState(false),
     [selected, setSelected] = useState<Set<string>>(new Set()),
     [deleting, setDeleting] = useState(false),
     [change, setChange] = useState<{ target: Data | null; source: Data | null; revision: number;
       editor?: NonNullable<typeof editorWorkspace>; name: string; editorName?: string; projectDirty: boolean } | null>(null),
     [busyId, setBusyId] = useState('')
+  const editorWorkspaceIdRef = useRef<string | undefined>(editorWorkspace?.id)
+  editorWorkspaceIdRef.current = editorWorkspace?.id
   rowsRef.current = rows
   liveryDraftsRef.current = liveryDrafts
   stickerDraftsRef.current = stickerDrafts
+
+  // Refresh drafts if MarkLibrary committed a 2D draft deletion while Projects is kept alive
+  useEffect(() => {
+    const onExternalDraftDeleted = (e: Event) => {
+      const ids = (e as CustomEvent<string[]>).detail
+      if (!Array.isArray(ids) || !ids.length) return
+      const removed = new Set(ids.map(String))
+      setStickerDrafts((prev) => {
+        if (!prev) return prev
+        const next = prev.filter((x) => !removed.has(String(x.id)))
+        const delta = prev.length - next.length
+        if (delta > 0) {
+          setStickerTotal((tot) => (tot != null ? Math.max(0, tot - delta) : tot))
+        }
+        return next
+      })
+    }
+    window.addEventListener('formloom:sticker-drafts-deleted', onExternalDraftDeleted)
+    return () => window.removeEventListener('formloom:sticker-drafts-deleted', onExternalDraftDeleted)
+  }, [])
+
+  useEffect(() => subscribePendingDeletes(() => setPendingDraftDeleteTick((n) => n + 1)), [])
 
   useEffect(() => {
     if (page !== 'projects') return
@@ -747,11 +769,9 @@ function Projects({ resume }: { resume: () => void }) {
 
   const dialog = useRef<HTMLElement>(null)
   const deleteDialog = useRef<HTMLDivElement>(null)
-  const draftDeleteDialog = useRef<HTMLDivElement>(null)
   const switchDialog = useRef<HTMLDivElement>(null)
   const menuBox = useRef<HTMLDivElement>(null)
   useModalFocus(deleteDialog, page === 'projects' && !!confirmDel, () => { if (!deleting) setConfirmDel(null) })
-  useModalFocus(draftDeleteDialog, page === 'projects' && !!confirmDraftDel, () => { if (!deletingDraft) setConfirmDraftDel(null) })
   useModalFocus(switchDialog, page === 'projects' && !!change, () => { if (!opening) setChange(null) })
   useEffect(() => {
     if (page !== 'projects') {
@@ -759,7 +779,6 @@ function Projects({ resume }: { resume: () => void }) {
       setRenaming(null)
       setChange(null)
       setConfirmDel(null)
-      setConfirmDraftDel(null)
       setBatch(false)
       setSelected(new Set())
     }
@@ -825,23 +844,44 @@ function Projects({ resume }: { resume: () => void }) {
     })
   }, [projTab, rows, project, filter, needle])
 
+  const visibleLiveryDrafts = useMemo(() => {
+    void pendingDraftDeleteTick
+    if (!liveryDrafts) return null
+    return liveryDrafts.filter((d) => !isPendingDelete(`livery-draft:${d.id}`))
+  }, [liveryDrafts, pendingDraftDeleteTick])
+
+  const visibleStickerDrafts = useMemo(() => {
+    void pendingDraftDeleteTick
+    if (!stickerDrafts) return null
+    const batchIds = new Set<string>()
+    for (const batchKey of getPendingDeleteKeys('mark-draft-batch:')) {
+      for (const id of batchKey.slice('mark-draft-batch:'.length).split(',')) {
+        if (id) batchIds.add(id)
+      }
+    }
+    return stickerDrafts.filter((d) => {
+      const id = String(d.id)
+      return !isPendingDelete(`mark-draft:${id}`) && !batchIds.has(id)
+    })
+  }, [stickerDrafts, pendingDraftDeleteTick])
+
   const filteredLiveries = useMemo(() => {
     if (projTab !== 'liveries') return []
-    return (liveryDrafts || []).filter((d) => {
+    return (visibleLiveryDrafts || []).filter((d) => {
       if (!needle) return true
       const text = `${d.name || ''} ${d.vehicle?.display_name || ''} ${d.vehicle?.ordinal || ''}`.toLowerCase()
       return text.includes(needle)
     })
-  }, [projTab, liveryDrafts, needle])
+  }, [projTab, visibleLiveryDrafts, needle])
 
   const filteredStickers = useMemo(() => {
     if (projTab !== 'stickers') return []
-    return (stickerDrafts || []).filter((d) => {
+    return (visibleStickerDrafts || []).filter((d) => {
       if (!needle) return true
       const text = `${d.name || ''} ${d.source_kind || ''} ${d.id || ''}`.toLowerCase()
       return text.includes(needle)
     })
-  }, [projTab, stickerDrafts, needle])
+  }, [projTab, visibleStickerDrafts, needle])
 
   const openMenu = (e: React.MouseEvent, row: Data) => {
     e.preventDefault()
@@ -874,6 +914,10 @@ function Projects({ resume }: { resume: () => void }) {
     }
     if ((window as Data).__FORMLOOM_ARTWORK_DIRTY__) {
       notify('请先到「抠图配色」应用或清空修改，再切换工程')
+      return
+    }
+    if ((window as Data).__FORMLOOM_PATCH_RUNNING__ || (window as Data).__FORMLOOM_PATCH_DIRTY__) {
+      notify('局部精修尚在运行或有未提交的选区，请先完成或关闭局部精修后再切换工程')
       return
     }
     setOpening(true)
@@ -993,42 +1037,105 @@ function Projects({ resume }: { resume: () => void }) {
     }
     return null
   }
-  const executeDraftDelete = async () => {
-    if (!confirmDraftDel || deletingDraft) return
-    if (confirmDraftDel.kind === 'livery') {
-      const blocked = checkLiveryDraftDeletable(confirmDraftDel.id)
-      if (blocked) {
-        notify(blocked)
-        setConfirmDraftDel(null)
-        return
-      }
-    } else if (editorWorkspace?.id === confirmDraftDel.id) {
-      notify('当前正在编辑此草稿，请先切换或关闭后再删除')
-      setConfirmDraftDel(null)
+  const scheduleLiveryDraftDelete = (doc: LiveryDocument) => {
+    const blocked = checkLiveryDraftDeletable(doc.id)
+    if (blocked) {
+      notify(blocked)
       return
     }
-    setDeletingDraft(true)
-    try {
-      if (confirmDraftDel.kind === 'livery') {
-        await deleteLiveryDocument(confirmDraftDel.id, confirmDraftDel.revision)
-        setLiveryDrafts((prev) => prev?.filter((x) => x.id !== confirmDraftDel.id) ?? null)
+    const key = `livery-draft:${doc.id}`
+    if (isPendingDelete(key)) return
+    const label = doc.name || '未命名整车涂装'
+    const detail = [doc.vehicle?.display_name || '整车涂装', `${doc.total_layers ?? 0} 层`]
+      .filter(Boolean)
+      .join(' · ')
+    scheduleUndoableDelete({
+      key,
+      label: `已删除整车涂装草稿「${label}」`,
+      detail,
+      durationMs: 5000,
+      payload: doc,
+      onOptimisticRemove: () => {
+        setPendingDraftDeleteTick((n) => n + 1)
+      },
+      onRestore: () => {
+        setPendingDraftDeleteTick((n) => n + 1)
+      },
+      onCommit: async () => {
+        const commitBlocked = checkLiveryDraftDeletable(doc.id)
+        if (commitBlocked) throw new Error(commitBlocked)
+        await deleteLiveryDocument(doc.id, doc.revision)
+        setLiveryDrafts((prev) => prev?.filter((x) => x.id !== doc.id) ?? null)
         dispatchLiveryLibraryRefresh()
         dispatchTelemetryDirty()
-        notify(`已删除整车涂装草稿「${confirmDraftDel.label}」`)
-      } else {
-        await api('/editor/documents/' + encodeURIComponent(confirmDraftDel.id) + '/delete', {})
-        setStickerDrafts((prev) => prev?.filter((x) => x.id !== confirmDraftDel.id) ?? null)
-        setStickerTotal((prev) => (prev != null ? Math.max(0, prev - 1) : prev))
-        dispatchTelemetryDirty()
-        notify(`已删除贴图草稿「${confirmDraftDel.label}」`)
-      }
-      setConfirmDraftDel(null)
-    } catch (err) {
-      notify(String(err))
-    } finally {
-      setDeletingDraft(false)
-    }
+      },
+      onCommitSuccess: () => {
+        setPendingDraftDeleteTick((n) => n + 1)
+      },
+      onCommitError: () => {
+        setPendingDraftDeleteTick((n) => n + 1)
+      },
+    })
   }
+  const scheduleStickerDraftDelete = (doc: Data, title: string) => {
+    const id = String(doc.id)
+    if (editorWorkspaceIdRef.current === id) {
+      notify('当前正在编辑此草稿，请先切换或关闭后再删除')
+      return
+    }
+    const key = `mark-draft:${id}`
+    if (isPendingDelete(key)) return
+    const expectedRevision = typeof doc.revision === 'number' ? doc.revision : undefined
+    if (expectedRevision === undefined) {
+      notify('贴图草稿缺少版本号，已为您刷新列表，请刷新后再删除')
+      setStickerReloadSeq((n) => n + 1)
+      return
+    }
+    const detail =
+      typeof doc.layer_count === 'number'
+        ? `${doc.layer_count} 层 · r${expectedRevision}`
+        : `r${expectedRevision}`
+    scheduleUndoableDelete({
+      key,
+      label: `已删除贴图草稿「${title}」`,
+      detail,
+      durationMs: 5000,
+      payload: doc,
+      onOptimisticRemove: () => {
+        setPendingDraftDeleteTick((n) => n + 1)
+      },
+      onRestore: () => {
+        setPendingDraftDeleteTick((n) => n + 1)
+      },
+      onCommit: async () => {
+        if (editorWorkspaceIdRef.current === id) {
+          throw new Error('当前正在编辑此草稿，无法删除')
+        }
+        await api(
+          '/editor/documents/' + encodeURIComponent(id) + '/delete',
+          { revision: expectedRevision },
+        )
+        setStickerDrafts((prev) => prev?.filter((x) => String(x.id) !== id) ?? null)
+        setStickerTotal((prev) => (prev != null ? Math.max(0, prev - 1) : prev))
+        window.dispatchEvent(new CustomEvent('formloom:sticker-drafts-deleted', { detail: [id] }))
+        dispatchTelemetryDirty()
+      },
+      onCommitSuccess: () => {
+        setPendingDraftDeleteTick((n) => n + 1)
+      },
+      onCommitError: () => {
+        setPendingDraftDeleteTick((n) => n + 1)
+        setStickerReloadSeq((n) => n + 1)
+      },
+    })
+  }
+  useEffect(() => {
+    const unverified = consumeUnverifiedExitDeletes()
+    if (unverified.length === 0) return
+    setStickerReloadSeq((n) => n + 1)
+    dispatchLiveryLibraryRefresh()
+    notify('上次退出时有未确认的删除操作，已为您自动刷新最新列表以供核对')
+  }, [notify])
   const executeDelete = async () => {
     if (!confirmDel || deleting) return
     setDeleting(true)
@@ -1114,10 +1221,16 @@ function Projects({ resume }: { resume: () => void }) {
   const visibleProjects = filtered.slice(projStartRow * projCols, projEndRow * projCols)
   const projTopPad = projStartRow * projRowStride
   const projBottomPad = Math.max(0, (projTotalRows - projEndRow) * projRowStride)
-  const stickerTabCount = stickerDrafts
+  const pendingStickerCount =
+    stickerDrafts && visibleStickerDrafts
+      ? Math.max(0, stickerDrafts.length - visibleStickerDrafts.length)
+      : 0
+  const adjustedStickerTotal =
+    stickerTotal != null ? Math.max(0, stickerTotal - pendingStickerCount) : null
+  const stickerTabCount = visibleStickerDrafts
     ? stickerNextBefore != null
-      ? `${stickerDrafts.length}+`
-      : `${stickerDrafts.length}`
+      ? `${visibleStickerDrafts.length}+`
+      : `${visibleStickerDrafts.length}`
     : ''
 
   return (
@@ -1142,20 +1255,20 @@ function Projects({ resume }: { resume: () => void }) {
               }}
               options={[
                 { value: 'projects', label: `痛车工程${rows ? ` (${rows.length})` : ''}` },
-                { value: 'liveries', label: `整车涂装草稿${liveryDrafts ? ` (${liveryDrafts.length})` : ''}` },
+                { value: 'liveries', label: `整车涂装草稿${visibleLiveryDrafts ? ` (${visibleLiveryDrafts.length})` : ''}` },
                 { value: 'stickers', label: `贴图草稿${stickerTabCount ? ` (${stickerTabCount})` : ''}` },
               ]}
             />
-            {projTab === 'projects' && rows && (
-              <span className="section-meta dot-num">{filtered.length} / {rows.length} 份</span>
+            {projTab === 'projects' && rows && filtered.length < rows.length && (
+              <span className="section-meta dot-num">命中 {filtered.length} / {rows.length} 份</span>
             )}
-            {projTab === 'liveries' && liveryDrafts && (
-              <span className="section-meta dot-num">{filteredLiveries.length} / {liveryDrafts.length} 套</span>
+            {projTab === 'liveries' && visibleLiveryDrafts && filteredLiveries.length < visibleLiveryDrafts.length && (
+              <span className="section-meta dot-num">命中 {filteredLiveries.length} / {visibleLiveryDrafts.length} 套</span>
             )}
-            {projTab === 'stickers' && stickerDrafts && (
+            {projTab === 'stickers' && visibleStickerDrafts && (filteredStickers.length < (adjustedStickerTotal ?? visibleStickerDrafts.length) || stickerNextBefore != null) && (
               <span className="section-meta dot-num">
-                {filteredStickers.length} / {stickerTotal ?? stickerDrafts.length} 组
-                {stickerNextBefore != null ? `（已载入 ${stickerDrafts.length}）` : ''}
+                {filteredStickers.length} / {adjustedStickerTotal ?? visibleStickerDrafts.length} 组
+                {stickerNextBefore != null ? `（已载入 ${visibleStickerDrafts.length}）` : ''}
               </span>
             )}
           </div>
@@ -1308,14 +1421,30 @@ function Projects({ resume }: { resume: () => void }) {
                 </button>
               </div>
             </div>
-          ) : !liveryDrafts ? (
+          ) : !visibleLiveryDrafts ? (
             <div className="fl-empty"><LoadingIndicator label="读取整车涂装草稿中…" size={16} showBar /></div>
           ) : filteredLiveries.length === 0 ? (
-            <div className="fl-empty">
-              {liveryDrafts.length === 0
-                ? '暂无本地 3D 整车涂装草稿，可在「涂装库」打开游戏涂装或进入「涂装编辑器」新建'
-                : '没有匹配的整车涂装草稿'}
-            </div>
+            <EmptyStarterCard
+              kicker={visibleLiveryDrafts.length === 0 ? 'LIVERY DRAFTS' : 'NO MATCHES'}
+              title={visibleLiveryDrafts.length === 0 ? '还没有本地 3D 涂装草稿' : '没有匹配的整车涂装草稿'}
+              description={
+                visibleLiveryDrafts.length === 0
+                  ? '可以在涂装库里打开任意游戏涂装继续精修，或直接打开涂装编辑器新建一套整车作品。'
+                  : '试试换个关键词，或者清空筛选查看全部草稿。'
+              }
+              actions={
+                visibleLiveryDrafts.length === 0
+                  ? [
+                      ...(pageAvailable('livery3d', settings)
+                        ? [{ label: '打开涂装编辑器', primary: true, onClick: () => go('livery3d') }]
+                        : []),
+                      ...(pageAvailable('liveries', settings)
+                        ? [{ label: '前往涂装库', onClick: () => go('liveries') }]
+                        : []),
+                    ]
+                  : [{ label: '清空搜索', primary: true, onClick: () => setQuery('') }]
+              }
+            />
           ) : (
             <div
               className="fl-proj-grid"
@@ -1393,13 +1522,7 @@ function Projects({ resume }: { resume: () => void }) {
                         className="btn-secondary btn-compact"
                         onClick={(e) => {
                           e.stopPropagation()
-                          const blocked = checkLiveryDraftDeletable(doc.id)
-                          if (blocked) {
-                            notify(blocked)
-                            return
-                          }
-                          const label = doc.name || '未命名整车涂装'
-                          setConfirmDraftDel({ kind: 'livery', id: doc.id, revision: doc.revision, label })
+                          scheduleLiveryDraftDelete(doc)
                         }}
                       >
                         删除
@@ -1427,30 +1550,37 @@ function Projects({ resume }: { resume: () => void }) {
                 </button>
               </div>
             </div>
-          ) : !stickerDrafts ? (
+          ) : !visibleStickerDrafts ? (
             <div className="fl-empty"><LoadingIndicator label="读取贴图草稿中…" size={16} showBar /></div>
           ) : filteredStickers.length === 0 ? (
-            <div className="fl-empty">
-              <div style={{ display: 'grid', justifyItems: 'center', gap: 10 }}>
-                <span>
-                  {stickerDrafts.length === 0
-                    ? '暂无已保存的 2D 贴图草稿，可在「贴图编辑器」创作或精修贴图后保存'
-                    : stickerNextBefore != null
-                      ? '当前已载入的贴图草稿中没有匹配项，可加载更多后继续查找'
-                      : '没有匹配的贴图草稿'}
-                </span>
-                {stickerNextBefore != null && (
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    disabled={stickerLoadingMore}
-                    onClick={() => void loadMoreStickers()}
-                  >
-                    {stickerLoadingMore ? '加载中…' : '加载更多贴图草稿'}
-                  </button>
-                )}
-              </div>
-            </div>
+            <EmptyStarterCard
+              kicker={visibleStickerDrafts.length === 0 ? 'STICKER DRAFTS' : 'NO MATCHES'}
+              title={visibleStickerDrafts.length === 0 ? '还没有保存的 2D 贴图草稿' : '没有匹配的贴图草稿'}
+              description={
+                visibleStickerDrafts.length === 0
+                  ? '在贴图编辑器中绘制或精修任意贴图并保存，草稿会归档在这里方便随时续画。'
+                  : stickerNextBefore != null
+                    ? '当前已载入的贴图草稿里没有匹配项，可以加载更多历史草稿或清空搜索。'
+                    : '试试换个关键词，或者清空搜索查看全部贴图草稿。'
+              }
+              actions={
+                visibleStickerDrafts.length === 0
+                  ? [
+                      ...(pageAvailable('06', settings)
+                        ? [{ label: '新建空白贴图', primary: true, onClick: () => openEditor({ kind: 'blank' }) }]
+                        : []),
+                      ...(pageAvailable('library', settings)
+                        ? [{ label: '前往贴图库', onClick: () => go('library') }]
+                        : []),
+                    ]
+                  : [
+                      ...(stickerNextBefore != null
+                        ? [{ label: stickerLoadingMore ? '加载中…' : '加载更多贴图草稿', primary: true, disabled: stickerLoadingMore, onClick: () => void loadMoreStickers() }]
+                        : []),
+                      { label: '清空搜索', primary: stickerNextBefore == null, onClick: () => setQuery('') },
+                    ]
+              }
+            />
           ) : (
             <>
               <div
@@ -1498,11 +1628,7 @@ function Projects({ resume }: { resume: () => void }) {
                             className="btn-secondary btn-compact"
                             onClick={(e) => {
                               e.stopPropagation()
-                              if (editorWorkspace?.id === doc.id) {
-                                notify('当前正在编辑此草稿，请先切换或关闭后再删除')
-                                return
-                              }
-                              setConfirmDraftDel({ kind: 'sticker', id: doc.id, label: title })
+                              scheduleStickerDraftDelete(doc, title)
                             }}
                           >
                             删除
@@ -1523,7 +1649,7 @@ function Projects({ resume }: { resume: () => void }) {
                   >
                     {stickerLoadingMore
                       ? '加载中…'
-                      : `加载更多贴图草稿（已载入 ${stickerDrafts.length}${stickerTotal != null ? ` / ${stickerTotal}` : ''}）`}
+                      : `加载更多贴图草稿（已载入 ${visibleStickerDrafts.length}${adjustedStickerTotal != null ? ` / ${adjustedStickerTotal}` : ''}）`}
                   </button>
                 </div>
               )}
@@ -1549,7 +1675,34 @@ function Projects({ resume }: { resume: () => void }) {
         ) : !rows ? (
           <div className="fl-empty"><LoadingIndicator label="读取工程列表中…" size={16} showBar /></div>
         ) : filtered.length === 0 ? (
-          <div className="fl-empty">{rows.length === 0 ? '暂无已保存工程，可点击右上角新建二维工程或在选车排雷绑定车型' : '没有匹配的工程'}</div>
+          <EmptyStarterCard
+            kicker={rows.length === 0 ? 'READY TO CREATE' : 'NO MATCHES'}
+            title={rows.length === 0 ? '还没有保存的痛车工程' : '没有匹配的工程'}
+            description={
+              rows.length === 0
+                ? '可以从选车排雷绑定一辆实车开始整车痛车，或者直接新建一份二维立绘工程快速出图。'
+                : '试试调整筛选分类或清空搜索词，查看全部已保存工程。'
+            }
+            actions={
+              rows.length === 0
+                ? [
+                    { label: '新建二维立绘工程', primary: true, onClick: () => void requestTarget(null) },
+                    ...(pageAvailable('01', settings)
+                      ? [{ label: '去选车排雷', onClick: () => go('01') }]
+                      : []),
+                  ]
+                : [
+                    {
+                      label: '清除筛选与搜索',
+                      primary: true,
+                      onClick: () => {
+                        setQuery('')
+                        setFilter('all')
+                      },
+                    },
+                  ]
+            }
+          />
         ) : (
           <div
             className="fl-proj-grid"
@@ -1600,7 +1753,7 @@ function Projects({ resume }: { resume: () => void }) {
                     {isCurrent && (
                       <span className="fl-proj-current-pill">
                         <i aria-hidden="true" />
-                        当前
+                        <span>当前</span>
                       </span>
                     )}
                     {batch ? <span
@@ -1669,7 +1822,7 @@ function Projects({ resume }: { resume: () => void }) {
                       <strong className="fl-proj-title" data-tooltip={title}>{title}</strong>
                     )}
                     <span className="fl-proj-sub" data-tooltip={isVeh && p.vehicle?.model && p.vehicle.model !== title ? p.vehicle.model : undefined}>
-                      {isVeh ? (p.vehicle?.model || '3D 车壳') : '二维立绘'}
+                      {isVeh ? (p.vehicle?.model && p.vehicle.model !== title ? p.vehicle.model : '3D 车壳') : (title === '二维立绘' ? '独立贴图' : '二维立绘')}
                     </span>
                     <div className="fl-proj-foot">
                       <span className="fl-proj-faces" aria-label="各车面进度">
@@ -1771,45 +1924,6 @@ function Projects({ resume }: { resume: () => void }) {
           </div>
         </div>, document.body,
       )}
-      {page === 'projects' && confirmDraftDel && createPortal(
-        <div className="fl-scrim" onClick={() => { if (!deletingDraft) setConfirmDraftDel(null) }}>
-          <div
-            ref={draftDeleteDialog}
-            className="panel fl-confirm"
-            role="alertdialog"
-            aria-modal="true"
-            aria-label={confirmDraftDel.kind === 'livery' ? '删除整车涂装草稿' : '删除贴图草稿'}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <strong>
-              {confirmDraftDel.kind === 'livery'
-                ? `删除整车涂装草稿「${confirmDraftDel.label}」？`
-                : `删除贴图草稿「${confirmDraftDel.label}」？`}
-            </strong>
-            <span className="section-meta">
-              此操作不可撤销，草稿文件将被永久移除（已写入游戏存档或备份到资源库的作品不受影响）。
-            </span>
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-              <button
-                type="button"
-                className="btn-secondary"
-                disabled={deletingDraft}
-                onClick={() => setConfirmDraftDel(null)}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className="btn-primary fl-btn-danger"
-                disabled={deletingDraft}
-                onClick={() => void executeDraftDelete()}
-              >
-                {deletingDraft ? '删除中…' : '确认删除'}
-              </button>
-            </div>
-          </div>
-        </div>, document.body,
-      )}
       {page === 'projects' && change && createPortal(
         <div className="fl-scrim" onClick={() => { if (!opening) setChange(null) }}>
           <div ref={switchDialog} className="panel fl-confirm" role="alertdialog" aria-modal="true"
@@ -1864,10 +1978,12 @@ function Queue({
   close,
   act,
   onMark,
+  exiting = false,
 }: {
   close: () => void
   act: (j: JobRef, a: 'first' | 'cancel') => void
   onMark: (id: string, scope: string) => void
+  exiting?: boolean
 }) {
   const { queueJobs: jobs, project, setSide, go, notify, clearQueue, removeJob, retryMark } = useApp(),
     live = jobs
@@ -1929,14 +2045,16 @@ function Queue({
   return (
     <div
       ref={card}
-      className="panel queue-drawer open"
+      className={'panel queue-drawer open fl-drawer-slide' + (exiting ? ' is-exiting' : '')}
       role="region"
       aria-label="生图任务队列"
     >
       <div className="section-head">
         <span className="section-title">生图队列</span>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <span className="section-meta">{live.length} 项进行中{jobs.length > 0 ? ' · 左滑操作' : ''}</span>
+          {jobs.length > 0 && (
+            <span className="section-meta">{live.length} 项进行中 · 左滑操作</span>
+          )}
           <button type="button" className="btn-secondary btn-compact"
             disabled={!jobs.some((job) => finishedJob(job.row))} onClick={clearQueue}>
             一键清除已结束记录
@@ -2052,6 +2170,7 @@ function Queue({
                       <FailureHelpActions page={j.kind === 'mark' ? '04' : '03'} compact stopPropagation />
                     </div>
                   )}
+                  {!finishedJob(j.row) && <JobStepTrack job={j} />}
                 </div>
                 {j.kind === 'mark' && j.row.pollIssue && (
                   <button type="button" className="btn-secondary btn-compact"
@@ -2075,6 +2194,8 @@ export default function App() {
     [splashKey, replay] = useState(0),
     [queue, setQueue] = useState(false),
     [quickStart, setQuickStart] = useState(false),
+    queuePresence = usePresence(queue, 155),
+    quickPresence = usePresence(quickStart, 145),
     [quickPinnedState, setQuickPinnedState] = useState(false),
     [cancel, confirmCancel] = useState<JobRef | null>(null)
   const [maximized, setMaximized] = useState(false)
@@ -2133,25 +2254,25 @@ export default function App() {
     const risks: string[] = []
     const running = jobsRef.current.filter((j) => activeJob(jobState(j.row)))
     if (running.length > 0) {
-      risks.push(`当前有 ${running.length} 个生成任务正在运行，直接退出将中断生成进度`)
+      risks.push(`${running.length} 个生成任务正在运行`)
     }
     if ((window as Data).__FORMLOOM_MODELS_INSTALLING__) {
-      risks.push('正在下载或补装 AI 运行模型，直接退出将中断下载进度')
+      risks.push('正在下载或补装本地 AI 模型')
     }
     if ((window as Data).__FORMLOOM_PATCH_RUNNING__) {
-      risks.push('当前有局部补画任务正在运行，直接退出将中断补画进度')
+      risks.push('局部补画任务正在运行')
     }
     if ((window as Data).__FORMLOOM_ARTWORK_DIRTY__) {
-      risks.push('抠图配色还有未应用的修改，无法通过退出弹窗自动保存，请先返回「抠图配色」应用或清空')
+      risks.push('抠图配色有未应用的修改（无法自动保存，请先返回应用或清空）')
     }
     if ((window as Data).__FORMLOOM_PATCH_DIRTY__) {
-      risks.push('局部精修工作台尚有未提交的圈选区域，直接退出将丢失本次选区')
+      risks.push('局部精修工作台有未提交的圈选区域')
     }
     if ((window as Data).__FORMLOOM_EDITOR_DIRTY__) {
-      risks.push('贴图编辑器尚有未保存的图层修改，直接退出将丢失未保存内容')
+      risks.push('贴图编辑器有未保存的图层修改')
     }
     if ((window as Data).__FORMLOOM_LIVERY3D_DIRTY__) {
-      risks.push('涂装编辑器尚有未保存的整车漆面或图层修改，直接退出将丢失未保存内容')
+      risks.push('涂装编辑器有未保存的漆面或图层修改')
     }
     return risks
   }, [])
@@ -2162,9 +2283,16 @@ export default function App() {
     } catch {}
     if (!isTauriEnv() || forceExitRef.current) return
     forceExitRef.current = true
-    void invoke('arm_close_guard', { armed: false }).catch(() => {})
-    const win = getCurrentWindow()
-    void win.destroy().catch(() => win.close().catch(() => {}))
+    const destroyWindow = () => {
+      void invoke('arm_close_guard', { armed: false }).catch(() => {})
+      const win = getCurrentWindow()
+      void win.destroy().catch(() => win.close().catch(() => {}))
+    }
+    if (hasPendingUndoableDeletes()) {
+      void flushUndoableDeletesBeforeExit(1500).finally(destroyWindow)
+      return
+    }
+    destroyWindow()
   }, [])
   const requestCloseWindow = useCallback(async () => {
     if (!isTauriEnv() || forceExitRef.current || exitChecking.current || exitAction.current) return
@@ -2232,6 +2360,7 @@ export default function App() {
         })
       } else {
         if (work.cleanup) await finishExitWork(false)
+        await flushUndoableDeletesBeforeExit()
         await discardEphemeralLiveryDrafts()
         closeNow()
       }
@@ -2306,7 +2435,8 @@ export default function App() {
       }
       if (readyToInspect.current) await finishExitWork(save, save ? exitRisks.project : undefined,
         save && editor ? { name: editor.attached ? undefined : editor.name, project: editorProject } : undefined)
-      // Clean up ephemeral 3D livery drafts only AFTER all save/discard work has succeeded
+      // Flush pending undoable deletes & clean up ephemeral 3D livery drafts before window teardown
+      await flushUndoableDeletesBeforeExit()
       await discardEphemeralLiveryDrafts()
       setExitRisks(null)
       closeNow()
@@ -2776,40 +2906,14 @@ export default function App() {
     })
   }, [hideQuick, notify])
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false)
+  const [quickEngineEvoOpen, setQuickEngineEvoOpen] = useState(false)
+  const [quickMarkEvoOpen, setQuickMarkEvoOpen] = useState(false)
+  const [quickChronicleOpen, setQuickChronicleOpen] = useState(false)
   const openShortcuts = useCallback(() => {
     hideQuick()
     setShortcutsOpen(true)
   }, [hideQuick])
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented) return
-      const target = e.target as HTMLElement | null
-      const inEditable = Boolean(
-        target &&
-          (target.tagName === 'INPUT' ||
-            target.tagName === 'TEXTAREA' ||
-            target.tagName === 'SELECT' ||
-            target.isContentEditable),
-      )
-      const isCtrlSlash = (e.ctrlKey || e.metaKey) && !e.altKey && (e.key === '/' || e.code === 'Slash')
-      const isQuestion = !e.ctrlKey && !e.metaKey && !e.altKey && e.key === '?' && page !== '06'
-      if (!isCtrlSlash && !isQuestion) return
-      if (inEditable) return
-      if (shortcutsOpen) {
-        if (isCtrlSlash) {
-          e.preventDefault()
-          setShortcutsOpen(false)
-        }
-        return
-      }
-      if (document.querySelector('[aria-modal="true"]')) return
-      e.preventDefault()
-      hideQuick()
-      setShortcutsOpen(true)
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [hideQuick, page, shortcutsOpen])
   useEffect(() => () => {
     if (quickStartTimer.current != null) window.clearTimeout(quickStartTimer.current)
   }, [])
@@ -2889,6 +2993,61 @@ export default function App() {
   const elapsed = !motion || elapsedAttempt === app.bootAttempt
   const bootDone = elapsed && app.capabilityReady && !!caps && !app.bootError && termsChecked
   const pagesMounted = (hasBootedOnce || Boolean(caps)) && (bootMountReady || elapsed || bootDone || bootDismissed)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return
+      const target = e.target as HTMLElement | null
+      const inEditable = Boolean(
+        target &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable),
+      )
+      const bootBlocked = !bootDismissed || !bootDone || splash || onboardingOpen || !termsChecked
+      const hasOpenModal = () => Boolean(document.querySelector('[aria-modal="true"]:not([data-closing="true"])'))
+      const isCtrlK = (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (e.key.toLowerCase() === 'k' || e.code === 'KeyK')
+      if (isCtrlK) {
+        if (commandPaletteOpen) {
+          e.preventDefault()
+          setCommandPaletteOpen(false)
+          return
+        }
+        if (bootBlocked || hasOpenModal()) return
+        e.preventDefault()
+        hideQuick()
+        setCommandPaletteOpen(true)
+        return
+      }
+      const isCtrlSlash = (e.ctrlKey || e.metaKey) && !e.altKey && (e.key === '/' || e.code === 'Slash')
+      const isQuestion = !e.ctrlKey && !e.metaKey && !e.altKey && e.key === '?' && page !== '06'
+      if (!isCtrlSlash && !isQuestion) return
+      if (inEditable) return
+      if (shortcutsOpen) {
+        if (isCtrlSlash) {
+          e.preventDefault()
+          setShortcutsOpen(false)
+        }
+        return
+      }
+      if (bootBlocked || hasOpenModal()) return
+      e.preventDefault()
+      hideQuick()
+      setShortcutsOpen(true)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [
+    bootDismissed,
+    bootDone,
+    commandPaletteOpen,
+    hideQuick,
+    onboardingOpen,
+    page,
+    shortcutsOpen,
+    splash,
+    termsChecked,
+  ])
   useEffect(() => {
     if (!bootDone || bootDismissed) return
     if (!motion) {
@@ -3187,6 +3346,33 @@ export default function App() {
     <>
       <TooltipLayer />
       <ShortcutHelpModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+      <CommandPaletteModal
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
+        onOpenChronicle={() => setQuickChronicleOpen(true)}
+        onOpenEngineEvo={() => setQuickEngineEvoOpen(true)}
+        onOpenMarkEvo={() => setQuickMarkEvoOpen(true)}
+        onReplayOnboarding={() => window.dispatchEvent(new Event('formloom:replay-onboarding'))}
+      />
+      <EngineEvolutionModal
+        open={quickEngineEvoOpen}
+        backendLabel={installedEngine(caps).profile === 'vulkan' ? '通用引擎 · Vulkan H2' : '标准引擎 · CUDA'}
+        onClose={() => setQuickEngineEvoOpen(false)}
+      />
+      <MarkEvolutionModal
+        open={quickMarkEvoOpen}
+        backendLabel={
+          markRoutes(caps).gpuAvailable
+            ? `自动切换 · ${installedEngine(caps).profile === 'vulkan' ? 'Vulkan' : 'CUDA'} / CPU`
+            : '文字直出 · CPU'
+        }
+        onClose={() => setQuickMarkEvoOpen(false)}
+      />
+      <DevChronicleModal
+        open={quickChronicleOpen}
+        onClose={() => setQuickChronicleOpen(false)}
+      />
       <div className="ambient-bg">
         <HomeSilkCorner
           bootActive={!bootDismissed && !bootDone}
@@ -3269,7 +3455,7 @@ export default function App() {
                 <span ref={carMeasureRef} className="car-badge-measure" aria-hidden="true">{carLabel}</span>
               </button>
             )}
-            <div className="top-queue-pill">
+            <div className={'top-queue-pill' + (live.length > 0 ? ' is-running' : '')}>
               <button
                 type="button"
                 className="queue-toggle-btn"
@@ -3502,11 +3688,12 @@ export default function App() {
                 >
                   <RailGlyph id="help" size={18} />
                 </button>
-                {quickStart && (
+                {quickPresence.mounted && (
                   <QuickStartPopover
                     page={page}
                     settings={settings}
                     pinned={quickPinnedState}
+                    exiting={quickPresence.exiting}
                     anchorRef={quickAnchor}
                     popoverRef={quickPopoverRef}
                     onPin={pinQuickStart}
@@ -3582,7 +3769,14 @@ export default function App() {
           </main>
         </div>
         {(!onboardingOpen || onboardingReplay) && termsChecked && pagesMounted && <StudioTasks />}
-        {queue && <Queue close={hideQueue} act={action} onMark={(id, scope) => setMarkSelection({id, scope})} />}
+        {queuePresence.mounted && (
+          <Queue
+            close={hideQueue}
+            act={action}
+            exiting={queuePresence.exiting}
+            onMark={(id, scope) => setMarkSelection({id, scope})}
+          />
+        )}
       </div>
       {cancel && (
         <div className="fl-scrim">
@@ -3760,10 +3954,9 @@ export default function App() {
                   <path d="M12 3 4 7v5c0 4.8 3.4 8.7 8 10 4.6-1.3 8-5.2 8-10V7l-8-4Zm0 6v4m0 3.5h.01" />
                 </svg>
               </span>
-              <strong className="fl-hard-alert-title">欢迎使用织形 Formloom · 使用约定与风险提示</strong>
+              <strong className="fl-hard-alert-title">使用约定与风险提示</strong>
             </div>
             <div className="fl-reading-scroll">
-              <p className="fl-hard-alert-body">使用织形前，请知悉以下约定与风险提示：</p>
               <ul className="fl-hard-alert-list">
                 <li><strong>非商业使用与手绘例外</strong>：本软件永久免费，禁止打包售卖本体。使用<strong>自动生图/拟合功能</strong>生成的结果（含在其基础上二次修图、微调的产物）仅供个人学习、交流与非商业用途，禁止有偿代制、倒卖或商业盈利；若创作者<strong>完全独立使用内置贴图编辑器或涂装编辑器进行人工手绘创作</strong>（不依赖自动生图），其原创作品权益归创作者本人所有，不受本非商用限制。</li>
                 <li><strong>运行方式与账号风险</strong>：织形不挂载、不注入游戏进程，不修改运行内存，也不占用或模拟键鼠（支持后台运行），导出环节仅对本地存档文件进行读写，在机制上区别于传统内存注入或按键脚本类工具。但直接修改本地存档仍属第三方非官方操作，无法完全排除存档损坏、云同步冲突（尤其在游戏运行期间写入时）或官方风控/封禁风险，请务必提前备份并自行承担使用风险。</li>
@@ -3793,11 +3986,10 @@ export default function App() {
             aria-label="恢复未保存的工程"
           >
             <strong className="fl-hard-alert-title">上次退出时有未保存的工程</strong>
-            <p className="fl-hard-alert-body">「{app.workspaceRecovery.name}」有可恢复的编辑记录。
-              恢复后，仍可继续编辑或另行保存。</p>
+            <p className="fl-hard-alert-body">「{app.workspaceRecovery.name}」留有未保存的编辑记录，恢复后可继续编辑或另行保存。</p>
             <div className="fl-hard-alert-actions">
               <button type="button" className="btn-secondary" disabled={recoveryBusy}
-                onClick={() => void resolveRecovery('discard')}>舍弃恢复内容</button>
+                onClick={() => void resolveRecovery('discard')}>舍弃</button>
               <button type="button" className="btn-primary" disabled={recoveryBusy}
                 onClick={() => void resolveRecovery('recover')}>恢复工程</button>
             </div>

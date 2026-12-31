@@ -154,26 +154,34 @@ export function consumePendingProjectsTab(): ProjectsTab | null {
   return next
 }
 
-const ephemeralLiveryDraftIds = new Set<string>()
+const ephemeralLiveryDraftRevisions = new Map<string, number | undefined>()
 
-export function markEphemeralLiveryDraft(id: string | null | undefined): void {
-  if (id) ephemeralLiveryDraftIds.add(id)
+export function markEphemeralLiveryDraft(id: string | null | undefined, revision?: number): void {
+  if (!id) return
+  ephemeralLiveryDraftRevisions.set(id, typeof revision === 'number' && Number.isFinite(revision) ? revision : undefined)
 }
 
 export function clearEphemeralLiveryDraft(id: string | null | undefined): void {
-  if (id) ephemeralLiveryDraftIds.delete(id)
+  if (id) ephemeralLiveryDraftRevisions.delete(id)
 }
 
 export function isEphemeralLiveryDraft(id: string | null | undefined): boolean {
-  return Boolean(id && ephemeralLiveryDraftIds.has(id))
+  return Boolean(id && ephemeralLiveryDraftRevisions.has(id))
+}
+
+export function getEphemeralLiveryDraftRevision(id: string | null | undefined): number | undefined {
+  return id ? ephemeralLiveryDraftRevisions.get(id) : undefined
 }
 
 export async function discardEphemeralLiveryDrafts(): Promise<void> {
-  if (ephemeralLiveryDraftIds.size === 0) return
-  const ids = Array.from(ephemeralLiveryDraftIds)
-  ephemeralLiveryDraftIds.clear()
+  if (ephemeralLiveryDraftRevisions.size === 0) return
+  const entries = Array.from(ephemeralLiveryDraftRevisions.entries())
+  ephemeralLiveryDraftRevisions.clear()
   await Promise.allSettled(
-    ids.map((id) => api(`/livery-documents/${encodeURIComponent(id)}`, undefined, 'DELETE')),
+    entries.map(([id, rev]) => {
+      const qs = typeof rev === 'number' ? `?revision=${rev}` : ''
+      return api(`/livery-documents/${encodeURIComponent(id)}${qs}`, undefined, 'DELETE')
+    }),
   )
 }
 
@@ -411,7 +419,7 @@ export async function createLiveryDocument(body: {
   allow_ultra_layers?: boolean
 }): Promise<LiveryDocument> {
   const created = await api<LiveryDocument>('/livery-documents', body, 'POST')
-  markEphemeralLiveryDraft(created?.id)
+  markEphemeralLiveryDraft(created?.id, created?.revision)
   return created
 }
 
@@ -882,7 +890,7 @@ export async function openLiveryInEditor(account: string, ref: LiveryRef): Promi
     'POST',
   )
   const doc = (res.document || res) as LiveryDocument
-  markEphemeralLiveryDraft(doc?.id)
+  markEphemeralLiveryDraft(doc?.id, doc?.revision)
   return { document: doc }
 }
 

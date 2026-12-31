@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "repo": "Wunsch2048/Formloom",
-  "updated_at": "2026-12-28T15:24:18+00:00",
-  "version": "2.3.1",
+  "updated_at": "2026-12-31T03:50:50+00:00",
+  "version": "2.4.0",
   "core_overrides": [
     "service/deps/cuda/bin/msvcp140.dll",
     "service/deps/cuda/bin/vcruntime140.dll",
@@ -386,28 +386,45 @@
     },
     "app-core": {
       "id": "app-core",
-      "version": "2.3.1",
+      "version": "2.4.0",
       "channel": "stable",
       "build": 0,
       "required": true,
       "archive_type": "zip",
       "target_path": ".",
-      "asset_name": "formloom-app-core-v2.3.1.zip",
-      "size_bytes": 65587981,
-      "sha256": "8ef59286a9be1272c7b77ff8466e29432f371f4ff339a0bb53d59cde29b0e4e3",
-      "catalog_sha256": "60ae6faf84dff6aba7b0fa456328292137a500d49b48310b6b37a86d2cad6b01",
-      "unpacked_bytes": 138859394,
-      "file_count": 675,
-      "release_tag": "v2.3.1",
+      "asset_name": "formloom-app-core-v2.4.0.zip",
+      "size_bytes": 65682371,
+      "sha256": "52bfbfde4fe752d6656d95a78455a0ef75fff088b920d5e54ebc2bc36cce21a7",
+      "catalog_sha256": "8bac6fc9a10634bc15e91079ed92763e237f2f6e5a088f520dc727ca6ec3f77e",
+      "unpacked_bytes": 138964425,
+      "file_count": 670,
+      "release_tag": "v2.4.0",
       "download_url": null,
-      "notes": "✨ 紧急热修火速抵达！刚收到各位车主的火线反馈，星弥立刻排查锁死了通用引擎立绘秒退和整车草稿写回被拦截这几处棘手毛病，顺手还把失败画面的一键「导出诊断并反馈」按钮安排到位。本喵修 bug 从不隔夜，马上来看看这版精准急救包：",
+      "notes": "✨ 这次星弥把织形的日常手感从头到脚细细雕了一整遍！全局 Ctrl+K 命令面板一敲直达全站、悬停展开的堆叠通知不再挡画布、应用保持打开时双库删除留足 5 秒反悔窗口、贴图编辑器端上了可视化快照时间轴，连存储空间透视、本地 AI 抠图组件装卸、共享涂装贴图解绑与全站每一处折叠退场和自定义强调色高光都一并调顺了。本喵打磨交互向来不糊弄，来看看这版顺手到上头的全部升级：",
       "changelog": [
-        "【立绘生图】紧急修复通用引擎（Vulkan）在 AMD 与 Intel 等显卡上首次上传数据后误判围栏等待失败并立即退出的回归问题，恢复全部层数正常立绘生成。",
-        "【立绘生图】生成异常中止或失败时，在画布提示卡与底栏新增单键「导出诊断并反馈」，保存脱敏诊断包后自动打开问题反馈页。",
-        "【涂装编辑器】修复打开未发布整车涂装草稿并点击「写入游戏存档」时，因异步忙碌标记未及时复位导致仅保存草稿、未真正写入游戏的竞态缺陷。",
-        "【涂装编辑器】修复新建整车涂装首次写入游戏存档时涂装头共享标志位误置的问题，解决写入后游戏内被误判为已共享且取消共享后难以再次共享的异常。",
-        "【涂装库】在「待清理」筛选视图的卡片操作区与顶部筛选条新增直出「删除」与「清理待删项」快捷按钮，清理游戏涂装槽位更直观顺手。",
-        "【车标字标】车标生成失败告警栏与右上角后台任务队列失败卡片同步补齐「导出诊断并反馈」快捷按钮。"
+        "【涂装编辑器】新增脏态空闲 8 秒静默自动保存本地草稿，防意外闪退丢稿，同时保留未改动临时涂装退出自动清理。",
+        "【涂装编辑器】右侧折叠面板与跨车拉花移植弹窗全面接入平滑收放过渡，并在 3D 视口快捷键操作时补齐按键微回显提示。",
+        "【贴图编辑器】新增可视化快照时间轴回滚弹窗，支持按全部、手动与自动筛选快照、单图或双图对比预览差异，并一键恢复至任意历史节点。",
+        "【贴图编辑器】为超过 4,000 层的超限贴图补齐空闲 15 秒自动备份至本地 IndexedDB 快照（并优先保留手动里程碑），工具折叠面板统一接入平滑收放过渡。",
+        "【涂装库】自定义文件夹与子文件夹删除在保持应用打开时提供 5 秒可撤销堆叠通知（主动确认或关闭应用时立即提交），误删分类可一键撤回并保留原有层级归属。",
+        "【涂装库】修复整车涂装改名、编辑写回、本地包导入及历史备份置顶恢复时的旧云端共享标记残留，并在混选社区下载项清理确认时逐条标注不备份与不可从本地库恢复。",
+        "【涂装库】筛选工具栏与折叠操作区补齐平滑收放过渡与空状态起步引导卡。",
+        "【贴图库】本地归档贴图与编辑器草稿删除在保持应用打开时提供 5 秒可撤销堆叠通知（主动确认或关闭应用时立即提交），误删后可在倒计时内一键恢复。",
+        "【贴图库】修复贴图组改名、编辑器覆写、直写游戏及本地归档恢复新副本时的云端共享标记残留，并修复编辑器 JSON 省略可选旋转字段时的导入兼容。",
+        "【贴图库】整理栏与筛选折叠区补齐平滑收放动效与空状态起步引导卡。",
+        "【车库仪表盘】升级 364 天创作活跃度热力图，完整适配自定义强调色并修复亮暗主题高光色差。",
+        "【抠图配色】统一右侧操作栏宽度、空舞台底色质感与导入胶囊样式，与立绘生图、车标字标保持全站视觉一致，折叠参数区同步接入平滑收放。",
+        "【立绘生图】新增历史生成对比条与局部补画悬浮画笔工具栏，支持快速比对不同版本成品并就地调节笔刷参数。",
+        "【立绘生图】精简右侧状态条与指标卡的时间与步数重复显示，修复文字扫光偶发白块。",
+        "【车标字标】统一生成步骤状态条与指标区精简排版，收拢冗余右侧说明文字。",
+        "【导入游戏】整车涂装与贴图导入统一接入分步状态轨，清晰展示当前校验与写回进度，并修复轨道切换时的虚线边框闪白。",
+        "【导入游戏】直写游戏存档后的继承权限恢复改为优先调用 Windows 原生安全接口，异常时回退系统权限工具并补齐重试与错误码诊断，显著降低安全软件拦截导致的写入失败。",
+        "【全局与设置】新增全局命令面板（Ctrl+K），静态页面导航与内置快捷动作支持中英文及拼音首字母模糊搜索，最近工程与草稿支持名称检索并键盘直达。",
+        "【全局与设置】升级悬停展开堆叠通知中心，多条消息自动叠层收纳，工程与草稿列表的本地整车涂装草稿与贴图草稿删除在保持应用打开时同步接入 5 秒可撤销保护（主动确认或关闭应用时立即提交）。",
+        "【全局与设置】设置页恢复紧凑工作台模式分段控件，并修复环境体检首屏未检测完成前的闪展。",
+        "【全局与设置】设置页底部新增 7 类常规数据及可选离线包缓存占比存储矩形树图，同步开放 5 类安全清理开关（车辆缓存、立绘缓存、编辑器与索引缓存、日志与诊断、失败回放）及「包含近期使用」选项，点击斜纹方块即可直接勾选清理。",
+        "【全局与设置】存储管理新增「可选组件 · 本地 AI 抠图模型」双向管理，支持从完整版安全卸载本地抠图模型并切回极简或手绘模式（约释放 370 MB 空间，可选同步清理离线模型安装包缓存），需要时可随时一键重装。",
+        "【全局与设置】全面补齐抽屉与浮层双向退场动效、全站通用平滑折叠、左侧栏强调条与队列运行光晕，统一自定义强调色高光并修复后台任务队列抽屉背景透字。"
       ]
     }
   },
@@ -416,8 +433,8 @@
   "engine": "cuda",
   "engine_variants": {
     "vulkan": {
-      "manifest_sha256": "d1cb69bd4488e6ab5914b26973dc32e4ec949f165dd7b09f78ca887fcb612a06",
-      "catalog_sha256": "2932d8c398ae7e6267d270b496ef52906b914937c7adffcbaaa000a9245f2b6a",
+      "manifest_sha256": "b6440ac1fbc1ba0f879d8226b01acca44961f2fa3bc4ad5367c3a26c83f37e00",
+      "catalog_sha256": "459d42a322dd63912cec663146fde4ec22b09f3377ed216e4a7e49049e0f77e8",
       "runtime": {
         "id": "runtime-base",
         "archive_type": "zip",
@@ -433,37 +450,37 @@
     }
   },
   "upgrade_data": {
-    "version": "2.3.1",
+    "version": "2.4.0",
     "channel": "stable",
     "build": 0,
-    "asset_name": "formloom-upgrade-data-v2.3.1.zip",
-    "sha256": "aea5bcd205dd6e8bbfd3d449b0bcde71ec1741ab32e6ef142f69fb33b75c9420",
-    "size_bytes": 67826586,
-    "catalog_sha256": "60ae6faf84dff6aba7b0fa456328292137a500d49b48310b6b37a86d2cad6b01",
-    "core_sha256": "8ef59286a9be1272c7b77ff8466e29432f371f4ff339a0bb53d59cde29b0e4e3",
-    "release_tag": "v2.3.1",
-    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v2.3.1/formloom-upgrade-data-v2.3.1.zip"
+    "asset_name": "formloom-upgrade-data-v2.4.0.zip",
+    "sha256": "44234b6aa9b372da431308744ca738bd18e46512120dc68fce3b40865e4aa6bc",
+    "size_bytes": 67920133,
+    "catalog_sha256": "8bac6fc9a10634bc15e91079ed92763e237f2f6e5a088f520dc727ca6ec3f77e",
+    "core_sha256": "52bfbfde4fe752d6656d95a78455a0ef75fff088b920d5e54ebc2bc36cce21a7",
+    "release_tag": "v2.4.0",
+    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v2.4.0/formloom-upgrade-data-v2.4.0.zip"
   },
   "installer": {
-    "asset_name": "Formloom-v2.3.1-Windows-x64.zip",
-    "sha256": "8dffc369088b450996c380870a7d796292d0b517972987e4d8bfa40bb616de85",
-    "size_bytes": 122469347,
-    "release_tag": "v2.3.1",
-    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v2.3.1/Formloom-v2.3.1-Windows-x64.zip",
+    "asset_name": "Formloom-v2.4.0-Windows-x64.zip",
+    "sha256": "ed4266d0335601183429f00c5e74071de18d3118ffa063389c67180e81583337",
+    "size_bytes": 122787401,
+    "release_tag": "v2.4.0",
+    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v2.4.0/Formloom-v2.4.0-Windows-x64.zip",
     "release_page": "https://github.com/Wunsch2048/Formloom/releases/latest"
   },
   "installer_alias": {
     "asset_name": "Formloom-Windows-x64.zip",
-    "sha256": "8dffc369088b450996c380870a7d796292d0b517972987e4d8bfa40bb616de85",
-    "size_bytes": 122469347,
-    "release_tag": "v2.3.1",
-    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v2.3.1/Formloom-Windows-x64.zip"
+    "sha256": "ed4266d0335601183429f00c5e74071de18d3118ffa063389c67180e81583337",
+    "size_bytes": 122787401,
+    "release_tag": "v2.4.0",
+    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v2.4.0/Formloom-Windows-x64.zip"
   },
   "standalone_upgrade": {
-    "asset_name": "Formloom-Upgrade-v2.3.1-Windows-x64.exe",
-    "sha256": "58598a1fb2793516afe4297d1493b409c4ba1e1a30eaebb5360b2b635c555377",
-    "size_bytes": 68136960,
-    "release_tag": "v2.3.1",
-    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v2.3.1/Formloom-Upgrade-v2.3.1-Windows-x64.exe"
+    "asset_name": "Formloom-Upgrade-v2.4.0-Windows-x64.exe",
+    "sha256": "9e2af822f9932c500c10fdcc23c3118bc532c13cf7ace33e49bd55e2da764914",
+    "size_bytes": 68230656,
+    "release_tag": "v2.4.0",
+    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v2.4.0/Formloom-Upgrade-v2.4.0-Windows-x64.exe"
   }
 }

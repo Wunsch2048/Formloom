@@ -9,7 +9,7 @@ import { api, bytes, blobUrl, inHost, pickGroupSource } from './api'
 import { invoke } from '@tauri-apps/api/core'
 import { pageAvailable, persist, recall, useApp, type EditorSaveOptions } from './store'
 import { Icon, Seg, Switch } from './ui'
-import { LoadingIndicator, RollingNumber, WarmPeekCard } from './motion/MicroPrimitives'
+import { LoadingIndicator, RollingNumber, SmoothCollapse, WarmPeekCard } from './motion/MicroPrimitives'
 import { useShredderReorder, type ShredderDropMode } from './motion/useShredderReorder'
 import { clamp, colorHex, ColorPanel, ContextMenu, DEFAULT_HANDLE_PREFS, EditorColorPicker, EditorDock, editorChord, HandleStylePopover, keys, normalizeHandlePrefs, ShortcutHelp, imagePixels, KEY_SHAPES, paletteOf,
   referenceColors, relocateLayers, copyTransformTargets, rgbHex, samplePixel, snapGuides, ToolGlyph, tools, visibleSelection, visitLayers, MAX_CANVAS_ZOOM, MIN_CANVAS_ZOOM,
@@ -26,6 +26,7 @@ import {
   saveDocSnapshot,
   type EditorSnapshot,
 } from './editorSnapshots'
+import { SnapshotTimelineModal } from './SnapshotTimelineModal'
 import { ColorClusterPanel, shiftRgbHsl } from './ColorClusterPanel'
 import type { Data } from './types'
 import {
@@ -622,9 +623,16 @@ export function Editor() {
   const [pen,setPen]=useState<RGB>([255,255,255])
   const [recentColors,setRecentColors]=useState<string[]>(()=>recall('editor.colors',[]))
   const [docColors,setDocColors]=useState<string[]>([])
-  const [snapshots,setSnapshots]=useState<EditorSnapshot[]>([])
+  const [snapshotState, setSnapshotState] = useState<{ docId: string | null; items: EditorSnapshot[]; loading: boolean }>({
+    docId: null,
+    items: [],
+    loading: false,
+  })
+  const snapshots = doc?.id && snapshotState.docId === doc.id ? snapshotState.items : []
+  const snapshotsLoading = Boolean(doc?.id && (snapshotState.docId !== doc.id || snapshotState.loading))
   const [snapshotsOpen,setSnapshotsOpen]=useState(false)
-  const [snapNote, setSnapNote] = useState('')
+  const [currentSnapThumb, setCurrentSnapThumb] = useState<string | undefined>(undefined)
+  const ultraQuotaWarnedDocRef = useRef<string | null>(null)
   const [replaceColor,setReplaceColor]=useState<string|null>(null)
   const [colorTolerance,setColorTolerance]=useState(0)
   const [pins,setPins]=useState<number[]>(()=>{
@@ -751,10 +759,8 @@ export function Editor() {
     onConfirm: () => void
   } | null>(null)
   const insertDialog=useRef<HTMLDivElement>(null)
-  const snapshotsDialog=useRef<HTMLDivElement>(null)
   const confirmDialog=useRef<HTMLDivElement>(null)
   useModalFocus(insertDialog, page === '06' && insertMenu, () => setInsertMenu(false))
-  useModalFocus(snapshotsDialog, page === '06' && snapshotsOpen && !!doc && !confirmModal, () => setSnapshotsOpen(false))
   useModalFocus(confirmDialog, page === '06' && !!confirmModal, () => setConfirmModal(null))
   const [guides,setGuides]=useState<{x?:number;y?:number}>({})
   const [hint,setHint]=useState<{at:Point;text:string}|null>(null)
@@ -1117,19 +1123,23 @@ export function Editor() {
   useEffect(()=>{persist('editor.colors',recentColors)},[recentColors])
   useEffect(() => {
     const id = doc?.id
+    setSnapshotsOpen(false)
     if (!id) {
       setDocColors([])
-      setSnapshots([])
+      setSnapshotState({ docId: null, items: [], loading: false })
       return
     }
     setDocColors(recall<string[]>('editor.docColors.' + id, []))
+    setSnapshotState({ docId: id, items: [], loading: true })
     let alive = true
-    void listDocSnapshots(id).then((rows) => { if (alive) setSnapshots(rows) })
+    void listDocSnapshots(id).then((rows) => {
+      if (alive) setSnapshotState({ docId: id, items: rows.filter((r) => r.docId === id), loading: false })
+    })
     return () => { alive = false }
   }, [doc?.id])
-  const makeSnapshotThumb = async (): Promise<string | undefined> => {
-    const src = preview?.url
-    if (!src || !frame.current.layers.length) return undefined
+  const makeSnapshotThumb = async (size = 256, srcOverride?: string): Promise<string | undefined> => {
+    const src = srcOverride ?? preview?.url
+    if (!src) return undefined
     try {
       const img = await new Promise<HTMLImageElement>((resolve, reject) => {
         const el = new Image()
@@ -1137,7 +1147,6 @@ export function Editor() {
         el.onerror = reject
         el.src = src
       })
-      const size = 128
       const c = document.createElement('canvas')
       c.width = size
       c.height = size
@@ -1152,36 +1161,263 @@ export function Editor() {
       return undefined
     }
   }
-  const captureSnapshot = async (kind: 'auto' | 'manual', labelText?: string) => {
+  useEffect(() => {
+    if (!snapshotsOpen || page !== '06' || !doc?.id) {
+      setCurrentSnapThumb(undefined)
+      return
+    }
+    let alive = true
+    const src = preview?.url
+    if (!src || !frame.current.layers.length) {
+      setCurrentSnapThumb(undefined)
+      return
+    }
+    void makeSnapshotThumb(256, src).then((url) => {
+      if (alive) setCurrentSnapThumb(url)
+    })
+    return () => { alive = false }
+  }, [snapshotsOpen, page, doc?.id, preview?.url, model.layers])
+  const currentRefSnapshot = useMemo(
+    () => ({ ...referenceAsset.current, ...referencePose, opacity: refAlpha, visible: referenceVisible }),
+    [referencePose, refAlpha, referenceVisible, referenceReload, doc?.id],
+  )
+  const currentSnapshotFp = useMemo(
+    () => (snapshotsOpen && doc && page === '06' ? fingerprintLayers(model.layers, currentRefSnapshot) : ''),
+    [snapshotsOpen, doc, page, model.layers, currentRefSnapshot],
+  )
+  const captureSnapshot = async (
+    kind: 'auto' | 'manual',
+    labelText?: string,
+  ): Promise<{
+    saved: boolean
+    duplicate?: boolean
+    promotedAuto?: boolean
+    evictedManual?: { label?: string; savedAt: number } | null
+    error?: boolean
+    quotaExceeded?: boolean
+    skippedManualFull?: boolean
+  }> => {
     const currentDoc = docRef.current
-    if (!currentDoc?.id) return
-    const layers = frame.current.layers
-    if (kind === 'auto' && !layers.length) return
-    const thumb = await makeSnapshotThumb()
+    if (!currentDoc?.id) return { saved: false }
+    const frozenDocId = currentDoc.id
+    const frozenLayers = structuredClone(frame.current.layers)
+    if (kind === 'auto' && !frozenLayers.length) return { saved: false }
+    // Freeze reference state and preview URL BEFORE any async await so cross-doc switching never mixes assets (P1-14).
+    const frozenRef = { ...referenceAsset.current, ...referencePose, opacity: refAlpha, visible: referenceVisible }
+    const frozenFp = fingerprintLayers(frozenLayers, frozenRef)
+    const frozenCount = countLayers(frozenLayers)
+    const frozenSrc = preview?.url
+    const thumb = frozenLayers.length ? await makeSnapshotThumb(256, frozenSrc) : undefined
     const cleanLabel = (labelText ?? '').trim().slice(0, 32) || undefined
     const res = await saveDocSnapshot({
-      docId: currentDoc.id,
+      docId: frozenDocId,
       kind,
       label: cleanLabel,
       thumb,
-      layerCount: countLayers(layers),
-      fingerprint: fingerprintLayers(layers),
-      layers: structuredClone(layers),
-      reference: { ...referenceAsset.current, ...referencePose, opacity: refAlpha, visible: referenceVisible },
+      layerCount: frozenCount,
+      fingerprint: frozenFp,
+      layers: frozenLayers,
+      reference: frozenRef,
     })
     if (res.error) {
-      if (kind === 'manual') notify('保存快照失败，请检查本地存储空间或权限')
+      if (kind === 'manual') {
+        notify(
+          res.quotaExceeded
+            ? '浏览器本地存储空间已满，无法保存快照，请先清理部分旧快照后再试'
+            : '保存快照失败，请检查本地存储空间或权限',
+        )
+      }
+      return { saved: false, error: true, quotaExceeded: res.quotaExceeded }
+    }
+    if (docRef.current?.id === frozenDocId) {
+      setSnapshotState({ docId: frozenDocId, items: res.items, loading: false })
+    }
+    if (kind === 'manual') {
+      if (res.promotedAuto) {
+        notify('已将最近一份自动快照升级为手动里程碑')
+      } else if (res.saved && res.evictedManual) {
+        const victimName =
+          res.evictedManual.label ||
+          new Date(res.evictedManual.savedAt).toLocaleString('zh-CN', {
+            month: '2-digit',
+            day: '2-digit',
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: false,
+          })
+        notify(`已保存历史快照（已达上限，自动淘汰最早的手动快照「${victimName}」）`)
+      } else {
+        notify(res.saved ? '已保存历史快照' : '当前画面与最近一份手动快照完全一致，无需重复保存')
+      }
+    }
+    return {
+      saved: res.saved,
+      duplicate: res.duplicate,
+      promotedAuto: res.promotedAuto,
+      evictedManual: res.evictedManual,
+      skippedManualFull: res.skippedManualFull,
+    }
+  }
+  const applyRestoredSnapshot = (snap: EditorSnapshot, guardSaved: boolean) => {
+    change({ layers: structuredClone(snap.layers), selected: null, extra: [] })
+    setGroupScope(null)
+    setIsolation(null)
+    setRename(null)
+    if (snap.reference) {
+      const nextMode = (snap.reference.mode === 'local' || snap.reference.mode === 'source'
+        ? snap.reference.mode
+        : 'none') as 'local' | 'source' | 'none'
+      const nextAsset = nextMode === 'local' ? snap.reference.asset : undefined
+      const prevRef = referenceAsset.current
+      const refChanged = prevRef.mode !== nextMode || prevRef.asset !== nextAsset
+      setReferencePose({ x: snap.reference.x, y: snap.reference.y, scale: snap.reference.scale })
+      setRefAlpha(snap.reference.opacity)
+      setReferenceVisible(snap.reference.visible)
+      if (refChanged) {
+        referenceTicket.current++
+        loadingReference.current = false
+        referenceAsset.current = { mode: nextMode, asset: nextAsset }
+        if (activeRef.current) URL.revokeObjectURL(activeRef.current)
+        activeRef.current = ''
+        setRefPic('')
+        setRefBox(null)
+        setRefPixels(null)
+        setSpectrum([])
+        if (nextMode === 'none') {
+          setRefTop(false)
+          setDifference(false)
+          setStickyPeek(false)
+          setRefFloatOpen(false)
+        } else {
+          setReferenceReload((v) => v + 1)
+        }
+      }
+      touchReference()
+    }
+    setSnapshotsOpen(false)
+    const labelText = snap.label || new Date(snap.savedAt).toLocaleString('zh-CN', {
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    })
+    notify(
+      guardSaved
+        ? `已回滚至「${labelText}」（已自动保留回滚前进度，也可 Ctrl+Z 撤回）`
+        : `已回滚至「${labelText}」（图层变更可随时 Ctrl+Z 撤回）`,
+    )
+  }
+  const restoreSnapshot = async (snap: EditorSnapshot) => {
+    const currentDoc = docRef.current
+    if (!currentDoc?.id || snap.docId !== currentDoc.id || snapshotsLoading) return
+    const frozenDocId = currentDoc.id
+    const frozenLayers = structuredClone(frame.current.layers)
+    const frozenRef = { ...referenceAsset.current, ...referencePose, opacity: refAlpha, visible: referenceVisible }
+    const frozenFp = fingerprintLayers(frozenLayers, frozenRef)
+    const frozenCount = countLayers(frozenLayers)
+    const frozenSrc = preview?.url
+    let guardSaved = false
+    let guardFailed = false
+    let guardQuota = false
+    let guardManualFull = false
+    const alreadyBackedUp =
+      snapshots[0]?.fingerprint === frozenFp ||
+      snapshots.some((item) => item.docId === frozenDocId && item.fingerprint === frozenFp)
+    if (frozenLayers.length > 0 && !alreadyBackedUp) {
+      try {
+        const guardThumb = await makeSnapshotThumb(256, frozenSrc)
+        const guardRes = await saveDocSnapshot({
+          docId: frozenDocId,
+          kind: 'auto',
+          label: '回滚前自动备份',
+          thumb: guardThumb,
+          layerCount: frozenCount,
+          fingerprint: frozenFp,
+          layers: frozenLayers,
+          reference: frozenRef,
+        })
+        if (guardRes.error) {
+          guardFailed = true
+          guardQuota = Boolean(guardRes.quotaExceeded)
+        } else if (guardRes.skippedManualFull) {
+          guardFailed = true
+          guardManualFull = true
+          if (docRef.current?.id === frozenDocId && guardRes.items.length) {
+            setSnapshotState({ docId: frozenDocId, items: guardRes.items, loading: false })
+          }
+        } else {
+          if (docRef.current?.id === frozenDocId && guardRes.items.length) {
+            setSnapshotState({ docId: frozenDocId, items: guardRes.items, loading: false })
+          }
+          const verifiedCopy =
+            guardRes.saved ||
+            guardRes.duplicate ||
+            guardRes.items.some((item) => item.docId === frozenDocId && item.fingerprint === frozenFp)
+          if (verifiedCopy) {
+            guardSaved = guardRes.saved
+          } else {
+            guardFailed = true
+          }
+        }
+      } catch {
+        guardFailed = true
+      }
+    }
+    if (docRef.current?.id !== frozenDocId) return
+    if (guardFailed) {
+      setSnapshotsOpen(false)
+      setConfirmModal({
+        title: guardManualFull
+          ? '手动快照已达上限，无法自动备份当前画布'
+          : guardQuota
+            ? '本地快照空间已满，无法自动备份当前画布'
+            : '无法在回滚前自动备份当前画布',
+        message: guardManualFull
+          ? '当前文档已存满 20 份手动里程碑，为保护您的里程碑未自动覆盖；建议先取消并手动保存草稿或清理旧快照，或确认直接继续回滚（当前会话内仍可用 Ctrl+Z 撤回）。'
+          : '回滚会立即替换当前画布内容；建议先取消并手动保存草稿或清理旧快照，或确认直接继续回滚（当前会话内仍可用 Ctrl+Z 撤回）。',
+        confirmLabel: '仍然回滚',
+        onConfirm: () => {
+          setConfirmModal(null)
+          if (docRef.current?.id === frozenDocId && snap.docId === frozenDocId) {
+            applyRestoredSnapshot(snap, false)
+          }
+        },
+      })
       return
     }
-    if (docRef.current?.id === currentDoc.id) setSnapshots(res.items)
-    if (kind === 'manual') {
-      if (res.saved) setSnapNote('')
-      notify(res.saved ? '已保存历史快照' : '当前画面与最近一份快照完全一致，无需重复保存')
+    applyRestoredSnapshot(snap, guardSaved)
+  }
+  const removeSnapshot = async (snap: EditorSnapshot) => {
+    const targetId = docRef.current?.id
+    if (!targetId || snap.docId !== targetId || snapshotsLoading) return
+    const res = await deleteDocSnapshot(targetId, snap.id)
+    if (res.error) {
+      notify('删除快照失败')
+      return
     }
+    if (docRef.current?.id === targetId) {
+      setSnapshotState({ docId: targetId, items: res.items, loading: false })
+    }
+  }
+  const wipeSnapshots = async () => {
+    const targetId = docRef.current?.id
+    if (!targetId || snapshotsLoading) return
+    const res = await clearDocSnapshots(targetId)
+    if (res.error) {
+      notify('清空快照失败')
+      return
+    }
+    if (docRef.current?.id === targetId) {
+      setSnapshotState({ docId: targetId, items: res.items, loading: false })
+    }
+    notify('已清空全部历史快照')
   }
   const saveShortcutRef = useRef<() => void>(() => {})
   const exportShortcutRef = useRef<() => void>(() => {})
-  const captureSnapshotRef = useRef<(kind: 'auto' | 'manual', labelText?: string) => Promise<void>>(async () => {})
+  const captureSnapshotRef = useRef<
+    (kind: 'auto' | 'manual', labelText?: string) => Promise<{ saved: boolean; duplicate?: boolean; error?: boolean; quotaExceeded?: boolean; skippedManualFull?: boolean }>
+  >(async () => ({ saved: false }))
   saveShortcutRef.current = () => {
     const runSave = () => {
       const current = docRef.current
@@ -1197,22 +1433,62 @@ export function Editor() {
       ) return
       void perform(async () => {
         const saved = await saveCurrent()
+        let snapStatus: 'saved' | 'duplicate' | 'evicted' | 'failed' = 'failed'
+        let snapQuota = false
+        let evictedName = ''
         try {
-          const thumb = await makeSnapshotThumb()
+          const frozenLayers = structuredClone(frame.current.layers)
+          const frozenRef = { ...referenceAsset.current, ...referencePose, opacity: refAlpha, visible: referenceVisible }
+          const frozenSrc = preview?.url
+          const thumb = frozenLayers.length ? await makeSnapshotThumb(256, frozenSrc) : undefined
           const snapRes = await saveDocSnapshot({
             docId: saved.id,
             kind: 'manual',
             thumb,
-            layerCount: countLayers(frame.current.layers),
-            fingerprint: fingerprintLayers(frame.current.layers),
-            layers: structuredClone(frame.current.layers),
-            reference: { ...referenceAsset.current, ...referencePose, opacity: refAlpha, visible: referenceVisible },
+            layerCount: countLayers(frozenLayers),
+            fingerprint: fingerprintLayers(frozenLayers, frozenRef),
+            layers: frozenLayers,
+            reference: frozenRef,
           })
-          if (!snapRes.error && docRef.current?.id === saved.id && snapRes.items.length) setSnapshots(snapRes.items)
+          if (!snapRes.error) {
+            if (docRef.current?.id === saved.id && snapRes.items.length) {
+              setSnapshotState({ docId: saved.id, items: snapRes.items, loading: false })
+            }
+            if (snapRes.evictedManual) {
+              snapStatus = 'evicted'
+              evictedName =
+                snapRes.evictedManual.label ||
+                new Date(snapRes.evictedManual.savedAt).toLocaleString('zh-CN', {
+                  month: '2-digit',
+                  day: '2-digit',
+                  hour: '2-digit',
+                  minute: '2-digit',
+                  hour12: false,
+                })
+            } else if (snapRes.saved) {
+              snapStatus = 'saved'
+            } else if (snapRes.duplicate) {
+              snapStatus = 'duplicate'
+            }
+          } else {
+            snapQuota = Boolean(snapRes.quotaExceeded)
+          }
         } catch {
-          // IndexedDB snapshot is best-effort; backend draft already saved
+          snapStatus = 'failed'
         }
-        notify('已保存草稿与快照 · r' + saved.revision)
+        if (snapStatus === 'saved') {
+          notify('已保存草稿与快照 · r' + saved.revision)
+        } else if (snapStatus === 'evicted') {
+          notify(`已保存草稿与快照 · r${saved.revision}（已自动淘汰最早的手动快照「${evictedName}」）`)
+        } else if (snapStatus === 'duplicate') {
+          notify('已保存草稿 · r' + saved.revision + '（本地快照已是最新）')
+        } else {
+          notify(
+            snapQuota
+              ? `草稿已保存 · r${saved.revision}（本地快照未写入：浏览器存储空间已满）`
+              : `草稿已保存 · r${saved.revision}（本地快照未能写入）`,
+          )
+        }
       })
     }
     const activeEl = document.activeElement as HTMLElement | null
@@ -1245,6 +1521,7 @@ export function Editor() {
       window.removeEventListener('formloom:editor-export', onExportShortcut)
     }
   }, [])
+  const ultraSnapLastAtRef = useRef(0)
   useEffect(() => {
     if (page !== '06' || !doc?.id) return
     const timer = window.setInterval(() => {
@@ -1262,6 +1539,57 @@ export function Editor() {
     }, 5 * 60 * 1000)
     return () => window.clearInterval(timer)
   }, [page, doc?.id, busy])
+  // 超限贴图（> 4000 层，超过 localStorage 容量上限）空闲 15 秒自动写入 IndexedDB 快照防意外丢稿
+  useEffect(() => {
+    if (page !== '06' || !doc?.id || !dirty || liveGeometry) return
+    if (model.layers.length <= 4000 && count <= 4000) return
+    let timer = 0
+    let disposed = false
+    const schedule = (delayMs: number) => {
+      window.clearTimeout(timer)
+      timer = window.setTimeout(async () => {
+        if (disposed || !docRef.current?.id || !dirtyRef.current) return
+        if (
+          busy ||
+          actionLock.current ||
+          drag.current ||
+          scrub.current ||
+          opacityScrub.current ||
+          stroke.current ||
+          frame.current.layers.length === 0
+        ) {
+          schedule(5000)
+          return
+        }
+        const elapsed = Date.now() - ultraSnapLastAtRef.current
+        if (elapsed < 20_000) {
+          schedule(20_000 - elapsed)
+          return
+        }
+        const activeDocId = docRef.current.id
+        const outcome = await captureSnapshotRef.current('auto', '超限自动备份')
+        if (outcome.saved || outcome.duplicate) {
+          ultraSnapLastAtRef.current = Date.now()
+          if (ultraQuotaWarnedDocRef.current === activeDocId) ultraQuotaWarnedDocRef.current = null
+        } else if (outcome.skippedManualFull && ultraQuotaWarnedDocRef.current !== activeDocId) {
+          ultraQuotaWarnedDocRef.current = activeDocId
+          notify('当前已存满 20 份手动快照，超限自动备份已暂停，请手动保存草稿或清理旧快照')
+        } else if (outcome.error && ultraQuotaWarnedDocRef.current !== activeDocId) {
+          ultraQuotaWarnedDocRef.current = activeDocId
+          notify(
+            outcome.quotaExceeded
+              ? '超限自动快照保存失败（本地浏览器存储空间已满），请及时点击「保存草稿」或清理旧快照'
+              : '超限自动快照写入失败，请及时点击「保存草稿」以防丢稿',
+          )
+        }
+      }, delayMs)
+    }
+    schedule(15_000)
+    return () => {
+      disposed = true
+      window.clearTimeout(timer)
+    }
+  }, [page, doc?.id, dirty, liveGeometry, model.layers, count, busy])
   useEffect(()=>{persist('editor.shapePins',pins)},[pins])
   useEffect(()=>{persist('editor.shapeRecent',recentShapes)},[recentShapes])
   const historyChanged = () => setVersion((v) => v + 1)
@@ -4934,13 +5262,20 @@ export function Editor() {
         ...action('删除当前工程', () => {
           if (!doc) return
           const targetId = doc.id
+          const targetRevision = typeof doc.revision === 'number' ? doc.revision : undefined
+          if (targetRevision === undefined) {
+            notify('当前工程缺少版本号，请先刷新后再删除')
+            return
+          }
           setConfirmModal({
             title: '删除当前编辑工程',
             message: '确定删除当前编辑工程并放弃所有未保存修改吗？',
             confirmLabel: '确认删除',
             onConfirm: () => {
               void perform(async () => {
-                await api('/editor/documents/' + targetId + '/delete', {})
+                await api('/editor/documents/' + encodeURIComponent(targetId) + '/delete', {
+                  revision: targetRevision,
+                })
                 cancelPendingDraft()
                 try { localStorage.removeItem(draftKey) } catch {}
                 await loadInner(emptySource)
@@ -5981,7 +6316,7 @@ export function Editor() {
               </button>
             </div>
             <div className="prop-2col">
-              {numericProps.filter(k=>!compactTransform||k==='x'||k==='y'||k==='rot').map(k=><label key={(model.selected??[]).join('.')+k} className="prop-field"
+              {numericProps.filter(k=>k==='x'||k==='y'||k==='rot').map(k=><label key={(model.selected??[]).join('.')+k} className="prop-field"
                 data-tooltip={transformLabel[k]+' · 拖动标签或输入数值'}>
                 <span className="ed-scrub-label" data-prop={k} onClick={event=>event.preventDefault()}
                   onPointerDown={event=>scrubDown(event,k)} onPointerMove={scrubMove}
@@ -5990,10 +6325,22 @@ export function Editor() {
                   disabled={transformLocked||busy} wheelStep={scrubStep[k]} onChange={value=>modify({[k]:value})}/>
               </label>)}
             </div>
+            <SmoothCollapse open={!compactTransform} gapTop={6}>
+              <div className="prop-2col">
+                {numericProps.filter(k=>k!=='x'&&k!=='y'&&k!=='rot').map(k=><label key={(model.selected??[]).join('.')+k} className="prop-field"
+                  data-tooltip={transformLabel[k]+' · 拖动标签或输入数值'}>
+                  <span className="ed-scrub-label" data-prop={k} onClick={event=>event.preventDefault()}
+                    onPointerDown={event=>scrubDown(event,k)} onPointerMove={scrubMove}
+                    onPointerUp={scrubFinish} onPointerCancel={scrubFinish} onLostPointerCapture={scrubFinish}>{k.toUpperCase()}</span>
+                  <Num value={scrub.current?.field===k&&scrubValue!==null?scrubValue:Number(n[k]??0)}
+                    disabled={transformLocked||busy} wheelStep={scrubStep[k]} onChange={value=>modify({[k]:value})}/>
+                </label>)}
+              </div>
+            </SmoothCollapse>
           </fieldset>
           <fieldset className="ctrl-card ed-compact-card" disabled={transformLocked||busy}>
             <span className="ctrl-label">外观与填充</span>
-            <ColorPanel value={layerColor} opacity={activeAlpha} pickerOpen={pickerVisible && colorPicker?.mode === 'layer'} togglePicker={t => toggleColorPicker(t, 'layer')}
+            <ColorPanel value={layerColor} pickerOpen={pickerVisible && colorPicker?.mode === 'layer'} togglePicker={t => toggleColorPicker(t, 'layer')}
               apply={applyColor} replace={replaceColor} setReplace={setReplaceColor} screen={screenPicker}
               palettes={[{title:'选区色板',colors:selectionPalette,selection:true},...paintPalettes]}/>
             <div className="ed-opacity-block">
@@ -6483,7 +6830,7 @@ export function Editor() {
                     <div className="ctrl-card" style={{ display: 'grid', gap: 8, padding: '10px 12px' }}>
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                         <strong className="ctrl-label">
-                          {doc.source_kind === 'vinyl_library' && doc.binding?.slot ? '保存到贴图库 / 游戏' : '直接存入贴图库'}
+                          {doc.source_kind === 'vinyl_library' && doc.binding?.slot ? '保存到贴图库 / 游戏' : '贴图库'}
                         </strong>
                         {doc.source_kind === 'vinyl_library' && doc.binding?.slot && (
                           <span className="section-meta">
@@ -6562,7 +6909,7 @@ export function Editor() {
                           >
                             存入贴图库
                           </button>
-                          <span className="section-meta">保存后可在贴图库统一管理或写入游戏</span>
+                          <span className="section-meta">存入后可统一管理或写入游戏</span>
                         </div>
                       )}
                     </div>
@@ -6573,7 +6920,7 @@ export function Editor() {
                     disabled={deliveryDisabled}
                     onClick={() => void deliver(false)}
                   >
-                    {EXPORT_FORMAT_LABELS[exportFormat].button}
+                    导出
                   </Button>
                   {(doc?.source_kind === 'project_face' ||
                     doc?.source_kind === 'module_c' ||
@@ -6597,217 +6944,22 @@ export function Editor() {
           </div>
         </div>, document.body
       )}
-      {snapshotsOpen && doc && page === '06' && createPortal(
-        (() => {
-          const currentFp = fingerprintLayers(model.layers)
-          const currentCount = countLayers(model.layers)
-          const formatRel = (ts: number) => {
-            const diff = Math.max(0, Math.floor((Date.now() - ts) / 1000))
-            if (diff < 60) return '刚刚'
-            if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`
-            if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`
-            return `${Math.floor(diff / 86400)} 天前`
-          }
-          return (
-            <div
-              className="fl-hard-alert-backdrop"
-              onClick={() => setSnapshotsOpen(false)}
-            >
-              <div
-                ref={snapshotsDialog}
-                className="fl-ed-snap-modal"
-                role="dialog"
-                aria-modal="true"
-                aria-label="历史快照与进程恢复"
-                onClick={(e) => e.stopPropagation()}
-              >
-                <div className="fl-ed-snap-head">
-                  <div className="fl-ed-snap-head-text">
-                    <div className="fl-ed-snap-title-row">
-                      <strong>历史快照</strong>
-                      <span className="fl-ed-snap-quota dot-num">{snapshots.length} / 20</span>
-                    </div>
-                    <span className="section-meta">
-                      每 5 分钟自动留档，Ctrl+S 同步留档 · 图层变更可随时 Ctrl+Z 撤回
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    className="fl-ed-snap-close"
-                    aria-label="关闭历史快照"
-                    onClick={() => setSnapshotsOpen(false)}
-                  >
-                    ×
-                  </button>
-                </div>
-                <form
-                  className="fl-ed-snap-create"
-                  onSubmit={(e) => {
-                    e.preventDefault()
-                    if (!busy) void captureSnapshot('manual', snapNote)
-                  }}
-                >
-                  <input
-                    className="text-input"
-                    value={snapNote}
-                    maxLength={32}
-                    placeholder="为当前节点添加备注（可选，如：线稿完成、准备改色）"
-                    onChange={(e) => setSnapNote(e.target.value)}
-                  />
-                  <button type="submit" className="btn-primary" disabled={busy}>
-                    保存节点
-                  </button>
-                </form>
-                <div className="fl-ed-snap-list">
-                  {snapshots.length === 0 ? (
-                    <div className="fl-empty">暂无历史快照，按 Ctrl+S 或点击上方「保存节点」即可留档</div>
-                  ) : (
-                    snapshots.map((snap) => {
-                      const time = new Date(snap.savedAt).toLocaleString('zh-CN', {
-                        month: '2-digit',
-                        day: '2-digit',
-                        hour: '2-digit',
-                        minute: '2-digit',
-                        hour12: false,
-                      })
-                      const isCurrent = snap.fingerprint === currentFp
-                      const delta = snap.layerCount - currentCount
-                      const deltaText = isCurrent
-                        ? '与当前一致'
-                        : delta > 0
-                          ? `比当前多 +${delta} 层`
-                          : delta < 0
-                            ? `比当前少 ${Math.abs(delta)} 层`
-                            : '层数相同 · 画面不同'
-                      const hasRef = Boolean(snap.reference?.mode && snap.reference.mode !== 'none')
-                      return (
-                        <div key={snap.id} className={'fl-ed-snap-row' + (isCurrent ? ' is-current' : '')}>
-                          <div className="fl-ed-snap-thumb">
-                            {snap.thumb ? (
-                              <img src={snap.thumb} alt="" draggable={false} />
-                            ) : (
-                              <span className="fl-ed-snap-thumb-empty">{snap.layerCount === 0 ? '空白' : '预览'}</span>
-                            )}
-                          </div>
-                          <div className="fl-ed-snap-body">
-                            <div className="fl-ed-snap-primary">
-                              <span
-                                className="fl-ed-snap-name"
-                                data-tooltip={snap.label || (snap.kind === 'manual' ? '手动存档' : '自动快照')}
-                              >
-                                {snap.label || (snap.kind === 'manual' ? '手动存档' : '自动快照')}
-                              </span>
-                              <span className={'fl-ed-snap-tag' + (snap.kind === 'manual' ? ' is-manual' : '')}>
-                                {snap.kind === 'manual' ? '手动' : '自动'}
-                              </span>
-                              {hasRef && <span className="fl-ed-snap-tag">含底图</span>}
-                            </div>
-                            <div className="fl-ed-snap-meta">
-                              <span className="dot-num">{formatRel(snap.savedAt)} · {time}</span>
-                              <span className="dot-num">{snap.layerCount} 层</span>
-                              <span className={'fl-ed-snap-delta' + (isCurrent ? ' is-same' : '')}>{deltaText}</span>
-                            </div>
-                          </div>
-                          <div className="fl-ed-snap-actions">
-                            <button
-                              type="button"
-                              className={isCurrent ? 'btn-secondary btn-compact' : 'btn-primary btn-compact'}
-                              disabled={isCurrent}
-                              onClick={() => {
-                                change({ layers: structuredClone(snap.layers), selected: null, extra: [] })
-                                setGroupScope(null)
-                                setIsolation(null)
-                                setRename(null)
-                                if (snap.reference) {
-                                  const nextMode = (snap.reference.mode === 'local' || snap.reference.mode === 'source'
-                                    ? snap.reference.mode
-                                    : 'none') as 'local' | 'source' | 'none'
-                                  const nextAsset = nextMode === 'local' ? snap.reference.asset : undefined
-                                  const prevRef = referenceAsset.current
-                                  const refChanged = prevRef.mode !== nextMode || prevRef.asset !== nextAsset
-                                  setReferencePose({ x: snap.reference.x, y: snap.reference.y, scale: snap.reference.scale })
-                                  setRefAlpha(snap.reference.opacity)
-                                  setReferenceVisible(snap.reference.visible)
-                                  if (refChanged) {
-                                    referenceTicket.current++
-                                    loadingReference.current = false
-                                    referenceAsset.current = { mode: nextMode, asset: nextAsset }
-                                    if (activeRef.current) URL.revokeObjectURL(activeRef.current)
-                                    activeRef.current = ''
-                                    setRefPic('')
-                                    setRefBox(null)
-                                    setRefPixels(null)
-                                    setSpectrum([])
-                                    if (nextMode === 'none') {
-                                      setRefTop(false)
-                                      setDifference(false)
-                                      setStickyPeek(false)
-                                      setRefFloatOpen(false)
-                                    } else {
-                                      setReferenceReload((v) => v + 1)
-                                    }
-                                  }
-                                  touchReference()
-                                }
-                                setSnapshotsOpen(false)
-                                notify(`已恢复至「${snap.label || time}」（图层变更可 Ctrl+Z 撤回）`)
-                              }}
-                            >
-                              {isCurrent ? '当前' : '恢复'}
-                            </button>
-                            <button
-                              type="button"
-                              className="fl-ed-snap-del"
-                              aria-label="删除该快照"
-                              data-tooltip="删除该快照"
-                              onClick={() => {
-                                const targetId = doc.id
-                                void deleteDocSnapshot(targetId, snap.id).then((res) => {
-                                  if (res.error) { notify('删除快照失败'); return }
-                                  if (docRef.current?.id === targetId) setSnapshots(res.items)
-                                })
-                              }}
-                            >
-                              ×
-                            </button>
-                          </div>
-                        </div>
-                      )
-                    })
-                  )}
-                </div>
-                {snapshots.length > 1 && (
-                  <div className="fl-ed-snap-foot">
-                    <button
-                      type="button"
-                      className="fl-ed-snap-clear"
-                      onClick={() => {
-                        const targetId = doc.id
-                        const total = snapshots.length
-                        setConfirmModal({
-                          title: '清空全部历史快照',
-                          message: `确定清空本文档的全部 ${total} 份历史快照吗？清空后将无法恢复这些节点。`,
-                          confirmLabel: '确认清空',
-                          onConfirm: () => {
-                            void clearDocSnapshots(targetId).then((res) => {
-                              if (res.error) { notify('清空快照失败'); return }
-                              if (docRef.current?.id === targetId) setSnapshots(res.items)
-                            })
-                          },
-                        })
-                      }}
-                    >
-                      清空全部快照
-                    </button>
-                    <span className="section-meta">本地离线保存在当前设备</span>
-                  </div>
-                )}
-              </div>
-            </div>
-          )
-        })(),
-        document.body,
-      )}
+      <SnapshotTimelineModal
+        open={Boolean(snapshotsOpen && doc && page === '06')}
+        onClose={() => setSnapshotsOpen(false)}
+        docId={doc?.id || ''}
+        docName={doc?.name || origin}
+        snapshots={snapshots}
+        loading={snapshotsLoading}
+        currentLayerCount={count}
+        currentFingerprint={currentSnapshotFp}
+        currentThumb={currentSnapThumb}
+        busy={busy}
+        onCreateSnapshot={async (labelText) => (await captureSnapshot('manual', labelText)).saved}
+        onRestoreSnapshot={restoreSnapshot}
+        onDeleteSnapshot={removeSnapshot}
+        onClearSnapshots={wipeSnapshots}
+      />
       {confirmModal && page === '06' && createPortal(
         <div
           className="fl-hard-alert-backdrop"

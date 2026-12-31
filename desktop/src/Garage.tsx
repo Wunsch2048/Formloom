@@ -1530,7 +1530,7 @@ export function Garage() {
                   disabled={teleBusy}
                   onClick={() => void rebindUdpPort(draftPortNum)}
                 >
-                  应用端口
+                  应用
                 </button>
               )}
               {!draftPortChanged && udpPortOutOfSync && (
@@ -1622,22 +1622,9 @@ export function Garage() {
             </button>
           </>
         ) : indexError && !inventory?.version ? (
-          <>
-            <strong className="m01-status-text is-error" role="alert" data-tooltip={indexError}>
-              车库索引读取失败 · {indexError}
-            </strong>
-            <button type="button" className="btn-secondary btn-compact" disabled={syncing} onClick={retryIndex}>
-              重试读取
-            </button>
-            <button
-              type="button"
-              className="btn-primary btn-compact"
-              disabled={syncing}
-              onClick={() => void pickDirectory().then(path => sync(path)).catch(e => notify(String(e)))}
-            >
-              选择游戏目录
-            </button>
-          </>
+          <strong className="m01-status-text is-error" role="alert" data-tooltip={indexError}>
+            车库索引读取失败
+          </strong>
         ) : showLocationGuide ? (
           <>
             <strong className="m01-status-text" role="status">未找到 FH6 游戏目录</strong>
@@ -1754,11 +1741,11 @@ export function Garage() {
                 ) : !player.available ? (
                   <div className="fl-garage-guide">
                     <div className="fl-garage-guide-head">
-                      <strong>可选扩展 · 同步游戏内已拥有车库</strong>
-                      <span className="fl-about-ver-pill">非必需</span>
+                      <strong>同步游戏内已拥有车库</strong>
+                      <span className="fl-about-ver-pill">可选</span>
                     </div>
                     <p className="fl-garage-guide-desc">
-                      不配置此项也完全不影响正常使用：你可以直接在「全部」中搜索全部车型，或在顶栏切换至 <strong>UDP 自动识车</strong> 实现换车自动识别。
+                      不影响正常使用：你可以直接在「全部」中搜索全部车型，或在顶栏切换至 <strong>UDP 自动识车</strong> 实现换车自动识别。
                     </p>
                     <p className="fl-garage-guide-warn">
                       风险提示：同步游戏车库需要对本地主存档 <code>C_ProfileData</code> 做离线只读解密。织形官方不内置、不分发任何第三方解密组件，是否自行配置由你自主决定并自担风险。
@@ -1889,7 +1876,7 @@ export function Garage() {
                       >
                         <strong>{title}</strong>
                         <small className="section-meta">
-                          {[c.game_favorite && '游戏收藏', c.year, c.short_en || c.model_en]
+                          {[c.game_favorite && '游戏收藏', c.year, (c.short_en || c.model_en) !== title ? (c.short_en || c.model_en) : '']
                             .filter(Boolean)
                             .join(' · ')}
                         </small>

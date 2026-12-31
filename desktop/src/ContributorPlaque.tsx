@@ -435,7 +435,7 @@ export function ContributorPlaqueModal({ open, onClose }: ContributorPlaqueModal
         </div>
 
         <footer className="fl-plaque-foot">
-          <span className="fl-plaque-foot-hint">点击任意铭牌翻转阅读原话</span>
+          <span className="fl-plaque-foot-hint" />
           <button type="button" className="btn-primary" onClick={onClose}>
             关闭
           </button>

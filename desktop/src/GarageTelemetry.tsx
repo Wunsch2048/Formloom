@@ -149,6 +149,18 @@ const TIER_REPORT_COLORS = ['#6B7280', '#D2935B', '#CBD5E1', '#F0B928', '#38BDF8
 type CarZoneKey = 'Left' | 'Right' | 'Top' | 'Glass' | 'Back' | 'Front' | 'Wing'
 type ActivityTab = 'daily' | 'weekly' | 'hourly'
 
+const WEEKDAY_LABELS = ['一', '', '三', '', '五', '', ''] as const
+
+function getActivityLevel(count: number, peak: number): 0 | 1 | 2 | 3 | 4 {
+  if (count <= 0) return 0
+  if (peak <= 4) return Math.min(4, Math.max(1, Math.round(count))) as 1 | 2 | 3 | 4
+  const ratio = count / peak
+  if (ratio <= 0.25) return 1
+  if (ratio <= 0.5) return 2
+  if (ratio <= 0.75) return 3
+  return 4
+}
+
 const ZONE_META: Record<CarZoneKey, { label: string; color: string; lightInk: string; darkInk: string }> = {
   Right: { label: '右车身', color: '#6366F1', lightInk: '#4338CA', darkInk: '#818CF8' },
   Left: { label: '左车身', color: '#38BDF8', lightInk: '#0369A1', darkInk: '#38BDF8' },
@@ -769,6 +781,7 @@ export function GarageTelemetry() {
   const [hoverZone, setHoverZone] = useState<CarZoneKey | null>(null)
   const [pinnedZone, setPinnedZone] = useState<CarZoneKey | null>(null)
   const [actTab, setActTab] = useState<ActivityTab>('daily')
+  const [actInspect, setActInspect] = useState<{ label: string; count: number; isRest?: boolean } | null>(null)
   const [flippedIds, setFlippedIds] = useState<Record<string, boolean>>({})
   const flippedIdsRef = useRef<Record<string, boolean>>({})
   flippedIdsRef.current = flippedIds
@@ -906,6 +919,10 @@ export function GarageTelemetry() {
       window.removeEventListener(editorProjectsRemovedEvent, onRefresh)
     }
   }, [active, fetchStats])
+
+  useEffect(() => {
+    setActInspect(null)
+  }, [actTab])
 
   // Build React Bits Stats-23 inspired 10x10 (100-dot) waffle breakdown across the 7 car zones
   const waffleData = useMemo(() => {
@@ -1056,29 +1073,42 @@ export function GarageTelemetry() {
     [waffleData.ranked],
   )
 
-  // Build 52-week columns & aligned month axis labels (matching Screenshot 4: 1月..12月)
+  // Build 52-week columns & aligned month axis labels (top axis, non-overlapping)
   const calendarData = useMemo(() => {
     const days = Array.isArray(stats?.activity?.days) ? stats.activity.days : []
     const weeks = Array.isArray(stats?.activity?.weeks) ? stats.activity.weeks : []
-    const totalCols = Math.max(1, weeks.length || 52)
-    const maxDay = Math.max(1, ...days.map((d) => d.count))
+    const totalCols = Math.max(1, weeks.length || Math.ceil(days.length / 7) || 52)
+    const maxDay = Math.max(1, ...days.map((d) => (d.future ? 0 : d.count)))
+    const peakDay = Math.max(1, stats?.activity?.peak_day_count ?? maxDay)
     const maxWeek = Math.max(1, ...weeks.map((w) => w.count))
+    const colMonths: number[] = []
+    if (weeks.length > 0) {
+      weeks.forEach((w, idx) => {
+        if (idx < totalCols) colMonths.push(w.month)
+      })
+    } else {
+      for (let c = 0; c < totalCols; c++) {
+        const d = days[c * 7]
+        const m = d?.date ? Number(d.date.slice(5, 7)) : 0
+        colMonths.push(Number.isFinite(m) && m >= 1 && m <= 12 ? m : 0)
+      }
+    }
     const rawMonths: Array<{ col: number; label: string }> = []
     let lastMonth = -1
     let lastCol = -99
-    weeks.forEach((w, idx) => {
-      if (idx >= totalCols) return
+    colMonths.forEach((month, idx) => {
+      if (!month) return
       // Skip a partial leading tail week (e.g. Dec 29 right before Jan 1) so 1月 displays cleanly at start
-      if (idx === 0 && weeks[1] && weeks[1].month !== w.month) {
-        lastMonth = w.month
+      if (idx === 0 && colMonths[1] && colMonths[1] !== month) {
+        lastMonth = month
         return
       }
-      if (w.month !== lastMonth) {
+      if (month !== lastMonth) {
         if (idx - lastCol >= 3) {
-          rawMonths.push({ col: idx, label: `${w.month}月` })
+          rawMonths.push({ col: idx, label: `${month}月` })
           lastCol = idx
         }
-        lastMonth = w.month
+        lastMonth = month
       }
     })
     const monthLabels = rawMonths.map((m, i) => {
@@ -1088,7 +1118,7 @@ export function GarageTelemetry() {
       const alignEnd = i === rawMonths.length - 1 && remain <= 2
       return { ...m, span, alignEnd }
     })
-    return { days, weeks, totalCols, maxDay, maxWeek, monthLabels }
+    return { days, weeks, totalCols, maxDay, peakDay, maxWeek, monthLabels }
   }, [stats])
 
   const hourMax = useMemo(() => {
@@ -1376,14 +1406,14 @@ export function GarageTelemetry() {
                       <div className="fl-tel-tier-prog-head">
                         <span className="fl-tel-tier-prog-label">
                           {stats.creator_title.is_max ? (
-                            <>已达最高段位 · <strong>{stats.creator_title.zh}</strong></>
+                            <strong>已达最高段位</strong>
                           ) : (
                             <>下一段位 · <strong>{stats.creator_title.next_zh}</strong></>
                           )}
                         </span>
                         <span className="fl-tel-tier-prog-meta dot-num">
                           {stats.creator_title.is_max
-                            ? '100% · MAX'
+                            ? 'MAX'
                             : `${titlePct}% · 还差 ${formatNum(stats.creator_title.remaining ?? 0)} 层`}
                         </span>
                       </div>
@@ -1470,9 +1500,6 @@ export function GarageTelemetry() {
                 {activeZoneItem && (
                   <div className="fl-tel-zone-readout">
                     <div className="fl-tel-zone-readout-top">
-                      <span style={{ color: isDark ? activeZoneItem.darkInk : activeZoneItem.lightInk }}>
-                        {activeZoneItem.label}
-                      </span>
                       {effectivePinnedZone && (
                         <button
                           type="button"
@@ -1480,12 +1507,12 @@ export function GarageTelemetry() {
                           data-tooltip="已固定该分区，点击取消固定"
                           onClick={() => setPinnedZone(null)}
                         >
-                          已固定 · 再点取消
+                          取消固定
                         </button>
                       )}
                     </div>
                     <strong className="dot-num">
-                      {formatNum(activeZoneItem.layers)} 层 · {Math.round(activeZoneItem.pct)}%
+                      {formatNum(activeZoneItem.layers)} 层
                     </strong>
                   </div>
                 )}
@@ -1572,9 +1599,6 @@ export function GarageTelemetry() {
                           <RollingNumber value={Math.round(activeZoneItem.pct)} className="fl-tel-ring-pct-roll" />
                           <span>%</span>
                         </strong>
-                        {effectivePinnedZone === activeZoneItem.key && (
-                          <span className="fl-tel-ring-pin-hint">已固定</span>
-                        )}
                       </>
                     ) : (
                       <span className="fl-tel-ring-sub">暂无数据</span>
@@ -1670,12 +1694,13 @@ export function GarageTelemetry() {
                       ) : null,
                     )}
                   </div>
+                  {stats.color_dna?.persona_desc && (
+                    <p className="fl-tel-dna-desc">{stats.color_dna.persona_desc}</p>
+                  )}
                 </>
               ) : (
                 <div className="fl-tel-inline-empty">{stats.color_dna?.persona_desc || ''}</div>
               )}
-
-              <p className="fl-tel-dna-desc">{stats.color_dna?.persona_desc || ''}</p>
 
               {safeSwatches.length > 0 && (() => {
                 const sws = safeSwatches
@@ -1721,8 +1746,8 @@ export function GarageTelemetry() {
               <div className="fl-tel-subblock">
                 <div className="fl-tel-subhead-row">
                   <span className="fl-tel-subhead">偏爱汽车品牌</span>
-                  {stats.summary.unique_cars > 0 && (
-                    <span className="fl-tel-submeta dot-num">已覆盖 {stats.summary.unique_cars} 款车型</span>
+                  {safeTopMakes.length > 0 && (
+                    <span className="fl-tel-submeta dot-num">Top {safeTopMakes.length}</span>
                   )}
                 </div>
                 {safeTopMakes.length > 0 ? (
@@ -1863,59 +1888,111 @@ export function GarageTelemetry() {
               )}
             </SpotlightCard>
 
-            {/* Row 3 Left: Full-Year 52-Week Circular Dot Activity Calendar (Modeled after Reference #4) */}
+            {/* Row 3 Full-Width: Full-Year 52-Week × 7-Day Interactive Activity Heatmap & 24h Rhythm */}
             <SpotlightCard className="fl-tel-act-card">
-              <div className="fl-tel-card-head">
+              <div className="fl-tel-card-head fl-tel-act-head">
                 <div>
-                  <strong>创作活动</strong>
+                  <strong>创作活跃热力图</strong>
                   <span className="section-meta">
                     {stats.activity.chronotype} · 活跃 {stats.activity.active_days} 天 · 最长连击 {stats.activity.longest_streak} 天
                   </span>
                 </div>
-                <Seg<ActivityTab>
-                  value={actTab}
-                  onChange={setActTab}
-                  className="fl-tel-act-seg"
-                  label="活动图表模式"
-                  options={[
-                    { value: 'daily', label: '每天' },
-                    { value: 'weekly', label: '每周' },
-                    { value: 'hourly', label: '24h时段' },
-                  ]}
-                />
+                <div className="fl-tel-act-head-right">
+                  <div
+                    className={`fl-tel-act-pill dot-num${actInspect ? ' is-inspecting' : ''}`}
+                    aria-live="polite"
+                  >
+                    <i className={`fl-tel-act-pill-dot${actInspect && !actInspect.isRest ? ' is-lit' : ''}`} aria-hidden="true" />
+                    {actInspect ? (
+                      <span>
+                        {actInspect.label} · {actInspect.isRest ? '休整日' : `${actInspect.count} 次创作`}
+                      </span>
+                    ) : (
+                      <span>
+                        当前连续 {stats.activity.current_streak} 天
+                      </span>
+                    )}
+                  </div>
+                  <Seg<ActivityTab>
+                    value={actTab}
+                    onChange={setActTab}
+                    className="fl-tel-act-seg"
+                    label="活动图表模式"
+                    options={[
+                      { value: 'daily', label: '热力图' },
+                      { value: 'weekly', label: '每周' },
+                      { value: 'hourly', label: '24h时段' },
+                    ]}
+                  />
+                </div>
               </div>
 
               <div className="fl-tel-act-stage">
                 {actTab === 'daily' ? (
                   <div
-                    className="fl-tel-cal-wrap"
+                    key="act-daily"
+                    className="fl-tel-cal-wrap fl-tab-swap"
                     style={{ '--cal-cols': calendarData.totalCols } as React.CSSProperties}
                   >
-                    <div className="fl-tel-cal-grid" aria-label="全年 52 周每日创作点阵">
-                      {calendarData.days.map((d) => {
-                        if (d.future) {
-                          return <span key={d.date} className="fl-tel-dot is-future" aria-hidden="true" />
-                        }
-                        const lvl =
-                          d.count <= 0
-                            ? 0
-                            : d.count <= Math.max(1, calendarData.maxDay * 0.25)
-                              ? 1
-                              : d.count <= Math.max(2, calendarData.maxDay * 0.5)
-                                ? 2
-                                : d.count <= Math.max(3, calendarData.maxDay * 0.75)
-                                  ? 3
-                                  : 4
-                        return (
+                    <div className="fl-tel-cal-head-row" aria-hidden="true">
+                      <span className="fl-tel-cal-corner" />
+                      <div className="fl-tel-cal-months">
+                        {calendarData.monthLabels.map((m) => (
                           <span
-                            key={d.date}
-                            className={`fl-tel-dot lvl-${lvl}`}
-                            data-tooltip={`${d.date} · ${d.count > 0 ? `${d.count} 次创作足迹` : '休整日'}`}
-                          />
-                        )
-                      })}
+                            key={`${m.col}-${m.label}`}
+                            className={`fl-tel-cal-month${m.alignEnd ? ' is-end' : ''}`}
+                            style={{ gridColumn: `${m.col + 1} / span ${m.span}` }}
+                          >
+                            {m.label}
+                          </span>
+                        ))}
+                      </div>
                     </div>
-                    <div className="fl-tel-cal-months" aria-hidden="true">
+                    <div className="fl-tel-cal-body-row">
+                      <div className="fl-tel-cal-weekdays" aria-hidden="true">
+                        {WEEKDAY_LABELS.map((wd, idx) => (
+                          <span key={idx} className="fl-tel-cal-weekday">{wd}</span>
+                        ))}
+                      </div>
+                      <div
+                        className="fl-tel-cal-grid"
+                        role="grid"
+                        aria-label="全年 52 周 × 7 天每日创作活跃热力图"
+                        onMouseLeave={() => setActInspect(null)}
+                        onBlur={(e) => {
+                          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                            setActInspect(null)
+                          }
+                        }}
+                      >
+                        {calendarData.days.map((d) => {
+                          if (d.future) {
+                            return <span key={d.date} className="fl-tel-cell is-future" aria-hidden="true" />
+                          }
+                          const lvl = getActivityLevel(d.count, calendarData.peakDay)
+                          const isRest = d.count <= 0
+                          const detailLabel = `${d.date} · ${isRest ? '休整日' : `${d.count} 次创作`}`
+                          return (
+                            <button
+                              key={d.date}
+                              type="button"
+                              className={`fl-tel-cell lvl-${lvl}`}
+                              aria-label={detailLabel}
+                              onMouseEnter={() => setActInspect({ label: d.date, count: d.count, isRest })}
+                              onFocus={() => setActInspect({ label: d.date, count: d.count, isRest })}
+                            />
+                          )
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                ) : actTab === 'weekly' ? (
+                  <div
+                    key="act-weekly"
+                    className="fl-tel-cal-wrap fl-tab-swap"
+                    style={{ '--cal-cols': calendarData.totalCols } as React.CSSProperties}
+                  >
+                    <div className="fl-tel-cal-months fl-tel-cal-months-top" aria-hidden="true">
                       {calendarData.monthLabels.map((m) => (
                         <span
                           key={`${m.col}-${m.label}`}
@@ -1926,59 +2003,67 @@ export function GarageTelemetry() {
                         </span>
                       ))}
                     </div>
-                  </div>
-                ) : actTab === 'weekly' ? (
-                  <div
-                    className="fl-tel-cal-wrap"
-                    style={{ '--cal-cols': calendarData.totalCols } as React.CSSProperties}
-                  >
-                    <div className="fl-tel-weekly-bars" aria-label="全年 52 周每周创作分布">
+                    <div
+                      className="fl-tel-weekly-bars"
+                      aria-label="全年 52 周每周创作分布"
+                      onMouseLeave={() => setActInspect(null)}
+                      onBlur={(e) => {
+                        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                          setActInspect(null)
+                        }
+                      }}
+                    >
                       {calendarData.weeks.map((w) => {
                         const pct = w.count > 0 ? Math.max(10, Math.round((w.count / calendarData.maxWeek) * 100)) : 5
                         const isPeak = w.count > 0 && w.count === calendarData.maxWeek
                         return (
-                          <div
+                          <button
                             key={w.start}
+                            type="button"
                             className="fl-tel-week-col"
-                            data-tooltip={`${w.start} 起该周 · ${w.count} 次创作`}
+                            aria-label={`${w.start} 起该周 · ${w.count} 次创作`}
+                            onMouseEnter={() => setActInspect({ label: `${w.start} 起该周`, count: w.count, isRest: w.count <= 0 })}
+                            onFocus={() => setActInspect({ label: `${w.start} 起该周`, count: w.count, isRest: w.count <= 0 })}
                           >
                             <span
                               className={`fl-tel-week-bar${isPeak ? ' is-peak' : w.count > 0 ? ' is-lit' : ''}`}
                               style={{ height: `${pct}%` }}
                             />
-                          </div>
+                          </button>
                         )
                       })}
                     </div>
-                    <div className="fl-tel-cal-months" aria-hidden="true">
-                      {calendarData.monthLabels.map((m) => (
-                        <span
-                          key={`${m.col}-${m.label}`}
-                          className={`fl-tel-cal-month${m.alignEnd ? ' is-end' : ''}`}
-                          style={{ gridColumn: `${m.col + 1} / span ${m.span}` }}
-                        >
-                          {m.label}
-                        </span>
-                      ))}
-                    </div>
                   </div>
                 ) : (
-                  <div className="fl-tel-hourly-wrap">
-                    <div className="fl-tel-hours-bars" aria-label="24 小时活跃时段分布">
+                  <div key="act-hourly" className="fl-tel-hourly-wrap fl-tab-swap">
+                    <div
+                      className="fl-tel-hours-bars"
+                      aria-label="24 小时活跃时段分布"
+                      onMouseLeave={() => setActInspect(null)}
+                      onBlur={(e) => {
+                        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                          setActInspect(null)
+                        }
+                      }}
+                    >
                       {safeHours.map((cnt, h) => {
                         const pct = cnt > 0 ? Math.max(12, Math.round((cnt / hourMax) * 100)) : 5
                         const isPeak = cnt > 0 && h === stats.activity.peak_hour
+                        const hourRange = `${String(h).padStart(2, '0')}:00–${String(h).padStart(2, '0')}:59`
                         return (
-                          <div
+                          <button
                             key={h}
+                            type="button"
                             className="fl-tel-hour-col"
-                            data-tooltip={`${String(h).padStart(2, '0')}:00–${String(h).padStart(2, '0')}:59 · ${cnt} 次`}
+                            aria-label={`${hourRange} · ${cnt} 次创作`}
+                            onMouseEnter={() => setActInspect({ label: hourRange, count: cnt, isRest: cnt <= 0 })}
+                            onFocus={() => setActInspect({ label: hourRange, count: cnt, isRest: cnt <= 0 })}
                           >
                             <span
                               className={`fl-tel-hour-bar${isPeak ? ' is-peak' : cnt > 0 ? ' is-lit' : ''}`}
                               style={{ height: `${pct}%` }}
                             />
-                          </div>
+                          </button>
                         )
                       })}
                     </div>
@@ -2017,11 +2102,11 @@ export function GarageTelemetry() {
                 {actTab === 'daily' && (
                   <span className="fl-tel-legend-scale" aria-hidden="true">
                     <span>少</span>
-                    <i className="fl-tel-legend-dot lvl-0" />
-                    <i className="fl-tel-legend-dot lvl-1" />
-                    <i className="fl-tel-legend-dot lvl-2" />
-                    <i className="fl-tel-legend-dot lvl-3" />
-                    <i className="fl-tel-legend-dot lvl-4" />
+                    <i className="fl-tel-legend-cell lvl-0" />
+                    <i className="fl-tel-legend-cell lvl-1" />
+                    <i className="fl-tel-legend-cell lvl-2" />
+                    <i className="fl-tel-legend-cell lvl-3" />
+                    <i className="fl-tel-legend-cell lvl-4" />
                     <span>多</span>
                   </span>
                 )}
@@ -2042,8 +2127,6 @@ export function GarageTelemetry() {
                 </div>
                 <div className="fl-tel-ach-tools">
                   <div className="fl-tel-compute-pills dot-num">
-                    <span>立绘 <strong>{stats.compute?.portrait_done ?? 0}</strong> 次</span>
-                    <span>车标 <strong>{stats.compute?.mark_done ?? 0}</strong> 次</span>
                     <span>单次均耗 <strong>{(stats.compute?.avg_compute_sec ?? 0) > 0 ? `${stats.compute.avg_compute_sec}s` : '—'}</strong></span>
                     <span data-tooltip="立绘与车标（含游戏排字与 GPU 生成）累计耗时">
                       引擎 <strong>{formatDuration(stats.compute?.total_compute_sec ?? 0)}</strong>

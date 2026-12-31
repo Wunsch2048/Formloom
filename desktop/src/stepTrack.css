@@ -1,0 +1,261 @@
+/* ===== Formloom Step Track (Nothing OS Industrial Monochrome) ===== */
+
+.fl-step-track {
+  --st-dot-size: 18px;
+  --st-core-size: 6px;
+  --st-rail-idle: var(--border-strong, rgba(17, 19, 23, 0.16));
+  --st-rail-done: color-mix(in srgb, var(--accent, #111317) 78%, transparent);
+  --st-rail-error: color-mix(in srgb, var(--danger, #E8352E) 70%, transparent);
+  --st-pulse-color: var(--nothing-red, #E8352E);
+  --st-danger-ink: var(--danger-ink, var(--danger, #C81E1E));
+
+  list-style: none;
+  margin: 0;
+  padding: 10px 12px 9px;
+  display: grid;
+  grid-template-columns: repeat(var(--fl-step-count, 4), minmax(0, 1fr));
+  align-items: start;
+  border-radius: var(--r-lg, 16px);
+  background: var(--surface-subtle, rgba(17, 19, 23, 0.045));
+  border: 1px solid var(--border, rgba(17, 19, 23, 0.085));
+  min-width: 0;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.fl-step-node {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-width: 0;
+  text-align: center;
+}
+
+.fl-step-rail-row {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: var(--st-dot-size);
+  min-height: var(--st-dot-size);
+}
+
+.fl-step-rail {
+  flex: 1 1 0;
+  height: 2px;
+  background: var(--st-rail-idle);
+  transition: background-color 180ms ease;
+}
+
+.fl-step-rail.is-hidden {
+  visibility: hidden;
+  background: transparent;
+}
+
+.fl-step-rail.is-done {
+  background: var(--st-rail-done);
+}
+
+.fl-step-rail.is-error {
+  background: var(--st-rail-error);
+}
+
+.fl-step-dot {
+  position: relative;
+  width: var(--st-dot-size);
+  height: var(--st-dot-size);
+  border-radius: 50%;
+  flex: none;
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  transition: background-color 180ms ease, border-color 180ms ease, color 180ms ease, box-shadow 180ms ease;
+}
+
+.fl-step-dot.is-pending {
+  background: var(--surface-solid, #FFFFFF);
+  border: 1.5px solid var(--border-strong, rgba(17, 19, 23, 0.22));
+  color: transparent;
+}
+
+.fl-step-dot.is-done {
+  background: var(--accent, #111317);
+  border: 1.5px solid var(--accent, #111317);
+  color: var(--accent-inv, #FFFFFF);
+}
+
+.fl-step-dot.is-active {
+  background: var(--surface-solid, #FFFFFF);
+  border: 1.5px solid color-mix(in srgb, var(--st-pulse-color) 72%, var(--accent, #111317));
+  color: var(--st-pulse-color);
+}
+
+.fl-step-dot.is-active::after {
+  content: '';
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  border: 1.5px solid var(--st-pulse-color);
+  opacity: 0;
+  pointer-events: none;
+  animation: fl-step-pulse 1.9s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.fl-step-dot.is-error {
+  background: var(--danger, #E8352E);
+  border: 1.5px solid var(--danger, #E8352E);
+  color: #FFFFFF;
+}
+
+.fl-step-core {
+  width: var(--st-core-size);
+  height: var(--st-core-size);
+  border-radius: 50%;
+  background: var(--st-pulse-color);
+  display: block;
+}
+
+.fl-step-glyph {
+  display: block;
+  flex: none;
+}
+
+.fl-step-copy {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  width: 100%;
+  min-width: 0;
+  margin-top: 6px;
+  padding: 0 4px;
+  box-sizing: border-box;
+}
+
+.fl-step-label {
+  display: block;
+  max-width: 100%;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--text-1, #111317);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fl-step-node.is-pending .fl-step-label {
+  color: var(--text-3, #6E7787);
+  font-weight: 500;
+}
+
+.fl-step-node.is-error .fl-step-label {
+  color: var(--st-danger-ink);
+}
+
+.fl-step-detail {
+  display: block;
+  max-width: 100%;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--text-2, #555D6B);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fl-step-node.is-pending .fl-step-detail {
+  color: var(--text-3, #6E7787);
+}
+
+.fl-step-node.is-error .fl-step-detail {
+  color: var(--st-danger-ink);
+}
+
+/* ===== Compact Mode (Task Queue Drawer Cards, ~32px height) ===== */
+.fl-step-track.is-compact {
+  --st-dot-size: 12px;
+  --st-core-size: 4px;
+
+  padding: 3px 0 1px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+}
+
+.fl-step-track.is-compact .fl-step-dot.is-active::after {
+  inset: -2.5px;
+  border-width: 1.25px;
+}
+
+.fl-step-track.is-compact .fl-step-copy {
+  margin-top: 3px;
+  padding: 0 2px;
+  gap: 0;
+}
+
+.fl-step-track.is-compact .fl-step-label {
+  font-size: 10.5px;
+  line-height: 1.2;
+  font-weight: 500;
+}
+
+.fl-step-track.is-compact .fl-step-node.is-active .fl-step-label,
+.fl-step-track.is-compact .fl-step-node.is-error .fl-step-label {
+  font-weight: 600;
+}
+
+.fl-job-step-track {
+  margin-top: 4px;
+  width: 100%;
+}
+
+/* ===== Dark Theme Refinements ===== */
+[data-theme="dark"] .fl-step-track {
+  --st-rail-idle: rgba(255, 255, 255, 0.14);
+  --st-rail-done: color-mix(in srgb, var(--accent, #F3F4F6) 72%, transparent);
+  --st-rail-error: color-mix(in srgb, var(--danger, #FF4F47) 75%, transparent);
+  --st-pulse-color: var(--nothing-red, #FF443A);
+  --st-danger-ink: var(--danger-ink, var(--danger, #F87171));
+}
+
+[data-theme="dark"] .fl-step-dot.is-pending {
+  background: var(--surface-solid, #16181C);
+  border-color: var(--border-strong, rgba(255, 255, 255, 0.22));
+}
+
+[data-theme="dark"] .fl-step-dot.is-active {
+  background: var(--surface-solid, #16181C);
+}
+
+@keyframes fl-step-pulse {
+  0% {
+    transform: scale(0.92);
+    opacity: 0.72;
+  }
+  70% {
+    transform: scale(1.36);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.36);
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fl-step-dot.is-active::after {
+    animation: none !important;
+    opacity: 0.45;
+    transform: none;
+  }
+  .fl-step-rail,
+  .fl-step-dot {
+    transition: none !important;
+  }
+}
+
+:root[data-gpu-busy='true'] .fl-step-dot.is-active::after {
+  animation: none !important;
+  opacity: 0.45;
+}

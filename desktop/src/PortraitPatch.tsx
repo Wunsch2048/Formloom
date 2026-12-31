@@ -1693,53 +1693,137 @@ export function PortraitPatch({
 
                 <div className="studio-refine-stage-tip">
                   {viewMode === 'compare'
-                    ? '左右拖动中线对比补画前后变化 · 滚轮以指针为中心缩放 · 右键/空格拖拽平移'
+                    ? '左右拖动中线对比前后变化 · 滚轮缩放 · 右键/空格平移'
                     : viewMode === 'heatmap'
                       ? (
                         <span className="studio-refine-heat-legend">
-                          <span>误差热力图（与原图色差）：</span>
+                          <span>与原图色差：</span>
                           <i className="is-low" /><span>暗灰＝已贴合</span>
                           <i className="is-mid" /><span>橙黄＝中度偏差</span>
                           <i className="is-high" /><span>亮红＝偏差大，优先圈选补画</span>
                         </span>
                       )
                       : draftShape
-                        ? '可拖动选区边缘/角点微调 · Enter 或继续圈下一处自动落印 · 按住 \\ 瞬隐红膜 · Esc 取消'
-                        : '滚轮以指针为中心缩放 · [ / ] 调笔刷大小 · 按住 \\ 瞬隐红膜 · 右键/空格平移 · Ctrl+Z 撤销'}
+                        ? '拖动边缘/角点微调 · Enter 或继续圈下一处落印 · Esc 取消'
+                        : '滚轮缩放 · 右键/空格平移 · [ / ] 调笔刷 · Ctrl+Z 撤销'}
+                </div>
+
+                <div
+                  className="fl-patch-float-bar"
+                  role="toolbar"
+                  aria-label="局部补画快捷画笔工具栏"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onPointerMove={(e) => {
+                    e.stopPropagation()
+                    if (hoverPos) setHoverPos(null)
+                  }}
+                  onPointerUp={(e) => e.stopPropagation()}
+                  onWheel={(e) => e.stopPropagation()}
+                >
+                  <div className="fl-patch-float-tools" role="group" aria-label="补画工具">
+                    {(
+                      [
+                        ['ellipse', '椭圆'],
+                        ['rect', '矩形'],
+                        ['brush', '画笔'],
+                        ['eraser', '橡皮'],
+                      ] as [Tool, string][]
+                    ).map(([id, label]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        className={'fl-patch-float-tool' + (tool === id ? ' is-active' : '')}
+                        aria-pressed={tool === id}
+                        disabled={running || viewMode === 'compare'}
+                        onClick={() => {
+                          if (draftShapeRef.current) commitDraftShape()
+                          setTool(id)
+                        }}
+                      >
+                        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          {id === 'ellipse' ? (
+                            <ellipse cx="8" cy="8" rx="5.5" ry="4.2" />
+                          ) : id === 'rect' ? (
+                            <rect x="2.5" y="3.5" width="11" height="9" rx="1.5" />
+                          ) : id === 'brush' ? (
+                            <path d="M11.8 2.4 13.6 4.2 6.8 11 4 12l1-2.8 6.8-6.8ZM3.2 13.4h9.6" />
+                          ) : (
+                            <path d="M9.6 3.2 13.2 6.8 7.5 12.5H4.2L2.4 10.7 9.6 3.2ZM6.4 6.4l3.6 3.6M8.2 12.5h5.4" />
+                          )}
+                        </svg>
+                        <span>{label}</span>
+                      </button>
+                    ))}
+                  </div>
+
+                  <span className="fl-patch-float-sep" aria-hidden="true" />
+
+                  <div
+                    className={
+                      'fl-patch-float-brush' +
+                      (tool !== 'brush' && tool !== 'eraser' ? ' is-muted' : '')
+                    }
+                  >
+                    <span
+                      className="fl-patch-float-dot"
+                      aria-hidden="true"
+                      style={{
+                        width: Math.max(4, Math.min(14, Math.round(brushSize / 7))),
+                        height: Math.max(4, Math.min(14, Math.round(brushSize / 7))),
+                      }}
+                    />
+                    <Range
+                      className="fl-patch-float-slider"
+                      aria-label="画笔大小"
+                      min={10}
+                      max={96}
+                      step={1}
+                      value={brushSize}
+                      disabled={running || viewMode === 'compare'}
+                      onChange={(e) => setBrushSize(Math.round(e.currentTarget.valueAsNumber))}
+                    />
+                    <span className="fl-patch-float-px dot-num">{brushSize}px</span>
+                  </div>
+
+                  <span className="fl-patch-float-sep" aria-hidden="true" />
+
+                  <div className="fl-patch-float-edits">
+                    <button
+                      type="button"
+                      className="fl-patch-float-icon-btn"
+                      aria-label={draftShape ? '撤销当前圈' : '撤销笔触'}
+                      data-tooltip={draftShape ? '撤销当前圈 (Ctrl+Z)' : '撤销笔触 (Ctrl+Z)'}
+                      disabled={running || viewMode === 'compare' || (!canUndoStroke && !draftShape)}
+                      onClick={undoMaskStroke}
+                    >
+                      <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <path d="M5.5 4.2 2.5 7.2l3 3" />
+                        <path d="M3 7.2h6.8a3.2 3.2 0 1 1 0 6.4H7.2" />
+                      </svg>
+                    </button>
+                    <button
+                      type="button"
+                      className="fl-patch-float-icon-btn"
+                      aria-label="清空选区"
+                      data-tooltip="清空选区"
+                      disabled={running || viewMode === 'compare' || !hasSelection}
+                      onClick={clearMask}
+                    >
+                      <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <path d="M3 4.5h10M6.2 4.5V3.1c0-.3.3-.6.6-.6h2.4c.3 0 .6.3.6.6v1.4M4.5 4.5l.6 8.3c0 .4.4.7.8.7h4.2c.4 0 .8-.3.8-.7l.6-8.3" />
+                      </svg>
+                    </button>
+                  </div>
                 </div>
               </div>
 
               <aside className="panel studio-refine-sidebar">
                 <div className="ctrl-card">
                   <div className="section-head">
-                    <span className="ctrl-label">圈选工具</span>
+                    <span className="ctrl-label">选区与红膜</span>
                     <span className="dot-num section-meta">
                       {hasSelection ? `已选 ${displayPct < 0.1 ? '<0.1' : displayPct.toFixed(1)}%` : '未选区'}
                     </span>
-                  </div>
-                  <div className="studio-refine-tool-grid">
-                    {(
-                      [
-                        ['ellipse', '椭圆'],
-                        ['rect', '矩形'],
-                        ['brush', '画笔'],
-                        ['eraser', '橡皮擦'],
-                      ] as [Tool, string][]
-                    ).map(([id, label]) => (
-                      <button
-                        key={id}
-                        type="button"
-                        className={tool === id ? 'btn-primary' : 'btn-secondary'}
-                        disabled={running || viewMode === 'compare'}
-                        onClick={() => {
-                          if (draftShapeRef.current) commitDraftShape()
-                          setTool(id)
-                          if (viewMode === 'compare') setViewMode('result')
-                        }}
-                      >
-                        {label}
-                      </button>
-                    ))}
                   </div>
                   {draftShape && !running && (
                     <div className="studio-refine-row-2">
@@ -1760,30 +1844,6 @@ export function PortraitPatch({
                       >
                         取消当前圈 (Esc)
                       </button>
-                    </div>
-                  )}
-                  {(tool === 'brush' || tool === 'eraser') && (
-                    <div className="slider-row">
-                      <div className="slider-top">
-                        <span className="section-meta">笔刷粗细 ([ / ])</span>
-                        <span className="fl-slider-val-wrap">
-                          <span className="dot-num section-meta">{brushSize} px</span>
-                          <SliderReset
-                            dirty={brushSize !== 34}
-                            disabled={running}
-                            label="重置笔刷粗细"
-                            onReset={() => setBrushSize(34)}
-                          />
-                        </span>
-                      </div>
-                      <Range
-                        aria-label="笔刷粗细"
-                        min={10}
-                        max={96}
-                        value={brushSize}
-                        disabled={running}
-                        onChange={(e) => setBrushSize(e.currentTarget.valueAsNumber)}
-                      />
                     </div>
                   )}
                   <div className="slider-row">
@@ -1808,24 +1868,6 @@ export function PortraitPatch({
                       disabled={running}
                       onChange={(e) => updateMaskOpacity(e.currentTarget.valueAsNumber / 100)}
                     />
-                  </div>
-                  <div className="studio-refine-row-2">
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      disabled={running || (!canUndoStroke && !draftShape)}
-                      onClick={undoMaskStroke}
-                    >
-                      {draftShape ? '撤销当前圈' : '撤销笔触'}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      disabled={running || !hasSelection}
-                      onClick={clearMask}
-                    >
-                      清空选区
-                    </button>
                   </div>
                 </div>
 
@@ -1890,24 +1932,14 @@ export function PortraitPatch({
                       <span className="ctrl-label">补画版本</span>
                       <span className="section-meta">纯追加 · 框外零改动</span>
                     </div>
-                    <div className="studio-refine-row-2">
-                      <button
-                        type="button"
-                        className={viewMode === 'compare' ? 'btn-primary' : 'btn-secondary'}
-                        disabled={!canCompare}
-                        onClick={() => setViewMode(viewMode === 'compare' ? 'result' : 'compare')}
-                      >
-                        {viewMode === 'compare' ? '继续圈选' : '前后对比'}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-secondary"
-                        disabled={running || requesting}
-                        onClick={() => void act(undoLastPatch)}
-                      >
-                        撤销上次补画
-                      </button>
-                    </div>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      disabled={running || requesting}
+                      onClick={() => void act(undoLastPatch)}
+                    >
+                      撤销上次补画
+                    </button>
                   </div>
                 )}
 
@@ -1948,18 +1980,24 @@ export function PortraitPatch({
                         取消补画
                       </button>
                     </>
+                  ) : viewMode === 'compare' ? (
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      onClick={() => setViewMode('result')}
+                    >
+                      返回圈选
+                    </button>
                   ) : (
                     <button
                       type="button"
                       className="btn-primary"
-                      disabled={!ready || requesting || projectPatchRunning || viewMode === 'compare'}
+                      disabled={!ready || requesting || projectPatchRunning}
                       onClick={() => void act(submitPatch)}
                     >
-                      {viewMode === 'compare'
-                        ? '切回「当前成品」继续补画'
-                        : !hasSelection
-                          ? '请先圈选补画区域'
-                          : `开始局部补画 (+${count} 层)`}
+                      {!hasSelection
+                        ? '请先圈选补画区域'
+                        : `开始局部补画 (+${count} 层)`}
                     </button>
                   )}
                 </div>
