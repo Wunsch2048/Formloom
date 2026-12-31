@@ -17,6 +17,7 @@ import { staggerStyle } from './motion/MotionPrimitives'
 import { StatusMark, LoadingIndicator, SwipeRow, usePresence, type MicroStatus, type SwipeAction } from './motion/MicroPrimitives'
 import { JobStepTrack, StudioTasks } from './studioTasks'
 import { EmptyStarterCard } from './EmptyStarterCard'
+import { SeasonalAutoPopup, SeasonalBannerCard } from './SeasonalBannerCard'
 import { ResourceImage } from './sceneAssets'
 import {
   consumePendingProjectsTab,
@@ -3813,6 +3814,7 @@ export default function App() {
           </div>
         </div>
       )}
+      <SeasonalAutoPopup ready={bootDismissed && !onboardingOpen} />
       {updateModalOpen && updateInfo.state === 'manual' && createPortal(
         <div
           className="fl-hard-alert-backdrop"
@@ -3848,6 +3850,7 @@ export default function App() {
               <span className="fl-release-pair-pill dot-num">{updateLabels.pairLabel}</span>
             </div>
             <div className="fl-reading-scroll">
+              <SeasonalBannerCard />
               {(() => {
                 const rawList = updateInfo.changelog && updateInfo.changelog.length > 0
                   ? updateInfo.changelog

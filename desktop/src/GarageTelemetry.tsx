@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { api, bytes, inHost, saveFile } from './api'
 import { Info } from './controls'
+import { SeasonalHonorBannerAction } from './SeasonalBannerCard'
 import { DarkSilkBackdrop } from './DarkSilkBackdrop'
 import { LightSilkCardBackdrop } from './HomeSilkCorner'
 import { LatticeLoader, RollingNumber } from './motion/MicroPrimitives'
@@ -52,10 +53,20 @@ interface TieredAchievement {
   progress: string
 }
 
+interface SeasonalHonor {
+  id: string
+  code: string
+  title: string
+  desc?: string
+  note?: string
+  unlocked_at?: number
+}
+
 interface TelemetryStats {
   account_label: string
   generated_at: number
   creator_title: CreatorTitle
+  seasonal_honors?: SeasonalHonor[]
   achievements_summary?: {
     unlocked: number
     total: number
@@ -686,9 +697,11 @@ async function renderReportPng(
   const unlockedList = stats.achievements.filter((a) => a.unlocked)
   const tiersEarned = stats.achievements_summary?.tiers_earned ?? stats.achievements.reduce((acc, a) => acc + (a.tier ?? (a.unlocked ? 1 : 0)), 0)
   const tiersMax = stats.achievements_summary?.tiers_max ?? stats.achievements.reduce((acc, a) => acc + (a.max_tier ?? 4), 0)
+  const seasonalHonors = Array.isArray(stats.seasonal_honors) ? stats.seasonal_honors : []
   ctx.fillStyle = '#9CA3AF'
   ctx.font = '600 13px "Sarasa UI SC", system-ui, sans-serif'
-  ctx.fillText(`已征服 ${tiersEarned} / ${tiersMax} 阶  ·  点亮 ${unlockedList.length} / ${stats.achievements.length} 枚`, 672, 574)
+  const honorSuffix = seasonalHonors.length > 0 ? `  ·  ✦ 限定 ${seasonalHonors[0].title}` : ''
+  ctx.fillText(`已征服 ${tiersEarned} / ${tiersMax} 阶  ·  点亮 ${unlockedList.length} / ${stats.achievements.length} 枚${honorSuffix}`, 672, 574)
 
   const featuredAch = [...stats.achievements]
     .sort((a, b) => (b.tier ?? (b.unlocked ? 1 : 0)) - (a.tier ?? (a.unlocked ? 1 : 0)))
@@ -2141,6 +2154,36 @@ export function GarageTelemetry() {
                   </button>
                 </div>
               </div>
+
+              {Array.isArray(stats.seasonal_honors) && stats.seasonal_honors.length > 0 && (
+                <div className="fl-tel-seasonal-strip" aria-label="限定纪念荣誉">
+                  {stats.seasonal_honors.map((honor) => {
+                    const d = honor.unlocked_at ? new Date(honor.unlocked_at * 1000) : null
+                    const dateLabel = d && !Number.isNaN(d.getTime())
+                      ? `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+                      : ''
+                    return (
+                      <div key={honor.id} className="fl-tel-seasonal-badge">
+                        <span className="fl-tel-seasonal-emblem" aria-hidden="true">✦</span>
+                        <div className="fl-tel-seasonal-main">
+                          <div className="fl-tel-seasonal-title-row">
+                            <span className="fl-tel-seasonal-code dot-num">{honor.code || 'LIMITED'}</span>
+                            <strong className="fl-tel-seasonal-title">{honor.title}</strong>
+                            <span className="fl-tel-seasonal-pill">限定纪念</span>
+                            {dateLabel && <span className="fl-tel-seasonal-date dot-num">{dateLabel}</span>}
+                          </div>
+                          {(honor.desc || honor.note) && (
+                            <p className="fl-tel-seasonal-desc">
+                              {honor.desc || honor.note}
+                            </p>
+                          )}
+                        </div>
+                        <SeasonalHonorBannerAction honorId={honor.id} />
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
 
               <div className="fl-tel-ach-grid">
                 {safeAchievements.map((ach) => {

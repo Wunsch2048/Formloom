@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "repo": "Wunsch2048/Formloom",
-  "updated_at": "2026-12-31T03:50:50+00:00",
-  "version": "2.4.0",
+  "updated_at": "2026-12-31T12:19:35+00:00",
+  "version": "2.4.1",
   "core_overrides": [
     "service/deps/cuda/bin/msvcp140.dll",
     "service/deps/cuda/bin/vcruntime140.dll",
@@ -386,22 +386,23 @@
     },
     "app-core": {
       "id": "app-core",
-      "version": "2.4.0",
+      "version": "2.4.1",
       "channel": "stable",
       "build": 0,
       "required": true,
       "archive_type": "zip",
       "target_path": ".",
-      "asset_name": "formloom-app-core-v2.4.0.zip",
-      "size_bytes": 65682371,
-      "sha256": "52bfbfde4fe752d6656d95a78455a0ef75fff088b920d5e54ebc2bc36cce21a7",
-      "catalog_sha256": "8bac6fc9a10634bc15e91079ed92763e237f2f6e5a088f520dc727ca6ec3f77e",
-      "unpacked_bytes": 138964425,
-      "file_count": 670,
-      "release_tag": "v2.4.0",
+      "asset_name": "formloom-app-core-v2.4.1.zip",
+      "size_bytes": 65690474,
+      "sha256": "e2ee098d6935ec2c2bdf858e1adf4ce0869f7dfd2d4949b88ed044b6c52de874",
+      "catalog_sha256": "1e650385e8079416ce5f85b3f05911c55726b7f859e4e6314158736ad2126286",
+      "unpacked_bytes": 138966036,
+      "file_count": 671,
+      "release_tag": "v2.4.1",
       "download_url": null,
-      "notes": "✨ 这次星弥把织形的日常手感从头到脚细细雕了一整遍！全局 Ctrl+K 命令面板一敲直达全站、悬停展开的堆叠通知不再挡画布、应用保持打开时双库删除留足 5 秒反悔窗口、贴图编辑器端上了可视化快照时间轴，连存储空间透视、本地 AI 抠图组件装卸、共享涂装贴图解绑与全站每一处折叠退场和自定义强调色高光都一并调顺了。本喵打磨交互向来不糊弄，来看看这版顺手到上头的全部升级：",
+      "notes": "✨ 2027 新年快乐！赶在跨年钟声前，星弥把织形 v2.4 全量升级连同这份五小只跨年手绘拍立得贺图一起端上桌啦！本次维护版除新增更新公告配图与可热插拔节日彩蛋位外，完整包含 v2.4.0 十大模块全部升级：全局 Ctrl+K 命令面板一敲直达、悬停堆叠通知与 5 秒可撤销删除、贴图可视化快照时间轴、存储空间透视与本地 AI 抠图模型装卸、双库共享标记解绑与 Win32 原生直写权限修复。来看看这份诚意满满的跨年答卷：",
       "changelog": [
+        "【全局与设置】新增节日纪念贺图、更新公告配图与限定纪念勋章支持（活动期内首次打开自动呈现一次跨年贺图并永久点亮车库仪表盘「2027」限定纪念勋章，过期自动隐藏贺图、断网静默降级）。",
         "【涂装编辑器】新增脏态空闲 8 秒静默自动保存本地草稿，防意外闪退丢稿，同时保留未改动临时涂装退出自动清理。",
         "【涂装编辑器】右侧折叠面板与跨车拉花移植弹窗全面接入平滑收放过渡，并在 3D 视口快捷键操作时补齐按键微回显提示。",
         "【贴图编辑器】新增可视化快照时间轴回滚弹窗，支持按全部、手动与自动筛选快照、单图或双图对比预览差异，并一键恢复至任意历史节点。",
@@ -433,8 +434,8 @@
   "engine": "cuda",
   "engine_variants": {
     "vulkan": {
-      "manifest_sha256": "b6440ac1fbc1ba0f879d8226b01acca44961f2fa3bc4ad5367c3a26c83f37e00",
-      "catalog_sha256": "459d42a322dd63912cec663146fde4ec22b09f3377ed216e4a7e49049e0f77e8",
+      "manifest_sha256": "4bb7246a88eef6ecc44c79261b409b937eed955cb7e520b33ed77e38857a5b42",
+      "catalog_sha256": "c185d96bf2ad93eefb7bdf48efb1a14bf9809dec53c1c77522440f6b98949651",
       "runtime": {
         "id": "runtime-base",
         "archive_type": "zip",
@@ -450,37 +451,37 @@
     }
   },
   "upgrade_data": {
-    "version": "2.4.0",
+    "version": "2.4.1",
     "channel": "stable",
     "build": 0,
-    "asset_name": "formloom-upgrade-data-v2.4.0.zip",
-    "sha256": "44234b6aa9b372da431308744ca738bd18e46512120dc68fce3b40865e4aa6bc",
-    "size_bytes": 67920133,
-    "catalog_sha256": "8bac6fc9a10634bc15e91079ed92763e237f2f6e5a088f520dc727ca6ec3f77e",
-    "core_sha256": "52bfbfde4fe752d6656d95a78455a0ef75fff088b920d5e54ebc2bc36cce21a7",
-    "release_tag": "v2.4.0",
-    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v2.4.0/formloom-upgrade-data-v2.4.0.zip"
+    "asset_name": "formloom-upgrade-data-v2.4.1.zip",
+    "sha256": "bda7598822921a82bf28823736b4d32710e1523f9ab6870af0944e941e597668",
+    "size_bytes": 67928414,
+    "catalog_sha256": "1e650385e8079416ce5f85b3f05911c55726b7f859e4e6314158736ad2126286",
+    "core_sha256": "e2ee098d6935ec2c2bdf858e1adf4ce0869f7dfd2d4949b88ed044b6c52de874",
+    "release_tag": "v2.4.1",
+    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v2.4.1/formloom-upgrade-data-v2.4.1.zip"
   },
   "installer": {
-    "asset_name": "Formloom-v2.4.0-Windows-x64.zip",
-    "sha256": "ed4266d0335601183429f00c5e74071de18d3118ffa063389c67180e81583337",
-    "size_bytes": 122787401,
-    "release_tag": "v2.4.0",
-    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v2.4.0/Formloom-v2.4.0-Windows-x64.zip",
+    "asset_name": "Formloom-v2.4.1-Windows-x64.zip",
+    "sha256": "acb84b2555a022f5242eebaae7a7a75743f8d77edbb5048b0b577e05cb7f8e84",
+    "size_bytes": 122807564,
+    "release_tag": "v2.4.1",
+    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v2.4.1/Formloom-v2.4.1-Windows-x64.zip",
     "release_page": "https://github.com/Wunsch2048/Formloom/releases/latest"
   },
   "installer_alias": {
     "asset_name": "Formloom-Windows-x64.zip",
-    "sha256": "ed4266d0335601183429f00c5e74071de18d3118ffa063389c67180e81583337",
-    "size_bytes": 122787401,
-    "release_tag": "v2.4.0",
-    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v2.4.0/Formloom-Windows-x64.zip"
+    "sha256": "acb84b2555a022f5242eebaae7a7a75743f8d77edbb5048b0b577e05cb7f8e84",
+    "size_bytes": 122807564,
+    "release_tag": "v2.4.1",
+    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v2.4.1/Formloom-Windows-x64.zip"
   },
   "standalone_upgrade": {
-    "asset_name": "Formloom-Upgrade-v2.4.0-Windows-x64.exe",
-    "sha256": "9e2af822f9932c500c10fdcc23c3118bc532c13cf7ace33e49bd55e2da764914",
-    "size_bytes": 68230656,
-    "release_tag": "v2.4.0",
-    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v2.4.0/Formloom-Upgrade-v2.4.0-Windows-x64.exe"
+    "asset_name": "Formloom-Upgrade-v2.4.1-Windows-x64.exe",
+    "sha256": "2e14a2c076d58e1c4de0fb4da17fa5339a187919c4945e43d6b6aad8a0cc2105",
+    "size_bytes": 68238848,
+    "release_tag": "v2.4.1",
+    "download_url": "https://github.com/Wunsch2048/Formloom/releases/download/v2.4.1/Formloom-Upgrade-v2.4.1-Windows-x64.exe"
   }
 }

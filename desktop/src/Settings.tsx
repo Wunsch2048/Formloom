@@ -1,5 +1,6 @@
 import { version as appVersion } from '../package.json'
-import release from '../../docs/release-2.4.0.json'
+import release from '../../docs/release-2.4.1.json'
+import { SeasonalBannerCard } from './SeasonalBannerCard'
 import { Check, Choice, Info, Range, SelectMenu, SliderReset } from './controls'
 import { RoboText, RoboUltraPill } from './RoboMaxBadge'
 import wechatRewardQr from './design/wechat-reward-qr.webp'
@@ -2365,6 +2366,7 @@ export function Preferences({
                 </div>
               </div>
               <div className="fl-reading-scroll">
+                <SeasonalBannerCard />
                 {hasMatchedNotes ? (
                   <>
                     <p className="fl-update-lead">

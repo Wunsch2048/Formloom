@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "active": true,
+  "popup_once": true,
+  "id": "newyear-2027",
+  "title": "2027 新年快乐 · 织形跨年纪念",
+  "caption": "2026.12.31 · 致镜头后的你，新年快乐",
+  "image": "docs/media/newyear-2027.jpg",
+  "starts_at": "2026-12-31T23:00:00+08:00",
+  "expires_at": "2027-01-01T23:59:59+08:00",
+  "honor": {
+    "code": "NEW YEAR",
+    "title": "2027",
+    "desc": "在 2026–2027 跨年时刻打开织形，见证全新一年的第一道星光",
+    "note": "2026.12.31 · 致镜头后的你，新年快乐"
+  }
+}

@@ -77,7 +77,7 @@ RUNTIME_SHARED_SCRIPTS = ("mark_progress.py", "mark_native_quality.py")
 RUNTIME_SYNCED_HELPER_STEMS = ("approved_openings", "mark_tip_refit")
 SUBJECT_MODEL_FILES = ("subject.py", "subject_dispatch.py", "subject_gpu.py", "weights.json", "README.md")
 SHARED_SERVICE_MODULES = (
-    "gpu_platform.py", "app_updater.py",
+    "gpu_platform.py", "app_updater.py", "seasonal_banner.py",
     "unified_runtime.py", "vinyl_library.py", "fp_export.py",
     "vehicles.py", "vehicle_sources.py", "vehicle_projection.py",
     "vehicle_split.py", "civic_capture.py", "car_scene.py", "scene_hazards.py",
