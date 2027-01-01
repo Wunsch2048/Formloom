@@ -3758,6 +3758,17 @@ function GenerationWorkspace({ app }: { app: ReturnType<typeof useApp> }) {
                 )}
               </div>
             )}
+            {!hasShell && pageAvailable('01', settings) && (
+              <div className="ctrl-card">
+                <strong className="ctrl-label">未绑定车型</strong>
+                <span className="section-meta">
+                  当前为独立单图模式；选定车辆后将解锁左侧车身方位、3D 实车摆位与跨窗/跨车身裁切。
+                </span>
+                <button type="button" className="btn-secondary" onClick={() => go('01')}>
+                  前往「选车排雷」绑定车型
+                </button>
+              </div>
+            )}
             {hasShell && !!face.asset_id && (
               <div className="ctrl-card studio-pose-card">
                 <div className="slider-top">

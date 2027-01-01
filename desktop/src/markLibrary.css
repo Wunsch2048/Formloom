@@ -1462,6 +1462,11 @@
   background: color-mix(in srgb, var(--text-2) 64%, transparent);
 }
 
+.fl-vinyl-grid > * {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 190px;
+}
+
 /* Responsive Breakpoints for MarkLibrary (1180px & 960px) */
 @media (max-width: 1180px) {
   .fl-lib-bar > .fl-lib-query-tools {

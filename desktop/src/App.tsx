@@ -33,16 +33,48 @@ import {
 } from './livery3d/liveryApi'
 import { Preferences } from './Settings'
 
-const Garage = lazy(() => import('./Garage').then((m) => ({ default: m.Garage })))
-const Artwork = lazy(() => import('./Artwork').then((m) => ({ default: m.Artwork })))
-const Generation = lazy(() => import('./Studio').then((m) => ({ default: m.Generation })))
-const Marks = lazy(() => import('./Marks').then((m) => ({ default: m.Marks })))
-const MarkLibrary = lazy(() => import('./MarkLibrary').then((m) => ({ default: m.MarkLibrary })))
-const Delivery = lazy(() => import('./Export').then((m) => ({ default: m.Delivery })))
-const Editor = lazy(() => import('./Editor').then((m) => ({ default: m.Editor })))
-const LiveryLibrary = lazy(() => import('./livery3d/LiveryLibrary').then((m) => ({ default: m.LiveryLibrary })))
-const LiveryEditor3D = lazy(() => import('./livery3d/LiveryEditor3D').then((m) => ({ default: m.LiveryEditor3D })))
-const GarageTelemetry = lazy(() => import('./GarageTelemetry').then((m) => ({ default: m.GarageTelemetry })))
+const loadGarage = () => import('./Garage')
+const loadArtwork = () => import('./Artwork')
+const loadStudio = () => import('./Studio')
+const loadMarks = () => import('./Marks')
+const loadMarkLibrary = () => import('./MarkLibrary')
+const loadExport = () => import('./Export')
+const loadEditor = () => import('./Editor')
+const loadLiveryLibrary = () => import('./livery3d/LiveryLibrary')
+const loadLiveryEditor3D = () => import('./livery3d/LiveryEditor3D')
+const loadTelemetry = () => import('./GarageTelemetry')
+
+const PAGE_PRELOADERS: Partial<Record<Page, () => Promise<unknown>>> = {
+  '01': loadGarage,
+  '02': loadArtwork,
+  '03': loadStudio,
+  '04': loadMarks,
+  library: loadMarkLibrary,
+  '05': loadExport,
+  '06': loadEditor,
+  liveries: loadLiveryLibrary,
+  livery3d: loadLiveryEditor3D,
+  telemetry: loadTelemetry,
+}
+const preloadedPages = new Set<Page>()
+function preloadPage(id: Page) {
+  if (preloadedPages.has(id)) return
+  const fn = PAGE_PRELOADERS[id]
+  if (!fn) return
+  preloadedPages.add(id)
+  void fn().catch(() => { preloadedPages.delete(id) })
+}
+
+const Garage = lazy(() => loadGarage().then((m) => ({ default: m.Garage })))
+const Artwork = lazy(() => loadArtwork().then((m) => ({ default: m.Artwork })))
+const Generation = lazy(() => loadStudio().then((m) => ({ default: m.Generation })))
+const Marks = lazy(() => loadMarks().then((m) => ({ default: m.Marks })))
+const MarkLibrary = lazy(() => loadMarkLibrary().then((m) => ({ default: m.MarkLibrary })))
+const Delivery = lazy(() => loadExport().then((m) => ({ default: m.Delivery })))
+const Editor = lazy(() => loadEditor().then((m) => ({ default: m.Editor })))
+const LiveryLibrary = lazy(() => loadLiveryLibrary().then((m) => ({ default: m.LiveryLibrary })))
+const LiveryEditor3D = lazy(() => loadLiveryEditor3D().then((m) => ({ default: m.LiveryEditor3D })))
+const GarageTelemetry = lazy(() => loadTelemetry().then((m) => ({ default: m.GarageTelemetry })))
 import { markFailure } from './errorMessages'
 import { formatUpgradeSummary, type UpdateInfo } from './Settings'
 import { DiagnosticButton, FailureHelpActions } from './DiagnosticButton'
@@ -2964,6 +2996,15 @@ export default function App() {
   useEffect(() => {
     if (caps && !hasBootedOnce) setHasBootedOnce(true)
   }, [caps, hasBootedOnce])
+  useEffect(() => {
+    if (!bootDismissed) return
+    const timer = window.setTimeout(() => {
+      for (const id of ['01', 'library', 'liveries', 'telemetry'] as Page[]) {
+        preloadPage(id)
+      }
+    }, 1200)
+    return () => window.clearTimeout(timer)
+  }, [bootDismissed])
   const [reduceMotion, setReduceMotion] = useState(
     () => matchMedia('(prefers-reduced-motion: reduce)').matches,
   )
@@ -3585,7 +3626,7 @@ export default function App() {
                             aria-label={label}
                             aria-current={page === id ? 'page' : undefined}
                             data-tooltip={label}
-                            onPointerEnter={(e) => moveRailHover(e.currentTarget)}
+                            onPointerEnter={(e) => { moveRailHover(e.currentTarget); preloadPage(id) }}
                             onClick={() => go(id)}
                           >
                             <RailGlyph id={id} />
@@ -3607,7 +3648,7 @@ export default function App() {
                             aria-label={label}
                             aria-current={page === id ? 'page' : undefined}
                             data-tooltip={label}
-                            onPointerEnter={(e) => moveRailHover(e.currentTarget)}
+                            onPointerEnter={(e) => { moveRailHover(e.currentTarget); preloadPage(id) }}
                             onClick={() => go(id)}
                           >
                             <RailGlyph id={id} />
@@ -3639,7 +3680,7 @@ export default function App() {
                   aria-label="车库仪表盘"
                   data-tooltip="车库仪表盘"
                   aria-current={page === 'telemetry' ? 'page' : undefined}
-                  onPointerEnter={(e) => moveRailHover(e.currentTarget)}
+                  onPointerEnter={(e) => { moveRailHover(e.currentTarget); preloadPage('telemetry') }}
                   onClick={() => go('telemetry')}
                 >
                   <RailGlyph id="telemetry" size={18} />

@@ -1,5 +1,5 @@
 import { version as appVersion } from '../package.json'
-import release from '../../docs/release-2.4.2.json'
+import release from '../../docs/release-2.4.3.json'
 import { SeasonalBannerCard } from './SeasonalBannerCard'
 import { Check, Choice, Info, Range, SelectMenu, SliderReset } from './controls'
 import { RoboText, RoboUltraPill } from './RoboMaxBadge'

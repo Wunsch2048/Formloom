@@ -1420,7 +1420,13 @@ export const ShowroomCanvas = memo(
         }
       }
 
-      const findSurfaceFrame = (plane: 0 | 1, u: number, v: number, allowWideFallback = false) => {
+      const findSurfaceFrame = (
+        plane: 0 | 1,
+        u: number,
+        v: number,
+        allowWideFallback = false,
+        exactOnly = false,
+      ) => {
         const grid = eng.uvGridByPlane[plane]
         const cx = Math.max(0, Math.min(UV_GRID_N - 1, Math.floor(u * UV_GRID_N)))
         const cy = Math.max(0, Math.min(UV_GRID_N - 1, Math.floor(v * UV_GRID_N)))
@@ -1470,6 +1476,7 @@ export const ShowroomCanvas = memo(
             }
           }
         }
+        if (exactOnly) return null
         if (bestNearest && bestDistSq < 0.008) {
           const du = u - bestNearest.u0
           const dv = v - bestNearest.v0
@@ -1529,38 +1536,131 @@ export const ShowroomCanvas = memo(
           return
         }
         const [aw, ah] = curLayout.atlas_size_px
+        const invAw = 1 / Math.max(1, aw)
+        const invAh = 1 / Math.max(1, ah)
         const [m0, m1, m2, m3, m4, m5] = spec.editor_to_atlas
-        const ax = m0 * box.x + m1 * box.y + m2
-        const ay = m3 * box.x + m4 * box.y + m5
-        const u = ax / Math.max(1, aw)
-        const v = ay / Math.max(1, ah)
-        const frame = findSurfaceFrame(spec.plane, u, v, Boolean(box.multiMoveOnly))
-        if (!frame) {
-          els.group.style.display = 'none'
-          gizmoStateRef.current.visible = false
-          return
+        const rad = (box.rot * Math.PI) / 180
+        const cosR = Math.cos(rad)
+        const sinR = Math.sin(rad)
+        const hw = Math.max(8, box.halfW * Math.max(0.06, Math.abs(box.sx)))
+        const hh = Math.max(8, box.halfH * Math.max(0.06, Math.abs(box.sy)))
+
+        const editorToUv = (ex: number, ey: number): [number, number] => [
+          (m0 * ex + m1 * ey + m2) * invAw,
+          (m3 * ex + m4 * ey + m5) * invAh,
+        ]
+        const frameDerivs = (f: { dpdu: T.Vector3; dpdv: T.Vector3 }) => ({
+          dPdEx: f.dpdu.clone().multiplyScalar(m0 * invAw).addScaledVector(f.dpdv, m3 * invAh),
+          dPdEy: f.dpdu.clone().multiplyScalar(m1 * invAw).addScaledVector(f.dpdv, m4 * invAh),
+        })
+
+        // Sample a 3x3 grid inside the layer bounds (exact hits only) to reject
+        // stretched seam/arch triangles that would otherwise fling the gizmo off-car.
+        type SurfaceSample = {
+          dx: number
+          dy: number
+          pos: T.Vector3
+          normal: T.Vector3
+          dPdEx: T.Vector3
+          dPdEy: T.Vector3
+          lenX: number
+          lenY: number
         }
-        const camToPt = viewCamera.position.clone().sub(frame.pos).normalize()
-        if (frame.normal.dot(camToPt) < -0.08) {
+        const samples: SurfaceSample[] = []
+        const offsets = [0, -0.42, 0.42]
+        for (let oy = 0; oy < offsets.length; oy++) {
+          for (let ox = 0; ox < offsets.length; ox++) {
+            const lx = offsets[ox] * hw
+            const ly = offsets[oy] * hh
+            const dx = lx * cosR - ly * sinR
+            const dy = lx * sinR + ly * cosR
+            const [su, sv] = editorToUv(box.x + dx, box.y + dy)
+            if (su < 0 || su > 1 || sv < 0 || sv > 1) continue
+            const hit = findSurfaceFrame(spec.plane, su, sv, false, true)
+            if (!hit) continue
+            const { dPdEx, dPdEy } = frameDerivs(hit)
+            const lenX = dPdEx.length()
+            const lenY = dPdEy.length()
+            if (lenX > 1e-6 && lenY > 1e-6 && Number.isFinite(lenX) && Number.isFinite(lenY)) {
+              samples.push({ dx, dy, pos: hit.pos, normal: hit.normal, dPdEx, dPdEy, lenX, lenY })
+            }
+          }
+        }
+
+        const [u, v] = editorToUv(box.x, box.y)
+        let originPos: T.Vector3
+        let avgNormal: T.Vector3
+        let dPdEx: T.Vector3
+        let dPdEy: T.Vector3
+
+        if (samples.length > 0) {
+          const sortedX = samples.map((s) => s.lenX).sort((a, b) => a - b)
+          const sortedY = samples.map((s) => s.lenY).sort((a, b) => a - b)
+          const medX = sortedX[Math.floor(sortedX.length / 2)]
+          const medY = sortedY[Math.floor(sortedY.length / 2)]
+          const kept = samples.filter(
+            (s) => s.lenX <= medX * 1.85 && s.lenX >= medX * 0.35 && s.lenY <= medY * 1.85 && s.lenY >= medY * 0.35,
+          )
+          const pool = kept.length > 0 ? kept : samples
+          avgNormal = new T.Vector3()
+          dPdEx = new T.Vector3()
+          dPdEy = new T.Vector3()
+          for (const s of pool) {
+            avgNormal.add(s.normal)
+            dPdEx.add(s.dPdEx)
+            dPdEy.add(s.dPdEy)
+          }
+          const invN = 1 / pool.length
+          dPdEx.multiplyScalar(invN)
+          dPdEy.multiplyScalar(invN)
+          if (avgNormal.lengthSq() > 1e-8) avgNormal.normalize()
+          else avgNormal.copy(pool[0].normal)
+
+          // Prefer an exact center hit if it passed the outlier filter; otherwise reconstruct
+          // the center from the clean neighborhood samples so seam/arch gaps never yank the box.
+          const centerHit = pool.find((s) => s.dx === 0 && s.dy === 0)
+          if (centerHit) {
+            originPos = centerHit.pos.clone()
+          } else {
+            originPos = new T.Vector3()
+            for (const s of pool) {
+              originPos.add(
+                s.pos.clone().addScaledVector(dPdEx, -s.dx).addScaledVector(dPdEy, -s.dy),
+              )
+            }
+            originPos.multiplyScalar(invN)
+          }
+        } else {
+          const frame = findSurfaceFrame(spec.plane, u, v, Boolean(box.multiMoveOnly))
+          if (!frame) {
+            els.group.style.display = 'none'
+            gizmoStateRef.current.visible = false
+            return
+          }
+          const derivs = frameDerivs(frame)
+          // Clamp fallback derivatives to a sane physical upper bound (car extent / 240 editor units)
+          const maxUnitLen = Math.max(0.015, eng.size.length() / 240)
+          if (derivs.dPdEx.length() > maxUnitLen) derivs.dPdEx.setLength(maxUnitLen)
+          if (derivs.dPdEy.length() > maxUnitLen) derivs.dPdEy.setLength(maxUnitLen)
+          originPos = frame.pos.clone()
+          avgNormal = frame.normal.clone()
+          dPdEx = derivs.dPdEx
+          dPdEy = derivs.dPdEy
+        }
+
+        const camToPt = viewCamera.position.clone().sub(originPos).normalize()
+        if (avgNormal.dot(camToPt) < -0.08) {
           els.group.style.display = 'none'
           gizmoStateRef.current.visible = false
           return
         }
 
-        // World derivatives per 1 editor unit along X and Y
-        const dPdEx = frame.dpdu.clone().multiplyScalar(m0 / Math.max(1, aw)).addScaledVector(frame.dpdv, m3 / Math.max(1, ah))
-        const dPdEy = frame.dpdu.clone().multiplyScalar(m1 / Math.max(1, aw)).addScaledVector(frame.dpdv, m4 / Math.max(1, ah))
-        const rad = (box.rot * Math.PI) / 180
-        const cosR = Math.cos(rad)
-        const sinR = Math.sin(rad)
         // Editor local X/Y axes rotated by box.rot
         const axisX = dPdEx.clone().multiplyScalar(cosR).addScaledVector(dPdEy, sinR)
         const axisY = dPdEx.clone().multiplyScalar(-sinR).addScaledVector(dPdEy, cosR)
 
-        const hw = Math.max(8, box.halfW * Math.max(0.06, Math.abs(box.sx)))
-        const hh = Math.max(8, box.halfH * Math.max(0.06, Math.abs(box.sy)))
-        const lift = frame.normal.clone().multiplyScalar(0.012)
-        const origin = frame.pos.clone().add(lift)
+        const lift = avgNormal.clone().multiplyScalar(0.012)
+        const origin = originPos.add(lift)
 
         const w = host.clientWidth
         const h = host.clientHeight

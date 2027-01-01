@@ -216,6 +216,7 @@ type Props = {
   nativeCrop?: boolean
   riskFocus?: RiskFocus | null
   smoothLook?: boolean
+  inspectShell?: boolean
   artworkPath?: string
   artworkDraft?: HTMLCanvasElement
   artworkHit?: HTMLCanvasElement
@@ -241,6 +242,37 @@ export type RiskFocus = {
   size: [number, number]
   pixels: [number, number][]
   faces: [number, number][]
+  depth_axis: number[]
+  sections: string[]
+  samples: string
+}
+
+// Orthographic pixels are spatial samples, not paint to project through the car.
+// Keep native section and depth together so filtering never mixes two surfaces.
+function riskTexture(card: RiskFocus, regionColor: (name: string) => T.Color) {
+  const [w, h] = card.size
+  const cells = new Float32Array(w * h * 4)
+  const palette = card.sections.map(regionColor)
+  const raw = atob(card.samples)
+  let offset = 0
+  for (const [start, count] of card.pixels) {
+    for (let i = start; i < start + count; i++, offset += 3) {
+      const z = raw.charCodeAt(offset) + 256 * raw.charCodeAt(offset + 1)
+      const group = raw.charCodeAt(offset + 2)
+      if (group === 0 || group === 255) {
+        // Multiply claimed texels are clear in the GLB. Keep paint and glass separate.
+        cells[4 * i] = group === 0 ? -1 : -2
+      } else {
+        palette[group].toArray(cells, 4 * i)
+      }
+      cells[4 * i + 3] = z / 16
+    }
+  }
+  const mask = new T.DataTexture(cells, w, h, T.RGBAFormat, T.FloatType)
+  mask.minFilter = T.NearestFilter
+  mask.magFilter = T.NearestFilter
+  mask.needsUpdate = true
+  return mask
 }
 const PBR_TEXTURE_KEYS = [
   'map',
@@ -292,9 +324,9 @@ const fragment = [
   'uniform float showRegions;',
   'uniform float nativeCrop,showAdjacentTop;',
   'uniform float nativeRiskUv;',
-  'uniform float focusRisk,focusWholeFaces,focusSideTop;',
+  'uniform float focusRisk,focusStretch;',
   'uniform sampler2D focusMask;',
-  'uniform vec4 focusU,focusV,focusSideClip;',
+  'uniform vec4 focusU,focusV,focusDepth;',
   'uniform vec3 focusColor;',
   'varying vec3 focusPoint;',
   'varying float focusFace;',
@@ -313,7 +345,7 @@ const fragment = [
 ].join('\n')
 const mixInk = [
   'vec4 region=vec4(0.);',
-  'if((showRegions>.5 || squareUsesAtlas>.5 || nativeCrop>.5 || focusSideTop>.5 || (nativeRiskUv>.5 && (showChecks>.5 || showStretch>.5))) && liveryUv.z>.5 && all(greaterThanEqual(liveryUv.xy,vec2(0.))) && all(lessThan(liveryUv.xy,vec2(1.))))',
+  'if((showRegions>.5 || squareUsesAtlas>.5 || nativeCrop>.5 || (nativeRiskUv>.5 && (showChecks>.5 || showStretch>.5))) && liveryUv.z>.5 && all(greaterThanEqual(liveryUv.xy,vec2(0.))) && all(lessThan(liveryUv.xy,vec2(1.))))',
   '  region=texture2D(liveryAtlas,vec2(liveryUv.x,(liveryUv.y+liveryUv.z-1.)*.5));',
   'if(showChecks>0.5 && badgeChecker>0.5 && (nativeRiskUv<.5 || region.a>.5)){',
   '  vec2 checkUV=nativeRiskUv>.5?liveryUv.xy:badgeUv;float tile=mod(floor(checkUV.x*24.)+floor(checkUV.y*13.),2.);diffuseColor.rgb=mix(diffuseColor.rgb,vec3(0.2+tile*0.62),0.68);}',
@@ -326,16 +358,38 @@ const mixInk = [
   '  (distance(region.rgb,activeGlassRegions[0])<.015 || distance(region.rgb,activeGlassRegions[1])<.015 || distance(region.rgb,activeGlassRegions[2])<.015);',
   'if(hasArt>.5 && (autoPaint || autoGlass) && all(greaterThanEqual(previewUv.xy,vec2(0.))) && all(lessThanEqual(previewUv.xy,vec2(1.)))){vec4 ink=texture2D(faceArtwork,previewUv.xy);diffuseColor.rgb=mix(diffuseColor.rgb,ink.rgb,ink.a);diffuseColor.a=mix(diffuseColor.a,1.,ink.a);}',
   'if(showRegions>.5){diffuseColor.rgb=mix(diffuseColor.rgb,region.rgb,.82*region.a);diffuseColor.a=mix(diffuseColor.a,1.,.56*region.a);}',
-  'if(focusRisk>.5 && focusFace>.5){',
-  '  vec4 point=vec4(focusPoint,1.);vec2 at=vec2(dot(focusU,point),dot(focusV,point));',
-  '  if(focusWholeFaces>.5){diffuseColor.rgb=mix(diffuseColor.rgb,focusColor,.87);diffuseColor.a=.95;}',
-  '  else if(all(greaterThanEqual(at,vec2(0.))) && all(lessThan(at,vec2(1.)))){',
-  '    float mv=texture2D(focusMask,at).r;',
-  '    if(focusSideTop>.5){',
-  '      bool isTop=liveryUv.z>.5 && liveryUv.z<1.5 && region.a>.5 && distance(region.rgb,activeTopRegion)<.015;',
-  '      if(isTop && dot(focusSideClip,point)>=0. && mv>.12){float k=smoothstep(.12,.45,mv);diffuseColor.rgb=mix(diffuseColor.rgb,focusColor,.87*k);diffuseColor.a=mix(diffuseColor.a,.95,k);}',
-  '    }else if(mv>.25){float k=smoothstep(.25,.65,mv);diffuseColor.rgb=mix(diffuseColor.rgb,focusColor,.87*k);diffuseColor.a=mix(diffuseColor.a,.95,k);}',
-  '  }}',
+  'if(focusRisk>.5 && focusFace>.5 && liveryUv.z>.5){',
+  '  vec4 point=vec4(focusPoint,1.);',
+  '  ivec2 dims=textureSize(focusMask,0);',
+  '  vec2 chart=vec2(dot(focusU,point),dot(focusV,point))*vec2(dims);',
+  '  float depth=dot(focusDepth,point)+2048.;',
+  // Both UV axes use the native atlas height. Match the CPU's nearest texel centre.
+  '  ivec2 plane=textureSize(liveryAtlas,0)/ivec2(1,2);',
+  '  ivec2 uv=ivec2(floor(liveryUv.xy*vec2(plane)+.5));',
+  '  if(all(greaterThanEqual(uv,ivec2(0))) && all(lessThan(uv,plane))){',
+  '    uv.y+=int(liveryUv.z-.5)*plane.y;',
+  '    vec4 section=texelFetch(liveryAtlas,uv,0);',
+  '    float dist2=3.;',
+  // Stretch is a property of the UV Jacobian of the whole triangle. Clipping it
+  // to the sparse screen samples creates dotted lines along sloping panels.
+  '    if(focusStretch>.5){',
+  '      if(section.a>.5 && liveryUv.z<1.5) dist2=0.;',
+  '    }else for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++){',
+  '      ivec2 p=ivec2(floor(chart))+ivec2(x,y);',
+  '      if(any(lessThan(p,ivec2(0))) || any(greaterThanEqual(p,dims))) continue;',
+  '      vec4 hit=texelFetch(focusMask,p,0);',
+  '      if(hit.a==0.) continue;',
+  '      bool same=hit.r<0. ? (section.a<.5 && abs(hit.r+liveryUv.z)<.1)',
+  '                         : (section.a>.5 && distance(section.rgb,hit.rgb)<.015);',
+  '      if(!same) continue;',
+  '      vec3 delta=vec3(chart-vec2(p)-.5,depth-hit.a);',
+  '      dist2=min(dist2,dot(delta,delta));',
+  '    }',
+  '    float amount=1.-smoothstep(.85,1.5,sqrt(dist2));',
+  '    diffuseColor.rgb=mix(diffuseColor.rgb,focusColor,.87*amount);',
+  '    diffuseColor.a=mix(diffuseColor.a,.95,amount);',
+  '  }',
+  '}',
   'bool squareEligible=squareUsesAtlas>.5',
   '  ? liveryUv.z>.5 && liveryUv.z<1.5 && region.a>.5 && distance(region.rgb,squareRegion)<.015',
   '  : squarePaint>.5;',
@@ -361,6 +415,7 @@ export function Scene({
   nativeCrop = false,
   riskFocus = null,
   smoothLook = false,
+  inspectShell = false,
   artworkPath,
   artworkDraft,
   artworkHit,
@@ -697,12 +752,11 @@ export function Scene({
         showAdjacentTop: { value: 0 },
         nativeRiskUv: { value: +nativeRisk },
         focusRisk: { value: 0 },
-        focusWholeFaces: { value: 0 },
-        focusSideTop: { value: 0 },
+        focusStretch: { value: 0 },
         focusMask: { value: null as T.DataTexture | null },
         focusU: { value: new T.Vector4() },
         focusV: { value: new T.Vector4() },
-        focusSideClip: { value: new T.Vector4(0, 0, 0, 1) },
+        focusDepth: { value: new T.Vector4() },
         focusColor: { value: new T.Color() },
         activeBodyRegion: { value: regionColor(initialRegions?.body) },
         activeTopRegion: { value: regionColor('Top') },
@@ -754,7 +808,7 @@ export function Scene({
         if (square?.region) uniforms.squareRegion.value.copy(square.region)
         canvas.dataset.square = square ? 'placed' : 'empty'
       }
-      const focusMeshes: {start: number; flag: T.BufferAttribute; confirmedBlocked: boolean}[] = []
+      const focusMeshes: {start: number; flag: T.BufferAttribute}[] = []
       let lastFocus: RiskFocus | null = null
       const update = () => {
         const s = current.current
@@ -770,41 +824,22 @@ export function Scene({
           lastFocus = s.riskFocus
           uniforms.focusMask.value?.dispose()
           uniforms.focusMask.value = null
-          uniforms.focusRisk.value = +!!lastFocus
-          uniforms.focusWholeFaces.value = +(lastFocus?.kind === 'blocked')
-          uniforms.focusSideTop.value = +(lastFocus?.kind === 'side_top' && !!atlasTexture && !!atlas?.regions?.Top)
+          uniforms.focusRisk.value = +(!!lastFocus && !!atlasTexture)
           canvas.dataset.riskKind = lastFocus?.kind || ''
+          uniforms.focusStretch.value = +(lastFocus?.kind === 'stretch')
           if (lastFocus) {
-            const [w, h] = lastFocus.size
-            const pixels = new Uint8Array(w * h)
-            for (const [start, length] of lastFocus.pixels) pixels.fill(255, start, start + length)
-            const mask = new T.DataTexture(pixels, w, h, T.RedFormat)
-            mask.minFilter = T.LinearFilter
-            mask.magFilter = T.LinearFilter
-            mask.needsUpdate = true
-            uniforms.focusMask.value = mask
+            if (lastFocus.kind !== 'stretch') uniforms.focusMask.value = riskTexture(lastFocus, regionColor)
             uniforms.focusU.value.fromArray(lastFocus.chart_axes[0])
             uniforms.focusV.value.fromArray(lastFocus.chart_axes[1])
-            if (lastFocus.kind === 'side_top' && (lastFocus.view === 'right' || lastFocus.view === 'left')) {
-              const dir = lastFocus.view === 'right' ? 1 : -1
-              uniforms.focusSideClip.value.set(dir, 0, 0, size.x * 0.08 - dir * center.x)
-            } else {
-              uniforms.focusSideClip.value.set(0, 0, 0, 1)
-            }
+            uniforms.focusDepth.value.fromArray(lastFocus.depth_axis)
             uniforms.focusColor.value.set({blocked:'#ff584f',stretch:'#ffae51',seam:'#d494ff',side_top:'#38bdf8'}[lastFocus.kind])
           }
-          for (const {start, flag, confirmedBlocked} of focusMeshes) {
+          for (const {start, flag} of focusMeshes) {
             const values = flag.array as Float32Array
             values.fill(0)
             for (const [at, length] of lastFocus?.faces || []) {
               const left = Math.max(0, (at-start)*3), right = Math.min(values.length, (at+length-start)*3)
-              if (left < right) {
-                if (lastFocus?.kind === 'blocked' && confirmedBlocked) {
-                  values.fill(1)
-                  break
-                }
-                values.fill(1, left, right)
-              }
+              if (left < right) values.fill(1, left, right)
             }
             flag.needsUpdate = true
           }
@@ -849,12 +884,14 @@ export function Scene({
           preview = new Float32Array(pos.count * 3)
         const focusFlag = new T.BufferAttribute(new Float32Array(pos.count), 1)
         geo.setAttribute('focusFaceAttr', focusFlag)
-        focusMeshes.push({start, flag:focusFlag, confirmedBlocked:md?.preview_blocked === true})
+        focusMeshes.push({start, flag:focusFlag})
         const sourceUv = geo.getAttribute('uv')
         const decalUv = atlasTexture ? geo.getAttribute('uv1') : undefined
         const a = new T.Vector3(), b = new T.Vector3(), dx = new T.Vector3(), dy = new T.Vector3()
         const material = md?.appearance_material
-        const surface = material?.role ?? md?.stock_surface
+        // Inspection uses the GLB's verified decal binding. Artwork projection
+        // retains the stricter material role used by vehicle_split.
+        const surface = (inspectShell ? md?.livery_surface : undefined) ?? material?.role ?? md?.stock_surface
         const sourceMatList = Array.isArray(obj.material) ? obj.material : obj.material ? [obj.material] : []
         const glassSurface = surface === 'glass' || (!material && sourceMatList.some(m => m?.name === 'glass'))
         const carPaint = surface === 'paint' ||
@@ -1064,6 +1101,20 @@ export function Scene({
         let d = (Math.max(size.x, size.z) / Math.min(1.85, camera.aspect)) * 1.98
         if (angle === 'top_rear')
           d = Math.max(d, size.z / (2 * Math.tan(T.MathUtils.degToRad(camera.fov / 2))) * 1.12 + size.y / 2)
+        if (inspectShell) {
+          // A length-only distance can put the highlighted roof or bumper out of
+          // frame. Fit all eight corners in the selected perspective, including pitch.
+          const eye = new T.Vector3(...views[angle]).normalize()
+          const right = new T.Vector3().crossVectors(camera.up, eye).normalize()
+          const up = new T.Vector3().crossVectors(eye, right)
+          const margin = 1.06 / Math.tan(T.MathUtils.degToRad(camera.fov / 2))
+          const p = new T.Vector3()
+          for (let i = 0; i < 8; i++) {
+            p.set(i & 1 ? .5 : -.5, i & 2 ? .5 : -.5, i & 4 ? .5 : -.5).multiply(size)
+            const halfHeight = Math.max(Math.abs(p.dot(up)), Math.abs(p.dot(right)) / camera.aspect)
+            d = Math.max(d, p.dot(eye) + margin * halfHeight)
+          }
+        }
         return d
       }
       controls.addEventListener('change', () => {
@@ -1569,7 +1620,7 @@ export function Scene({
       live = false
       runCleanup()
     }
-  }, [info.scene?.model_url, info.scene?.model_sha256, info.catalog, contextNonce])
+  }, [info.scene?.model_url, info.scene?.model_sha256, info.catalog, contextNonce, inspectShell])
   const loadingLabel =
     info.phase === 'reading_modelbin'
       ? '正在解码本机车型网格'

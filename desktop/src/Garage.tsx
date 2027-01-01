@@ -25,6 +25,22 @@ const opts = (entries: string[][]) =>
   entries.map(([value, label]) => ({ value, label }))
 const carName = (v: Data) =>
   v.short_zh || v.short_en || v.full_name || v.model || '车型 ' + v.ordinal
+function carSubtitle(v: Data, title: string, brandsMap?: Record<string, string>): string {
+  const parts: string[] = []
+  if (v.game_favorite) parts.push('游戏收藏')
+  if (v.year) parts.push(String(v.year))
+  const en = String(v.short_en || v.model_en || '').trim()
+  if (en && en !== title) {
+    parts.push(en)
+  } else if (!v.year) {
+    const brand = String(v.brand_name || brandsMap?.[v.brand_id] || '').trim()
+    if (brand && !title.toLowerCase().includes(brand.toLowerCase())) parts.push(brand)
+    const modelEn = String(v.model_en || '').trim()
+    if (modelEn && !title.toLowerCase().includes(modelEn.toLowerCase())) parts.push(modelEn)
+    if (!parts.length && brand) parts.push(brand)
+  }
+  return parts.join(' · ')
+}
 const carPageSize = 48
 const localityKey = (path?: string) => (path ?? '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
 const hasDirtyArtwork = () =>
@@ -114,10 +130,10 @@ const riskSides: Partial<Record<Look, string>> = {
   left: '左车身', right: '右车身', front: '车头', rear: '车尾', top_rear: '顶部',
 }
 const riskCopy: Record<RiskFocus['kind'], [string, string]> = {
-  blocked: ['车漆截断区', '车漆贴花遇到玻璃、胶条或饰件会被截断。其中前/后挡风与车窗支持独立贴花或跨窗生成，胶条与饰件无法喷涂。'],
-  stretch: ['拉伸变形区', '这些外露车漆上的图案可能被拉长两倍或更多。脸、眼睛和文字尽量避开。'],
-  seam: ['接缝与串色风险', '贴花跨区或落在重叠处时，边缘可能断开或串色。重要线条旁留一点空白。'],
-  side_top: ['侧身借顶（跨顶拼接）', '车窗下方或车肩一带有部分车漆原生归属「车顶（Top）」，需要在立绘生图开启「跨车身裁切」（自动包含共享顶部），否则这块会被裁空。'],
+  blocked: ['车漆截断区', '红色沿着贴花会停下的漆面边缘标出。有独立贴花分区的车窗可另贴，饰件和未分区处需避开。'],
+  stretch: ['拉伸变形区', '橙色区域的贴花沿两个方向的拉伸比例相差至少两倍。脸、眼睛和文字尽量避开。'],
+  seam: ['接缝与串色风险', '紫色标出相邻贴花分区的交界和重复归属处。跨区的线条可能断开或串色。'],
+  side_top: ['侧身借顶', '蓝色部位紧邻侧身，贴花却归车顶。图案跨到这里时需在顶部补齐。支持跨顶的车面可用「跨车身裁切」拼接。'],
 }
 
 function HazardView({ project, active }: { project: Data | null; active: boolean }) {
@@ -138,7 +154,7 @@ function HazardView({ project, active }: { project: Data | null; active: boolean
     [uv, setUv] = useState(false),
     [grid, setGrid] = useState(false)
   const [riskReport, setRiskReport] = useState<{ model: string; cards: RiskFocus[] } | null>(null)
-  const [riskFailed, setRiskFailed] = useState(false)
+  const [riskFailed, setRiskFailed] = useState<'' | 'missing' | 'load'>('')
   const [riskAttempt, setRiskAttempt] = useState(0)
   const [selectedRisk, setSelectedRisk] = useState<RiskFocus | null>(null)
   const [trySquare, setTrySquare] = useState(false),
@@ -169,7 +185,7 @@ function HazardView({ project, active }: { project: Data | null; active: boolean
     if (!model || !project?.id) {
       riskLoadedKeyRef.current = ''
       setRiskReport(null)
-      setRiskFailed(false)
+      setRiskFailed('')
       setSelectedRisk(null)
       setSquareStatus(null)
       return
@@ -177,21 +193,24 @@ function HazardView({ project, active }: { project: Data | null; active: boolean
     if (riskLoadedKeyRef.current === requestKey) return
     if (!active) return
     let alive = true
-    setRiskReport(prev => (prev?.model === model ? prev : null))
-    setRiskFailed(false)
+    // A → B → A may cancel B after it has already cleared A's cards.
+    riskLoadedKeyRef.current = ''
+    setRiskReport(null)
+    setRiskFailed('')
     setSelectedRisk(null)
     setSquareStatus(null)
     void api('/projects/' + project.id + '/vehicle-scene/player-risks?model=' + model)
       .then(result => {
         if (!alive) return
-        if (result?.model_sha256 === model && Array.isArray(result.cards)) {
+        if (result?.model_sha256 === model && result.has_native_seams && Array.isArray(result.cards) &&
+            result.cards.every((card: RiskFocus) => card.samples && card.depth_axis && card.sections)) {
           riskLoadedKeyRef.current = requestKey
           setRiskReport({ model, cards: result.cards })
         } else {
-          setRiskFailed(true)
+          setRiskFailed(result?.model_sha256 === model && result.has_native_seams === false ? 'missing' : 'load')
         }
       })
-      .catch(() => { if (alive) setRiskFailed(true) })
+      .catch(() => { if (alive) setRiskFailed('load') })
     return () => { alive = false }
   }, [model, project?.id, riskAttempt, active])
   const selectLook = (view: Look) => {
@@ -248,8 +267,8 @@ function HazardView({ project, active }: { project: Data | null; active: boolean
               <button
                 key={String(label)}
                 type="button"
-                className={'btn-secondary btn-compact' + (on ? ' active' : '')}
-                aria-pressed={Boolean(on)}
+                className={'btn-secondary btn-compact' + (on && !focused ? ' active' : '')}
+                aria-pressed={Boolean(on && !focused)}
                 onClick={() => toggleOverlayLayer(Boolean(on), set as (a: boolean) => void)}
                 disabled={!info.catalog && !info.scene?.model_url}
               >
@@ -258,8 +277,8 @@ function HazardView({ project, active }: { project: Data | null; active: boolean
             ))}
             <button
               type="button"
-              className={'btn-secondary btn-compact' + (regions ? ' active' : '')}
-              aria-pressed={regions}
+              className={'btn-secondary btn-compact' + (regions && !focused ? ' active' : '')}
+              aria-pressed={regions && !focused}
               disabled={!regionColors.length}
               onClick={() => toggleOverlayLayer(regions, setRegions)}
             >
@@ -294,6 +313,7 @@ function HazardView({ project, active }: { project: Data | null; active: boolean
               liveryRegions={regions}
               riskFocus={focused}
               smoothLook
+              inspectShell
               squareSize={trySquare ? squareSize : 0}
               onSquare={setSquareStatus}
             />
@@ -315,7 +335,7 @@ function HazardView({ project, active }: { project: Data | null; active: boolean
       <aside className="panel defect-sidebar">
         <div className="section-head">
           <strong className="section-title">避坑清单</strong>
-          <Info text="比例按该视角看得见的车漆、玻璃和相关禁区计算。每类标出比例最高的一侧，点击查看。" />
+          <Info text="检查左右、前后和顶部，每类只列占比最高的一面。百分比按该视角可识别的车壳采样点计算，标记边线已加粗。" />
         </div>
         {riskLoading ? (
           <div className="studio-risk-summary" role="status">
@@ -324,10 +344,10 @@ function HazardView({ project, active }: { project: Data | null; active: boolean
         ) : (
           <strong className="studio-risk-summary" role="status">
             {riskReady
-              ? cards.length ? '建议避开标记区 · ' + cards.length + ' 项提示' : '未发现明显风险'
-              : riskFailed
-                ? '避坑清单未加载，暂时无法判断哪些位置不适合贴图'
-                : '车壳未就绪'}
+              ? cards.length ? '点击查看标记 · ' + cards.length + ' 项提示' : '未发现明显风险'
+              : riskFailed === 'missing'
+                ? '缺少可核验的贴花分区，暂时无法判断风险'
+                : riskFailed ? '避坑清单未加载，请重新检查车壳' : '车壳未就绪'}
           </strong>
         )}
         {riskFailed && (
@@ -362,7 +382,7 @@ function HazardView({ project, active }: { project: Data | null; active: boolean
               <Info text={riskCopy[card.kind]?.[1] || ''} />
             </div>
           ))}
-          {regions && !!regionColors.length && (
+          {regions && !focused && !!regionColors.length && (
             <div className="studio-region-legend">
               <strong>原厂贴花部位</strong>
               <ul className="studio-region-key">
@@ -727,9 +747,14 @@ export function Garage() {
       return () => window.clearTimeout(t)
     }
   }, [scope])
+  const playerReadyForScope = playerScope ? Boolean(player) : false
   const prevPlayerAccountRef = useRef(playerAccount)
+  const lastQueryKeyRef = useRef('')
   useEffect(() => {
     if (!ready || !indexReady) return
+    const queryKey = [q, activeBrand, scope, sortBy, listAccount, String(needsPlayerSave)].join('|')
+    const queryChanged = lastQueryKeyRef.current !== '' && lastQueryKeyRef.current !== queryKey
+    lastQueryKeyRef.current = queryKey
     const accountChanged = Boolean(
       playerScope &&
       prevPlayerAccountRef.current &&
@@ -755,7 +780,9 @@ export function Garage() {
       loadGaragePage.current = () => {}
       return
     }
-    setCarsLoading(true)
+    if (queryChanged || accountChanged || cars.length === 0) {
+      setCarsLoading(true)
+    }
     if (accountChanged) {
       setCars([])
       setTotal(0)
@@ -877,7 +904,7 @@ export function Garage() {
       live = false
     }
   }, [ready, indexReady, q, activeBrand, scope, sortBy, refresh, indexVersion, indexMedia, needsPlayerSave,
-    listAccount, playerScope, !!player, playerStatusError])
+    listAccount, playerScope, playerReadyForScope, playerStatusError])
   useEffect(() => {
     if (playerAccount) prevPlayerAccountRef.current = playerAccount
   }, [playerAccount])
@@ -1321,6 +1348,35 @@ export function Garage() {
           setLiveryPick(null)
           dispatchLiveryLibraryRefresh()
           dispatchLivery3DTransfer({ kind: 'open_document', documentId: created.id })
+          // If the portrait workspace has no vehicle bound and no user content yet,
+          // silently bind the chosen vehicle so switching to Artwork / Studio shows
+          // the vehicle side-rail and cross-window crop options right away.
+          const projectHasContent = Boolean(
+            project &&
+              (Object.values(project.faces || {}) as Data[]).some(
+                (f) => f?.asset_id || f?.artwork_revision || f?.accepted || (Array.isArray(f?.marks) && f.marks.length > 0),
+              ),
+          )
+          const hasCustomAppearance = Boolean(appearanceKey(project?.vehicle?.appearance))
+          const isSavedOrCustomized = Boolean(
+            project &&
+              (!project.temporary ||
+                (Array.isArray(project.palette?.colors) && project.palette.colors.length > 0)),
+          )
+          const canSyncPortraitVehicle =
+            !project?.vehicle?.ordinal &&
+            !projectHasContent &&
+            !hasCustomAppearance &&
+            !isSavedOrCustomized &&
+            !hasDirtyArtwork() &&
+            !(editorWorkspace?.dirty && editorWorkspace.project === project?.id)
+          if (canSyncPortraitVehicle) {
+            const choice = { ordinal: Number(car.ordinal), source: 'manual', kit: 'stock' }
+            const syncPromise = project
+              ? mutateProject('/projects/' + project.id + '/vehicle', choice)
+              : createProject({ ...choice, name: label })
+            void syncPromise.then(() => { allPagesCacheRef.current.clear() }).catch(() => {})
+          }
           notify(`已为「${label}」新建整车涂装并进入 3D 展厅`)
           go('livery3d')
         })
@@ -1833,6 +1889,7 @@ export function Garage() {
               {cars.map((c) => {
                 const isCardSelected = !liveryPick && c.ordinal === selected?.ordinal
                 const title = carName(c)
+                const subtitle = carSubtitle(c, title, brandsRef.current)
                 return (
                   <article
                     key={c.ordinal}
@@ -1848,7 +1905,7 @@ export function Garage() {
                       className="studio-car-select"
                       aria-label={(liveryPick ? '新建整车涂装：' : '选择 ') + title}
                       aria-pressed={liveryPick ? undefined : isCardSelected}
-                      disabled={busy}
+                      aria-disabled={busy || undefined}
                       onClick={() => choose(c)}
                     >
                       <span className="car-thumb">
@@ -1871,15 +1928,11 @@ export function Garage() {
                         tabIndex={-1}
                         className="studio-car-title"
                         data-tooltip={title}
-                        disabled={busy}
+                        aria-disabled={busy || undefined}
                         onClick={() => choose(c)}
                       >
                         <strong>{title}</strong>
-                        <small className="section-meta">
-                          {[c.game_favorite && '游戏收藏', c.year, (c.short_en || c.model_en) !== title ? (c.short_en || c.model_en) : '']
-                            .filter(Boolean)
-                            .join(' · ')}
-                        </small>
+                        <small className="section-meta">{subtitle}</small>
                       </button>
                       <button
                         type="button"

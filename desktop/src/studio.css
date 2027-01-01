@@ -97,6 +97,10 @@
   text-align: left;
   cursor: pointer;
 }
+.studio-car-select:disabled,
+.studio-car-title:disabled {
+  opacity: 1;
+}
 .studio-car-select .car-thumb {
   display: grid;
   place-items: center;

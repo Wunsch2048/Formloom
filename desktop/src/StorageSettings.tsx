@@ -241,6 +241,26 @@ function layoutSquarifiedTreemap(
   return out
 }
 
+const STORAGE_SNAP_KEY = 'formloom.storage.snap.v1'
+
+function readStorageSnapshot(): { usage?: Usage; modelsStatus?: AiModelsStatus } | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_SNAP_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function writeStorageSnapshot(patch: { usage?: Usage; modelsStatus?: AiModelsStatus }): void {
+  try {
+    const prev = readStorageSnapshot() ?? {}
+    localStorage.setItem(STORAGE_SNAP_KEY, JSON.stringify({ ...prev, ...patch }))
+  } catch {}
+}
+
 function lines(error: unknown) {
   return error instanceof Error ? error.message : String(error)
 }
@@ -259,9 +279,11 @@ export function StorageSettings({ active }: { active: boolean }) {
     setSettings,
     notify,
   } = useApp()
+  const initialSnap = useMemo(() => readStorageSnapshot(), [])
   const confirmation = useRef<HTMLDivElement>(null)
+  const previewPanelRef = useRef<HTMLDivElement>(null)
   const treemapStageRef = useRef<HTMLDivElement | null>(null)
-  const [usage, setUsage] = useState<Usage | null>(null)
+  const [usage, setUsage] = useState<Usage | null>(() => initialSnap?.usage ?? null)
   const [usageLoading, setUsageLoading] = useState(false)
   const [hoverKey, setHoverKey] = useState<string | null>(null)
   const [treemapSize, setTreemapSize] = useState<{ w: number; h: number }>({ w: 0, h: 156 })
@@ -286,7 +308,7 @@ export function StorageSettings({ active }: { active: boolean }) {
   const [refresh, setRefresh] = useState(0)
 
   // 可选组件：本地 AI 抠图模型（IS-Net + SAM）双向装卸状态
-  const [modelsStatus, setModelsStatus] = useState<AiModelsStatus | null>(null)
+  const [modelsStatus, setModelsStatus] = useState<AiModelsStatus | null>(() => initialSnap?.modelsStatus ?? null)
   const [modelsBusy, setModelsBusy] = useState(false)
   const [modelsProg, setModelsProg] = useState<AiModelsProgress | null>(null)
   const [uninstallOpen, setUninstallOpen] = useState(false)
@@ -310,15 +332,19 @@ export function StorageSettings({ active }: { active: boolean }) {
     void dataLocation().then((value) => {
       if (here) { setLocation(value); setLocationError('') }
     }).catch((problem) => { if (here) setLocationError(lines(problem)) })
-    void api<Usage>('/storage').then((value) => {
+    void api<Usage>(refresh > 0 ? '/storage?force=1' : '/storage').then((value) => {
       if (here) {
         setUsage(value)
+        writeStorageSnapshot({ usage: value })
         setError('')
       }
     }).catch((problem) => { if (here) setError(lines(problem)) })
       .finally(() => { if (here) setUsageLoading(false) })
     void fetchAiModelsStatus().then((st) => {
-      if (here && st) setModelsStatus(st)
+      if (here && st) {
+        setModelsStatus(st)
+        writeStorageSnapshot({ modelsStatus: st })
+      }
     })
     return () => { here = false }
   }, [active, refresh])
@@ -499,6 +525,9 @@ export function StorageSettings({ active }: { active: boolean }) {
             `当前「${focusedLabel}」暂无可清理项${nextIncludeRecent ? '' : '（近 1 小时刚用过的缓存默认受保护，可打开右侧「包含近期使用」后勾选）'}`,
           )
         }
+        window.requestAnimationFrame(() => {
+          previewPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+        })
       } else if (opts?.preserveSelection) {
         // Recomputing with「包含近期使用」preserves user's chosen intersection without silently enabling unrelated categories (P1-08).
         setSelection((prev) => prev.filter((k) => (result.groups[k]?.files ?? 0) > 0))
@@ -660,8 +689,8 @@ export function StorageSettings({ active }: { active: boolean }) {
                 const isCompact = !isFull && !isMedium && bw >= 48 && bh >= 24
                 const densityClass = isFull ? 'is-full' : isMedium ? 'is-medium' : isCompact ? 'is-compact' : 'is-micro'
                 const isHit = hoverKey === rect.key
-                const canTriggerClean = Boolean(rect.cleanable && !previewDisabled)
-                const tooltipText = `${rect.label} · ${sizeText}（占比 ${pctText}）— ${rect.desc}${canTriggerClean ? ' · 点击预览清理' : ''}`
+                const isCleanableTile = Boolean(rect.cleanable)
+                const tooltipText = `${rect.label} · ${sizeText}（占比 ${pctText}）— ${rect.desc}${isCleanableTile ? ' · 点击预览清理' : ''}`
                 const tileContent = isFull ? (
                   <>
                     <span className="fl-storage-tm-top">
@@ -688,19 +717,20 @@ export function StorageSettings({ active }: { active: boolean }) {
                 ) : (
                   <span className="fl-storage-tm-micro-dot" aria-hidden="true" />
                 )
-                const commonClass = `fl-storage-tm-tile tone-${rect.tone} ${densityClass}${rect.cleanable ? ' is-cleanable' : ''}${canTriggerClean ? ' is-clickable' : ''}${isHit ? ' is-hit' : ''}`
+                const commonClass = `fl-storage-tm-tile tone-${rect.tone} ${densityClass}${isCleanableTile ? ' is-cleanable is-clickable' : ''}${isHit ? ' is-hit' : ''}`
                 const tileStyle = {
                   left: `${(left / stageW) * 100}%`,
                   top: `${(top / stageH) * 100}%`,
                   width: `${(bw / stageW) * 100}%`,
                   height: `${(bh / stageH) * 100}%`,
                 }
-                return canTriggerClean ? (
+                return isCleanableTile ? (
                   <button
                     key={rect.key}
                     type="button"
                     className={commonClass}
                     style={tileStyle}
+                    disabled={previewDisabled}
                     data-tooltip={tooltipText}
                     aria-label={tooltipText}
                     onMouseEnter={() => setHoverKey(rect.key)}
@@ -969,7 +999,7 @@ export function StorageSettings({ active }: { active: boolean }) {
         </SmoothCollapse>
         <SmoothCollapse open={Boolean(preview)}>
           {preview && (
-            <div className="fl-storage-preview" aria-label="清理预览">
+            <div ref={previewPanelRef} className="fl-storage-preview" aria-label="清理预览">
               <div className="toggle-row">
                 <span className="ctrl-label studio-inline">
                   清理预览
